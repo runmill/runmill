@@ -1,0 +1,222 @@
+/**
+ * Worker fixture for the chaos campaigns.
+ *
+ * It is deliberately separate from the default suite's fixture. The chaos
+ * runs need tasks the normal tests do not have (a waitpoint that times out on
+ * its own, a batch parent that reports the totals it woke with) and the
+ * campaigns push far more work through their queues than any single test
+ * does. Registering those tasks in the shared fixture would change the queue
+ * listings, the task listings, and the settle sweep that the default suite
+ * asserts on, so the chaos worker brings its own of everything and names every
+ * queue with a `cx-` prefix.
+ */
+import {
+  task,
+  queue,
+  schedule,
+  batch,
+  createRunmill,
+  createRunmillHandler,
+  withRunmill,
+  metadata,
+  wait,
+  WaitpointTimeoutError,
+} from "../src/index";
+
+/** Main work queue. Wide enough that a campaign is not serialized by it. */
+export const cxMain = queue({ name: "cx-main", concurrency: 8 });
+/** Members of batches and awaited children, kept off the parents' queue. */
+export const cxWork = queue({ name: "cx-work", concurrency: 8 });
+/** Reserved for the pause and resume steps, so pausing stalls nothing else. */
+export const cxPaused = queue({ name: "cx-paused", concurrency: 4 });
+/** Two shards, so a campaign exercises the sharded dispatch path. */
+export const cxSpread = queue({ name: "cx-spread", concurrency: 4, shards: 2 });
+
+/** Plain unit of work. The output echoes the payload so a replay is visible. */
+export const cxNoop = task({
+  id: "cx-noop",
+  queue: cxMain,
+  run: async (payload: { tag: string }) => ({ tag: payload.tag }),
+});
+
+/** Same, on the sharded queue. */
+export const cxSpreadNoop = task({
+  id: "cx-spread-noop",
+  queue: cxSpread,
+  run: async (payload: { tag: string }) => ({ tag: payload.tag }),
+});
+
+/** Same, on the queue the campaign pauses. */
+export const cxPausedNoop = task({
+  id: "cx-paused-noop",
+  queue: cxPaused,
+  run: async (payload: { tag: string }) => ({ tag: payload.tag }),
+});
+
+/** Two steps and a timed wait, so runs exist that suspend and resume. */
+export const cxSteps = task({
+  id: "cx-steps",
+  queue: cxMain,
+  run: async (payload: { tag: string }, { step, wait: w }) => {
+    const a = await step.do("first", () => payload.tag.length);
+    await w.for("1s");
+    const b = await step.do("second", () => a * 2);
+    return { tag: payload.tag, b };
+  },
+});
+
+/**
+ * Parks on a caller-named token and never times out. The campaign either
+ * completes it or leaves it parked on purpose, and the invariant checker uses
+ * which of the two happened to decide whether a waiting run is legitimate.
+ */
+export const cxGate = task({
+  id: "cx-gate",
+  queue: cxMain,
+  run: async (payload: { key: string }) => {
+    const decision = await wait.forToken<{ ok: boolean }>({ id: payload.key });
+    return { ok: decision.ok };
+  },
+});
+
+/**
+ * Parks on a token with a short timeout, so a clock advance settles it
+ * without anyone completing it. Catching the timeout turns it into a normal
+ * completion, which keeps the run terminal either way.
+ */
+export const cxTimed = task({
+  id: "cx-timed",
+  queue: cxMain,
+  run: async (payload: { key: string }) => {
+    try {
+      const decision = await wait.forToken<{ ok: boolean }>({
+        id: payload.key,
+        timeout: "30s",
+      });
+      return { timedOut: false, ok: decision.ok };
+    } catch (err) {
+      if (err instanceof WaitpointTimeoutError) return { timedOut: true, ok: false };
+      throw err;
+    }
+  },
+});
+
+/** Leaf of a chain or a batch. */
+export const cxLeaf = task({
+  id: "cx-leaf",
+  queue: cxWork,
+  run: async (payload: { n: number }) => ({ doubled: payload.n * 2 }),
+});
+
+/**
+ * Awaits its children one at a time. This is the `triggerAndWait` chain: each
+ * hop spawns a child, parks the parent, and wakes it again.
+ */
+export const cxChain = task({
+  id: "cx-chain",
+  queue: cxMain,
+  run: async (payload: { hops: number }) => {
+    const seen: number[] = [];
+    for (let i = 0; i < payload.hops; i++) {
+      const result = await cxLeaf.triggerAndWait({ n: i });
+      if (result.ok) seen.push(result.output.doubled);
+    }
+    return { hops: payload.hops, seen };
+  },
+});
+
+/**
+ * Waits on a whole batch and reports the totals it woke with. The checker
+ * reads this output to prove the parent was woken exactly once and with the
+ * batch's own summary rather than with a partial count.
+ */
+export const cxBatchWait = task({
+  id: "cx-batch-wait",
+  queue: cxMain,
+  run: async (payload: { rows: number[] }) => {
+    const result = await batch.triggerAndWait(payload.rows.map((n) => cxLeaf.with({ n })));
+    metadata.set("batchId", result.batchId);
+    return {
+      batchId: result.batchId,
+      total: result.total,
+      succeeded: result.succeeded,
+      failed: result.failed,
+      canceled: result.canceled,
+    };
+  },
+});
+
+/** Starts a batch and returns without waiting for it. */
+export const cxBatchFire = task({
+  id: "cx-batch-fire",
+  queue: cxMain,
+  run: async (payload: { rows: number[] }) => {
+    const started = await batch.trigger(payload.rows.map((n) => cxLeaf.with({ n })));
+    metadata.set("batchId", started.batchId);
+    return started;
+  },
+});
+
+export const cxTicks: string[] = [];
+
+/** Recurrence the campaign ticks by hand. */
+export const cxBeat = schedule({
+  id: "cx-beat",
+  every: "15m",
+  queue: "cx-main",
+  run: async ({ scheduledAt }) => {
+    cxTicks.push(scheduledAt.toISOString());
+    return scheduledAt.toISOString();
+  },
+});
+
+/** Alert deliveries captured in memory, counted as a soft signal. */
+export const cxAlerts: Array<{ channel: string; kind: string }> = [];
+
+export const Runmill = createRunmill({
+  tasks: [
+    cxNoop,
+    cxSpreadNoop,
+    cxPausedNoop,
+    cxSteps,
+    cxGate,
+    cxTimed,
+    cxLeaf,
+    cxChain,
+    cxBatchWait,
+    cxBatchFire,
+    cxBeat,
+  ],
+  // Short, so a run stranded in `executing` is recovered inside a drain window
+  // rather than after a minute. A campaign that strands a run wants the
+  // sweeper's own recovery attempt to have happened before the checker looks.
+  leaseTimeoutMs: 1_000,
+  // Paced down for the same reason the default fixture does it: a batch of a
+  // dozen members still streams through several appends and drains over
+  // several alarm ticks, which is where the interesting faults land.
+  batch: { appendChunk: 2, createChunk: 2 },
+  bulk: { resolveSlice: 2, actChunk: 2 },
+  alerts: {
+    channels: {
+      ops: {
+        type: "capture",
+        send: async (delivery) => {
+          cxAlerts.push({ channel: "ops", kind: delivery.kind });
+        },
+      },
+    },
+    rules: [{ on: "run.failed", channels: ["ops"] }],
+  },
+});
+
+const api = createRunmillHandler();
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+    return withRunmill(env, ctx, async () => {
+      const res = await api(req, env);
+      if (res) return res;
+      return new Response("not found", { status: 404 });
+    });
+  },
+};

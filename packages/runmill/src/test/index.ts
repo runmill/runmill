@@ -207,6 +207,34 @@ export class TestEngine {
     return Date.now() + this.#offsetMs;
   }
 
+  /**
+   * Durable Object name prefix this engine addresses. The public `envName` is
+   * what task code sees; this is where the objects actually live, which is what
+   * a tool reading engine state directly (a chaos campaign's invariant checker,
+   * for one) has to address.
+   */
+  get internalEnv(): string {
+    return this.doEnv;
+  }
+
+  /**
+   * Bindings this engine passes to task code, including `RUNMILL_ENV`. Pass
+   * them as `{ env }` to an SDK namespace call to target this engine.
+   */
+  get bindings(): Record<string, unknown> {
+    return this.vars;
+  }
+
+  /** Namespace this engine's objects live in. */
+  get namespace(): DurableObjectNamespace {
+    return this.ns;
+  }
+
+  /** Virtual clock offset in milliseconds, for a checker that reads it back. */
+  get clockOffsetMs(): number {
+    return this.#offsetMs;
+  }
+
   #envInfo(): EnvInfo {
     return { name: this.envName, isProduction: this.envName === "production", vars: this.vars };
   }

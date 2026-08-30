@@ -1,0 +1,632 @@
+/**
+ * End-state invariant checker for a chaos episode.
+ *
+ * This is the artifact the later rounds reuse. It takes a model of what a
+ * workload did and the engine that ran it, and it sweeps the engine asking
+ * whether the two still agree. It is deliberately independent of the
+ * generator: nothing here knows which actions were drawn, only what the model
+ * claims happened, so a new workload generator in a later round can reuse the
+ * whole file by filling in the same model.
+ *
+ * Two severities, and the distinction is the whole point.
+ *
+ * HARD means correctness. A run that never reached a terminal state, a
+ * duplicated idempotency key that produced two runs, a batch whose counters do
+ * not add up: those are engine bugs whatever caused them, so the checker
+ * fails and dumps enough state to reproduce.
+ *
+ * SOFT means a listing lost a row. Index writes, tag fan-out, directory
+ * registrations, and alert deliveries are best effort by design: a lost write
+ * there costs a row in a view and never costs correctness. The checker counts
+ * them and reports them, and a campaign passes with soft losses, because under
+ * injected faults some soft loss is the documented behaviour rather than a
+ * finding.
+ */
+import superjson from "superjson";
+import {
+  isTerminalStatus,
+  queueShardDOName,
+  type BatchProgress,
+  type BulkRecord,
+  type ChaosFault,
+  type QueueStats,
+  type RunId,
+  type RunSnapshot,
+} from "@runmill/engine";
+import type { TestEngine } from "../src/test";
+import { batches, bulk, queues, runs, waitpoints } from "../src/index";
+import { knownBatches } from "./generator";
+import { summarizeModel, type ChaosModel } from "./model";
+
+export type Severity = "hard" | "soft";
+
+export interface Violation {
+  /** Stable id, so a campaign can count the same invariant across episodes. */
+  invariant: string;
+  severity: Severity;
+  message: string;
+  /** State dumped alongside the violation, enough to reproduce and diagnose. */
+  detail?: Record<string, unknown>;
+}
+
+export interface CheckReport {
+  seed: number;
+  rate: number;
+  internalEnv: string;
+  hard: Violation[];
+  soft: Violation[];
+  /** Counts of each soft invariant that fired, for the loss statistics. */
+  softCounts: Record<string, number>;
+  /** Every fault the episode injected, in order. */
+  faults: ChaosFault[];
+  stats: {
+    modeledRuns: number;
+    terminalRuns: number;
+    waitingRuns: number;
+    missingRuns: number;
+    knownBatches: number;
+    modeledBulks: number;
+    indexRows: number;
+    faultCount: number;
+    workloadErrors: number;
+  };
+}
+
+/** Decoded run output, or `undefined` when there is none or it will not parse. */
+function output(snapshot: RunSnapshot | undefined): unknown {
+  if (!snapshot?.output) return undefined;
+  try {
+    return superjson.parse(snapshot.output);
+  } catch {
+    return undefined;
+  }
+}
+
+/** A run snapshot reduced to what a failure dump needs. */
+function dumpRun(snapshot: RunSnapshot | undefined): Record<string, unknown> | undefined {
+  if (!snapshot) return undefined;
+  return {
+    id: snapshot.id,
+    taskId: snapshot.taskId,
+    status: snapshot.status,
+    queueName: snapshot.queueName,
+    runAttempts: snapshot.runAttempts,
+    error: snapshot.error,
+    batchId: snapshot.batchId,
+    parentRunId: snapshot.parentRunId,
+    replayOf: snapshot.replayOf,
+    createdAt: snapshot.createdAt,
+    startedAt: snapshot.startedAt,
+    finishedAt: snapshot.finishedAt,
+    steps: snapshot.steps
+      .filter((e) => e.seq >= 0)
+      .map((e) => ({
+        id: e.id,
+        kind: e.kind,
+        status: e.status,
+        attempts: e.attempts,
+        resumeAt: e.resumeAt,
+      })),
+  };
+}
+
+class Checks {
+  readonly hard: Violation[] = [];
+  readonly soft: Violation[] = [];
+
+  fail(invariant: string, message: string, detail?: Record<string, unknown>): void {
+    this.hard.push({ invariant, severity: "hard", message, detail });
+  }
+
+  warn(invariant: string, message: string, detail?: Record<string, unknown>): void {
+    this.soft.push({ invariant, severity: "soft", message, detail });
+  }
+}
+
+/**
+ * Sweep the engine against the model. Call it after chaos is disarmed and the
+ * drain window has passed: every invariant here is an end-state statement, and
+ * asking any of them mid-flight would report normal progress as damage.
+ */
+export async function checkInvariants(
+  engine: TestEngine,
+  model: ChaosModel
+): Promise<CheckReport> {
+  const checks = new Checks();
+  const env = engine.bindings;
+  // The campaign disarms chaos before draining, which discards the live log,
+  // so the model carries the copy taken at disarm time.
+  const faults = model.faultLog;
+
+  // Snapshot every modeled run once. Later invariants read from this map
+  // rather than calling again, so the check sees one consistent end state.
+  const snapshots = new Map<RunId, RunSnapshot | undefined>();
+  for (const runId of model.runs.keys()) {
+    snapshots.set(
+      runId,
+      await runs.get(runId, { env }).catch(() => undefined)
+    );
+  }
+
+  // 0. The episode actually happened.
+  //
+  // An episode whose workload recorded nothing is not a clean episode, it is
+  // an episode that never ran: a runtime that has given out fails every call,
+  // the generator records each one as a workload error, and the model ends up
+  // empty. Every invariant below then passes over nothing and the campaign
+  // reports a pass. This check is first so that reading cannot happen.
+  if (model.runs.size === 0 && model.actionTrace.length > 0) {
+    checks.fail(
+      "episode-recorded-nothing",
+      `the workload drew ${model.actionTrace.length} actions and recorded no runs at all, ` +
+        `so the engine was unreachable for the whole episode rather than well behaved`,
+      { workloadErrors: model.workloadErrors.slice(0, 10), actions: model.actionTrace.length }
+    );
+  }
+
+  let terminalRuns = 0;
+  let waitingRuns = 0;
+  let missingRuns = 0;
+
+  // 1. Every run the model created is terminal, or legitimately parked on a
+  //    wait the model never completed.
+  for (const [runId, record] of model.runs) {
+    if (record.error !== undefined) continue; // The trigger itself failed.
+    const snapshot = snapshots.get(runId);
+    if (!snapshot) {
+      missingRuns += 1;
+      if (record.canceled) {
+        // A run canceled before it ever dispatched has no object: the cancel
+        // wrote a tombstone and the queue item was swept. That is correct.
+        checks.warn("run-canceled-predispatch", `run ${runId} was canceled before dispatch`, {
+          runId,
+          taskId: record.taskId,
+        });
+        continue;
+      }
+      checks.fail(
+        "run-missing",
+        `run ${runId} (${record.taskId}) has no object after the drain window: it was accepted by a queue and never dispatched`,
+        { runId, record, queue: record.queue }
+      );
+      continue;
+    }
+    if (isTerminalStatus(snapshot.status)) {
+      terminalRuns += 1;
+      continue;
+    }
+    if (snapshot.status === "waiting") {
+      waitingRuns += 1;
+      if (record.wait === "left-open") continue; // Parked on purpose.
+      checks.fail(
+        "run-stranded-waiting",
+        `run ${runId} (${record.taskId}) is still waiting, but the model ${
+          record.wait === "completed"
+            ? `completed its token "${record.tokenId}"`
+            : record.wait === "times-out"
+              ? `advanced past its wait timeout`
+              : "never parked it on a wait"
+        }`,
+        { runId, record, run: dumpRun(snapshot) }
+      );
+      continue;
+    }
+    checks.fail(
+      "run-not-terminal",
+      `run ${runId} (${record.taskId}) ended in "${snapshot.status}" after the drain window`,
+      { runId, record, run: dumpRun(snapshot) }
+    );
+  }
+
+  // 2. Idempotency: a duplicated key produced exactly one run.
+  for (const [key, seen] of model.idempotency) {
+    if (seen.length < 2) continue;
+    const distinct = [...new Set(seen)];
+    if (distinct.length !== 1) {
+      checks.fail(
+        "idempotency-duplicate-run",
+        `idempotency key "${key}" was used ${seen.length} times and produced ${distinct.length} distinct runs`,
+        {
+          key,
+          runIds: distinct,
+          runs: distinct.map((id) => dumpRun(snapshots.get(id))),
+        }
+      );
+      continue;
+    }
+    const snapshot = snapshots.get(distinct[0]!);
+    if (snapshot && snapshot.idempotencyKey !== undefined && snapshot.idempotencyKey !== key) {
+      checks.fail(
+        "idempotency-key-mismatch",
+        `run ${distinct[0]} reports idempotency key "${snapshot.idempotencyKey}", the model used "${key}"`,
+        { key, run: dumpRun(snapshot) }
+      );
+    }
+  }
+
+  // 3. Batches.
+  const batchList = knownBatches(model);
+  for (const record of batchList) {
+    const detail = await batches.get(record.batchId, { env }).catch(() => undefined);
+    const progress = detail?.progress;
+    if (!progress) {
+      checks.fail(
+        "batch-object-missing",
+        `batch ${record.batchId} has no live progress after the drain window`,
+        { batch: record, source: detail?.source }
+      );
+      continue;
+    }
+    checkOneBatch(checks, record, progress, snapshots);
+  }
+
+  // 4. Bulk actions.
+  for (const record of model.bulks) {
+    if (record.error !== undefined || record.bulkId === undefined) continue;
+    if (!record.confirmed) continue; // Resting in awaiting-confirmation by design.
+    const detail = await bulk.get(record.bulkId, { env, limit: 500 }).catch(() => undefined);
+    if (!detail) {
+      checks.fail("bulk-record-missing", `bulk action ${record.bulkId} has no record`, {
+        bulk: record,
+      });
+      continue;
+    }
+    const bulkRecord = detail.bulk;
+    if (bulkRecord.status !== "completed" && bulkRecord.status !== "aborted") {
+      checks.fail(
+        "bulk-not-terminal",
+        `bulk ${record.kind} ${record.bulkId} rests in "${bulkRecord.status}" after the drain window`,
+        { bulk: record, record: bulkRecord, members: detail.members.slice(0, 20) }
+      );
+    }
+    const summed = bulkRecord.done + bulkRecord.skipped + bulkRecord.failed;
+    if (summed + bulkRecord.pending !== bulkRecord.matched) {
+      checks.fail(
+        "bulk-counters-disagree",
+        `bulk ${record.bulkId}: done+skipped+failed+pending (${summed}+${bulkRecord.pending}) does not equal matched (${bulkRecord.matched})`,
+        { bulk: record, record: bulkRecord }
+      );
+    }
+    if (
+      (bulkRecord.status === "completed" || bulkRecord.status === "aborted") &&
+      summed !== bulkRecord.matched
+    ) {
+      checks.fail(
+        "bulk-finished-with-pending",
+        `bulk ${record.bulkId} finished as "${bulkRecord.status}" with ${bulkRecord.pending} members still pending`,
+        { bulk: record, record: bulkRecord, members: detail.members.slice(0, 20) }
+      );
+    }
+    // Every replay member's created run must exist and be terminal.
+    if (record.kind === "replay") {
+      for (const member of detail.members) {
+        if (member.createdRunId === undefined) continue;
+        const created = await runs.get(member.createdRunId, { env }).catch(() => undefined);
+        if (!created) {
+          checks.fail(
+            "bulk-replay-run-missing",
+            `bulk replay ${record.bulkId} recorded run ${member.createdRunId} for source ${member.runId}, but no such run exists`,
+            { bulk: record, member }
+          );
+          continue;
+        }
+        if (!isTerminalStatus(created.status) && created.status !== "waiting") {
+          checks.fail(
+            "bulk-replay-run-not-terminal",
+            `bulk replay ${record.bulkId} created run ${member.createdRunId} which ended in "${created.status}"`,
+            { bulk: record, member, run: dumpRun(created) }
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Queues: nothing executing, nothing due, no lane accounting left behind.
+  for (const name of model.queues) {
+    const shards = await shardStats(engine, name);
+    for (const [shard, stats] of shards.entries()) {
+      if (!stats) continue;
+      if (stats.executing > 0) {
+        checks.fail(
+          "queue-executing-after-drain",
+          `queue "${name}" shard ${shard} still reports ${stats.executing} executing after the drain window`,
+          { queue: name, shard, stats }
+        );
+      }
+      if (stats.duePending > 0) {
+        checks.fail(
+          "queue-due-after-drain",
+          `queue "${name}" shard ${shard} still has ${stats.duePending} due pending items after the drain window`,
+          { queue: name, shard, stats }
+        );
+      }
+      if (stats.paused && !model.pausedQueues.has(name)) {
+        checks.fail(
+          "queue-left-paused",
+          `queue "${name}" shard ${shard} is paused and the model resumed it`,
+          { queue: name, shard, stats }
+        );
+      }
+      if (stats.pending + stats.executing + stats.parked === 0 && stats.lanes > 0) {
+        checks.fail(
+          "queue-lane-leak",
+          `queue "${name}" shard ${shard} holds no items but still accounts for ${stats.lanes} lanes`,
+          { queue: name, shard, stats }
+        );
+      }
+    }
+  }
+
+  // 6. Waitpoints: a completed token is no longer listed as outstanding.
+  //
+  // Soft, and the reason matters. This started as a hard check, and it fired
+  // on a campaign run at rate zero with no faults injected at all, which
+  // settles what it is measuring: not damage from a fault, but a plain
+  // ordering race between the run registering its token in the directory and
+  // the completion unregistering it. The directory is documented best effort
+  // and nothing about waiting, completing, or timing out reads it, so a stale
+  // row costs a listing and never costs correctness. It is counted rather than
+  // failed, and reported, because a row that says "outstanding" forever is
+  // worth someone's attention even though it is not a correctness bug.
+  for (const token of model.completedTokens) {
+    const row = await waitpoints.get(token, { env }).catch(() => undefined);
+    if (row === undefined) continue;
+    checks.warn(
+      "waitpoint-completed-still-listed",
+      `token "${token}" was completed but the directory still lists it as "${row.state}"`,
+      { token, row }
+    );
+  }
+
+  // Soft sweep. Nothing below can fail an episode.
+  let indexRows = 0;
+  try {
+    const listed = await runs.list({ env, limit: 10_000, since: "24h" });
+    indexRows = listed.length;
+    const indexed = new Set(listed.map((row) => row.runId));
+    const expected = [...model.runs.keys()].filter(
+      (id) => model.runs.get(id)!.error === undefined
+    );
+    const missing = expected.filter((id) => !indexed.has(id));
+    if (missing.length > 0) {
+      checks.warn(
+        "index-rows-missing",
+        `${missing.length} of ${expected.length} modeled runs have no index row`,
+        { missing: missing.slice(0, 25), total: expected.length }
+      );
+    }
+  } catch (err) {
+    checks.warn("index-query-failed", `index query threw: ${String(err)}`);
+  }
+
+  try {
+    const listed = await batches.list({ env, limit: 500 });
+    const rows = new Set(listed.map((row) => row.batchId));
+    const missing = batchList.filter((b) => !rows.has(b.batchId));
+    if (missing.length > 0) {
+      checks.warn(
+        "batch-directory-rows-missing",
+        `${missing.length} of ${batchList.length} known batches have no directory row`,
+        { missing: missing.map((b) => b.batchId) }
+      );
+    }
+  } catch (err) {
+    checks.warn("batch-directory-failed", `batch directory listing threw: ${String(err)}`);
+  }
+
+  try {
+    const listed = await bulk.list({ env, limit: 500 });
+    const rows = new Set(listed.map((row) => row.bulkId));
+    const expected = model.bulks.filter((b) => b.error === undefined && b.bulkId !== undefined);
+    const missing = expected.filter((b) => !rows.has(b.bulkId));
+    if (missing.length > 0) {
+      checks.warn(
+        "bulk-directory-rows-missing",
+        `${missing.length} of ${expected.length} bulk actions have no directory row`,
+        { missing: missing.map((b) => b.bulkId) }
+      );
+    }
+  } catch (err) {
+    checks.warn("bulk-directory-failed", `bulk directory listing threw: ${String(err)}`);
+  }
+
+  // Tag fan-out, on a sample: asking for every tag would cost a round trip per
+  // run, and a sample is enough to measure a loss rate.
+  const tagSample = [...model.tags].slice(0, 12);
+  let tagMisses = 0;
+  for (const tag of tagSample) {
+    try {
+      const listed = await runs.list({ env, tag, limit: 100 });
+      if (listed.length === 0) tagMisses += 1;
+    } catch {
+      tagMisses += 1;
+    }
+  }
+  if (tagMisses > 0) {
+    checks.warn(
+      "tag-listing-empty",
+      `${tagMisses} of ${tagSample.length} sampled tags list no runs`,
+      { sampled: tagSample.length }
+    );
+  }
+
+  const softCounts: Record<string, number> = {};
+  for (const violation of checks.soft) {
+    softCounts[violation.invariant] = (softCounts[violation.invariant] ?? 0) + 1;
+  }
+
+  return {
+    seed: model.seed,
+    rate: model.rate,
+    internalEnv: model.internalEnv,
+    hard: checks.hard,
+    soft: checks.soft,
+    softCounts,
+    faults,
+    stats: {
+      modeledRuns: model.runs.size,
+      terminalRuns,
+      waitingRuns,
+      missingRuns,
+      knownBatches: batchList.length,
+      modeledBulks: model.bulks.length,
+      indexRows,
+      faultCount: faults.length,
+      workloadErrors: model.workloadErrors.length,
+    },
+  };
+}
+
+/** Batch invariants, split out because there are several of them per batch. */
+function checkOneBatch(
+  checks: Checks,
+  record: { batchId: string; expectedMembers: number; parentRunId?: RunId; waited: boolean },
+  progress: BatchProgress,
+  snapshots: Map<RunId, RunSnapshot | undefined>
+): void {
+  const where = { batch: record, progress };
+  if (!progress.sealed) {
+    checks.fail("batch-unsealed", `batch ${record.batchId} was never sealed`, where);
+    return;
+  }
+  if (progress.total !== record.expectedMembers) {
+    checks.fail(
+      "batch-total-mismatch",
+      `batch ${record.batchId} reports total ${progress.total}, the model appended ${record.expectedMembers}`,
+      where
+    );
+  }
+  const summed = progress.succeeded + progress.failed + progress.canceled;
+  if (summed !== progress.settled) {
+    checks.fail(
+      "batch-counters-disagree",
+      `batch ${record.batchId}: succeeded+failed+canceled (${summed}) does not equal settled (${progress.settled})`,
+      where
+    );
+  }
+  if (progress.total !== undefined && progress.created < progress.total) {
+    checks.fail(
+      "batch-members-not-created",
+      `batch ${record.batchId} created ${progress.created} of ${progress.total} member runs`,
+      where
+    );
+  }
+  if (progress.total !== undefined && progress.settled > progress.total) {
+    checks.fail(
+      "batch-oversettled",
+      `batch ${record.batchId} settled ${progress.settled} members of ${progress.total}`,
+      where
+    );
+  }
+  if (!progress.done) {
+    checks.fail(
+      "batch-not-done",
+      `batch ${record.batchId} is not done: ${progress.settled} of ${progress.total} members settled`,
+      where
+    );
+    return;
+  }
+  if (!progress.notified) {
+    checks.fail(
+      "batch-not-notified",
+      `batch ${record.batchId} is done but never notified its parent (${progress.notifyAttempts} attempts)`,
+      where
+    );
+  }
+  // A waiting parent was woken exactly once, with the batch's own summary.
+  if (!record.waited || record.parentRunId === undefined) return;
+  const parent = snapshots.get(record.parentRunId);
+  if (!parent || parent.status !== "completed") return; // Covered by invariant 1.
+  const summary = output(parent) as
+    | { total?: number; succeeded?: number; failed?: number; canceled?: number }
+    | undefined;
+  if (!summary || typeof summary.total !== "number") {
+    checks.fail(
+      "batch-parent-no-summary",
+      `batch ${record.batchId}: parent ${record.parentRunId} completed without a batch summary`,
+      { ...where, parent: dumpRun(parent) }
+    );
+    return;
+  }
+  if (summary.total !== record.expectedMembers) {
+    checks.fail(
+      "batch-parent-wrong-total",
+      `batch ${record.batchId}: parent woke with total ${summary.total}, the model appended ${record.expectedMembers}`,
+      { ...where, summary, parent: dumpRun(parent) }
+    );
+  }
+  const parentSummed =
+    (summary.succeeded ?? 0) + (summary.failed ?? 0) + (summary.canceled ?? 0);
+  if (parentSummed !== summary.total) {
+    checks.fail(
+      "batch-parent-summary-disagrees",
+      `batch ${record.batchId}: parent woke with succeeded+failed+canceled (${parentSummed}) not equal to total (${summary.total})`,
+      { ...where, summary, parent: dumpRun(parent) }
+    );
+  }
+}
+
+interface StatsStub {
+  stats(): Promise<QueueStats>;
+}
+
+/**
+ * Per-shard stats for one queue, read straight from the shard objects. The SDK
+ * listing sums across shards, and a lane leak on one shard is easier to read
+ * when the shards are apart.
+ */
+async function shardStats(
+  engine: TestEngine,
+  name: string
+): Promise<Array<QueueStats | undefined>> {
+  const info = (await queues.list({ env: engine.bindings })).find((q) => q.name === name);
+  const shards = info?.shards ?? 1;
+  const out: Array<QueueStats | undefined> = [];
+  for (let shard = 0; shard < shards; shard++) {
+    const doName = queueShardDOName(engine.internalEnv, name, shard);
+    const stub = engine.namespace.get(
+      engine.namespace.idFromName(doName)
+    ) as unknown as StatsStub;
+    out.push(await stub.stats().catch(() => undefined));
+  }
+  return out;
+}
+
+/**
+ * A report rendered for a test failure message: the seed and rate first, then
+ * every hard violation with its dump, then the fault log. Everything the
+ * orchestrator needs to replay the episode is in this string.
+ */
+export function formatReport(report: CheckReport, model: ChaosModel): string {
+  const lines: string[] = [];
+  lines.push(
+    `chaos episode seed=${report.seed} rate=${report.rate} env=${report.internalEnv}`
+  );
+  lines.push(`model: ${JSON.stringify(summarizeModel(model))}`);
+  lines.push(`stats: ${JSON.stringify(report.stats)}`);
+  if (report.hard.length > 0) {
+    lines.push(`HARD violations (${report.hard.length}):`);
+    for (const violation of report.hard) {
+      lines.push(`  [${violation.invariant}] ${violation.message}`);
+      if (violation.detail) lines.push(`    ${JSON.stringify(violation.detail)}`);
+    }
+  }
+  if (report.soft.length > 0) {
+    lines.push(`SOFT losses (${report.soft.length}):`);
+    for (const violation of report.soft) {
+      lines.push(`  [${violation.invariant}] ${violation.message}`);
+    }
+  }
+  if (model.workloadErrors.length > 0) {
+    lines.push(`workload errors (${model.workloadErrors.length}):`);
+    for (const err of model.workloadErrors.slice(0, 25)) lines.push(`  ${err}`);
+  }
+  lines.push(`cross-DO calls seen: ${JSON.stringify(model.methodCounts)}`);
+  lines.push(`fault log (${report.faults.length}):`);
+  for (const fault of report.faults.slice(0, 60)) {
+    lines.push(
+      `  #${fault.ordinal} ${fault.mode} ${fault.role} ${fault.target}.${fault.method}()`
+    );
+  }
+  return lines.join("\n");
+}

@@ -78,6 +78,241 @@ export function coupledWriteInjector(): CoupledWriteInjector | undefined {
   return coupledWrite;
 }
 
+// Chaos injection at the cross-Durable-Object call boundary.
+//
+// Every call one engine object makes to another goes through a single seam
+// (`#stubFor`), which hands back the stub the caller then invokes a method on.
+// When a chaos config is armed for an environment, that stub is wrapped, so a
+// fault can land on any cross-DO RPC whether or not the call site wrapped
+// itself in `retryDOCall`. Production never arms one: `chaosArmed()` is a
+// module boolean, so the whole feature costs one comparison per stub.
+
+/**
+ * What a fault does to one call.
+ *
+ * `before` throws without reaching the target, with a message the retry
+ * classifier treats as transient, so a call inside `retryDOCall` retries it and
+ * a call outside sees a failed hop.
+ *
+ * `after` lets the call execute on the target and then replaces the response
+ * with a throw the classifier treats as permanent. The effect landed and the
+ * caller believes it did not, which is the mode that finds coupled writes
+ * sitting behind an await.
+ *
+ * `after-retry` is the same execution followed by a transient-shaped throw, so
+ * a call inside `retryDOCall` runs the target a second time. That is how a
+ * duplicated effect reaches a site that is supposed to be idempotent.
+ *
+ * `delay` resolves late, which reorders concurrent work without losing it.
+ */
+export type ChaosMode = "before" | "after" | "after-retry" | "delay";
+
+export interface ChaosFault {
+  /** Seed of the campaign, so a log line replays on its own. */
+  seed: number;
+  /** 1-based index of this call among every cross-DO call in the environment. */
+  ordinal: number;
+  /** Durable Object name of the call's target. */
+  target: string;
+  /** Role segment of the target name. */
+  role: string;
+  /** RPC method invoked on the target. */
+  method: string;
+  mode: ChaosMode;
+}
+
+export interface ChaosConfig {
+  /** PRNG seed. The same seed over the same workload picks the same faults. */
+  seed: number;
+  /** Probability in `[0, 1]` that an eligible call faults. */
+  rate: number;
+  /** Modes the PRNG chooses between. Defaults to `before` and `after`. */
+  modes?: ChaosMode[];
+  /** Milliseconds a `delay` fault waits. Defaults to 250. */
+  delayMs?: number;
+  /** Restrict faults to these target roles. Unset means every role. */
+  roles?: readonly string[];
+  /** Restrict faults to these RPC method names. Unset means every method. */
+  methods?: readonly string[];
+  /** Stop injecting after this many faults. Unset means no limit. */
+  maxFaults?: number;
+  /** Skip the first N eligible calls, to reach past a workload's setup. */
+  skipCalls?: number;
+}
+
+interface ChaosState {
+  config: ChaosConfig;
+  next: () => number;
+  calls: number;
+  faults: ChaosFault[];
+  /** Calls seen per `role.method`, whether or not a filter let them fault. */
+  seen: Map<string, number>;
+}
+
+const chaosByEnv = new Map<string, ChaosState>();
+let armed = false;
+
+/**
+ * Deterministic PRNG. Mulberry32 is a single 32-bit state word, which is what
+ * makes a seed enough to replay a campaign exactly: the generator carries no
+ * hidden state and the sequence does not depend on timing.
+ */
+export function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const DEFAULT_MODES: readonly ChaosMode[] = ["before", "after"];
+
+/**
+ * Arm or disarm chaos for one environment. Passing `undefined` disarms it and
+ * discards its fault log. Arming resets the PRNG, so a campaign that arms with
+ * the same seed and replays the same workload injects the same faults.
+ */
+export function setChaosInjector(env: string, config: ChaosConfig | undefined): void {
+  if (config === undefined) chaosByEnv.delete(env);
+  else {
+    chaosByEnv.set(env, {
+      config,
+      next: mulberry32(config.seed),
+      calls: 0,
+      faults: [],
+      seen: new Map(),
+    });
+  }
+  armed = chaosByEnv.size > 0;
+}
+
+/** Faults injected in this environment so far, oldest first. */
+export function chaosFaults(env: string): ChaosFault[] {
+  return chaosByEnv.get(env)?.faults.slice() ?? [];
+}
+
+/** Cross-DO calls seen in this environment so far, faulted or not. */
+export function chaosCallCount(env: string): number {
+  return chaosByEnv.get(env)?.calls ?? 0;
+}
+
+/**
+ * Calls seen per `role.method`. A campaign that narrows chaos to one RPC reads
+ * this to tell "the engine never made that call" apart from "the call was made
+ * and the dice never chose it", which are the same zero in the fault log.
+ */
+export function chaosMethodCounts(env: string): Record<string, number> {
+  return Object.fromEntries(chaosByEnv.get(env)?.seen ?? []);
+}
+
+/** True when any environment has chaos armed. The production fast path. */
+export function chaosArmed(): boolean {
+  return armed;
+}
+
+/**
+ * Errors carrying a message the retry classifier reads as transient. A chaos
+ * fault has to look like the storage faults the engine already absorbs,
+ * otherwise it only ever proves that an unexpected error propagates.
+ */
+const transientError = (detail: string) =>
+  new Error(`Durable Object reset: ${detail}`);
+const permanentError = (detail: string) => new Error(`chaos response dropped: ${detail}`);
+
+/**
+ * Decide whether this call faults. Kept separate from the wrapper so the
+ * ordinal advances exactly once per call, before any mode-specific work.
+ */
+function decide(
+  state: ChaosState,
+  target: string,
+  role: string,
+  method: string
+): ChaosFault | undefined {
+  const { config } = state;
+  state.calls += 1;
+  const ordinal = state.calls;
+  const key = `${role}.${method}`;
+  state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
+  if (config.skipCalls !== undefined && ordinal <= config.skipCalls) return undefined;
+  if (config.roles && !config.roles.includes(role)) return undefined;
+  if (config.methods && !config.methods.includes(method)) return undefined;
+  if (config.maxFaults !== undefined && state.faults.length >= config.maxFaults) return undefined;
+  // Both draws happen for every eligible call, faulted or not, so the sequence
+  // stays aligned with the call ordinal rather than with the fault count.
+  const roll = state.next();
+  const pick = state.next();
+  if (roll >= config.rate) return undefined;
+  const modes = config.modes ?? DEFAULT_MODES;
+  const mode = modes[Math.floor(pick * modes.length) % modes.length]!;
+  const fault: ChaosFault = { seed: config.seed, ordinal, target, role, method, mode };
+  state.faults.push(fault);
+  return fault;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Wrap a Durable Object stub so every method call on it consults the chaos
+ * config first. Only string-keyed function properties are wrapped: symbols and
+ * anything else pass through untouched, which leaves the stub's own disposal
+ * and internal protocol intact.
+ *
+ * `env` and `role` come from the target's name rather than from the caller, so
+ * the wrapper needs nothing from the object making the call.
+ */
+export function chaosWrap<T extends object>(name: string, stub: T, env: string, role: string): T {
+  const state = chaosByEnv.get(env);
+  if (state === undefined) return stub;
+  return new Proxy(stub, {
+    get(target, prop) {
+      // The receiver is deliberately the stub and not the proxy. A Durable
+      // Object stub's method accessors are native and reject any other `this`
+      // with "Illegal invocation", so reading through the proxy would throw
+      // before a fault could ever be decided.
+      const value = Reflect.get(target, prop);
+      if (typeof prop !== "string" || typeof value !== "function") return value;
+      // `then`, `catch`, and `finally` are left alone. A stub's method
+      // accessors return callable thenables, and wrapping those three would
+      // make the proxy itself look like a promise: anything that awaited it
+      // would call `then` as an RPC and hand the resolve callbacks to the
+      // other object, which cannot be serialized.
+      if (prop === "then" || prop === "catch" || prop === "finally") return value;
+      const method = prop;
+      return (...args: unknown[]) => {
+        const fault = decide(state, name, role, method);
+        // Re-read the property and call it as a method on the stub. This is
+        // the exact operation the call site would have performed without the
+        // proxy in the way, which matters: a stub's property is a fresh
+        // native callable per access, and invoking a cached one with an
+        // explicit receiver is not the same call.
+        const invoke = () =>
+          (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+        if (fault === undefined) return invoke();
+        const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
+        if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "delay") {
+          return sleep(state.config.delayMs ?? 250).then(invoke);
+        }
+        // Both `after` shapes run the target first, so the effect lands.
+        return Promise.resolve(invoke()).then(
+          () => {
+            throw fault.mode === "after" ? permanentError(where) : transientError(where);
+          },
+          (err: unknown) => {
+            // The target failed on its own. Report that, not the injected
+            // fault, or a real engine error would be masked by the harness.
+            throw err;
+          }
+        );
+      };
+    },
+  });
+}
+
 const envOverrides = new Map<string, unknown>();
 
 /** Set the `ctx.env` value for a test engine. */

@@ -35,6 +35,8 @@ import { serializeError, type SerializedError } from "../serialize";
 import { ensureFormat, RUN_FORMAT } from "../storage/format";
 import { retryDOCall } from "../retry-call";
 import {
+  chaosArmed,
+  chaosWrap,
   coupledWriteInjector,
   stepFailureInjector,
   testEnvName,
@@ -86,6 +88,7 @@ import {
   bulkDOName,
   baseQueueName,
   indexDOName,
+  parseDOName,
   queueDOName,
   queueShardKey,
   runDOName,
@@ -1033,9 +1036,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return ns as DurableObjectNamespace;
     }
 
+    /**
+     * Stub for another engine object. Every cross-object call in the engine
+     * starts here, which makes this the one place a chaos campaign has to wrap
+     * to reach them all, including the calls that are not inside a
+     * `retryDOCall`. `chaosArmed()` is false in production, so the check is a
+     * boolean read and the stub goes back unwrapped.
+     */
     #stubFor(name: string): unknown {
       const ns = this.#namespace();
-      return ns.get(ns.idFromName(name));
+      const stub = ns.get(ns.idFromName(name));
+      if (!chaosArmed()) return stub;
+      const parsed = parseDOName(name);
+      return chaosWrap(name, stub as object, parsed.env, parsed.role);
     }
 
     #assertRole(role: ParsedDOName["role"], method: string): void {
