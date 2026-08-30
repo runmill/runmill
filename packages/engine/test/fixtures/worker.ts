@@ -38,6 +38,18 @@ export const laneEvents: Array<{ tag: string; at: number; kind: "start" | "end" 
 export const shardEvents: Array<{ tag: string; at: number; kind: "start" | "end" }> = [];
 const bump = (k: string) => (counters[k] = (counters[k] ?? 0) + 1);
 
+/**
+ * Control for the "gate-hold" task below. `holdPass` names the pass number (per
+ * run id) whose body stops at `release`; `reached` fires when that pass gets
+ * there, so a test can act while the pass is parked inside the task body.
+ */
+export const passHold: {
+  holdPass: number;
+  passes: Map<string, number>;
+  release: Promise<void> | undefined;
+  reached: (() => void) | undefined;
+} = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
+
 export const registry: TaskRegistry = {
   simple: {
     id: "simple",
@@ -180,6 +192,26 @@ export const registry: TaskRegistry = {
       } catch {
         return "timed-out";
       }
+    },
+  },
+
+  /**
+   * Park on a token, with one chosen replay pass held inside the body first.
+   * Holding a pass lets a test overlap two passes of the same run on purpose:
+   * the held pass keeps the memo snapshot it took when it started, which is
+   * what a pass whose cross-object calls are slow has in production.
+   */
+  "gate-hold": {
+    id: "gate-hold",
+    run: async (payload: { token: string }, { wait, run }: TaskContext) => {
+      const seen = (passHold.passes.get(run.id) ?? 0) + 1;
+      passHold.passes.set(run.id, seen);
+      if (seen === passHold.holdPass) {
+        passHold.reached?.();
+        await passHold.release;
+      }
+      await wait.forToken({ id: payload.token });
+      return `held:${payload.token}`;
     },
   },
 
@@ -401,6 +433,27 @@ export const registry: TaskRegistry = {
         payload.tokens.map((token) => ({ taskId: "gate", payload: { token } }))
       );
       return { total: result.total, canceled: result.canceled };
+    },
+  },
+
+  /**
+   * A batch of gated children, with one chosen replay pass held before the
+   * batch call. The parent parks on `$batch:<id>`, so a held pass reaches its
+   * suspension with a batch token its snapshot still calls pending.
+   */
+  "batch-gate-hold": {
+    id: "batch-gate-hold",
+    run: async (payload: { tokens: string[] }, ctx: TaskContext) => {
+      const seen = (passHold.passes.get(ctx.run.id) ?? 0) + 1;
+      passHold.passes.set(ctx.run.id, seen);
+      if (seen === passHold.holdPass) {
+        passHold.reached?.();
+        await passHold.release;
+      }
+      const result = await ctx.batchTriggerAndWait(
+        payload.tokens.map((token) => ({ taskId: "gate", payload: { token } }))
+      );
+      return { total: result.total, succeeded: result.succeeded };
     },
   },
 

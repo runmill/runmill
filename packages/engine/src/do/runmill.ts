@@ -2260,10 +2260,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        */
       duties?: readonly RunDuty[];
     }): void {
+      // A terminal status is final, so this write refuses to leave one. Every
+      // caller already checks, but every one of those checks is separated from
+      // this call by at least one await (a spilled output, the executor's own
+      // unwind), and a Durable Object keeps delivering events across an await.
+      // Making the last word belong to the write itself is what keeps the
+      // guard below true rather than merely intended.
+      const before = this.#loadRun();
+      if (before && isTerminalStatus(before.status)) return;
       // The status write, the finish stamp, and the duty list are one
       // transaction. A terminal status is the object's own non-reentrant guard:
-      // `cancel`, `#wake`, and `#replayPass` all short-circuit on it, so nothing
-      // returns here after it lands. If the finish stamp threw once the status
+      // `cancel`, `#wake`, and `#replayPass` all short-circuit on it, and the
+      // check above holds the line for whatever was already past them when it
+      // landed. If the finish stamp threw once the status
       // was committed, the run would read terminal with no `finishedAt`
       // forever. The duty list is in the same transaction for the same reason
       // and one more: everything the terminal sequence owes elsewhere (the
@@ -2922,9 +2931,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         },
       });
 
-      // A cancel that lands while this pass runs cannot stop the step in
-      // flight, so the pass result is discarded here instead.
-      if (this.#loadRun()?.status === "canceled") return;
+      // This pass may not have been the only one.
+      //
+      // Nothing serializes replay passes: `resume` (ordinary dispatch and the
+      // queue's stale-lease re-dispatch), a waitpoint completion, and this
+      // object's own alarm each start one, and a Durable Object keeps
+      // delivering events while an existing one is parked on a promise that is
+      // not a storage operation, which is what every awaited cross-object call
+      // is. The executor also reads the memo once, when the pass begins, so a
+      // pass that has been running for a while holds a view of this run that a
+      // later pass may have moved past: a token this pass still sees as
+      // pending can have been completed, awaited, and settled meanwhile.
+      //
+      // A terminal status is the object's non-reentrant guard (see `#update`),
+      // and the guard has to hold on the way out of a pass as well as on the
+      // way in. Whatever this pass concluded, a run that settled while it ran
+      // has settled: writing this outcome over that one would settle the run a
+      // second time, or, for a suspension, put a finished run back into
+      // "waiting" carrying the finish stamp of the terminal state it just
+      // erased, with nothing left anywhere that would ever wake it again. A
+      // cancel that lands mid-pass is the same case and was the only one this
+      // used to check.
+      const settled = this.#loadRun();
+      if (settled && isTerminalStatus(settled.status)) return;
 
       const queue = this.#queueStub();
       switch (outcome.type) {
