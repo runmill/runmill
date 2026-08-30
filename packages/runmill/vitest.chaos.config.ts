@@ -13,6 +13,31 @@ import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
  *   bun run test:chaos
  *   CHAOS_EPISODES=24 CHAOS_RATES=0.02,0.05,0.1,0.2 bun run test:chaos
  *   CHAOS_SEEDS=90210 bun run test:chaos
+ *
+ * A note on the pinned patch to `@cloudflare/vitest-pool-workers`, because a
+ * campaign is what exposed it and a campaign is what it takes down.
+ *
+ * The pool wraps every exported Durable Object class so workerd still sees a
+ * plain class. Its `createProxyPrototypeClass` installed that wrapper from
+ * inside the constructor, and `Class.prototype` is class state, so every
+ * construction wrapped the previous wrapper: one more Proxy layer per Durable
+ * Object built, for the life of the isolate, never reset. Every property read
+ * on any instance then walked the whole chain, which made reads quadratic and,
+ * past roughly two thousand constructions, overflowed the stack. From that
+ * point on the isolate was finished. Every construction threw
+ * "RangeError: Maximum call stack size exceeded", including the read workerd
+ * does to find `fetch` and `alarm` on a newly built object, so the failure
+ * reached operations that had nothing to do with whatever ran last: a plain
+ * trigger against a brand new engine, and every episode after it, reporting
+ * zero calls and zero runs.
+ *
+ * The campaigns reach it first because they build Durable Objects by the
+ * thousand and `singleWorker` puts all of them in one isolate, but nothing
+ * about it is specific to chaos: a long enough ordinary suite gets there too.
+ * The patch in `patches/` installs the wrapper once. It is carried here rather
+ * than solved by an upgrade because the newest published
+ * `@cloudflare/vitest-pool-workers` still has it, and the package it was fixed
+ * in is a rename that requires a Vitest major this repo is not on yet.
  */
 const chaosEnv = {
   CHAOS_EPISODES: process.env.CHAOS_EPISODES ?? "",

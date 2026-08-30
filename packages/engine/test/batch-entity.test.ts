@@ -10,8 +10,9 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  setChaosInjector,
   batchDOName,
   isBatchId,
   isRunId,
@@ -77,6 +78,9 @@ let uniq = 0;
 let testEnv = "";
 beforeEach(() => {
   testEnv = `bent${++uniq}`;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
 });
 
 const stub = <T>(name: string, ns: DurableObjectNamespace = env.RUNMILL) =>
@@ -386,5 +390,56 @@ describe("batch cancellation", () => {
     // The parent is terminal, so the batch skips waking it and stops trying.
     await waitFor(() => progressOf(batchId), (p) => p !== undefined && p.notified);
     expect((await stub<RunStub>(runDOName(testEnv, runId)).getState()).status).toBe("canceled");
+  });
+  /**
+   * The batch is told its enqueue failed after the enqueue landed.
+   *
+   * `enqueueMany` in `after` mode runs on the queue and then answers with a
+   * throw, so the member runs exist and the batch believes they do not. The
+   * batch used to take that throw as a verdict and record `failed-create` for
+   * every member in the group, which put a member in two places at once: a live
+   * run on the queue, and a failure on the batch it belongs to. Nothing
+   * reconciled them, because the child's own settle is refused for a member
+   * that is already terminal.
+   *
+   * The enqueue is idempotent per run id, so the throw now buys a retry instead
+   * of a verdict, and the retry is what makes the accounting come out.
+   */
+  it("keeps a member whose enqueue response was lost", { timeout: 45_000 }, async () => {
+    const rows = [1, 2, 3, 4];
+    // Exactly the first enqueue of the batch, and nothing else in the run.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueueMany"],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    const runId = await start("batch-echo", { rows }, "batch-echo");
+    const snapshot = await settled(runId);
+    expect(snapshot.status).toBe("completed");
+    const output = superjson.parse(snapshot.output!) as {
+      batchId: BatchId;
+      outputs: unknown[];
+      succeeded: number;
+    };
+    // Every member ran, and every member is counted as having run.
+    expect(output.succeeded).toBe(rows.length);
+    expect(output.outputs).toEqual(rows.map((r) => r * 2));
+
+    const progress = (await progressOf(output.batchId))!;
+    expect(progress.total).toBe(rows.length);
+    expect(progress.succeeded).toBe(rows.length);
+    expect(progress.failed).toBe(0);
+    // The counter that the old behavior left permanently short.
+    expect(progress.created).toBe(rows.length);
+
+    // And no member carries the "could not start" verdict.
+    const page = await stub<BatchStub>(batchDOName(testEnv, output.batchId)).batchOutcomes({
+      env: testEnv,
+      batchId: output.batchId,
+      limit: 50,
+    });
+    expect(page.outcomes.every((o) => o.ok)).toBe(true);
   });
 });

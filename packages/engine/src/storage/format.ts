@@ -4,7 +4,7 @@ import { EngineError } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 17;
+export const ENGINE_FORMAT_VERSION = 18;
 
 /**
  * Run behavior version stored when a run is created. A run keeps that behavior
@@ -53,6 +53,7 @@ export const MIGRATIONS: Migration[] = [
   { to: 15, describe: "batch objects, their members, and batch-settled queue items", up: () => {} },
   { to: 16, describe: "bulk actions, their members, and the bulk directory", up: () => {} },
   { to: 17, describe: "the batch directory", up: () => {} },
+  { to: 18, describe: "per-member batch create attempts", up: () => {} },
 ];
 
 /**

@@ -828,6 +828,34 @@ const BATCH_CANCEL_SWEEPS = 30;
 const BATCH_NOTIFY_ATTEMPTS = 8;
 const BATCH_NOTIFY_BASE_MS = 200;
 /**
+ * Enqueue attempts a batch makes for one member before it will call the member
+ * dead.
+ *
+ * A throw from `enqueueMany` does not mean the enqueue did not happen. The
+ * response can be lost over an effect that landed, and when it is, the member
+ * is running while the batch believes it never started. `enqueueMany` is
+ * idempotent per run id (the run id is written to the member row before the
+ * call, and the queue admits on `child:<runId>`), so the honest answer to a
+ * failed enqueue is to try it again rather than to record a verdict from one
+ * throw. A landed enqueue also settles the member on its own, through the
+ * child's own report, which takes it out of `pending-create` without this loop
+ * having to notice.
+ *
+ * The budget is what stops a queue that is genuinely gone from holding the
+ * batch, and the parent waiting on it, open forever.
+ */
+const BATCH_CREATE_ATTEMPTS = 6;
+/**
+ * Backoff between those attempts, in real milliseconds, indexed by attempts
+ * spent and clamped to the last entry. Much shorter than the run-side ladder:
+ * this one runs while a batch is mid-create with a parent parked on it, and the
+ * whole budget is meant to be spent in seconds rather than in minutes.
+ */
+const BATCH_CREATE_BACKOFF_MS = [50, 100, 250, 500, 1_000, 2_000];
+
+const batchCreateBackoff = (attempts: number): number =>
+  BATCH_CREATE_BACKOFF_MS[Math.min(Math.max(attempts, 1), BATCH_CREATE_BACKOFF_MS.length) - 1]!;
+/**
  * Backoff for the two run-side self-heal alarms: the resume retry a run arms
  * when its wake could not reach the queue, and the terminal duty retry it arms
  * while it still owes somebody something. Indexed by attempts spent, clamped to
@@ -3485,6 +3513,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return this.stats();
     }
 
+    /**
+     * Which of `runIds` this shard has already admitted. Read only: it writes
+     * nothing and it adopts nothing, so asking about a shard that was never
+     * contacted answers "none" instead of bringing a queue into existence.
+     *
+     * A batch whose enqueue kept throwing uses this to tell a response that was
+     * lost over work that landed apart from work that never landed. Both the
+     * live item and the idempotency record count as admitted: an item is
+     * deleted when its run finishes, and the `child:<runId>` record outlives it,
+     * so between them a run that was ever admitted is still visible here.
+     */
+    async queueAdmitted(args: { env: string; queue: string; runIds: RunId[] }): Promise<RunId[]> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#assertRole("queue", "queueAdmitted");
+      const found: RunId[] = [];
+      for (const runId of args.runIds) {
+        const item = this.#sql
+          .exec(`SELECT 1 AS n FROM queue_item WHERE run_id = ? LIMIT 1`, runId)
+          .toArray();
+        if (item.length > 0) {
+          found.push(runId);
+          continue;
+        }
+        const admitted = this.#sql
+          .exec(`SELECT 1 AS n FROM idem WHERE key = ? LIMIT 1`, `child:${runId}`)
+          .toArray();
+        if (admitted.length > 0) found.push(runId);
+      }
+      return found;
+    }
+
     async stats(): Promise<QueueStats> {
       this.#ensure();
       // The test harness may inspect queue names that were never contacted.
@@ -5611,44 +5671,170 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               })),
             });
           });
-          // One transaction, same coupling as a member settle: the state moves
-          // are guarded on `pending-create`, and the counter add is relative to
-          // how many of them just matched. If the add threw after the moves
-          // landed, the retried tick would no longer see those members as
-          // pending, so `created` would stay short of the group forever. It is
-          // a progress number rather than a completion test, but a batch that
-          // reports fewer children created than it created is the same class of
-          // permanent lie, and it costs nothing to close.
-          this.ctx.storage.transactionSync(() => {
-            for (const member of group) {
-              // A child fast enough to settle before this line keeps its
-              // outcome: only a member still waiting to be created moves on.
-              this.#sql.exec(
-                `UPDATE batch_member SET state = 'created', updated_at = ?
-                   WHERE ordinal = ? AND state = 'pending-create'`,
-                now,
-                member.ordinal
-              );
-            }
-            if (this.#coupledWriteFault("batch-create", group.length)) {
-              this.#sql.exec(
-                `UPDATE batch_meta SET created = created + ?, updated_at = ?`,
-                group.length,
-                now
-              );
-            }
-          });
+          this.#markBatchGroupCreated(
+            group.map((member) => member.ordinal),
+            now
+          );
         } catch (err) {
           console.error(`[runmill] batch ${meta.batchId}: enqueue to ${shardKey} failed`, err);
-          const message = err instanceof Error ? err.message : String(err);
-          for (const member of group) {
-            this.#recordBatchOutcome(member.ordinal, "failed-create", {
-              ok: false,
-              error: { name: "EngineError", message: `batch member could not start: ${message}` },
-            });
-          }
+          await this.#retryOrFailBatchGroup(who.env, shardKey, group, err, now);
         }
       }
+    }
+
+    /**
+     * Move a group of members out of `pending-create` and count what moved.
+     *
+     * One transaction, same coupling as a member settle: the state moves are
+     * guarded on `pending-create`, and the counter add is the number of them
+     * that actually matched. If the add threw after the moves landed, the
+     * retried tick would no longer see those members as pending, so `created`
+     * would stay short of the group forever. It is a progress number rather
+     * than a completion test, but a batch that reports fewer children created
+     * than it created is the same class of permanent lie, and it costs nothing
+     * to close.
+     *
+     * The counter is recounted from the members rather than incremented, which
+     * is what makes the enqueue retry safe. A retry re-enqueues idempotently,
+     * so the same member can reach this line twice, and a child fast enough to
+     * settle before the line runs never passes through `created` at all. An
+     * increment gets both of those wrong in opposite directions. A recount is
+     * right whatever order things happened in, and it costs one indexed
+     * aggregate.
+     */
+    #markBatchGroupCreated(ordinals: readonly number[], now: number): void {
+      this.ctx.storage.transactionSync(() => {
+        for (const ordinal of ordinals) {
+          // A child fast enough to settle before this line keeps its outcome:
+          // only a member still waiting to be created moves on.
+          this.#sql.exec(
+            `UPDATE batch_member SET state = 'created', updated_at = ?
+               WHERE ordinal = ? AND state = 'pending-create'`,
+            now,
+            ordinal
+          );
+        }
+        if (this.#coupledWriteFault("batch-create", ordinals.length)) {
+          this.#sql.exec(
+            `UPDATE batch_meta SET created = ?, updated_at = ?`,
+            this.#createdBatchMembers(),
+            now
+          );
+        }
+      });
+    }
+
+    /**
+     * Decide what a failed enqueue costs the members it carried.
+     *
+     * The old answer was to record `failed-create` on the spot, and it was
+     * wrong in the one case that matters. `enqueueMany` can land and lose its
+     * response, and then the batch is recording "this member never started"
+     * about a member that is at that moment a live run. Nothing reconciles the
+     * two afterwards: the child's own settle is refused because the member is
+     * already terminal, so the batch reports a failure that never happened and
+     * the run count and the batch count disagree for good.
+     *
+     * So a throw buys a retry, not a verdict. The member stays
+     * `pending-create`, its attempt count goes up, and the next drain tick
+     * re-enqueues it. The re-enqueue is idempotent per run id, so it is free
+     * when the first one landed, and if the first one landed the child settles
+     * the member itself and this loop never sees it again.
+     *
+     * A verdict is only reached once the budget is spent, and even then it is
+     * checked rather than assumed: the queue shard is asked whether it ever
+     * admitted the run, and the run object is asked whether it exists. Only a
+     * member both of them disown is recorded as one that could not start.
+     */
+    async #retryOrFailBatchGroup(
+      env: string,
+      shardKey: string,
+      group: readonly { ordinal: number; runId: RunId }[],
+      err: unknown,
+      now: number
+    ): Promise<void> {
+      const message = err instanceof Error ? err.message : String(err);
+      const spent = new Map<number, number>();
+      this.ctx.storage.transactionSync(() => {
+        for (const member of group) {
+          this.#sql.exec(
+            `UPDATE batch_member SET create_attempts = create_attempts + 1, updated_at = ?
+               WHERE ordinal = ? AND state = 'pending-create'`,
+            now,
+            member.ordinal
+          );
+          const row = this.#sql
+            .exec(
+              `SELECT create_attempts AS a FROM batch_member
+                 WHERE ordinal = ? AND state = 'pending-create'`,
+              member.ordinal
+            )
+            .toArray()[0] as { a: number } | undefined;
+          // A member the child already settled is gone from the pending set and
+          // owes nothing here.
+          if (row !== undefined) spent.set(member.ordinal, Number(row.a));
+        }
+      });
+
+      const exhausted = group.filter(
+        (member) => (spent.get(member.ordinal) ?? 0) >= BATCH_CREATE_ATTEMPTS
+      );
+      if (exhausted.length === 0) return;
+
+      // Ask the queue shard which of these it ever admitted. A live item and the
+      // `child:<runId>` idempotency record both count, so a run that reached the
+      // queue at all answers yes.
+      let admitted: Set<RunId>;
+      try {
+        const found = await retryDOCall(() => {
+          const stub = this.#stubFor(queueDOName(env, shardKey)) as {
+            queueAdmitted(args: { env: string; queue: string; runIds: RunId[] }): Promise<RunId[]>;
+          };
+          return stub.queueAdmitted({
+            env,
+            queue: shardKey,
+            runIds: exhausted.map((member) => member.runId),
+          });
+        });
+        admitted = new Set(found);
+      } catch (probeErr) {
+        // The shard cannot answer either. Fall through to the run objects,
+        // which is the other half of the same question.
+        console.error(`[runmill] batch create probe of ${shardKey} failed`, probeErr);
+        admitted = new Set();
+      }
+
+      const created: number[] = [];
+      for (const member of exhausted) {
+        if (admitted.has(member.runId)) {
+          created.push(member.ordinal);
+          continue;
+        }
+        // A run that was admitted and has since finished leaves neither a queue
+        // item nor an idempotency record, but it does leave an object. Asking it
+        // covers the window between a child finishing and its settle landing.
+        let exists = false;
+        try {
+          await retryDOCall(() => {
+            const stub = this.#stubFor(runDOName(env, member.runId)) as RunCancelStubApi;
+            return stub.getState();
+          });
+          exists = true;
+        } catch {
+          // A run object with no state was never created, which is the answer.
+        }
+        if (exists) created.push(member.ordinal);
+        else {
+          this.#recordBatchOutcome(member.ordinal, "failed-create", {
+            ok: false,
+            error: {
+              name: "EngineError",
+              message: `batch member could not start after ${BATCH_CREATE_ATTEMPTS} attempts: ${message}`,
+            },
+          });
+        }
+      }
+      if (created.length > 0) this.#markBatchGroupCreated(created, now);
     }
 
     /**
@@ -5819,7 +6005,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (meta.canceling && (pending > 0 || outstanding > 0)) {
         at = Date.now() + BATCH_CANCEL_SWEEP_MS;
       } else if (pending > 0) {
-        at = Date.now() + 1;
+        // A member that has never failed an enqueue is created on the next
+        // tick, so the batch keeps its fast march through the pending set. One
+        // that is being retried waits: the retry exists because a queue shard
+        // just refused a call, and hammering it every millisecond turns a
+        // transient refusal into a hot loop for as long as it lasts.
+        const attempts = Number(
+          this.#sql
+            .exec(
+              `SELECT COALESCE(MAX(create_attempts), 0) AS a FROM batch_member
+                 WHERE state = 'pending-create'`
+            )
+            .toArray()[0]!.a
+        );
+        at = Date.now() + (attempts > 0 ? batchCreateBackoff(attempts) : 1);
       } else if (outstanding <= 0 && !meta.notified) {
         at = Date.now() + BATCH_NOTIFY_BASE_MS * 2 ** Math.min(meta.notifyAttempts, 5);
       } else {
@@ -5902,6 +6101,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM batch_member`).toArray()[0]!.n);
     }
 
+    /**
+     * Members whose child run was actually created, which is what `created`
+     * counts.
+     *
+     * A run id is written to the member row before the enqueue, so it is the
+     * mark of a member the batch tried to start. Pairing it with the state
+     * excludes the two kinds of member that carry no run: one still waiting to
+     * be created, and one a cancellation settled before the create loop ever
+     * reached it.
+     */
+    #createdBatchMembers(): number {
+      return Number(
+        this.#sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM batch_member
+               WHERE state IN ('created', 'settled') AND run_id IS NOT NULL`
+          )
+          .toArray()[0]!.n
+      );
+    }
+
     /** Members that have reached a terminal state, which is what `settled` counts. */
     #settledBatchMembers(): number {
       return Number(
@@ -5938,7 +6158,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const meta = this.#batchRow();
       if (meta === undefined) return false;
       const settled = this.#settledBatchMembers();
-      if (settled === meta.settled) return false;
+      // `created` rides the same repair. Its own write can be lost the way the
+      // settle bump can, and once the last member is created nothing revisits
+      // the create loop, so a lost write there would otherwise stand for good.
+      const created = this.#createdBatchMembers();
+      if (settled === meta.settled && created === meta.created) return false;
+      if (created !== meta.created) {
+        this.#sql.exec(
+          `UPDATE batch_meta SET created = ?, updated_at = ?`,
+          created,
+          this.#now()
+        );
+      }
+      if (settled === meta.settled) return true;
       let succeeded = 0;
       let canceled = 0;
       let failed = 0;

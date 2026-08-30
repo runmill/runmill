@@ -514,6 +514,19 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       );
     },
   },
+  {
+    to: 18,
+    describe: "per-member batch create attempts",
+    up: (sql) => {
+      // A member's enqueue can fail with the enqueue having landed: the call is
+      // idempotent per run id, so the drain retries it rather than declaring
+      // the member dead on the first throw. That retry needs a budget, and the
+      // budget has to survive an object reset the way the member row does, so
+      // it lives on the member instead of in memory. Rows written before v18
+      // start at zero, which is what a member that has never been tried holds.
+      sql.exec(`ALTER TABLE batch_member ADD COLUMN create_attempts INTEGER NOT NULL DEFAULT 0`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

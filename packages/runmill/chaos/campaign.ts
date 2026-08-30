@@ -165,10 +165,22 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
   // running against a dead runtime and reported zero calls and zero runs,
   // which reads exactly like a clean pass. Reclaiming here is what makes a
   // long campaign both possible and trustworthy.
+  //
+  // The window is deliberately small, and it is the whole difference between a
+  // campaign that survives its first episode and one that does not. The sweep
+  // walks the run index, the index is one Durable Object per hour bucket per
+  // shard, and an object is created by being addressed. Asking for ninety days
+  // therefore built eight hundred index objects on the first chunk alone, for
+  // an episode whose runs span minutes: enough new SQLite databases that
+  // workerd could not allocate for the next one, after which every object born
+  // in this runtime failed at `bootstrapMeta` with `SQLITE_NOMEM` and every
+  // later episode reported zero calls and zero runs. An episode advances its
+  // own clock by minutes and index rows are written on that clock, so hours of
+  // headroom is generous and costs a couple of dozen objects instead.
   await destroyEnvironment(engine.internalEnv, {
     confirm: engine.internalEnv,
     env: engine.bindings,
-    since: "90d",
+    since: "6h",
   }).catch(() => undefined);
 
   return { model, report, calls: model.callCount };

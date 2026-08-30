@@ -16,5 +16,8 @@
   "devDependencies": {
     "turbo": "^2.5.0",
     "typescript": "^5.6.0"
+  },
+  "patchedDependencies": {
+    "@cloudflare/vitest-pool-workers@0.8.71": "patches/@cloudflare%2Fvitest-pool-workers@0.8.71.patch"
   }
 }

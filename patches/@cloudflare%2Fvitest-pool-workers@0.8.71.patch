@@ -1,0 +1,51 @@
+diff --git a/dist/worker/lib/cloudflare/test-internal.mjs b/dist/worker/lib/cloudflare/test-internal.mjs
+index 2d25bcbed8d79e80c0c979e32083365c773cf13f..2a037cfaebd72fe007cf27416224d306ebb4c5a9 100644
+--- a/dist/worker/lib/cloudflare/test-internal.mjs
++++ b/dist/worker/lib/cloudflare/test-internal.mjs
+@@ -306,19 +306,35 @@ function importModule(env2, specifier) {
+ }
+ var IGNORED_KEYS = ["self", "tailStream"];
+ function createProxyPrototypeClass(superClass, getUnknownPrototypeKey) {
++  // The proxy is installed once, not once per construction.
++  //
++  // `Class.prototype` is class state, so the original
++  // `Class.prototype = new Proxy(Class.prototype, ...)` inside the constructor
++  // wrapped the previous wrapper every time an instance was built. The nesting
++  // only ever grew, it lived for the life of the isolate, and every property
++  // read on any instance of the class walked the whole chain. Past roughly two
++  // thousand constructions a read overflows the stack, and from then on every
++  // construction of that class throws
++  // "RangeError: Maximum call stack size exceeded", including the read workerd
++  // itself does to find `fetch` and `alarm` on a newly built Durable Object.
++  // That is unrecoverable: nothing resets the prototype short of a new process.
++  let proxyInstalled = false;
+   function Class(...args) {
+-    Class.prototype = new Proxy(Class.prototype, {
+-      get(target, key, receiver) {
+-        const value = Reflect.get(target, key, receiver);
+-        if (value !== void 0) {
+-          return value;
+-        }
+-        if (typeof key === "symbol" || IGNORED_KEYS.includes(key)) {
+-          return;
++    if (!proxyInstalled) {
++      proxyInstalled = true;
++      Class.prototype = new Proxy(Class.prototype, {
++        get(target, key, receiver) {
++          const value = Reflect.get(target, key, receiver);
++          if (value !== void 0) {
++            return value;
++          }
++          if (typeof key === "symbol" || IGNORED_KEYS.includes(key)) {
++            return;
++          }
++          return getUnknownPrototypeKey.call(receiver, key);
+         }
+-        return getUnknownPrototypeKey.call(receiver, key);
+-      }
+-    });
++      });
++    }
+     return Reflect.construct(superClass, args, Class);
+   }
+   Reflect.setPrototypeOf(Class.prototype, superClass.prototype);

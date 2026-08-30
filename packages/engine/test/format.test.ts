@@ -258,7 +258,10 @@ describe("Durable Object migration ladder", () => {
   it("applies only v17 to storage already at v16", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(16);
-    expect(ensureFormat(meta, sql, DO_MIGRATIONS)).toBe(17);
+    // Stopped at 17 on purpose. This case is about what one rung does, so it
+    // names the rung rather than riding whatever the newest version happens to
+    // be; the rung after it has a case of its own below.
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 17)).toBe(17);
     expect(statements).toEqual([
       "CREATE TABLE IF NOT EXISTS batch_directory ( batch_id TEXT PRIMARY KEY, " +
         "parent_run_id TEXT, status TEXT NOT NULL, total INTEGER NOT NULL DEFAULT 0, " +
@@ -272,6 +275,18 @@ describe("Durable Object migration ladder", () => {
     // The batch directory is a table of its own, so v17 touches nothing that
     // came before it.
     expect(statements.some((s) => s.startsWith("ALTER TABLE"))).toBe(false);
+  });
+
+  it("applies only v18 to storage already at v17", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(17);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 18)).toBe(18);
+    // One column on the member table. A batch that was mid-create when the
+    // upgrade landed reads zero attempts for every member it still owes, which
+    // is what a member that has never been tried holds anyway.
+    expect(statements).toEqual([
+      "ALTER TABLE batch_member ADD COLUMN create_attempts INTEGER NOT NULL DEFAULT 0",
+    ]);
   });
 
   it("carries a v8 store through every later step in order", () => {
