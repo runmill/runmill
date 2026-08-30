@@ -827,6 +827,84 @@ const BATCH_CANCEL_SWEEPS = 30;
  */
 const BATCH_NOTIFY_ATTEMPTS = 8;
 const BATCH_NOTIFY_BASE_MS = 200;
+/**
+ * Backoff for the two run-side self-heal alarms: the resume retry a run arms
+ * when its wake could not reach the queue, and the terminal duty retry it arms
+ * while it still owes somebody something. Indexed by attempts spent, clamped to
+ * the last entry, so a target that stays down is retried forever at five
+ * minutes rather than being given up on. Giving up is what stranded the run in
+ * the first place; retention is what eventually stops the retries, because it
+ * deletes the object.
+ *
+ * These are REAL milliseconds. Durable Object alarms are real time, and both of
+ * these are engine recovery rather than anything a task asked for: they have to
+ * fire whether or not a test or a local run advances the virtual clock, and a
+ * virtual-clock jump must not be able to burn the whole backoff ladder at once.
+ * Retention (`#armPruneAlarm`) is on real time for its own reason, spelled out
+ * there: advancing a test clock must not delete a run mid-assertion.
+ */
+const RUN_RETRY_BACKOFF_MS = [200, 500, 1_000, 5_000, 15_000, 60_000, 300_000];
+
+const runRetryBackoff = (attempts: number): number =>
+  RUN_RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RUN_RETRY_BACKOFF_MS.length) - 1]!;
+
+/**
+ * What a run still owes the rest of the engine after it reaches a terminal
+ * state, in the order the terminal sequence performs them.
+ *
+ *   `index`          the read-plane row for the final status, plus one per tag
+ *   `finish`         the queue shard's slot and dedup key release
+ *   `notify`         the waiting parent's waitpoint, or the batch member settle
+ *   `cancel-batches` unwind batches this run was still waiting on (cancel only)
+ *   `alert`          the `run.failed` alert (failure only)
+ *   `prune`          arm retention
+ *
+ * Every one of them is idempotent, which is what lets the list be retried:
+ *
+ *   `index` upserts by run id (`ON CONFLICT(run_id) DO UPDATE`) and deletes the
+ *      previous bucket's row by run id;
+ *   `finish` deletes the queue item and the dedup key by run id, so a repeat
+ *      finds nothing and deletes nothing;
+ *   `notify` goes to `completeWaitpoint`, which reports false for a token that
+ *      already produced its result rather than applying it twice, or to
+ *      `settleBatchMember`, which records an outcome only for a member that has
+ *      not settled and re-runs only the completion check;
+ *   `cancel-batches` calls `cancelBatch`, which seals and unwinds a batch that
+ *      is already sealed or unwinding without changing it;
+ *   `alert` re-emits an event the hub deduplicates on its own throttle;
+ *   `prune` writes `prune_at` once and then only re-arms the alarm.
+ */
+type RunDuty = "index" | "finish" | "notify" | "cancel-batches" | "alert" | "prune";
+
+/** Duties a run owes on each of the three ways it can reach a terminal state. */
+const DUTIES_COMPLETED: readonly RunDuty[] = ["index", "finish", "notify", "prune"];
+const DUTIES_FAILED: readonly RunDuty[] = ["index", "finish", "notify", "alert", "prune"];
+const DUTIES_CANCELED: readonly RunDuty[] = [
+  "index",
+  "finish",
+  "notify",
+  "cancel-batches",
+  "prune",
+];
+
+/**
+ * Duties reconstructed for a run that reached a terminal state under an engine
+ * that did not record a list. That engine re-issued `queue.finish` and re-armed
+ * retention every time a terminal run was touched, and nothing else, so this is
+ * exactly what it owed. Seeding it once, rather than on every touch, is the
+ * only difference: a `finish` that lands clears the duty, and one that does not
+ * stays on the list.
+ */
+const DUTIES_LEGACY: readonly RunDuty[] = ["finish", "prune"];
+
+/** Outstanding duties and the retries spent on them, as stored in run meta. */
+interface DutyRecord {
+  /** Duties still owed, in execution order. */
+  p: RunDuty[];
+  /** Retry rounds spent on the list so far, for the backoff. */
+  a: number;
+}
+
 /** Time past its next tick before a schedule counts as dead. */
 const SCHEDULE_GRACE_MS = 1_800_000;
 /** Interval between watchdog sweeps of the schedule registry. */
@@ -1134,9 +1212,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "bulk") await this.#bulkAlarm();
       else {
+        // Terminal duties first. Retention sits days out, so letting the prune
+        // arm run first would push the single run alarm past the duty retry and
+        // the duties would never drain. `#driveDuties` owns the alarm while it
+        // still has work, and re-arming retention is the last duty on the list.
+        if (await this.#driveDuties()) return;
         if (await this.#maybePrune()) return;
         await this.#wake();
       }
+    }
+
+    /**
+     * Arm the run's alarm for `at`, keeping an earlier one that is already set.
+     *
+     * The run role multiplexes one alarm across four concerns: a sleep or wait
+     * resume, the resume retry armed when a wake could not reach the queue, the
+     * terminal duty retry, and retention. Whoever needs the soonest wake wins
+     * the alarm, and `alarm()` decides in order what is actually due, so a wake
+     * that arrives for one concern still services the others.
+     */
+    async #armAlarmAt(at: number): Promise<void> {
+      const target = Math.max(at, Date.now() + 1);
+      const pending = await this.ctx.storage.getAlarm();
+      if (pending !== null && pending <= target) return;
+      await this.ctx.storage.setAlarm(target);
     }
 
     /**
@@ -1275,23 +1374,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const createdAt = startOpts.createdAt ?? now;
       const dequeuedAt =
         startOpts.dequeuedAt ?? (startOpts.queue !== undefined ? now : undefined);
-      this.#sql.exec(
-        `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at, updated_at, tags, dequeued_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-        startOpts.runId,
-        startOpts.taskId,
-        canceled ? "canceled" : "running",
-        startOpts.payload,
-        canceled ? JSON.stringify(CANCEL_ERROR) : null,
-        RUN_FORMAT,
-        createdAt,
-        now,
-        startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
-        dequeuedAt ?? null
-      );
+      // A run that is born canceled is born terminal, so its duty list is
+      // committed with the row that makes it terminal, exactly as `#update`
+      // commits one with a status flip.
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at, updated_at, tags, dequeued_at)
+           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+          startOpts.runId,
+          startOpts.taskId,
+          canceled ? "canceled" : "running",
+          startOpts.payload,
+          canceled ? JSON.stringify(CANCEL_ERROR) : null,
+          RUN_FORMAT,
+          createdAt,
+          now,
+          startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
+          dequeuedAt ?? null
+        );
+        if (canceled) this.#recordDuties(DUTIES_CANCELED);
+      });
       await this.#indexWrite();
       if (canceled) {
-        await this.#settleCanceled(startOpts.runId);
+        await this.#driveDuties();
         return this.getState();
       }
       await this.#replayPass();
@@ -1316,24 +1421,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (isTerminalStatus(run.status)) return { canceled: false };
       this.#closeOpenAttempts(CANCEL_ERROR);
-      this.#update({ status: "canceled", error: CANCEL_ERROR });
-      await this.#indexWrite();
-      // Drop a pending sleep or waitpoint alarm before retention arms its own.
+      this.#update({ status: "canceled", error: CANCEL_ERROR, duties: DUTIES_CANCELED });
+      // Drop a pending sleep or waitpoint alarm before the duty list arms its
+      // own. The index write is the first duty, so it still runs before the
+      // queue release, the parent notify, and retention, as it always did.
       await this.ctx.storage.deleteAlarm();
-      await this.#settleCanceled(run.id);
+      await this.#driveDuties();
       return { canceled: true };
-    }
-
-    /**
-     * Release the queue slot, tell whoever waits for this run, unwind any
-     * batch it was waiting on, and start retention.
-     */
-    async #settleCanceled(runId: RunId): Promise<void> {
-      const queue = this.#queueStub();
-      if (queue) await queue.finish(runId, "canceled");
-      await this.#notifyParent({ ok: false, error: CANCEL_ERROR });
-      await this.#cancelOpenBatches();
-      await this.#armPruneAlarm("canceled");
     }
 
     /**
@@ -1358,6 +1452,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async resume(): Promise<void> {
       this.#assertRole("run", "resume");
       this.#ensure();
+      // The queue reached this run, so whatever the run's own resume retry was
+      // waiting for has happened and its backoff starts over.
+      this.#clearResumeRetry();
       await this.#replayPass();
     }
 
@@ -1375,6 +1472,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async getState(): Promise<RunSnapshot> {
       this.#assertRole("run", "getState");
       this.#ensure();
+      // Reading a settled run is another chance for a duty list whose alarm was
+      // lost, the same trick retention uses to start a period on an older run.
+      // A run that owes nothing pays one key read for it.
+      await this.#reDriveDuties();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const metadata: Record<string, string> = {};
@@ -1706,27 +1807,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * A settled child reports its outcome to whoever is waiting for it: the
      * batch object for a member of a batch entity, and the parent run's
      * waitpoint for a single `triggerAndWait` child.
+     *
+     * Returns whether the notification is discharged. A run with nobody waiting
+     * on it owes nothing and reports true. This is the `notify` duty, so a
+     * false keeps the notify on the run's duty list and it is retried on the
+     * run's own alarm: this is the ordinary success path of every
+     * `triggerAndWait`, and a parent that is not woken waits forever.
      */
     async #notifyParent(result: {
       ok: boolean;
       output?: unknown;
       error?: { name: string; message: string };
-    }): Promise<void> {
+    }): Promise<boolean> {
       const batchId = metaGet(this.#sql, "batch_id") as BatchId | undefined;
       if (batchId !== undefined && metaGet(this.#sql, "batch_settle") === "1") {
-        await this.#notifyBatch(batchId, result);
-        return;
+        return this.#notifyBatch(batchId, result);
       }
       const raw = metaGet(this.#sql, "parent");
-      if (raw === undefined) return;
+      if (raw === undefined) return true;
       const parent = JSON.parse(raw) as ParentRef;
       try {
+        // `completeWaitpoint` reports false for a token that already produced
+        // its result rather than applying a second one, so a repeat of this
+        // call is a read. Either answer discharges the duty.
         await retryDOCall(() => {
           const stub = this.#stubFor(runDOName(parent.env, parent.runId)) as RunStubApi;
           return stub.completeWaitpoint(parent.token, superjson.stringify(result));
         });
+        return true;
       } catch (err) {
         console.error(`[runmill] parent notify for ${parent.runId} failed`, err);
+        return false;
       }
     }
 
@@ -1734,13 +1845,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Report this run's outcome to the batch it belongs to. The batch object
      * records one row and bumps one counter, so a settling member costs O(1)
      * rather than a replay pass on the run that made the batch call.
+     *
+     * Rides the same duty list as the single-child notify, and reports the same
+     * way. `settleBatchMember` records an outcome only for a member that has
+     * not settled and re-runs the completion check either way, so a retry
+     * cannot double count and cannot skip the wake of the waiting parent.
      */
     async #notifyBatch(
       batchId: BatchId,
       result: { ok: boolean; output?: unknown; error?: { name: string; message: string } }
-    ): Promise<void> {
+    ): Promise<boolean> {
       const run = this.#loadRun();
-      if (!run) return;
+      if (!run) return true;
       const env = this.#who().env;
       try {
         await retryDOCall(() => {
@@ -1754,8 +1870,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             error: result.error,
           });
         });
+        return true;
       } catch (err) {
         console.error(`[runmill] batch settle for ${batchId} failed`, err);
+        return false;
       }
     }
 
@@ -1773,9 +1891,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *   - every cancellation counts toward the batch's `canceled` total;
      *   - the batch still settles, so nothing is left dangling, but it skips
      *     completing the parent's waitpoint because the parent is terminal.
+     *
+     * Reports whether every open batch was reached, as the `cancel-batches`
+     * duty. `cancelBatch` seals and unwinds a batch that is already sealed or
+     * already unwinding without changing it, so a retry is free.
      */
-    async #cancelOpenBatches(): Promise<void> {
+    async #cancelOpenBatches(): Promise<boolean> {
       const env = this.#who().env;
+      let reached = true;
       for (const entry of new SqliteMemoStore(this.#sql).all()) {
         if (entry.kind !== "token" || entry.status !== "pending") continue;
         const tokenId = entry.tokenId;
@@ -1788,13 +1911,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
         } catch (err) {
           console.error(`[runmill] batch cancel for ${batchId} failed`, err);
+          reached = false;
         }
       }
+      return reached;
     }
 
-    /** Emit `run.failed` without allowing alert errors to block finalization. */
-    async #alertRunFailed(run: RunRow, error: SerializedError): Promise<void> {
-      if (!alertRules.some((r) => r.on === "run.failed")) return;
+    /**
+     * Emit `run.failed` without allowing alert errors to block finalization.
+     * Reports whether the event is discharged, as the `alert` duty: a
+     * deployment with no matching rule owes nothing.
+     */
+    async #alertRunFailed(run: RunRow, error: SerializedError): Promise<boolean> {
+      if (!alertRules.some((r) => r.on === "run.failed")) return true;
       const who = this.#who();
       const event: AlertEvent = {
         type: "run.failed",
@@ -1809,8 +1938,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
           return hub.notifyAlert({ env: who.env, event });
         });
+        return true;
       } catch (err) {
         console.error(`[runmill] run.failed alert for ${run.id} failed`, err);
+        return false;
       }
     }
 
@@ -1823,17 +1954,69 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #wake(): Promise<void> {
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) {
-        // A terminal run only needs its retention alarm. `advanceClock`
-        // deletes pending alarms before waking the object, so restore it here.
-        if (run) await this.#armPruneAlarm();
+        // A terminal run needs its retention alarm, and it is another chance
+        // for a duty list whose alarm was lost. `advanceClock` deletes pending
+        // alarms before waking the object, so both are restored here.
+        if (run) {
+          if (await this.#driveDuties()) return;
+          await this.#armPruneAlarm();
+        }
         return;
       }
       const queue = this.#queueStub();
       if (queue) {
-        const granted = await queue.acquire(run.id);
-        if (!granted) return; // surfaced as queued-mid-run; queue will resume()
+        let granted: boolean;
+        try {
+          // A fresh stub per attempt, because a reset invalidates the old one.
+          granted = await retryDOCall(() => this.#queueStub()!.acquire(run.id));
+        } catch (err) {
+          // A FAILED acquire is not a denial, and the difference decides
+          // everything below. The wake that got here has already consumed what
+          // caused it: the token is committed as completed, the sleep memo is
+          // resolved, the wait timeout has passed. The queue item is "parked",
+          // which the queue's lease watchdog does not scan, so no other party
+          // is going to try again. Without the retry armed here the run stays
+          // "waiting" forever with a completed step behind it.
+          console.error(`[runmill] wake acquire for ${run.id} failed`, err);
+          await this.#armResumeRetry();
+          return;
+        }
+        // A denial is a legitimate answer from a queue at capacity. `acquire`
+        // put the item back in "pending" and dispatch will `resume()` the run
+        // when a lane slot frees, so this path must NOT retry: it would spin
+        // against a full queue and race the dispatch that is already coming.
+        if (!granted) {
+          this.#clearResumeRetry();
+          return; // surfaced as queued-mid-run; queue will resume()
+        }
       }
+      this.#clearResumeRetry();
       await this.#replayPass();
+    }
+
+    /**
+     * Arm the run's own retry of a resume that could not reach its queue.
+     *
+     * The run object owns this rather than the queue. Only the run knows that
+     * its token completed and that it is trying to resume; from the queue's
+     * side the item is "parked", which is a legitimate long-term state (a run
+     * can wait on a token for days) and is indistinguishable from a run that is
+     * still happily waiting. Telling the two apart from the queue would mean
+     * either scanning every parked item on every dispatch, which runs on every
+     * enqueue, admit, release, and finish, or asking each parked run what it
+     * believes, which is one cross-object call per parked item. The run has the
+     * answer locally and already owns an alarm, so the retry lives here.
+     */
+    async #armResumeRetry(): Promise<void> {
+      const attempts = Number(metaGet(this.#sql, "resume_retry") ?? 0) + 1;
+      metaSet(this.#sql, "resume_retry", String(attempts));
+      await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
+    }
+
+    /** Reset the resume backoff once a wake gets an answer from the queue. */
+    #clearResumeRetry(): void {
+      if (metaGet(this.#sql, "resume_retry") === undefined) return;
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'resume_retry'`);
     }
 
     #loadRun(): RunRow | undefined {
@@ -2042,14 +2225,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       runAttempts?: number;
       /** Value sent to live subscribers when `output` holds a spill reference. */
       liveOutput?: string;
+      /**
+       * What this run owes the rest of the engine now that it is terminal.
+       * Committed with the status flip so the list can never be lost between
+       * the two: a run that reads terminal always has a duty list to drive.
+       */
+      duties?: readonly RunDuty[];
     }): void {
-      // The status write and the finish stamp are one transaction. A terminal
-      // status is the object's own non-reentrant guard: `cancel`, `#wake`, and
-      // `#replayPass` all short-circuit on it, so nothing returns here after it
-      // lands. If the finish stamp threw once the status was committed, the run
-      // would read terminal with no `finishedAt` forever, and everything the
-      // caller does after this (the index write, the queue release, the parent
-      // notify) would be skipped with no path back.
+      // The status write, the finish stamp, and the duty list are one
+      // transaction. A terminal status is the object's own non-reentrant guard:
+      // `cancel`, `#wake`, and `#replayPass` all short-circuit on it, so nothing
+      // returns here after it lands. If the finish stamp threw once the status
+      // was committed, the run would read terminal with no `finishedAt`
+      // forever. The duty list is in the same transaction for the same reason
+      // and one more: everything the terminal sequence owes elsewhere (the
+      // index row, the queue release, the parent notify, the alert, retention)
+      // is driven off that list, so a status that committed without it would
+      // leave a terminal run owing work nothing knows about.
       this.ctx.storage.transactionSync(() => {
         this.#sql.exec(
           `UPDATE run SET status = ?, output = ?, error = ?,
@@ -2065,6 +2257,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             `UPDATE run SET finished_at = ? WHERE finished_at IS NULL`,
             this.#now()
           );
+          if (fields.duties !== undefined) this.#recordDuties(fields.duties);
         }
       });
       this.#broadcast({
@@ -2081,10 +2274,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Await and retry the write so a Durable Object reset cannot lose a final
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
+     *
+     * Returns whether every row landed. An index failure still never changes
+     * the run's execution result, which is why this reports rather than throws:
+     * the terminal duty list is what acts on a false, by keeping the write on
+     * the list and retrying it on the run's own alarm.
      */
-    async #indexWrite(): Promise<void> {
+    async #indexWrite(): Promise<boolean> {
       const run = this.#loadRun();
-      if (!run) return;
+      if (!run) return true;
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
       const updatedAt = this.#now();
@@ -2117,6 +2315,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // batch listing can group without opening one run object per row.
         batchKey: metaGet(this.#sql, "batch_id") as BatchId | undefined,
       };
+      let landed = true;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
@@ -2133,6 +2332,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
+        landed = false;
       }
       // Write the same status row to one object per tag. A run's tags do not
       // change, so every pass updates the same objects.
@@ -2144,8 +2344,162 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
         } catch (err) {
           console.error(`[runmill] tag write "${tag}" for ${run.id} failed`, err);
+          landed = false;
         }
       }
+      return landed;
+    }
+
+    // Terminal duties
+    //
+    // Everything a run owes the rest of the engine once it settles used to be a
+    // chain: index write, then `queue.finish`, then the parent notify, then
+    // retention, then the alert, each one behind the last one's `await`. A
+    // single failed hop, including one that actually landed and was reported as
+    // failed, skipped every step after it with no path back, and a parent
+    // waiting on a `triggerAndWait` child was stranded forever.
+    //
+    // It is a list instead. The list is committed with the terminal status flip
+    // (see `#update`), every entry runs with its own containment so one failure
+    // cannot block the rest, each entry is cleared as it lands, and while any
+    // remain the run arms its own retry alarm. The run object is the right
+    // owner: it is the only party that knows what it owes, and it owns an alarm.
+
+    /** Commit a fresh duty list. Only ever called inside the status flip. */
+    #recordDuties(duties: readonly RunDuty[]): void {
+      metaSet(this.#sql, "duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
+    }
+
+    /**
+     * The duty list for this run.
+     *
+     * An absent record means a run that settled under an engine that did not
+     * keep one. It is seeded with what that engine re-issued on every touch of
+     * a terminal run, so nothing it owed is dropped by the upgrade.
+     */
+    #loadDuties(): DutyRecord {
+      const raw = metaGet(this.#sql, "duties");
+      if (raw !== undefined) return JSON.parse(raw) as DutyRecord;
+      const seeded: DutyRecord = { p: [...DUTIES_LEGACY], a: 0 };
+      metaSet(this.#sql, "duties", JSON.stringify(seeded));
+      return seeded;
+    }
+
+    /**
+     * Run every outstanding duty once, clearing each as it lands, and arm a
+     * backoff retry while any remain. Returns true when the list is not empty
+     * afterwards, which also means this method has taken ownership of the run's
+     * alarm and the caller must not arm a later one over it.
+     *
+     * Safe to call on any run: a run that has not settled owes nothing here.
+     */
+    async #driveDuties(): Promise<boolean> {
+      const run = this.#loadRun();
+      if (!run || !isTerminalStatus(run.status)) return false;
+      const record = this.#loadDuties();
+      if (record.p.length === 0) return false;
+      const status = run.status as "completed" | "failed" | "canceled";
+      const remaining: RunDuty[] = [];
+      for (let i = 0; i < record.p.length; i++) {
+        const duty = record.p[i]!;
+        let done = false;
+        try {
+          done = await this.#runDuty(duty, run, status);
+        } catch (err) {
+          // Containment per duty. A duty that throws past its own retries is
+          // one this run still owes; the ones after it on the list are not.
+          console.error(`[runmill] terminal duty "${duty}" for ${run.id} failed`, err);
+        }
+        if (!done) remaining.push(duty);
+        // Persist after each duty rather than after the list, so an object
+        // reset mid-drain keeps the progress it made. What is owed is whatever
+        // failed so far plus whatever has not been tried yet.
+        metaSet(
+          this.#sql,
+          "duties",
+          JSON.stringify({
+            p: [...remaining, ...record.p.slice(i + 1)],
+            a: record.a,
+          } satisfies DutyRecord)
+        );
+      }
+      if (remaining.length === 0) {
+        metaSet(this.#sql, "duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
+        return false;
+      }
+      const attempts = record.a + 1;
+      metaSet(this.#sql, "duties", JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord));
+      await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
+      return true;
+    }
+
+    /**
+     * Perform one duty. Returns whether it is discharged; anything this run no
+     * longer owes (no queue, no parent, no matching alert rule) counts as
+     * discharged, because there is nothing left to retry.
+     */
+    async #runDuty(
+      duty: RunDuty,
+      run: RunRow,
+      status: "completed" | "failed" | "canceled"
+    ): Promise<boolean> {
+      switch (duty) {
+        case "index":
+          return this.#indexWrite();
+        case "finish": {
+          const queue = this.#queueStub();
+          if (!queue) return true;
+          // A fresh stub per attempt, because a reset invalidates the old one.
+          await retryDOCall(() => this.#queueStub()!.finish(run.id, status));
+          return true;
+        }
+        case "notify":
+          return this.#notifyParent(await this.#terminalResult(run));
+        case "cancel-batches":
+          return this.#cancelOpenBatches();
+        case "alert":
+          return this.#alertRunFailed(run, run.error ?? CANCEL_ERROR);
+        case "prune":
+          await this.#armPruneAlarm(status);
+          return true;
+      }
+    }
+
+    /**
+     * What this run reports to whoever waits for it, rebuilt from the run row
+     * rather than carried on the duty list. The row already holds the outcome,
+     * and a completed run's output can be large or spilled: copying it into the
+     * duty record would store it twice.
+     */
+    async #terminalResult(
+      run: RunRow
+    ): Promise<{ ok: boolean; output?: unknown; error?: { name: string; message: string } }> {
+      if (run.status === "completed") {
+        return {
+          ok: true,
+          output:
+            run.output === undefined
+              ? undefined
+              : superjson.parse(await this.#resolve(run.output)),
+        };
+      }
+      const error = run.error ?? CANCEL_ERROR;
+      return { ok: false, error: { name: error.name, message: error.message } };
+    }
+
+    /**
+     * Re-drive a settled run's duty list whenever the run is touched, so a
+     * dropped alarm is not the end of it. `advanceClock` deletes pending alarms
+     * outright, and the same trick retention already relies on (contacting an
+     * older terminal run starts its retention period) gives the duties another
+     * chance from any read or wake.
+     */
+    async #reDriveDuties(): Promise<void> {
+      // The common case is a terminal run with nothing outstanding, which costs
+      // one key read. A run that never settled costs the same.
+      const raw = metaGet(this.#sql, "duties");
+      if (raw !== undefined && (JSON.parse(raw) as DutyRecord).p.length === 0) return;
+      await this.#driveDuties();
     }
 
     /**
@@ -2164,9 +2518,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         at = Date.now() + (status === "failed" ? retention.failedMs : retention.completedMs);
         metaSet(this.#sql, "prune_at", String(at));
       }
-      if ((await this.ctx.storage.getAlarm()) === null) {
-        await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1));
-      }
+      // Keeps an earlier alarm rather than only filling an empty one: a
+      // terminal run with duties left arms a retry that is due long before
+      // retention, and retention must not push it out.
+      await this.#armAlarmAt(at);
     }
 
     /**
@@ -2197,13 +2552,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run || !isTerminalStatus(run.status)) return false;
       const at = Number(raw);
       if (Date.now() < at) {
-        await this.ctx.storage.setAlarm(at); // Restore the retention alarm after an earlier alarm fired.
+        // Restore the retention alarm after an earlier alarm fired, without
+        // pushing out a duty retry that is due sooner.
+        await this.#armAlarmAt(at);
         return true;
       }
       const env = this.#who().env;
       if (!(await this.#archiveRun(env, run))) {
         // Keep the run until its archive succeeds.
-        await this.ctx.storage.setAlarm(Date.now() + 3_600_000);
+        await this.#armAlarmAt(Date.now() + 3_600_000);
         return true;
       }
       await this.#wipeRun(env, run);
@@ -2356,26 +2713,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return resolved.size === 0 ? store : resolvedMemoStore(store, entries, resolved);
     }
 
-    /** Record a terminal failure and release everything the run held. */
+    /**
+     * Record a terminal failure and release everything the run held. The
+     * release is a duty list rather than a chain: the index row, the queue
+     * finish, the parent notify, the `run.failed` alert (emitted only once the
+     * run has exhausted its retries, which is what reaching here means), and
+     * retention are each retried on their own until they land.
+     */
     async #settleFailed(run: RunRow, error: SerializedError, runAttempts: number): Promise<void> {
-      this.#update({ status: "failed", error, runAttempts });
-      await this.#indexWrite();
-      const queue = this.#queueStub();
-      if (queue) await queue.finish(run.id, "failed");
-      await this.#notifyParent({ ok: false, error: { name: error.name, message: error.message } });
-      await this.#armPruneAlarm("failed");
-      // Emit the failure alert only after the run exhausts its retries.
-      await this.#alertRunFailed(run, error);
+      this.#update({ status: "failed", error, runAttempts, duties: DUTIES_FAILED });
+      await this.#driveDuties();
     }
 
     async #replayPass(): Promise<void> {
       const run = this.#loadRun();
       if (!run) return;
       if (isTerminalStatus(run.status)) {
-        // Retry the idempotent queue cleanup in case a reset interrupted the
-        // original notification after the run reached a terminal state.
-        const queue = this.#queueStub();
-        if (queue) await queue.finish(run.id, run.status as "completed" | "failed" | "canceled");
+        // Re-drive whatever this run still owes, in case a reset interrupted
+        // the terminal sequence. This used to re-issue `queue.finish` alone;
+        // the duty list generalizes it to every hop the terminal path makes,
+        // and a run that settled before the list existed is seeded with the
+        // finish and the retention arm that this branch used to do by hand.
+        if (await this.#driveDuties()) return;
         // Contacting older terminal runs also starts their retention period.
         await this.#armPruneAlarm();
         return;
@@ -2562,11 +2921,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             output: stored,
             liveOutput: outcome.output,
             runAttempts: outcome.runAttempts,
+            duties: DUTIES_COMPLETED,
           });
-          await this.#indexWrite();
-          if (queue) await queue.finish(run.id, "completed");
-          await this.#notifyParent({ ok: true, output: superjson.parse(outcome.output) });
-          await this.#armPruneAlarm("completed");
+          // The index write, the queue finish, the parent notify, and retention
+          // are a duty list, not a chain. This is the ordinary success path of
+          // every `triggerAndWait`, so a fault on the finish used to skip the
+          // notify and leave the parent waiting forever.
+          await this.#driveDuties();
           return;
         }
         case "failed":
@@ -2622,8 +2983,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             await this.ctx.storage.setAlarm(realAt);
           }
           await this.#indexWrite();
-          // Waiting and retry backoffs release the run's queue slot.
-          if (queue) await queue.release(run.id);
+          // Waiting and retry backoffs release the run's queue slot. Retried,
+          // then let go: a release that never lands leaves the item
+          // "executing", which the queue's lease watchdog re-dispatches, so
+          // this is the one hop on the park path that already has a keeper.
+          // Throwing out of here instead is what has to be avoided, because the
+          // buffered completion below has already been consumed from the token
+          // object and this run is the only place left that holds it.
+          if (queue) {
+            try {
+              await retryDOCall(() => this.#queueStub()!.release(run.id));
+            } catch (err) {
+              console.error(`[runmill] slot release for ${run.id} failed`, err);
+            }
+          }
           // A completion that arrived before this run parked resumes it here,
           // after the slot release, so it takes the same path as a completion
           // that arrives later.
