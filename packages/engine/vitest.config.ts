@@ -1,0 +1,38 @@
+import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+
+// Run engine tests on workerd because their behavior depends on Durable
+// Objects, alarms, SQLite storage, and WebSockets.
+export default defineWorkersConfig({
+  test: {
+    // Every historical flake in this suite was a timeout, never a failed
+    // assertion: a full sequential workerd run slows tests well past the 5s
+    // default on a loaded machine. Real hangs still fail, just later.
+    testTimeout: 60_000,
+    poolOptions: {
+      workers: {
+        main: "./test/fixtures/worker.ts",
+        singleWorker: true,
+        // Parked runs keep unsettled promises alive, so Vitest cannot unwind
+        // per-test storage layers. Unique environment prefixes isolate each
+        // test instead.
+        isolatedStorage: false,
+        miniflare: {
+          compatibilityDate: "2025-08-01",
+          compatibilityFlags: ["nodejs_compat"],
+          durableObjects: {
+            RUNMILL: { className: "TestRunmill", useSQLite: true },
+            RUNMILL_PRUNE: { className: "TestRunmillPrune", useSQLite: true },
+            RUNMILL_CAPS: { className: "TestRunmillCaps", useSQLite: true },
+            RUNMILL_BATCH: { className: "TestRunmillBatch", useSQLite: true },
+            RUNMILL_BATCH_PRUNE: { className: "TestRunmillBatchPrune", useSQLite: true },
+            RUNMILL_BULK: { className: "TestRunmillBulk", useSQLite: true },
+            RUNMILL_ALERT: { className: "TestRunmillAlert", useSQLite: true },
+            RUNMILL_SPILL: { className: "TestRunmillSpill", useSQLite: true },
+            RUNMILL_SPILL_PRUNE: { className: "TestRunmillSpillPrune", useSQLite: true },
+          },
+          r2Buckets: ["R2_ARCHIVE", "R2_PAYLOADS"],
+        },
+      },
+    },
+  },
+});

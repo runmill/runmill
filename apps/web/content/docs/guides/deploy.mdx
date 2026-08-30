@@ -1,0 +1,106 @@
+---
+title: Deploying
+description: Configure bindings, secrets, environments, schedules, and storage upgrades for a Runmill deployment.
+---
+
+Runmill deploys with your Worker. The package contains the engine, dashboard,
+HTTP API, and WebSocket handlers.
+
+```bash
+wrangler deploy
+```
+
+The Wrangler configuration requires one Durable Object binding and its SQLite
+migration:
+
+```jsonc
+{
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+}
+```
+
+## Secrets
+
+```bash
+wrangler secret put RUNMILL_API_KEY      # protects the admin API
+wrangler secret put RUNMILL_SIGNING_KEY  # optional signing key for public tokens
+wrangler secret put SLACK_ALERTS_URL     # any secrets your alert channels reference
+```
+
+Without `RUNMILL_API_KEY`, the API is open only outside production. In
+production, admin routes return `403`. If `RUNMILL_SIGNING_KEY` is set, routes
+that accept scoped public tokens still work and admin routes return `401`.
+Use a separate signing key when you want to rotate public-token credentials
+without changing the admin key.
+
+Set the optional `RUNMILL_PUBLIC_URL` variable to your Worker's public origin
+when you use `wait.createToken`. Runmill then returns absolute completion URLs.
+Without it, the returned URL is relative to the handler mount.
+
+If retention uses `archiveTo`, add the matching `r2_buckets` binding. If
+alerting uses `email(...)`, add the `send_email` binding.
+
+## Environments
+
+Runmill namespaces run, queue, and schedule state by an environment name. It
+resolves the name in this order:
+
+```
+RUNMILL_ENV  ??  WORKERS_CI_BRANCH  ??  "production"
+```
+
+Set `RUNMILL_ENV` when you need a specific name, such as `"development"` in
+`.dev.vars`. Workers Builds supplies `WORKERS_CI_BRANCH`, so branch deployments
+use separate names when `RUNMILL_ENV` is absent.
+
+Two things gate behavior per environment:
+
+- Task and schedule `enabled` predicates receive `{ name, isProduction, vars }`.
+  A disabled task rejects triggers with `TaskDisabledError` unless the caller
+  passes `force: true`.
+- Schedules run in every environment by default. Add an `enabled` predicate
+  such as `(env) => env.isProduction` when a recurrence must run only in
+  production. The predicate controls recurrence, not manual triggers.
+
+A branch environment keeps its runs, queues, and schedules after the branch is
+merged. See [Environments](/docs/guides/environments) for how to retire one.
+
+Runmill does not arm static schedules until `reconcileSchedules()` runs. Call
+it once when a Worker isolate starts. The call is idempotent.
+
+```ts
+let reconciled = false;
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
+    if (!reconciled) {
+      reconciled = true;
+      ctx.waitUntil(reconcileSchedules(env));
+    }
+    return withRunmill(env, ctx, () => /* ... */);
+  },
+};
+```
+
+## Storage upgrades
+
+After you update the package and deploy, each Durable Object updates its stored
+format the next time Runmill accesses it. The object applies every missing
+migration in one transaction. You do not need to run a separate migration job.
+
+Do not roll back to code that predates a storage migration. Older code refuses
+to access newer storage and reports the supported and stored versions. Deploy
+the newer package again to restore access.
+
+Each run keeps the replay version it started with. Deploying new code does not
+change the replay rules for an existing run.
+
+## Local development
+
+`wrangler dev` runs the engine and dashboard locally. Set `RUNMILL_ENV` in
+`.dev.vars`, for example to `"development"`, so local state uses a
+non-production environment name.

@@ -1,0 +1,6741 @@
+import { DurableObject } from "cloudflare:workers";
+import { Cron } from "croner";
+import superjson from "superjson";
+import {
+  alertGroupKey,
+  validateAlertRules,
+  type AlertActivityRow,
+  type AlertChannel,
+  type AlertDelivery,
+  type AlertEvent,
+  type AlertGroupRow,
+  type AlertsConfig,
+} from "../alerts";
+import { parseDuration, type DurationInput } from "../duration";
+import { EngineError } from "../errors";
+import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
+import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
+import { completeToken } from "../replay/memory-store";
+import type {
+  MemoEntry,
+  MemoStore,
+  ResolvedRetry,
+  RetryOptions,
+  SpanEvent,
+  TaskContext,
+} from "../replay/types";
+import {
+  buildTrace,
+  type RunAttemptRecord,
+  type RunChildRef,
+  type RunTrace,
+  type SpanRow,
+} from "./trace";
+import { serializeError, type SerializedError } from "../serialize";
+import { ensureFormat, RUN_FORMAT } from "../storage/format";
+import { retryDOCall } from "../retry-call";
+import {
+  coupledWriteInjector,
+  stepFailureInjector,
+  testEnvName,
+  testEnvOverride,
+  type CoupledWriteSite,
+} from "../test-hooks";
+import {
+  BATCH_APPEND_CHUNK,
+  BATCH_CREATE_CHUNK,
+  BATCH_DIRECTORY_CAP,
+  batchDirectoryRow,
+  batchListLimit,
+  batchOutcomeLimit,
+  type BatchDirectoryRow,
+  type BatchDirectoryStatus,
+  type BatchMemberOptions,
+  type BatchMemberSpec,
+  type BatchMemberState,
+  type BatchOutcomePageRaw,
+  type BatchOutcomeRow,
+  type BatchProgress,
+} from "../batch";
+import {
+  bulkLabel,
+  bulkListLimit,
+  bulkMemberLimit,
+  BULK_ACT_CHUNK,
+  BULK_CLOCK_SLACK_MS,
+  BULK_DEFAULT_WINDOW_MS,
+  BULK_DIRECTORY_CAP,
+  BULK_RESOLVE_SLICE,
+  BULK_SCAN_PAGE,
+  type BulkDirectoryRow,
+  type BulkFilter,
+  type BulkKind,
+  type BulkMemberPage,
+  type BulkMemberRow,
+  type BulkOutcome,
+  type BulkRecord,
+  type BulkSkipReason,
+  type BulkSource,
+  type BulkStatus,
+} from "../bulk";
+import {
+  alertDOName,
+  batchDirDOName,
+  batchDOName,
+  bulkDirDOName,
+  bulkDOName,
+  baseQueueName,
+  indexDOName,
+  queueDOName,
+  queueShardKey,
+  runDOName,
+  scheduleDOName,
+  tagDOName,
+  tokenDirDOName,
+  tokenDOName,
+  type ParsedDOName,
+} from "./naming";
+import { shardIndexFor } from "../hash";
+import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, metaGet, metaSet } from "./schema";
+import {
+  byteLength,
+  DEFAULT_SPILL_THRESHOLD,
+  MAX_INLINE_BYTES,
+  resolvedMemoStore,
+  spillBucket,
+  spillObjectKey,
+  spillPrefix,
+  spillRef,
+  spillRefString,
+  type PayloadSpillOptions,
+  type SpillKind,
+} from "../storage/spill";
+import {
+  DEFAULT_INDEX_BUCKET_MS,
+  DEFAULT_INDEX_SHARDS,
+  shardOf,
+  type IndexConfig,
+  type IndexRow,
+} from "../read/index-plane";
+// Type only, so the metrics plane can own its merged shape without this module
+// and that one forming an import cycle.
+import type { IndexMetricsSlice } from "../read/metrics-plane";
+
+export interface TaskDefinition<P = never, Env = unknown> {
+  id: string;
+  /** Queue this task dispatches through; defaults to a per-task queue. */
+  queue?: string;
+  retry?: RetryOptions;
+  run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
+}
+
+// Registry lookups cannot preserve each task's narrower payload type, so this
+// internal map accepts any task definition.
+export type TaskRegistry = Record<string, TaskDefinition<any, any>>;
+
+export interface QueueConfig {
+  concurrency?: number;
+  /**
+   * Admission ceiling of `max` runs per sliding window of `per` milliseconds.
+   * The window covers the whole queue, not one lane. `per` is
+   * already in milliseconds here; the SDK parses duration strings.
+   */
+  rateLimit?: { max: number; per: number };
+  /**
+   * Number of queue Durable Objects this queue spreads across. Defaults to 1.
+   * `concurrency` and `rateLimit.max` are the totals for the queue; each shard
+   * enforces its own share of them.
+   */
+  shards?: number;
+}
+
+export interface RunmillOptions {
+  /** Durable Object namespace binding. Defaults to `RUNMILL`. */
+  binding?: string;
+  queues?: Record<string, QueueConfig>;
+  defaultConcurrency?: number;
+  index?: IndexConfig;
+  /**
+   * Re-dispatch an executing run after its lease reaches this age. This
+   * recovers runs whose Durable Object resets during execution.
+   */
+  leaseTimeoutMs?: number;
+  /**
+   * Retention periods for terminal runs. Completed runs default to 14 days;
+   * failed runs default to 60 days. `archiveTo` names an R2 binding that
+   * receives a run summary before deletion. Without it, the engine deletes
+   * the run without archiving.
+   */
+  retention?: {
+    completedRuns?: DurationInput;
+    failedRuns?: DurationInput;
+    archiveTo?: string;
+  };
+  /**
+   * Alert rules and named delivery channels. `run.failed` fires after the run
+   * exhausts its retries. `schedule.missed` fires for expired schedule ticks
+   * and for schedules the hub's watchdog finds overdue. `queue.depth` fires
+   * when a queue's pending depth crosses the rule's threshold. A throttled
+   * rule delivers its first matching event immediately and sends later events
+   * as one digest when the throttle window closes.
+   */
+  alerts?: AlertsConfig;
+  /**
+   * Where trigger payloads, run outputs, and step results go when they are
+   * larger than `threshold` serialized bytes. `spillTo` names an R2 binding.
+   * Without this option, a value above the inline limit fails instead of
+   * being stored.
+   */
+  payloads?: PayloadSpillOptions;
+  /**
+   * Number of newest log lines a run keeps. Older lines drop as new ones
+   * arrive. Defaults to 2,000. Live delivery to subscribers is never capped.
+   */
+  logs?: { keep?: number };
+  /**
+   * Number of chunks each stream keeps, counted from the first. Defaults to
+   * 10,000. Live delivery to subscribers is never capped.
+   */
+  streams?: { keep?: number };
+  /**
+   * Number of newest span rows a run keeps. Older rows drop as new ones
+   * arrive, and the trace reports `truncated`. Defaults to 20,000.
+   */
+  trace?: { keep?: number };
+  /**
+   * Batch pacing. Neither number caps how many members a batch may hold; both
+   * decide how the work is spread out. `appendChunk` is the members one append
+   * RPC carries (1,000 by default) and `createChunk` the members one alarm tick
+   * enqueues (100 by default). Lowering them is how a test exercises several
+   * appends and several drain ticks without thousands of runs.
+   */
+  batch?: { appendChunk?: number; createChunk?: number };
+  /**
+   * Bulk action pacing. Neither number caps how many runs an action may cover;
+   * both decide how the work is spread out. `resolveSlice` is the index
+   * bucket-shard targets one resolve tick scans (8 by default) and `actChunk`
+   * the members one tick cancels or replays (100 by default). Lowering them is
+   * how a test exercises several resolve and drain ticks without thousands of
+   * runs.
+   */
+  bulk?: { resolveSlice?: number; actChunk?: number };
+}
+
+export type RunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "pending-version";
+
+/**
+ * Every status a run can hold, in lifecycle order. Metrics series and charts
+ * iterate this so a new status appears everywhere at once.
+ */
+export const RUN_STATUSES: readonly RunStatus[] = [
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "canceled",
+  "pending-version",
+];
+
+/** A terminal run never executes another replay pass. */
+export function isTerminalStatus(status: RunStatus): boolean {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+
+/** Error record stored on a canceled run and sent to a waiting parent. */
+const CANCEL_ERROR: SerializedError = { name: "RunCanceled", message: "run canceled" };
+
+export interface RunSnapshot {
+  id: RunId;
+  taskId: string;
+  status: RunStatus;
+  /**
+   * SuperJSON-encoded trigger payload, resolved like `output`: a spilled
+   * payload comes back as its value, never as the stored reference.
+   */
+  payloadJson: string;
+  /** SuperJSON-encoded output (completed only). */
+  output?: string;
+  error?: SerializedError;
+  runAttempts: number;
+  steps: MemoEntry[];
+  /** SuperJSON-encoded values by key (metadata.set/append). */
+  metadata: Record<string, string>;
+  /** Tags assigned when the run was triggered. */
+  tags: string[];
+  /** Persisted stream chunks by name, in order (replayed-then-live). */
+  streams: Record<string, string[]>;
+  /** Run this one replays, set when the run was started by `runs.replay`. */
+  replayOf?: RunId;
+  /** Fairness lane the run dispatched through, when one was set. */
+  concurrencyKey?: string;
+  /** Deduplication key the trigger supplied. Internal keys are not reported. */
+  idempotencyKey?: string;
+  /** Queue the run dispatched through, without its shard suffix. */
+  queueName?: string;
+  /**
+   * Retry policy the deployed task declares, with the engine defaults filled
+   * in. Absent when this deployment no longer registers the task, because the
+   * policy lives on the task rather than on the run.
+   */
+  retry?: ResolvedRetry;
+  /** Run that triggered this one, awaited or not. Absent for a root run. */
+  parentRunId?: RunId;
+  /**
+   * Top of this run's parent chain. A root run reports itself. Absent for a
+   * child whose parent stamped no root, which is any run started before
+   * storage v11.
+   */
+  rootRunId?: RunId;
+  /**
+   * Batch trigger that started this run. Absent for a run no batch started and
+   * for any run started before storage v14.
+   */
+  batchId?: BatchId;
+  /** Trigger time: when the queue accepted the item. */
+  createdAt: number;
+  /** Queue admission, ahead of the first replay pass. */
+  dequeuedAt?: number;
+  /** First replay pass. Unset for a run that never executed. */
+  startedAt?: number;
+  /** First time the run reached a terminal status. */
+  finishedAt?: number;
+  /** One record per task body attempt, oldest first. */
+  attempts: RunAttemptRecord[];
+}
+
+/**
+ * What a destroyed run held outside its own storage. A run cannot reach these
+ * objects once its storage is gone, so `destroy()` reports them to the caller
+ * that is wiping the whole environment.
+ */
+export interface RunDestroyResult {
+  /** False when the name held no state, which is how an unknown run reads. */
+  destroyed: boolean;
+  tags: string[];
+  /** Waitpoint ids that have a token directory object. */
+  tokenIds: string[];
+}
+
+/** Task, payload, and routing needed to start the same work again. */
+export interface ReplaySource {
+  taskId: string;
+  /** SuperJSON-encoded payload, stored exactly as the source run received it. */
+  payload: string;
+  tags: string[];
+  queue?: string;
+}
+
+export interface LogLine {
+  seq: number;
+  pass: number;
+  level: string;
+  message: string;
+  /** SuperJSON-encoded structured data, if provided. */
+  data?: string;
+  at: number;
+}
+
+export interface QueueStats {
+  pending: number;
+  executing: number;
+  parked: number;
+  /** Pending items whose score is already due at the queue's virtual now. */
+  duePending: number;
+  /** Distinct lanes holding items. Runs without a concurrency key form one lane. */
+  lanes: number;
+  /** A paused queue accepts enqueues but admits nothing. */
+  paused: boolean;
+}
+
+/** One depth reading from a single queue shard's ring buffer. */
+export interface QueueDepthSample {
+  /** Sample bucket start in epoch ms, aligned to `QUEUE_DEPTH_SAMPLE_MS`. */
+  at: number;
+  /** Highest pending depth this shard reported inside the bucket. */
+  pending: number;
+  /** Highest executing count this shard reported inside the bucket. */
+  executing: number;
+}
+
+/**
+ * What a waitpoint token in the directory is doing. `outstanding` covers both
+ * a minted token nothing has parked on and a run parked on one, which is the
+ * primary view: these are the tokens something outside Runmill still owes a
+ * completion. `buffered` is a token whose completion arrived before any run
+ * parked on it, held by the token object for the first run that waits.
+ */
+export type WaitpointState = "outstanding" | "buffered";
+
+/** One waitpoint token as the environment's directory recorded it. */
+export interface WaitpointRow {
+  tokenId: string;
+  /**
+   * Run that owns the token: the one that minted it inside a task, or the one
+   * parked on it. Absent for a token minted outside a run that nothing has
+   * parked on yet.
+   */
+  runId?: RunId;
+  /** Task of that run, carried so a listing needs no run read. */
+  taskId?: string;
+  state: WaitpointState;
+  /** When the token first entered the directory. */
+  createdAt: number;
+  /**
+   * When the parked run's wait times out. Absent for a wait with no timeout,
+   * and for a token nothing has parked on yet.
+   */
+  timeoutAt?: number;
+  /** Last registration or state change. */
+  updatedAt: number;
+}
+
+export interface ScheduleSpec {
+  taskId: string;
+  queue: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  active: boolean;
+  /** Interval anchor set when the schedule is configured. */
+  anchor: number;
+  /**
+   * SuperJSON payload enqueued for every dynamic schedule tick. Static
+   * schedules leave this unset and receive `{ scheduledAt }`.
+   */
+  payloadJson?: string;
+}
+
+export interface ScheduleState {
+  active: boolean;
+  nextTick?: number;
+  taskId?: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+}
+
+interface RunRow {
+  id: RunId;
+  taskId: string;
+  status: RunStatus;
+  payload: string;
+  output?: string;
+  error?: SerializedError;
+  runAttempts: number;
+  createdAt: number;
+  dequeuedAt?: number;
+  startedAt?: number;
+  finishedAt?: number;
+  tags: string[];
+}
+
+interface QueueRow {
+  runId: RunId;
+  taskId: string;
+  payload: string;
+  score: number;
+  state: "pending" | "executing" | "parked";
+  started: boolean;
+  parent?: ParentRef;
+  tags?: string[];
+  replayOf?: RunId;
+  concurrencyKey?: string;
+  /** Run that triggered this item without awaiting it. */
+  parentRunId?: RunId;
+  /** Top of the triggering run's parent chain, stamped by that run. */
+  rootRunId?: RunId;
+  /** Batch trigger that produced this item, when one did. */
+  batchId?: BatchId;
+  /** True when the item's run settles against its batch object. */
+  batchSettle?: boolean;
+  /** Trigger time, passed to the run so `createdAt` is not the dispatch time. */
+  enqueuedAt: number;
+}
+
+/** The single row a batch object keeps about itself, decoded. */
+interface BatchMetaRow {
+  batchId: BatchId;
+  /** Run that made the batch call. Unset for a batch started outside a run. */
+  parentRunId?: RunId;
+  parentEnv?: string;
+  /** Waitpoint completed when the batch settles. Unset when nobody waits. */
+  parentToken?: string;
+  rootRunId?: RunId;
+  sealed: boolean;
+  total?: number;
+  appended: number;
+  created: number;
+  settled: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  canceling: boolean;
+  notified: boolean;
+  notifyAttempts: number;
+  cancelSweeps: number;
+  createdAt: number;
+  updatedAt: number;
+  settledAt?: number;
+}
+
+/** The single row a bulk action object keeps about itself, decoded. */
+interface BulkMetaRow {
+  bulkId: BulkId;
+  kind: BulkKind;
+  name?: string;
+  source: BulkSource;
+  filter?: BulkFilter;
+  status: BulkStatus;
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  resolveSince?: number;
+  resolveUntil?: number;
+  /** Index bucket the next resolve tick reads. */
+  resolveBucket?: number;
+  /** Shard inside that bucket. */
+  resolveShard?: number;
+  /** Last run id read from the current target, or unset to start it. */
+  resolveCursor?: RunId;
+  /** True once a human asked the action to stop. */
+  aborting: boolean;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
+
+/**
+ * Concurrency lane of a queue item. Every distinct concurrency key is its own
+ * lane with the queue's full concurrency budget, and `undefined` is the lane
+ * shared by runs triggered without a key.
+ */
+type Lane = string | undefined;
+
+/** Read a stored concurrency key, mapping SQL NULL to the default lane. */
+function laneOf(value: unknown): Lane {
+  return value === null || value === undefined ? undefined : String(value);
+}
+
+/**
+ * Read an optional text column. A column added by a later migration reads as
+ * undefined on a row an older engine wrote, and as null once it exists.
+ */
+function nullableText(value: unknown): string | undefined {
+  return value === null || value === undefined ? undefined : String(value);
+}
+
+/**
+ * True when a run object holds no state at all: the id was never started, its
+ * record was vacuumed, or the id is simply wrong. A bulk action treats this as
+ * a target it cannot act on rather than as a failure.
+ */
+function isMissingRunError(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.message.includes("not initialized") || err.message.includes("run not started"))
+  );
+}
+
+/** Read a JSON array tag column, which an untagged run leaves NULL. */
+function tagsColumn(value: unknown): string[] | undefined {
+  if (value === null || value === undefined) return undefined;
+  return JSON.parse(String(value)) as string[];
+}
+
+/**
+ * True for a waitpoint id that has a token directory object. Child tokens,
+ * batch tokens, and engine-generated ids stay inside the run that created
+ * them: their completion comes from another engine object rather than from a
+ * person, so listing them would only add rows nobody can act on.
+ */
+function isDirectoryToken(tokenId: string): boolean {
+  return (
+    !tokenId.startsWith("$child:") &&
+    !tokenId.startsWith("$batch:") &&
+    !/^[0-9a-f]{8}#\d+$/.test(tokenId)
+  );
+}
+
+/** Who to notify when this run settles (triggerAndWait). */
+export interface ParentRef {
+  env: string;
+  runId: RunId;
+  token: string;
+}
+
+interface RunStubApi {
+  start(opts: {
+    env: string;
+    runId: RunId;
+    taskId: string;
+    payload: string;
+    queue?: string;
+    parent?: ParentRef;
+    clockOffset?: number;
+    tags?: string[];
+    idempotencyKey?: string;
+    replayOf?: RunId;
+    concurrencyKey?: string;
+    scheduleKey?: string;
+    parentRunId?: RunId;
+    rootRunId?: RunId;
+    batchId?: BatchId;
+    batchSettle?: boolean;
+    createdAt?: number;
+    dequeuedAt?: number;
+  }): Promise<RunSnapshot>;
+  resume(): Promise<void>;
+  completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
+  recordChildren(args: {
+    env: string;
+    runId: RunId;
+    children: Array<{ runId: RunId; taskId: string; createdAt: number; waited?: boolean }>;
+  }): Promise<void>;
+}
+
+interface QueueStubApi {
+  acquire(runId: RunId): Promise<boolean>;
+  release(runId: RunId): Promise<void>;
+  finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
+}
+
+interface IndexStubApi {
+  upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+  deleteIndexRun(runId: RunId): Promise<void>;
+}
+
+interface TokenStubApi {
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+  }): Promise<{ buffered?: string }>;
+}
+
+interface TokenDirectoryStubApi {
+  registerWaitpoint(args: {
+    env: string;
+    tokenId: string;
+    runId?: RunId;
+    taskId?: string;
+    createdAt: number;
+    timeoutAt?: number;
+    state?: WaitpointState;
+  }): Promise<void>;
+  unregisterWaitpoint(args: { env: string; tokenId: string }): Promise<void>;
+}
+
+interface TagStubApi {
+  upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+  deleteTagRun(runId: RunId): Promise<void>;
+}
+
+interface AlertStubApi {
+  notifyAlert(args: { env: string; event: AlertEvent }): Promise<void>;
+  registerSchedule(args: {
+    env: string;
+    key: string;
+    taskId: string;
+    nextTick: number;
+  }): Promise<void>;
+  unregisterSchedule(args: { env: string; key: string }): Promise<void>;
+}
+
+interface ScheduleStubApi {
+  kickSchedule(): Promise<ScheduleState>;
+}
+
+interface BatchStubApi {
+  appendBatchMembers(args: {
+    env: string;
+    batchId: BatchId;
+    start: number;
+    members: BatchMemberSpec[];
+  }): Promise<{ appended: number }>;
+  sealBatch(args: {
+    env: string;
+    batchId: BatchId;
+    total: number;
+    parent?: ParentRef;
+    parentRunId?: RunId;
+    rootRunId?: RunId;
+    clockOffset?: number;
+  }): Promise<BatchProgress>;
+  settleBatchMember(args: {
+    env: string;
+    batchId: BatchId;
+    runId: RunId;
+    ok: boolean;
+    outputJson?: string;
+    error?: { name: string; message: string };
+  }): Promise<void>;
+  cancelBatch(args: { env: string; batchId: BatchId }): Promise<void>;
+  batchOutcomes(args: {
+    env: string;
+    batchId: BatchId;
+    cursor?: number;
+    limit?: number;
+  }): Promise<BatchOutcomePageRaw>;
+}
+
+/** A run object seen from a batch object, which cancels members through it. */
+interface RunCancelStubApi {
+  cancel(): Promise<{ canceled: boolean }>;
+  getState(): Promise<RunSnapshot>;
+}
+
+/**
+ * A run object seen from a bulk action, which reads its state, cancels it, or
+ * asks it for what a replay needs. These are the same run methods the cancel
+ * and replay HTTP routes use; the bulk action calls them from an alarm instead
+ * of from a request.
+ */
+interface RunBulkStubApi extends RunCancelStubApi {
+  replaySource(): Promise<ReplaySource>;
+}
+
+/** An index shard seen from a bulk action resolving a filter. */
+interface IndexScanStubApi {
+  indexScan(args: {
+    env: string;
+    key: string;
+    since: number;
+    until: number;
+    status?: RunStatus;
+    taskId?: string;
+    rootOnly?: boolean;
+    concurrencyKey?: string;
+    scheduleKey?: string;
+    batchKey?: BatchId;
+    after?: RunId;
+    limit: number;
+  }): Promise<IndexRow[]>;
+}
+
+/** A queue shard seen from a bulk replay, which starts the new run through it. */
+interface QueueEnqueueStubApi {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+    runId?: RunId;
+    tags?: string[];
+    replayOf?: RunId;
+  }): Promise<{ runId: RunId; deduplicated: boolean }>;
+}
+
+/** The environment's bulk action directory, seen from a bulk action. */
+interface BulkDirectoryStubApi {
+  registerBulk(args: { env: string; row: BulkDirectoryRow }): Promise<void>;
+}
+
+/** The environment's batch directory, seen from a batch object. */
+interface BatchDirectoryStubApi {
+  registerBatch(args: { env: string; row: BatchDirectoryRow }): Promise<void>;
+}
+
+/** Concurrency of a queue with no configured limit. */
+export const DEFAULT_CONCURRENCY = 100;
+const DEFAULT_IDEMPOTENCY_TTL_MS = 30 * 86_400_000; // Keep successful deduplication keys for 30 days.
+const DEFAULT_LOG_CAP = 2_000; // Maximum persisted log lines per run.
+const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery uncapped
+const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
+const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
+const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+const MAX_TAGS_PER_RUN = 10;
+const MAX_TAG_LENGTH = 128;
+const MAX_CONCURRENCY_KEY_LENGTH = 128;
+/** Upper bound on queue shards. Beyond this, fan-out reads cost more than they save. */
+export const MAX_QUEUE_SHARDS = 64;
+const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
+/**
+ * Depth readings kept per queue shard. Samples are written on the dispatch
+ * path, which runs on the queue's existing alarm and on every enqueue, admit,
+ * release, and finish. Nothing new wakes an idle queue, so a quiet queue
+ * simply records nothing until it has work again: its buffer holds sparse
+ * samples that reach further back than a busy queue's.
+ */
+const QUEUE_DEPTH_SAMPLES = 288;
+/** Sample bucket width. Readings inside one bucket collapse to their peak. */
+export const QUEUE_DEPTH_SAMPLE_MS = 60_000;
+/**
+ * Duration samples one index object returns to the metrics plane, per task and
+ * in total. A metrics request fans out to every index object in its window, so
+ * these caps bound the whole reply: no shard can send an unbounded list, and a
+ * shard holding more finished runs than the caps returns its newest.
+ */
+const METRICS_SAMPLES_PER_TASK_PER_SHARD = 40;
+const METRICS_SAMPLES_PER_SHARD = 200;
+/**
+ * Distinct task ids one batch summary names. A batch is usually one task
+ * fanned out, so a handful is the whole story; a wider batch reports
+ * `moreTasks` instead of listing them all. It lives here rather than in the
+ * batch plane because the index object applies it while grouping, and the
+ * batch plane already imports its statuses from this module.
+ */
+export const BATCH_TASK_SAMPLE = 5;
+/** Attempts per delivery, counting the inline one. Later attempts run on the hub alarm. */
+const ALERT_DELIVERY_ATTEMPTS = 8;
+const ALERT_RETRY_BASE_MS = 30_000;
+const ALERT_RETRY_MAX_MS = 3_600_000;
+/** Window an ack or snooze opens for a rule that has no throttle of its own. */
+const ALERT_CONTROL_WINDOW_MS = 3_600_000;
+/**
+ * How long a token directory holds a completion that arrived before any run
+ * waited on the token. Rows past this age count as absent.
+ */
+const TOKEN_BUFFER_TTL_MS = 30 * 86_400_000;
+/**
+ * Rows the environment's waitpoint directory keeps. A registration past this
+ * drops the oldest rows, so the listing is the newest tokens rather than all
+ * of them. Nothing reads the directory to run a task, so a dropped row costs
+ * a line in a listing and nothing else.
+ */
+export const WAITPOINT_DIRECTORY_CAP = 2_000;
+/**
+ * Members a batch object records on the run that made the call. A batch has no
+ * size limit, and one `run_child` row per member would put the growth this
+ * design removes from the parent's replay back into the parent's storage. The
+ * first members stay linked, so a batch small enough to read in a waterfall is
+ * fully linked; past that the batch object is the listing.
+ */
+const BATCH_CHILD_RECORD_CAP = 200;
+/** Interval between sweeps while a cancellation unwinds a batch. */
+const BATCH_CANCEL_SWEEP_MS = 1_000;
+/**
+ * Sweeps a cancellation makes before it settles whatever is left as canceled.
+ * A member whose child never reports back must not leave the batch, and the
+ * parent waiting on it, outstanding forever.
+ */
+const BATCH_CANCEL_SWEEPS = 30;
+/**
+ * Attempts the batch object makes to complete its parent's waitpoint. The
+ * parent creates that waitpoint entry before it parks, so the first attempt
+ * lands; the retries cover a parent whose object reset between memoizing the
+ * spawn and creating the entry.
+ */
+const BATCH_NOTIFY_ATTEMPTS = 8;
+const BATCH_NOTIFY_BASE_MS = 200;
+/** Time past its next tick before a schedule counts as dead. */
+const SCHEDULE_GRACE_MS = 1_800_000;
+/** Interval between watchdog sweeps of the schedule registry. */
+const SCHEDULE_SWEEP_MS = 3_600_000;
+
+/**
+ * Create the Durable Object class that runs the task registry. Every engine
+ * object shares one namespace, and its environment-prefixed name selects its
+ * role. Two important forms are:
+ *
+ *   `${env}:run:${runId}` stores replay state, alarms, and waitpoints.
+ *   `${env}:queue:${name}` orders pending runs and owns concurrency leases.
+ *
+ * Waiting runs release their concurrency slot and acquire a new slot before
+ * resuming. Queues dispatch due runs in ascending score order.
+ */
+export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: RunmillOptions = {}) {
+  const bindingName = opts.binding ?? "RUNMILL";
+  const retention = {
+    completedMs: parseDuration(opts.retention?.completedRuns ?? "14d"),
+    failedMs: parseDuration(opts.retention?.failedRuns ?? "60d"),
+    archiveTo: opts.retention?.archiveTo,
+  };
+  for (const [name, config] of Object.entries(opts.queues ?? {})) {
+    const shards = config.shards;
+    if (shards === undefined) continue;
+    if (!Number.isInteger(shards) || shards < 1 || shards > MAX_QUEUE_SHARDS) {
+      throw new EngineError(
+        `queue "${name}": shards must be a whole number from 1 to ${MAX_QUEUE_SHARDS} (got ${shards})`
+      );
+    }
+  }
+  const spillThreshold = opts.payloads?.threshold ?? DEFAULT_SPILL_THRESHOLD;
+  if (opts.payloads && (!Number.isInteger(spillThreshold) || spillThreshold < 1)) {
+    throw new EngineError(
+      `payloads.threshold must be a whole number of bytes of at least 1 (got ${opts.payloads.threshold})`
+    );
+  }
+  const spill = opts.payloads
+    ? { binding: opts.payloads.spillTo, threshold: spillThreshold }
+    : undefined;
+  const logCap = opts.logs?.keep ?? DEFAULT_LOG_CAP;
+  if (!Number.isInteger(logCap) || logCap < 1) {
+    throw new EngineError(
+      `logs.keep must be a whole number of at least 1 (got ${opts.logs?.keep})`
+    );
+  }
+  const streamCap = opts.streams?.keep ?? DEFAULT_STREAM_CAP;
+  if (!Number.isInteger(streamCap) || streamCap < 1) {
+    throw new EngineError(
+      `streams.keep must be a whole number of at least 1 (got ${opts.streams?.keep})`
+    );
+  }
+  const spanCap = opts.trace?.keep ?? DEFAULT_TRACE_CAP;
+  if (!Number.isInteger(spanCap) || spanCap < 1) {
+    throw new EngineError(
+      `trace.keep must be a whole number of at least 1 (got ${opts.trace?.keep})`
+    );
+  }
+  const batchAppendChunk = opts.batch?.appendChunk ?? BATCH_APPEND_CHUNK;
+  const batchCreateChunk = opts.batch?.createChunk ?? BATCH_CREATE_CHUNK;
+  for (const [name, value] of [
+    ["appendChunk", batchAppendChunk],
+    ["createChunk", batchCreateChunk],
+  ] as const) {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new EngineError(`batch.${name} must be a whole number of at least 1 (got ${value})`);
+    }
+  }
+  const bulkResolveSlice = opts.bulk?.resolveSlice ?? BULK_RESOLVE_SLICE;
+  const bulkActChunk = opts.bulk?.actChunk ?? BULK_ACT_CHUNK;
+  for (const [name, value] of [
+    ["resolveSlice", bulkResolveSlice],
+    ["actChunk", bulkActChunk],
+  ] as const) {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
+    }
+  }
+  /** Shards configured for a queue, by its base name. */
+  const shardsOf = (queue: string) => opts.queues?.[queue]?.shards ?? 1;
+  const alertChannels: Record<string, AlertChannel> = opts.alerts?.channels ?? {};
+  validateAlertRules(opts.alerts?.rules ?? []);
+  const alertRules = (opts.alerts?.rules ?? []).map((rule) => ({
+    on: rule.on,
+    channels: rule.channels,
+    queue: rule.queue,
+    threshold: rule.threshold ?? 0,
+    throttleMs: rule.throttle === undefined ? 0 : parseDuration(rule.throttle),
+  }));
+  /**
+   * Depth one shard of `queue` must reach for a rule to fire. A shard counts
+   * only its own items, so the rule's threshold splits the same way the
+   * concurrency budget does.
+   */
+  const shardThreshold = (rule: { threshold: number }, queue: string) =>
+    Math.max(1, Math.ceil(rule.threshold / shardsOf(queue)));
+
+  return class Runmill extends DurableObject<Env> {
+    #sql: SqlStorage;
+    #ready = false;
+    #clockOffset = 0;
+    #name?: ParsedDOName;
+    /**
+     * Values fetched back from R2, by object key. Spilled values never change,
+     * so this only saves refetching. Eviction clears it, which costs one
+     * fetch.
+     */
+    #spilled = new Map<string, string>();
+    /**
+     * Newest depth reading this queue shard stored, so a dispatch that cannot
+     * change the row skips the write. Eviction clears it, which costs one
+     * redundant upsert.
+     */
+    #depthSample?: QueueDepthSample;
+
+    constructor(ctx: DurableObjectState, env: Env) {
+      super(ctx, env);
+      this.#sql = ctx.storage.sql;
+    }
+
+    // Shared methods
+
+    /**
+     * A Durable Object cannot read the name passed to `idFromName` from its
+     * own context. The first RPC supplies the identity, which is stored so
+     * later RPCs and alarms can recover it.
+     */
+    #who(): ParsedDOName {
+      if (this.#name) return this.#name;
+      this.#ensure();
+      const role = metaGet(this.#sql, "do_role");
+      if (!role) {
+        throw new EngineError(
+          "engine object is not initialized. The first call must be start() or enqueue(), which supplies the object's name"
+        );
+      }
+      this.#name = {
+        env: metaGet(this.#sql, "do_env")!,
+        role: role as ParsedDOName["role"],
+        key: metaGet(this.#sql, "do_key")!,
+      };
+      return this.#name;
+    }
+
+    /**
+     * Fault seam between the two halves of a coupled write. Returns whether the
+     * dependent write should go ahead.
+     *
+     * Every coupled-write call site sits inside a `transactionSync`,
+     * immediately after the state-guarded write and immediately before the
+     * write that depends on it. That is the exact instant a transient storage
+     * error is most damaging: the guard has already moved, so a retried tick
+     * would skip the second write forever. Tests install an injector here to
+     * reproduce it; production never installs one, so this is one undefined
+     * check.
+     */
+    #coupledWriteFault(site: CoupledWriteSite, ordinal?: number): boolean {
+      const inject = coupledWriteInjector();
+      if (inject === undefined) return true;
+      const verdict = inject({ env: this.#who().env, site, ordinal });
+      if (verdict === undefined) return true;
+      if (verdict === "skip") return false;
+      throw verdict;
+    }
+
+    #adopt(name: ParsedDOName): void {
+      this.#ensure();
+      const existing = metaGet(this.#sql, "do_role");
+      if (existing) {
+        const current = this.#who();
+        if (current.role !== name.role || current.env !== name.env || current.key !== name.key) {
+          throw new EngineError(
+            `engine object identity mismatch: is ${current.env}:${current.role}:${current.key}, ` +
+              `addressed as ${name.env}:${name.role}:${name.key}`
+          );
+        }
+        return;
+      }
+      metaSet(this.#sql, "do_env", name.env);
+      metaSet(this.#sql, "do_role", name.role);
+      metaSet(this.#sql, "do_key", name.key);
+      this.#name = name;
+    }
+
+    #ensure(): void {
+      if (this.#ready) return;
+      ensureFormat(
+        bootstrapMeta(this.#sql),
+        this.#sql,
+        DO_MIGRATIONS,
+        undefined,
+        (apply) => this.ctx.storage.transactionSync(apply)
+      );
+      this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
+      this.#ready = true;
+    }
+
+    /** Current wall time plus the persisted test-clock offset. */
+    #now(): number {
+      return Date.now() + this.#clockOffset;
+    }
+
+    #namespace(): DurableObjectNamespace {
+      const ns = (this.env as Record<string, unknown>)[bindingName];
+      if (!ns) throw new EngineError(`missing DO namespace binding "${bindingName}"`);
+      return ns as DurableObjectNamespace;
+    }
+
+    #stubFor(name: string): unknown {
+      const ns = this.#namespace();
+      return ns.get(ns.idFromName(name));
+    }
+
+    #assertRole(role: ParsedDOName["role"], method: string): void {
+      if (this.#who().role !== role) {
+        throw new EngineError(`${method}() called on a ${this.#who().role} DO`);
+      }
+    }
+
+    /**
+     * Store a value in R2 when it is larger than the configured threshold and
+     * return what the caller writes to SQLite: either the value itself or a
+     * reference to the stored object.
+     */
+    async #spill(kind: SpillKind, runId: RunId, value: string): Promise<string> {
+      // A replayed trigger already carries the source run's reference. Passing
+      // it through reuses that object instead of copying it.
+      if (spillRef(value) !== undefined) return value;
+      const bytes = byteLength(value);
+      if (!spill) {
+        if (bytes > MAX_INLINE_BYTES) {
+          throw new EngineError(
+            `${kind} of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte limit for inline storage. ` +
+              `Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
+          );
+        }
+        return value;
+      }
+      if (bytes <= spill.threshold) return value;
+      const key = spillObjectKey(this.#who().env, runId, kind);
+      await spillBucket(this.env, spill.binding).put(key, value);
+      return spillRefString({ key, bytes });
+    }
+
+    /** Read back a stored value, following a reference when there is one. */
+    async #resolve(stored: string): Promise<string> {
+      const ref = spillRef(stored);
+      if (ref === undefined) return stored;
+      const cached = this.#spilled.get(ref.key);
+      if (cached !== undefined) return cached;
+      if (!spill) {
+        throw new EngineError(
+          `run holds a spilled value at "${ref.key}" but this deployment has no payloads option`
+        );
+      }
+      const object = await spillBucket(this.env, spill.binding).get(ref.key);
+      if (!object) {
+        throw new EngineError(
+          `spilled value "${ref.key}" is missing from R2 binding "${spill.binding}"`
+        );
+      }
+      const value = await object.text();
+      this.#spilled.set(ref.key, value);
+      return value;
+    }
+
+    /** Delete every object spilled for this run. */
+    async #deleteSpilled(env: string, runId: RunId): Promise<void> {
+      if (!spill) return;
+      const bucket = (this.env as Record<string, unknown>)[spill.binding] as R2Bucket | undefined;
+      if (!bucket) return;
+      const prefix = spillPrefix(env, runId);
+      for (;;) {
+        const listed = await bucket.list({ prefix, limit: 500 });
+        if (listed.objects.length > 0) {
+          await bucket.delete(listed.objects.map((o) => o.key));
+        }
+        if (!listed.truncated) return;
+      }
+    }
+
+    async alarm(): Promise<void> {
+      this.#ensure();
+      // A run canceled before it was ever dispatched has no identity. Its only
+      // alarm is the retention sweep of the cancellation record.
+      if (metaGet(this.#sql, "do_role") === undefined) {
+        await this.#pruneCancelRecord();
+        return;
+      }
+      const role = this.#who().role;
+      if (role === "queue") await this.#dispatch();
+      else if (role === "schedule") await this.#scheduleTick();
+      else if (role === "alert") await this.#alertAlarm();
+      else if (role === "batch") await this.#batchAlarm();
+      else if (role === "bulk") await this.#bulkAlarm();
+      else {
+        if (await this.#maybePrune()) return;
+        await this.#wake();
+      }
+    }
+
+    /**
+     * Advance this object's virtual clock for tests and local development.
+     */
+    async advanceClock(ms: number): Promise<void> {
+      this.#ensure();
+      this.#clockOffset += ms;
+      metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+      const pending = await this.ctx.storage.getAlarm();
+      if (pending !== null) await this.ctx.storage.deleteAlarm();
+      const role = this.#who().role;
+      if (role === "queue") await this.#dispatch();
+      else if (role === "schedule") await this.#scheduleTick();
+      // The hub keeps digest windows, outbox retries, and watchdog sweeps on
+      // its own clock, so an advance runs all three and rebuilds the alarm.
+      else if (role === "alert") await this.#alertAlarm();
+      // A batch drains on its own alarm, so an advance that deleted one runs
+      // the tick it would have run and re-arms whatever is left.
+      else if (role === "batch") await this.#batchAlarm();
+      // A bulk action drains on its own alarm for the same reason a batch
+      // does, so an advance that deleted one runs the tick it replaced.
+      else if (role === "bulk") await this.#bulkAlarm();
+      else if (pending !== null) await this.#wake(); // Runs due work or restores the alarm.
+    }
+
+    /**
+     * Move the virtual clock to a target offset without moving backwards.
+     * Calls at or after the target still process work for the object's role,
+     * which lets the test harness run another dispatch pass.
+     */
+    async advanceClockTo(offsetMs: number): Promise<void> {
+      this.#ensure();
+      // A DO that was never contacted has no identity, no state, and nothing
+      // to advance. Return without throwing because the harness visits every
+      // object name it may have created.
+      if (metaGet(this.#sql, "do_role") === undefined) return;
+      const delta = offsetMs - this.#clockOffset;
+      if (delta > 0) return this.advanceClock(delta);
+      const role = this.#who().role;
+      if (role === "queue") await this.#dispatch();
+      else if (role === "schedule") await this.#scheduleTick();
+      else if (role === "alert") await this.#alertAlarm();
+      else if (role === "batch") await this.#batchAlarm();
+    }
+
+    // Run methods
+
+    async start(startOpts: {
+      env: string;
+      runId: RunId;
+      taskId: string;
+      payload: string;
+      queue?: string;
+      parent?: ParentRef;
+      /**
+       * The queue passes its virtual-clock offset to new runs. This keeps a
+       * run created after a test-clock advance on the same clock as its queue.
+       */
+      clockOffset?: number;
+      tags?: string[];
+      /** User-supplied idempotency key, surfaced on ctx.run. */
+      idempotencyKey?: string;
+      /** Source run when this run was started by a replay. */
+      replayOf?: RunId;
+      /** Fairness lane the queue dispatched this run through. */
+      concurrencyKey?: string;
+      /**
+       * Schedule that produced this run, by schedule id. The queue derives it
+       * from the tick's idempotency key, which is the only place the origin is
+       * recorded.
+       */
+      scheduleKey?: string;
+      /**
+       * Run that triggered this one without awaiting it. An awaited child
+       * carries the same link inside `parent`, so either one stamps the run.
+       */
+      parentRunId?: RunId;
+      /**
+       * Top of this run's parent chain, supplied by whichever run enqueued it.
+       * A root run leaves it unset and reads as its own root.
+       */
+      rootRunId?: RunId;
+      /**
+       * Batch trigger this run was one member of, stamped by whichever run
+       * made the batch call and carried down on the queue item.
+       */
+      batchId?: BatchId;
+      /**
+       * True for a member of a batch that has an object of its own. Its
+       * terminal state settles against that object rather than completing a
+       * waitpoint on the run that made the call, which is what lets a batch of
+       * any size wake its parent exactly once. Batches created before storage
+       * v15 leave it unset and keep the per-child waitpoints they started on.
+       */
+      batchSettle?: boolean;
+      /**
+       * Time the queue accepted the item. Without it, the run counts its own
+       * creation as the trigger time, which is what a queueless start means.
+       */
+      createdAt?: number;
+      /** Time the queue shard admitted the run, before this call. */
+      dequeuedAt?: number;
+    }): Promise<RunSnapshot> {
+      this.#ensure();
+      this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
+      this.#assertRole("run", "start");
+      if (this.#loadRun()) return this.getState(); // idempotent start
+      if (startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset) {
+        this.#clockOffset = startOpts.clockOffset;
+        metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+      }
+      const now = this.#now();
+      // The stored value is the dispatching queue's KEY, so a sharded queue
+      // keeps its `#i` suffix here and `acquire`/`release`/`finish` reach the
+      // same shard. Everything user-facing reports the base queue name.
+      if (startOpts.queue) metaSet(this.#sql, "queue_name", startOpts.queue);
+      if (startOpts.parent) metaSet(this.#sql, "parent", JSON.stringify(startOpts.parent));
+      if (startOpts.idempotencyKey) metaSet(this.#sql, "idem_key", startOpts.idempotencyKey);
+      if (startOpts.replayOf) metaSet(this.#sql, "replay_of", startOpts.replayOf);
+      if (startOpts.concurrencyKey) metaSet(this.#sql, "concurrency_key", startOpts.concurrencyKey);
+      if (startOpts.scheduleKey) metaSet(this.#sql, "schedule_key", startOpts.scheduleKey);
+      // An awaited child reports its parent inside `parent`; a fire-and-forget
+      // child reports it on its own. Either way the run stores one link.
+      const parentRunId = startOpts.parentRunId ?? startOpts.parent?.runId;
+      if (parentRunId) metaSet(this.#sql, "parent_run_id", parentRunId);
+      if (startOpts.rootRunId) metaSet(this.#sql, "root_run_id", startOpts.rootRunId);
+      if (startOpts.batchId) metaSet(this.#sql, "batch_id", startOpts.batchId);
+      if (startOpts.batchSettle) metaSet(this.#sql, "batch_settle", "1");
+      // A cancel that arrived before dispatch left a record instead of a run.
+      // The first start attempt turns it into a canceled run and executes
+      // nothing.
+      const canceled = metaGet(this.#sql, "cancel_requested") !== undefined;
+      // A queue dispatch supplies both stamps. A direct start has no queue
+      // stage at all, so it leaves `dequeued_at` null rather than inventing it.
+      const createdAt = startOpts.createdAt ?? now;
+      const dequeuedAt =
+        startOpts.dequeuedAt ?? (startOpts.queue !== undefined ? now : undefined);
+      this.#sql.exec(
+        `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at, updated_at, tags, dequeued_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+        startOpts.runId,
+        startOpts.taskId,
+        canceled ? "canceled" : "running",
+        startOpts.payload,
+        canceled ? JSON.stringify(CANCEL_ERROR) : null,
+        RUN_FORMAT,
+        createdAt,
+        now,
+        startOpts.tags && startOpts.tags.length ? JSON.stringify(startOpts.tags) : null,
+        dequeuedAt ?? null
+      );
+      await this.#indexWrite();
+      if (canceled) {
+        await this.#settleCanceled(startOpts.runId);
+        return this.getState();
+      }
+      await this.#replayPass();
+      return this.getState();
+    }
+
+    /**
+     * Stop a run that has not reached a terminal state. Returns false when the
+     * run already settled, so repeated calls are safe. A run that has not been
+     * dispatched keeps a cancellation record; its first start attempt then
+     * records a canceled run without executing the task.
+     */
+    async cancel(): Promise<{ canceled: boolean }> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("run", "cancel");
+      const run = this.#loadRun();
+      if (!run) {
+        if (metaGet(this.#sql, "cancel_requested") !== undefined) return { canceled: false };
+        metaSet(this.#sql, "cancel_requested", String(Date.now()));
+        await this.#armPruneAlarm("canceled");
+        return { canceled: true };
+      }
+      if (isTerminalStatus(run.status)) return { canceled: false };
+      this.#closeOpenAttempts(CANCEL_ERROR);
+      this.#update({ status: "canceled", error: CANCEL_ERROR });
+      await this.#indexWrite();
+      // Drop a pending sleep or waitpoint alarm before retention arms its own.
+      await this.ctx.storage.deleteAlarm();
+      await this.#settleCanceled(run.id);
+      return { canceled: true };
+    }
+
+    /**
+     * Release the queue slot, tell whoever waits for this run, unwind any
+     * batch it was waiting on, and start retention.
+     */
+    async #settleCanceled(runId: RunId): Promise<void> {
+      const queue = this.#queueStub();
+      if (queue) await queue.finish(runId, "canceled");
+      await this.#notifyParent({ ok: false, error: CANCEL_ERROR });
+      await this.#cancelOpenBatches();
+      await this.#armPruneAlarm("canceled");
+    }
+
+    /**
+     * Task, payload, and queue of this run, for starting the work again. A
+     * spilled payload stays a reference here: enqueueing it again reuses the
+     * stored object rather than writing a second copy.
+     */
+    async replaySource(): Promise<ReplaySource> {
+      this.#assertRole("run", "replaySource");
+      this.#ensure();
+      const run = this.#loadRun();
+      if (!run) throw new EngineError("run not started");
+      return {
+        taskId: run.taskId,
+        payload: run.payload,
+        tags: run.tags,
+        queue: this.#baseQueue(),
+      };
+    }
+
+    /** Resume a parked run after its queue grants a slot. */
+    async resume(): Promise<void> {
+      this.#assertRole("run", "resume");
+      this.#ensure();
+      await this.#replayPass();
+    }
+
+    async completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean> {
+      this.#assertRole("run", "completeWaitpoint");
+      this.#ensure();
+      // A canceled run keeps its pending waitpoint rows. Completing one must
+      // not wake it, so report that nothing was waiting.
+      if (this.#loadRun()?.status === "canceled") return false;
+      const ok = completeToken(new SqliteMemoStore(this.#sql), tokenId, resultJson);
+      if (ok) await this.#wake();
+      return ok;
+    }
+
+    async getState(): Promise<RunSnapshot> {
+      this.#assertRole("run", "getState");
+      this.#ensure();
+      const run = this.#loadRun();
+      if (!run) throw new EngineError("run not started");
+      const metadata: Record<string, string> = {};
+      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+        const r = raw as Record<string, unknown>;
+        metadata[String(r.key)] = String(r.value);
+      }
+      // Snapshots carry values, never spill references, so no API consumer has
+      // to know that a value was stored outside the run.
+      const steps = new SqliteMemoStore(this.#sql).all();
+      for (const step of steps) {
+        if (step.result !== undefined) step.result = await this.#resolve(step.result);
+      }
+      const task = registry[run.taskId];
+      return {
+        id: run.id,
+        taskId: run.taskId,
+        status: run.status,
+        payloadJson: await this.#resolve(run.payload),
+        output: run.output === undefined ? undefined : await this.#resolve(run.output),
+        error: run.error,
+        runAttempts: run.runAttempts,
+        steps,
+        metadata,
+        tags: run.tags,
+        streams: this.#streamsAll(),
+        replayOf: metaGet(this.#sql, "replay_of") as RunId | undefined,
+        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
+        idempotencyKey: metaGet(this.#sql, "idem_key"),
+        queueName: this.#baseQueue(),
+        retry: task === undefined ? undefined : resolveRetry(DEFAULT_RETRY, task.retry),
+        parentRunId: this.#parentRunId(),
+        rootRunId: this.#rootRunId(run.id),
+        batchId: metaGet(this.#sql, "batch_id") as BatchId | undefined,
+        createdAt: run.createdAt,
+        dequeuedAt: run.dequeuedAt,
+        startedAt: run.startedAt,
+        finishedAt: run.finishedAt,
+        attempts: this.#attemptRecords(),
+      };
+    }
+
+    /**
+     * Everything a waterfall needs for this run: lifecycle stamps, a flat span
+     * list, log lines, and the runs this one started. A run stored before spans
+     * existed keeps its framing, because every part is assembled from whatever
+     * rows are present.
+     *
+     * Named `getTrace` because `trace` is a reserved handler name on a Workers
+     * entrypoint and the runtime refuses to expose it over RPC.
+     */
+    async getTrace(opts: { logs?: number } = {}): Promise<RunTrace> {
+      this.#assertRole("run", "getTrace");
+      this.#ensure();
+      const run = this.#loadRun();
+      if (!run) throw new EngineError("run not started");
+      const results = new Map<string, string>();
+      for (const entry of new SqliteMemoStore(this.#sql).all()) {
+        if (entry.result !== undefined) results.set(entry.key, entry.result);
+      }
+      const spans = this.#spanRows();
+      for (const span of spans) {
+        const result = results.get(span.memoKey);
+        // Only a finished step carries a result; a wait's value is the run's.
+        if (result !== undefined && span.kind === "step" && span.status === "completed") {
+          span.resultJson = await this.#resolve(result);
+        }
+      }
+      return buildTrace({
+        run: {
+          id: run.id,
+          taskId: run.taskId,
+          status: run.status,
+          createdAt: run.createdAt,
+          dequeuedAt: run.dequeuedAt,
+          startedAt: run.startedAt,
+          finishedAt: run.finishedAt,
+        },
+        attempts: this.#attemptRecords(),
+        spans,
+        logs: await this.logs({ limit: opts.logs ?? 500 }),
+        children: this.#childRows(),
+        truncated: this.#spansTruncated(),
+      });
+    }
+
+    /**
+     * Runs this run started, through `triggerAndWait` or a plain trigger made
+     * from the task body. Statuses are left out on purpose: resolving them
+     * would mean one sub-request per child from inside this object.
+     */
+    async children(): Promise<RunChildRef[]> {
+      this.#assertRole("run", "children");
+      this.#ensure();
+      return this.#childRows();
+    }
+
+    /**
+     * Record runs triggered from inside this run without awaiting them. The
+     * queue shard reports them, because a plain trigger reaches the queue
+     * directly and never passes back through the parent.
+     */
+    async recordChildren(args: {
+      env: string;
+      runId: RunId;
+      children: Array<{ runId: RunId; taskId: string; createdAt: number; waited?: boolean }>;
+    }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "run", key: args.runId });
+      this.#assertRole("run", "recordChildren");
+      for (const child of args.children) {
+        this.#recordChild({ ...child, waited: child.waited === true });
+      }
+    }
+
+    #streamsAll(): Record<string, string[]> {
+      const streams: Record<string, string[]> = {};
+      for (const raw of this.#sql
+        .exec(`SELECT stream, data FROM stream_chunk ORDER BY stream, idx`)
+        .toArray()) {
+        const r = raw as Record<string, unknown>;
+        (streams[String(r.stream)] ??= []).push(String(r.data));
+      }
+      return streams;
+    }
+
+    async logs(opts: { limit?: number } = {}): Promise<LogLine[]> {
+      this.#assertRole("run", "logs");
+      this.#ensure();
+      return this.#sql
+        .exec(`SELECT * FROM logs ORDER BY seq DESC LIMIT ?`, opts.limit ?? 200)
+        .toArray()
+        .reverse()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return {
+            seq: Number(r.seq),
+            pass: Number(r.pass),
+            level: String(r.level),
+            message: String(r.message),
+            data: r.data === null ? undefined : String(r.data),
+            at: Number(r.at),
+          };
+        });
+    }
+
+    /**
+     * Upgrade a run connection with the WebSocket Hibernation API. The client
+     * receives a snapshot first, then status updates with sequence numbers.
+     */
+    override async fetch(req: Request): Promise<Response> {
+      if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return new Response("expected websocket upgrade", { status: 426 });
+      }
+      this.#ensure();
+      // A client may subscribe before any run has this tag. The upgrade URL
+      // supplies the tag object's identity on first contact.
+      const url = new URL(req.url);
+      const wsEnv = url.searchParams.get("env");
+      const wsTag = url.searchParams.get("tag");
+      if (wsEnv && wsTag) this.#adopt({ env: wsEnv, role: "tag", key: wsTag });
+      const role = metaGet(this.#sql, "do_role");
+      if (role === "tag") {
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+        this.ctx.acceptWebSocket(server);
+        server.send(
+          JSON.stringify({
+            type: "snapshot",
+            seq: Number(metaGet(this.#sql, "event_seq") ?? 0),
+            runs: this.#tagRows({ limit: 100 }),
+          })
+        );
+        return new Response(null, { status: 101, webSocket: client });
+      }
+      if (!role || this.#who().role !== "run" || !this.#loadRun()) {
+        return new Response("run not started", { status: 409 });
+      }
+      const pair = new WebSocketPair();
+      const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+      this.ctx.acceptWebSocket(server);
+      server.send(
+        JSON.stringify({
+          type: "snapshot",
+          seq: Number(metaGet(this.#sql, "event_seq") ?? 0),
+          run: await this.getState(),
+        })
+      );
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    async webSocketMessage(): Promise<void> {
+      // Subscribers are read-only. Ignore client messages.
+    }
+
+    async webSocketClose(): Promise<void> {
+      // Hibernation API handles subscriber cleanup.
+    }
+
+    #broadcast(event: Record<string, unknown>): void {
+      const seq = Number(metaGet(this.#sql, "event_seq") ?? 0) + 1;
+      metaSet(this.#sql, "event_seq", String(seq));
+      const message = JSON.stringify({ seq, ...event });
+      for (const ws of this.ctx.getWebSockets()) {
+        try {
+          ws.send(message);
+        } catch {
+          // The Hibernation API removes disconnected subscribers.
+        }
+      }
+    }
+
+    /**
+     * The shard Durable Object that dispatched this run. The stored key holds
+     * the shard suffix, so the name rebuilds exactly.
+     */
+    #queueStub(): QueueStubApi | undefined {
+      const queueKey = metaGet(this.#sql, "queue_name");
+      if (!queueKey) return undefined;
+      return this.#stubFor(queueDOName(this.#who().env, queueKey)) as QueueStubApi;
+    }
+
+    /**
+     * Run that triggered this one. An awaited child stores the link inside its
+     * parent reference; every other child carries its own stamp. A run started
+     * before storage v11 has only the parent reference.
+     */
+    #parentRunId(): RunId | undefined {
+      const own = metaGet(this.#sql, "parent_run_id");
+      if (own !== undefined) return own as RunId;
+      const raw = metaGet(this.#sql, "parent");
+      return raw === undefined ? undefined : (JSON.parse(raw) as ParentRef).runId;
+    }
+
+    /**
+     * Top of this run's parent chain. A run with no parent is its own root. A
+     * child carries the root its parent stamped on the queue item; one whose
+     * parent never stamped one (a run started before storage v11, or a
+     * fire-and-forget child of such a run) reports none rather than guessing.
+     */
+    #rootRunId(runId: RunId): RunId | undefined {
+      const stored = metaGet(this.#sql, "root_run_id");
+      if (stored !== undefined) return stored as RunId;
+      return this.#parentRunId() === undefined ? runId : undefined;
+    }
+
+    /** Queue name without its shard suffix, for anything a user reads. */
+    #baseQueue(): string | undefined {
+      const queueKey = metaGet(this.#sql, "queue_name");
+      return queueKey === undefined ? undefined : baseQueueName(queueKey);
+    }
+
+    /**
+     * Store up to the configured per-run log limit and broadcast each line to
+     * WebSocket subscribers. Lines include their replay pass because code
+     * between steps may log again on each pass.
+     */
+    #logSink(pass: number, level: string, message: string, dataJson?: string): void {
+      const at = this.#now();
+      this.#sql.exec(
+        `INSERT INTO logs (pass, level, message, data, at) VALUES (?, ?, ?, ?, ?)`,
+        pass,
+        level,
+        message,
+        dataJson ?? null,
+        at
+      );
+      this.#sql.exec(
+        `DELETE FROM logs WHERE seq <= (SELECT MAX(seq) FROM logs) - ${logCap}`
+      );
+      this.#broadcast({ type: "log", level, message, data: dataJson, at });
+    }
+
+    /**
+     * Store stream chunks by stream name and index. Replay overwrites chunks
+     * at the same indices, and subscribers can apply duplicate updates safely.
+     * The configured cap limits stored chunks, not live delivery.
+     */
+    #streamSink(stream: string, index: number, data: string): void {
+      if (index < streamCap) {
+        this.#sql.exec(
+          `INSERT INTO stream_chunk (stream, idx, data, at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(stream, idx) DO UPDATE SET data = excluded.data, at = excluded.at`,
+          stream,
+          index,
+          data,
+          this.#now()
+        );
+      }
+      this.#broadcast({ type: "stream", stream, index, data });
+    }
+
+    /** Remove stored chunks left after a shorter replayed stream. */
+    #streamEnd(stream: string, count: number): void {
+      this.#sql.exec(`DELETE FROM stream_chunk WHERE stream = ? AND idx >= ?`, stream, count);
+      this.#broadcast({ type: "stream-end", stream, count });
+    }
+
+    #metadataSink(op: "set" | "append", key: string, valueJson: string): void {
+      let stored = valueJson;
+      if (op === "append") {
+        const existingRow = this.#sql
+          .exec(`SELECT value FROM run_metadata WHERE key = ?`, key)
+          .toArray()[0] as { value: string } | undefined;
+        const list = existingRow
+          ? (superjson.parse(String(existingRow.value)) as unknown[])
+          : [];
+        const next = Array.isArray(list) ? list : [list];
+        next.push(superjson.parse(valueJson));
+        stored = superjson.stringify(next);
+      }
+      this.#sql.exec(
+        `INSERT INTO run_metadata (key, value) VALUES (?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        key,
+        stored
+      );
+      // An append broadcasts only the new element. A long list stays cheap on
+      // the wire; subscribers apply the same absent/scalar/array rules used
+      // above to reach the stored value.
+      this.#broadcast(
+        op === "append"
+          ? { type: "metadata-append", key, value: valueJson }
+          : { type: "metadata", key, value: stored }
+      );
+    }
+
+    /**
+     * A settled child reports its outcome to whoever is waiting for it: the
+     * batch object for a member of a batch entity, and the parent run's
+     * waitpoint for a single `triggerAndWait` child.
+     */
+    async #notifyParent(result: {
+      ok: boolean;
+      output?: unknown;
+      error?: { name: string; message: string };
+    }): Promise<void> {
+      const batchId = metaGet(this.#sql, "batch_id") as BatchId | undefined;
+      if (batchId !== undefined && metaGet(this.#sql, "batch_settle") === "1") {
+        await this.#notifyBatch(batchId, result);
+        return;
+      }
+      const raw = metaGet(this.#sql, "parent");
+      if (raw === undefined) return;
+      const parent = JSON.parse(raw) as ParentRef;
+      try {
+        await retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(parent.env, parent.runId)) as RunStubApi;
+          return stub.completeWaitpoint(parent.token, superjson.stringify(result));
+        });
+      } catch (err) {
+        console.error(`[runmill] parent notify for ${parent.runId} failed`, err);
+      }
+    }
+
+    /**
+     * Report this run's outcome to the batch it belongs to. The batch object
+     * records one row and bumps one counter, so a settling member costs O(1)
+     * rather than a replay pass on the run that made the batch call.
+     */
+    async #notifyBatch(
+      batchId: BatchId,
+      result: { ok: boolean; output?: unknown; error?: { name: string; message: string } }
+    ): Promise<void> {
+      const run = this.#loadRun();
+      if (!run) return;
+      const env = this.#who().env;
+      try {
+        await retryDOCall(() => {
+          const stub = this.#stubFor(batchDOName(env, batchId)) as BatchStubApi;
+          return stub.settleBatchMember({
+            env,
+            batchId,
+            runId: run.id,
+            ok: result.ok,
+            outputJson: result.ok ? superjson.stringify(result.output) : undefined,
+            error: result.error,
+          });
+        });
+      } catch (err) {
+        console.error(`[runmill] batch settle for ${batchId} failed`, err);
+      }
+    }
+
+    /**
+     * Tell every batch this run is still waiting on that the wait is over.
+     * Cancellation semantics, decided once and applied here and in the batch
+     * object's alarm loop:
+     *
+     *   - the batch is sealed if the caller never sealed it, so its total is
+     *     whatever was streamed in;
+     *   - members not yet created are marked canceled and never enqueued;
+     *   - members already created are canceled through the ordinary run cancel
+     *     path, one drain tick at a time;
+     *   - members that already reached a terminal state keep their outcomes;
+     *   - every cancellation counts toward the batch's `canceled` total;
+     *   - the batch still settles, so nothing is left dangling, but it skips
+     *     completing the parent's waitpoint because the parent is terminal.
+     */
+    async #cancelOpenBatches(): Promise<void> {
+      const env = this.#who().env;
+      for (const entry of new SqliteMemoStore(this.#sql).all()) {
+        if (entry.kind !== "token" || entry.status !== "pending") continue;
+        const tokenId = entry.tokenId;
+        if (tokenId === undefined || !tokenId.startsWith("$batch:")) continue;
+        const batchId = tokenId.slice("$batch:".length) as BatchId;
+        try {
+          await retryDOCall(() => {
+            const stub = this.#stubFor(batchDOName(env, batchId)) as BatchStubApi;
+            return stub.cancelBatch({ env, batchId });
+          });
+        } catch (err) {
+          console.error(`[runmill] batch cancel for ${batchId} failed`, err);
+        }
+      }
+    }
+
+    /** Emit `run.failed` without allowing alert errors to block finalization. */
+    async #alertRunFailed(run: RunRow, error: SerializedError): Promise<void> {
+      if (!alertRules.some((r) => r.on === "run.failed")) return;
+      const who = this.#who();
+      const event: AlertEvent = {
+        type: "run.failed",
+        taskId: run.taskId,
+        runId: run.id,
+        queue: this.#baseQueue(),
+        error: { name: error.name, message: error.message },
+        at: this.#now(),
+      };
+      try {
+        await retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
+          return hub.notifyAlert({ env: who.env, event });
+        });
+      } catch (err) {
+        console.error(`[runmill] run.failed alert for ${run.id} failed`, err);
+      }
+    }
+
+    /**
+     * A parked run wants to execute again because an alarm fired or a
+     * waitpoint completed.
+     * A queued run must acquire a new slot before it resumes. If no slot is
+     * available, the queue marks it pending and resumes it during dispatch.
+     */
+    async #wake(): Promise<void> {
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) {
+        // A terminal run only needs its retention alarm. `advanceClock`
+        // deletes pending alarms before waking the object, so restore it here.
+        if (run) await this.#armPruneAlarm();
+        return;
+      }
+      const queue = this.#queueStub();
+      if (queue) {
+        const granted = await queue.acquire(run.id);
+        if (!granted) return; // surfaced as queued-mid-run; queue will resume()
+      }
+      await this.#replayPass();
+    }
+
+    #loadRun(): RunRow | undefined {
+      const rows = this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray();
+      if (!rows.length) return undefined;
+      const r = rows[0] as Record<string, unknown>;
+      return {
+        id: String(r.id) as RunId,
+        taskId: String(r.task_id),
+        status: r.status as RunStatus,
+        payload: String(r.payload),
+        output: r.output === null ? undefined : String(r.output),
+        error: r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
+        runAttempts: Number(r.run_attempts),
+        createdAt: Number(r.created_at),
+        dequeuedAt: r.dequeued_at === null ? undefined : Number(r.dequeued_at),
+        startedAt: r.started_at === null ? undefined : Number(r.started_at),
+        finishedAt: r.finished_at === null ? undefined : Number(r.finished_at),
+        tags: r.tags === null || r.tags === undefined ? [] : (JSON.parse(String(r.tags)) as string[]),
+      };
+    }
+
+    /** One record per task body attempt, oldest first. */
+    #attemptRecords(): RunAttemptRecord[] {
+      return this.#sql
+        .exec(`SELECT * FROM run_attempt ORDER BY attempt`)
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return {
+            attempt: Number(r.attempt),
+            startedAt: Number(r.started_at),
+            endedAt: r.ended_at === null ? undefined : Number(r.ended_at),
+            error:
+              r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
+          };
+        });
+    }
+
+    /**
+     * Task body attempts opened so far, counting one still in flight. The run
+     * row's own counter records retries consumed rather than attempts, so the
+     * attempt records are the source here, as they are for the snapshot.
+     */
+    #attemptCount(): number {
+      const rows = this.#sql.exec(`SELECT COUNT(*) AS n FROM run_attempt`).toArray();
+      return Number(rows[0]?.n ?? 0);
+    }
+
+    /** Open the record for a body attempt. A resumed attempt keeps its row. */
+    #openAttempt(attempt: number): void {
+      this.#sql.exec(
+        `INSERT OR IGNORE INTO run_attempt (attempt, started_at) VALUES (?, ?)`,
+        attempt,
+        this.#now()
+      );
+    }
+
+    /**
+     * Close an open attempt record. A parked run leaves its attempt open,
+     * because a sleep or a token wait happens inside the attempt.
+     */
+    #closeAttempt(attempt: number, error?: SerializedError): void {
+      this.#sql.exec(
+        `UPDATE run_attempt SET ended_at = ?, error = ? WHERE attempt = ? AND ended_at IS NULL`,
+        this.#now(),
+        error ? JSON.stringify(error) : null,
+        attempt
+      );
+    }
+
+    /** Close whichever attempt is still open, for a run stopped from outside. */
+    #closeOpenAttempts(error: SerializedError): void {
+      this.#sql.exec(
+        `UPDATE run_attempt SET ended_at = ?, error = ? WHERE ended_at IS NULL`,
+        this.#now(),
+        JSON.stringify(error)
+      );
+    }
+
+    /**
+     * Persist one span boundary. The executor reports the same completed wait
+     * again on later passes, so a closed span stays closed: the first
+     * observation is the real resume time.
+     *
+     * A run past the configured cap drops its oldest rows. The drop is
+     * recorded as run metadata rather than inferred at read time, because a
+     * later trim cannot tell that an earlier one already removed rows.
+     */
+    #spanSink(pass: number, attempt: number, span: SpanEvent): void {
+      this.#sql.exec(
+        `INSERT INTO run_span
+           (kind, memo_key, name, execution, attempt, pass, started_at, ended_at, status, error, child_run_id, resume_at, token_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(memo_key, execution) DO UPDATE SET
+           ended_at = COALESCE(ended_at, excluded.ended_at),
+           status = CASE WHEN ended_at IS NULL THEN excluded.status ELSE status END,
+           error = CASE WHEN ended_at IS NULL THEN excluded.error ELSE error END,
+           resume_at = COALESCE(resume_at, excluded.resume_at)`,
+        span.kind,
+        span.key,
+        span.name,
+        span.execution,
+        attempt,
+        pass,
+        span.startedAt,
+        span.endedAt ?? null,
+        span.status,
+        span.error ? JSON.stringify(span.error) : null,
+        span.childRunId ?? null,
+        span.resumeAt ?? null,
+        span.tokenId ?? null
+      );
+      this.#trimSpans();
+    }
+
+    /**
+     * Drop the oldest span rows past the cap. Logs trim by seq arithmetic
+     * alone, which spans cannot do: an upsert that lands on the conflict
+     * branch still consumes an autoincrement value, so the highest seq runs
+     * ahead of the row count and that form would delete live rows. The
+     * highest seq is still an O(1) ceiling on the count, so the count only
+     * runs once a run has written more span events than the cap.
+     */
+    #trimSpans(): void {
+      const highest = this.#sql.exec(`SELECT MAX(seq) AS n FROM run_span`).toArray()[0]?.n;
+      if (highest === null || highest === undefined || Number(highest) <= spanCap) return;
+      const rows = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_span`).toArray()[0]!.n);
+      const excess = rows - spanCap;
+      if (excess <= 0) return;
+      // The delete and the flag are one transaction. After the delete a retry
+      // recounts, finds no excess, and returns before the flag is ever written,
+      // so a throw in between would leave a trace that really was trimmed
+      // reporting `truncated: false` for the rest of the run's life.
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `DELETE FROM run_span WHERE seq IN (SELECT seq FROM run_span ORDER BY seq LIMIT ?)`,
+          excess
+        );
+        metaSet(this.#sql, "spans_truncated", "1");
+      });
+    }
+
+    /** True once the span cap dropped rows from this run. */
+    #spansTruncated(): boolean {
+      return metaGet(this.#sql, "spans_truncated") === "1";
+    }
+
+    #spanRows(): SpanRow[] {
+      return this.#sql
+        .exec(`SELECT * FROM run_span ORDER BY seq`)
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return {
+            seq: Number(r.seq),
+            kind: r.kind as SpanRow["kind"],
+            memoKey: String(r.memo_key),
+            name: String(r.name),
+            execution: Number(r.execution),
+            attempt: Number(r.attempt),
+            pass: Number(r.pass),
+            startedAt: Number(r.started_at),
+            endedAt: r.ended_at === null ? undefined : Number(r.ended_at),
+            status: r.status as SpanRow["status"],
+            error:
+              r.error === null ? undefined : (JSON.parse(String(r.error)) as SerializedError),
+            childRunId: r.child_run_id === null ? undefined : (String(r.child_run_id) as RunId),
+            resumeAt: r.resume_at === null ? undefined : Number(r.resume_at),
+            tokenId: r.token_id === null ? undefined : String(r.token_id),
+          };
+        });
+    }
+
+    /** Record a run this run started. `waited` marks a `triggerAndWait` child. */
+    #recordChild(child: { runId: RunId; taskId: string; createdAt: number; waited: boolean }): void {
+      this.#sql.exec(
+        `INSERT INTO run_child (run_id, task_id, created_at, waited) VALUES (?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET waited = MAX(waited, excluded.waited)`,
+        child.runId,
+        child.taskId,
+        child.createdAt,
+        child.waited ? 1 : 0
+      );
+    }
+
+    #childRows(): RunChildRef[] {
+      return this.#sql
+        .exec(`SELECT * FROM run_child ORDER BY created_at, run_id`)
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return {
+            runId: String(r.run_id) as RunId,
+            taskId: String(r.task_id),
+            createdAt: Number(r.created_at),
+            waited: !!r.waited,
+          };
+        });
+    }
+
+    #update(fields: {
+      status: RunStatus;
+      output?: string;
+      error?: SerializedError;
+      runAttempts?: number;
+      /** Value sent to live subscribers when `output` holds a spill reference. */
+      liveOutput?: string;
+    }): void {
+      // The status write and the finish stamp are one transaction. A terminal
+      // status is the object's own non-reentrant guard: `cancel`, `#wake`, and
+      // `#replayPass` all short-circuit on it, so nothing returns here after it
+      // lands. If the finish stamp threw once the status was committed, the run
+      // would read terminal with no `finishedAt` forever, and everything the
+      // caller does after this (the index write, the queue release, the parent
+      // notify) would be skipped with no path back.
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `UPDATE run SET status = ?, output = ?, error = ?,
+             run_attempts = COALESCE(?, run_attempts), updated_at = ?`,
+          fields.status,
+          fields.output ?? null,
+          fields.error ? JSON.stringify(fields.error) : null,
+          fields.runAttempts ?? null,
+          this.#now()
+        );
+        if (isTerminalStatus(fields.status)) {
+          this.#sql.exec(
+            `UPDATE run SET finished_at = ? WHERE finished_at IS NULL`,
+            this.#now()
+          );
+        }
+      });
+      this.#broadcast({
+        type: "status",
+        status: fields.status,
+        error: fields.error,
+        output: fields.liveOutput ?? fields.output,
+        updatedAt: this.#now(),
+      });
+    }
+
+    /**
+     * Write the run status to the current environment, time bucket, and shard.
+     * Await and retry the write so a Durable Object reset cannot lose a final
+     * status. If the time bucket changed, delete the prior row so each run has
+     * one global index row.
+     */
+    async #indexWrite(): Promise<void> {
+      const run = this.#loadRun();
+      if (!run) return;
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+      const updatedAt = this.#now();
+      const env = this.#who().env;
+      const bucket = Math.floor(updatedAt / bucketMs);
+      const shard = shardOf(run.id, shards);
+      const name = indexDOName(env, bucket, shard);
+      const row: IndexRow = {
+        runId: run.id,
+        taskId: run.taskId,
+        status: run.status,
+        queue: this.#baseQueue(),
+        errorName: run.error?.name,
+        createdAt: run.createdAt,
+        updatedAt,
+        // Carried on the row so the metrics plane can take per-task durations
+        // without opening one run object per row.
+        startedAt: run.startedAt,
+        finishedAt: run.finishedAt,
+        // Carried on the row so the runs list can filter by parentage, lane,
+        // and schedule origin without opening one run object per row.
+        parentRunId: this.#parentRunId(),
+        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
+        scheduleKey: metaGet(this.#sql, "schedule_key"),
+        // Carried on the row so the runs list can show tag chips and the
+        // attempt count without opening one run object per row.
+        tags: run.tags.length ? run.tags : undefined,
+        attempts: this.#attemptCount(),
+        // Carried on the row so the runs list can filter by batch and the
+        // batch listing can group without opening one run object per row.
+        batchKey: metaGet(this.#sql, "batch_id") as BatchId | undefined,
+      };
+      try {
+        await retryDOCall(() => {
+          const stub = this.#stubFor(name) as IndexStubApi;
+          return stub.upsertIndexRun({ env, key: `${bucket}:${shard}`, row });
+        });
+        const prev = metaGet(this.#sql, "index_at");
+        if (prev && prev !== name) {
+          await retryDOCall(() => {
+            const old = this.#stubFor(prev) as IndexStubApi;
+            return old.deleteIndexRun(run.id);
+          });
+        }
+        if (prev !== name) metaSet(this.#sql, "index_at", name);
+      } catch (err) {
+        // An index failure must not change the run's execution result.
+        console.error(`[runmill] index write for ${run.id} failed`, err);
+      }
+      // Write the same status row to one object per tag. A run's tags do not
+      // change, so every pass updates the same objects.
+      for (const tag of run.tags) {
+        try {
+          await retryDOCall(() => {
+            const stub = this.#stubFor(tagDOName(env, tag)) as TagStubApi;
+            return stub.upsertTagRun({ env, key: tag, row });
+          });
+        } catch (err) {
+          console.error(`[runmill] tag write "${tag}" for ${run.id} failed`, err);
+        }
+      }
+    }
+
+    /**
+     * Schedule deletion when a run reaches a terminal state. Retention uses
+     * wall time so advancing a test clock cannot delete a run mid-assertion.
+     */
+    async #armPruneAlarm(status?: "completed" | "failed" | "canceled"): Promise<void> {
+      let at = Number(metaGet(this.#sql, "prune_at") ?? NaN);
+      if (Number.isNaN(at)) {
+        if (status === undefined) {
+          const run = this.#loadRun();
+          if (!run || !isTerminalStatus(run.status)) return;
+          status = run.status as "completed" | "failed" | "canceled";
+        }
+        // Canceled runs expire on the completed-run period.
+        at = Date.now() + (status === "failed" ? retention.failedMs : retention.completedMs);
+        metaSet(this.#sql, "prune_at", String(at));
+      }
+      if ((await this.ctx.storage.getAlarm()) === null) {
+        await this.ctx.storage.setAlarm(Math.max(at, Date.now() + 1));
+      }
+    }
+
+    /**
+     * Delete the storage of a run canceled before it was dispatched. Such an
+     * object holds only the cancellation record, so retention removes it
+     * without archiving or index cleanup.
+     */
+    async #pruneCancelRecord(): Promise<void> {
+      const raw = metaGet(this.#sql, "prune_at");
+      if (raw === undefined) return;
+      const at = Number(raw);
+      if (Date.now() < at) {
+        await this.ctx.storage.setAlarm(at);
+        return;
+      }
+      await this.#clearStorage();
+    }
+
+    /**
+     * Archive a summary when configured, remove the run's index rows, and
+     * delete its Durable Object storage. Later requests then see an
+     * uninitialized run.
+     */
+    async #maybePrune(): Promise<boolean> {
+      const raw = metaGet(this.#sql, "prune_at");
+      if (raw === undefined) return false;
+      const run = this.#loadRun();
+      if (!run || !isTerminalStatus(run.status)) return false;
+      const at = Number(raw);
+      if (Date.now() < at) {
+        await this.ctx.storage.setAlarm(at); // Restore the retention alarm after an earlier alarm fired.
+        return true;
+      }
+      const env = this.#who().env;
+      if (!(await this.#archiveRun(env, run))) {
+        // Keep the run until its archive succeeds.
+        await this.ctx.storage.setAlarm(Date.now() + 3_600_000);
+        return true;
+      }
+      await this.#wipeRun(env, run);
+      return true;
+    }
+
+    /**
+     * Write the run's summary to the configured archive bucket. Returns false
+     * only when a configured archive refused the write, which means the run
+     * must stay where it is.
+     */
+    async #archiveRun(env: string, run: RunRow): Promise<boolean> {
+      if (retention.archiveTo === undefined) return true;
+      const bucket = (this.env as Record<string, unknown>)[retention.archiveTo] as
+        | { put(key: string, value: string): Promise<unknown> }
+        | undefined;
+      if (!bucket) return true;
+      try {
+        const summary = {
+          env,
+          archivedAt: Date.now(),
+          run: await this.getState(),
+          logs: await this.logs({ limit: logCap }),
+        };
+        const month = new Date(run.createdAt).toISOString().slice(0, 7);
+        await bucket.put(`runmill/${env}/runs/${month}/${run.id}.json`, JSON.stringify(summary));
+        return true;
+      } catch (err) {
+        console.error(`[runmill] archive of ${run.id} failed`, err);
+        return false;
+      }
+    }
+
+    /**
+     * Release everything the run owns elsewhere, then delete its storage. A
+     * failure in any external cleanup is logged and skipped: leaving the run
+     * behind would only strand it.
+     */
+    async #wipeRun(env: string, run: RunRow | undefined): Promise<void> {
+      if (run) {
+        // Spilled objects outlive Durable Object storage unless they are
+        // deleted here. An archive already holds the resolved values.
+        try {
+          await this.#deleteSpilled(env, run.id);
+        } catch (err) {
+          console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
+        }
+        // Delete index rows first because `deleteAll` removes the run identity.
+        const prev = metaGet(this.#sql, "index_at");
+        if (prev !== undefined) {
+          try {
+            await retryDOCall(() => (this.#stubFor(prev) as IndexStubApi).deleteIndexRun(run.id));
+          } catch (err) {
+            console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+          }
+        }
+        for (const tag of run.tags) {
+          try {
+            await retryDOCall(() =>
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id)
+            );
+          } catch (err) {
+            console.error(`[runmill] tag cleanup "${tag}" for ${run.id} failed`, err);
+          }
+        }
+      }
+      await this.#clearStorage();
+    }
+
+    /**
+     * Delete this object's storage and forget the instance state built from
+     * it, in case the isolate handles another request for the same name.
+     */
+    async #clearStorage(): Promise<void> {
+      await this.ctx.storage.deleteAlarm(); // deleteAll leaves alarms in place
+      await this.ctx.storage.deleteAll();
+      this.#ready = false;
+      this.#name = undefined;
+      this.#clockOffset = 0;
+      this.#spilled.clear();
+    }
+
+    /**
+     * Delete this run now, whatever its status and retention period, taking
+     * the same path retention takes. The returned tags and token ids name
+     * objects the run wrote to but cannot reach once it is gone.
+     *
+     * A configured `retention.archiveTo` still receives the run summary. An
+     * archive failure is logged and does not stop the deletion, because the
+     * caller asked for the run to go.
+     */
+    async destroy(): Promise<RunDestroyResult> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) {
+        // A run canceled before dispatch holds only a cancellation record, and
+        // a name that was never used holds nothing at all.
+        const held = metaGet(this.#sql, "cancel_requested") !== undefined;
+        await this.#clearStorage();
+        return { destroyed: held, tags: [], tokenIds: [] };
+      }
+      this.#assertRole("run", "destroy");
+      const env = this.#who().env;
+      const run = this.#loadRun();
+      const tokenIds = new SqliteMemoStore(this.#sql)
+        .all()
+        .flatMap((entry) =>
+          entry.kind === "token" && entry.tokenId !== undefined && isDirectoryToken(entry.tokenId)
+            ? [entry.tokenId]
+            : []
+        );
+      const tags = run?.tags ?? [];
+      if (run) await this.#archiveRun(env, run);
+      await this.#wipeRun(env, run);
+      return { destroyed: true, tags, tokenIds };
+    }
+
+    /**
+     * Delete this object's storage whatever its role, without notifying
+     * anything. Only a caller tearing down a whole environment may use it: an
+     * index, tag, queue, token, or schedule object wiped on its own leaves the
+     * runs that write to it pointing at rows that no longer exist.
+     *
+     * The run role has `destroy()`, which also removes the R2 objects and read
+     * rows a run owns elsewhere.
+     */
+    async destroySelf(): Promise<{ destroyed: boolean }> {
+      this.#ensure();
+      // A name that was never used has no identity and nothing to report.
+      const destroyed = metaGet(this.#sql, "do_role") !== undefined;
+      await this.#clearStorage();
+      return { destroyed };
+    }
+
+    /**
+     * Memo for one pass. Spilled step results are fetched before the pass so
+     * the executor keeps reading results synchronously, while the database
+     * rows keep holding references.
+     */
+    async #replayMemo(): Promise<MemoStore> {
+      const store = new SqliteMemoStore(this.#sql);
+      const entries = store.all();
+      const resolved = new Map<string, { ref: string; value: string }>();
+      for (const entry of entries) {
+        if (entry.result === undefined || spillRef(entry.result) === undefined) continue;
+        const ref = entry.result;
+        const value = await this.#resolve(ref);
+        resolved.set(entry.key, { ref, value });
+        entry.result = value;
+      }
+      return resolved.size === 0 ? store : resolvedMemoStore(store, entries, resolved);
+    }
+
+    /** Record a terminal failure and release everything the run held. */
+    async #settleFailed(run: RunRow, error: SerializedError, runAttempts: number): Promise<void> {
+      this.#update({ status: "failed", error, runAttempts });
+      await this.#indexWrite();
+      const queue = this.#queueStub();
+      if (queue) await queue.finish(run.id, "failed");
+      await this.#notifyParent({ ok: false, error: { name: error.name, message: error.message } });
+      await this.#armPruneAlarm("failed");
+      // Emit the failure alert only after the run exhausts its retries.
+      await this.#alertRunFailed(run, error);
+    }
+
+    async #replayPass(): Promise<void> {
+      const run = this.#loadRun();
+      if (!run) return;
+      if (isTerminalStatus(run.status)) {
+        // Retry the idempotent queue cleanup in case a reset interrupted the
+        // original notification after the run reached a terminal state.
+        const queue = this.#queueStub();
+        if (queue) await queue.finish(run.id, run.status as "completed" | "failed" | "canceled");
+        // Contacting older terminal runs also starts their retention period.
+        await this.#armPruneAlarm();
+        return;
+      }
+
+      const task = registry[run.taskId];
+      if (!task) {
+        // Keep a run pending when the deployed registry no longer contains
+        // its task. A later deploy may restore the task.
+        this.#update({ status: "pending-version" });
+        await this.#indexWrite();
+        return;
+      }
+
+      const who = this.#who();
+      const pass = Number(metaGet(this.#sql, "pass_count") ?? 0) + 1;
+      metaSet(this.#sql, "pass_count", String(pass));
+      this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
+      // The attempt spans every pass it takes, so a run that parks and wakes
+      // stays inside the record opened here until the body settles or retries.
+      const attempt = run.runAttempts + 1;
+      this.#openAttempt(attempt);
+      const initialMetadata: Record<string, string> = {};
+      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+        const r = raw as Record<string, unknown>;
+        initialMetadata[String(r.key)] = String(r.value);
+      }
+      const outcome = await executeReplay({
+        run: task.run,
+        payload: await this.#resolve(run.payload),
+        store: await this.#replayMemo(),
+        now: () => this.#now(),
+        // Without a payloads option the hook below refuses values past the
+        // inline limit, so the executor only calls it when one appears.
+        spillThreshold: spill?.threshold ?? MAX_INLINE_BYTES,
+        spillValue: (kind, value) => this.#spill(kind, run.id, value),
+        retry: task.retry,
+        runAttempts: run.runAttempts,
+        runInfo: {
+          id: run.id,
+          taskId: run.taskId,
+          queue: this.#baseQueue() ?? run.taskId,
+          createdAt: run.createdAt,
+          tags: run.tags,
+          idempotencyKey: metaGet(this.#sql, "idem_key"),
+          concurrencyKey: metaGet(this.#sql, "concurrency_key"),
+          rootId: this.#rootRunId(run.id),
+          env: testEnvName(who.env) ?? who.env,
+        },
+        initialMetadata,
+        env: testEnvOverride(who.env) ?? this.env,
+        warn: (m) => console.warn(`[runmill] run ${run.id}: ${m}`),
+        injectStepFailure: (stepId, attempt) =>
+          stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
+        emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
+        emitSpan: (span) => this.#spanSink(pass, attempt, span),
+        metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
+        emitStreamChunk: (stream, index, data) => this.#streamSink(stream, index, data),
+        emitStreamEnd: (stream, count) => this.#streamEnd(stream, count),
+        createBatch: async ({ batchId, members, waitToken }) => {
+          const target = batchDOName(who.env, batchId);
+          // Streaming happens inside the memoized step, so a batch of any size
+          // leaves the parent holding `{ batchId, total }` and nothing else.
+          // Each append is keyed by ordinal, so a chunk retried after a reset
+          // rewrites the same rows rather than adding members twice.
+          for (let at = 0; at < members.length; at += batchAppendChunk) {
+            const slice = members.slice(at, at + batchAppendChunk);
+            await retryDOCall(() => {
+              const stub = this.#stubFor(target) as BatchStubApi;
+              return stub.appendBatchMembers({
+                env: who.env,
+                batchId,
+                start: at,
+                members: slice,
+              });
+            });
+          }
+          await retryDOCall(() => {
+            const stub = this.#stubFor(target) as BatchStubApi;
+            return stub.sealBatch({
+              env: who.env,
+              batchId,
+              total: members.length,
+              // Only a batch someone is waiting for names a waitpoint. A
+              // fire-and-forget batch still records the run that started it,
+              // so its members carry parentage and a root.
+              parent:
+                waitToken === undefined
+                  ? undefined
+                  : { env: who.env, runId: run.id, token: waitToken },
+              parentRunId: run.id,
+              rootRunId: this.#rootRunId(run.id),
+              clockOffset: this.#clockOffset,
+            });
+          });
+        },
+        readBatchOutcomes: async (batchId, query) =>
+          retryDOCall(() => {
+            const stub = this.#stubFor(batchDOName(who.env, batchId)) as BatchStubApi;
+            return stub.batchOutcomes({
+              env: who.env,
+              batchId,
+              cursor: query.cursor,
+              limit: query.limit,
+            });
+          }),
+        spawnChildren: async (items) => {
+          // Group by target queue shard, then chunk each group past platform
+          // limits. A child carries no concurrency key, so its own idempotency
+          // key routes it: the same child always reaches the same shard, which
+          // keeps that shard's dedup table authoritative for it.
+          const byShard = new Map<string, typeof items>();
+          for (const item of items) {
+            const childTask = registry[item.taskId];
+            if (!childTask) throw new EngineError(`triggerAndWait: unknown task "${item.taskId}"`);
+            const childQueue = childTask.queue ?? item.taskId;
+            const shards = shardsOf(childQueue);
+            const shardKey = queueShardKey(
+              childQueue,
+              shardIndexFor(`child:${item.childRunId}`, shards)
+            );
+            let group = byShard.get(shardKey);
+            if (!group) byShard.set(shardKey, (group = []));
+            group.push(item);
+          }
+          for (const [shardKey, group] of byShard) {
+            const stub = this.#stubFor(queueDOName(who.env, shardKey)) as {
+              enqueueMany(args: Record<string, unknown>): Promise<unknown>;
+            };
+            for (let at = 0; at < group.length; at += SPAWN_CHUNK) {
+              await stub.enqueueMany({
+                env: who.env,
+                queue: shardKey,
+                items: group.slice(at, at + SPAWN_CHUNK).map((item) => ({
+                  taskId: item.taskId,
+                  payload: item.payload,
+                  runId: item.childRunId,
+                  idempotencyKey: `child:${item.childRunId}`,
+                  parent: { env: who.env, runId: run.id, token: `$child:${item.childRunId}` },
+                  // The parent link travels inside `parent`; only the root has
+                  // to be passed down, because a child cannot reach it.
+                  rootRunId: this.#rootRunId(run.id),
+                })),
+              });
+              // Awaited children are recorded here, on the parent itself, so
+              // the listing needs no call back from the queue.
+              for (const item of group.slice(at, at + SPAWN_CHUNK)) {
+                this.#recordChild({
+                  runId: item.childRunId,
+                  taskId: item.taskId,
+                  createdAt: this.#now(),
+                  waited: true,
+                });
+              }
+            }
+          }
+        },
+      });
+
+      // A cancel that lands while this pass runs cannot stop the step in
+      // flight, so the pass result is discarded here instead.
+      if (this.#loadRun()?.status === "canceled") return;
+
+      const queue = this.#queueStub();
+      switch (outcome.type) {
+        case "completed": {
+          let stored: string;
+          try {
+            stored = await this.#spill("output", run.id, outcome.output);
+          } catch (err) {
+            // An output the engine cannot store fails the run. Leaving it
+            // running would let the lease sweeper produce the same result
+            // again on every retry.
+            const error = serializeError(err);
+            this.#closeAttempt(attempt, error);
+            await this.#settleFailed(run, error, outcome.runAttempts);
+            return;
+          }
+          this.#closeAttempt(attempt);
+          // Parents and live subscribers receive the output itself; only the
+          // stored column may hold a reference.
+          this.#update({
+            status: "completed",
+            output: stored,
+            liveOutput: outcome.output,
+            runAttempts: outcome.runAttempts,
+          });
+          await this.#indexWrite();
+          if (queue) await queue.finish(run.id, "completed");
+          await this.#notifyParent({ ok: true, output: superjson.parse(outcome.output) });
+          await this.#armPruneAlarm("completed");
+          return;
+        }
+        case "failed":
+          this.#closeAttempt(attempt, outcome.error);
+          await this.#settleFailed(run, outcome.error, outcome.runAttempts);
+          return;
+        case "suspended": {
+          const status: RunStatus =
+            outcome.reason === "sleep" || outcome.reason === "token" ? "waiting" : "running";
+          // Only a body retry ends the attempt. A sleep, a token wait, and a
+          // step backoff all happen inside the attempt that is running.
+          if (outcome.reason === "run-retry") this.#closeAttempt(attempt, outcome.error);
+          this.#update({ status, runAttempts: outcome.runAttempts });
+          // Register a user-keyed token on every pass so `wait.complete(id)`
+          // can find the parked run after a reset.
+          let early: { tokenId: string; result: string } | undefined;
+          if (outcome.reason === "token" && outcome.key !== undefined) {
+            const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === outcome.key);
+            const tokenId = entry?.tokenId;
+            if (entry !== undefined && tokenId && isDirectoryToken(tokenId)) {
+              try {
+                const registered = await retryDOCall(() => {
+                  const dir = this.#stubFor(tokenDOName(who.env, tokenId)) as TokenStubApi;
+                  return dir.registerToken({ env: who.env, key: tokenId, runId: run.id });
+                });
+                // A rolling deploy can pair this run with a token object still
+                // running code that returns nothing from registerToken.
+                if (registered?.buffered !== undefined) {
+                  early = { tokenId, result: registered.buffered };
+                }
+              } catch (err) {
+                console.error(`[runmill] token registration "${tokenId}" failed`, err);
+              }
+              // Parking is where a token becomes something a person can act
+              // on, so it is where the environment's directory learns about
+              // it. A token whose buffered completion just arrived is already
+              // finished and leaves the listing instead of entering it.
+              if (early) await this.#unregisterWaitpoint(tokenId);
+              else {
+                await this.#registerWaitpoint({
+                  tokenId,
+                  runId: run.id,
+                  taskId: run.taskId,
+                  createdAt: entry.createdAt,
+                  timeoutAt: entry.resumeAt,
+                });
+              }
+            }
+          }
+          if (outcome.resumeAt !== undefined) {
+            // Memo stores virtual time; alarms are real time.
+            const realAt = Math.max(Date.now() + 1, outcome.resumeAt - this.#clockOffset);
+            await this.ctx.storage.setAlarm(realAt);
+          }
+          await this.#indexWrite();
+          // Waiting and retry backoffs release the run's queue slot.
+          if (queue) await queue.release(run.id);
+          // A completion that arrived before this run parked resumes it here,
+          // after the slot release, so it takes the same path as a completion
+          // that arrives later.
+          if (early) await this.completeWaitpoint(early.tokenId, early.result);
+          return;
+        }
+      }
+    }
+
+    // Queue methods
+
+    /**
+     * Configuration of the queue this shard belongs to. A shard's key carries
+     * the `#i` suffix, and the config is stored under the base queue name.
+     */
+    #queueConfig(): QueueConfig | undefined {
+      return opts.queues?.[baseQueueName(this.#who().key)];
+    }
+
+    /**
+     * Every shard of a queue divides the queue's total budget evenly. A shard
+     * does not know its own index and does not need to: the split depends only
+     * on the shard count. Rounding up keeps every shard able to run something,
+     * so a sharded queue may exceed its configured concurrency by up to
+     * `shards - 1`.
+     */
+    #concurrency(): number {
+      const config = this.#queueConfig();
+      const total = config?.concurrency ?? opts.defaultConcurrency ?? DEFAULT_CONCURRENCY;
+      return Math.ceil(total / (config?.shards ?? 1));
+    }
+
+    /**
+     * Per-shard slice of the queue's rate limit. Each shard meters its own
+     * window: exact global rate limiting across shards is not attempted.
+     * Rounding up means a sharded queue may exceed `max` by up to
+     * `shards - 1` starts per window.
+     */
+    #rateLimit(): { max: number; per: number } | undefined {
+      const config = this.#queueConfig();
+      const rate = config?.rateLimit;
+      if (!rate) return undefined;
+      const shards = config?.shards ?? 1;
+      return shards === 1 ? rate : { max: Math.ceil(rate.max / shards), per: rate.per };
+    }
+
+    #paused(): boolean {
+      return metaGet(this.#sql, "paused") !== undefined;
+    }
+
+    /**
+     * Admission timestamps still inside the window, oldest first. Entries that
+     * left the window no longer hold a token.
+     */
+    #rateWindow(now: number, per: number): number[] {
+      const raw = metaGet(this.#sql, "rate_admits");
+      if (raw === undefined) return [];
+      return (JSON.parse(raw) as number[]).filter((at) => at > now - per);
+    }
+
+    /**
+     * Spend `count` tokens at `now`. Only the newest `max` timestamps can ever
+     * restrict a later admission, so older entries are dropped.
+     */
+    #rateSpend(now: number, count: number, rate: { max: number; per: number }): void {
+      const window = this.#rateWindow(now, rate.per);
+      for (let i = 0; i < count; i++) window.push(now);
+      metaSet(this.#sql, "rate_admits", JSON.stringify(window.slice(-rate.max)));
+    }
+
+    async enqueue(item: {
+      env: string;
+      /**
+       * Queue key of the addressed object, including a `#i` shard suffix. It
+       * must match the Durable Object name the caller resolved, because the
+       * object adopts this key as its identity.
+       */
+      queue: string;
+      taskId: string;
+      payload: string;
+      runId?: RunId;
+      /** ms before the run may start. */
+      delay?: number;
+      /** Virtual time shift in milliseconds. Higher values dispatch sooner. */
+      priority?: number;
+      /**
+       * Deduplication key scoped to this queue's environment. While the key is
+       * valid, another enqueue returns the original run id. A failed run
+       * clears the key.
+       */
+      idempotencyKey?: string;
+      idempotencyTtl?: number;
+      parent?: ParentRef;
+      /** Tags used to filter runs and subscribe to their status changes. */
+      tags?: string[];
+      /** Source run when this item was enqueued by a replay. */
+      replayOf?: RunId;
+      /**
+       * Fairness lane. Items sharing a key share one concurrency budget, and
+       * every distinct key receives the queue's full limit.
+       */
+      concurrencyKey?: string;
+      /**
+       * Run that triggered this one without awaiting it. The child is recorded
+       * on that run, which is how a trace links a fire-and-forget child, and
+       * stamped on the new run so the index can tell children from roots.
+       */
+      parentRunId?: RunId;
+      /**
+       * Top of the triggering run's parent chain. A run cannot read its
+       * parent's root without a sub-request, so the triggering side passes it
+       * down with the item.
+       */
+      rootRunId?: RunId;
+      /**
+       * Batch trigger that produced this item. One id covers every member of
+       * one batch call, which is what groups them in listings.
+       */
+      batchId?: BatchId;
+    }): Promise<{ runId: RunId; deduplicated: boolean }> {
+      this.#ensure();
+      this.#adopt({ env: item.env, role: "queue", key: item.queue });
+      this.#assertRole("queue", "enqueue");
+      const admitted = this.#admit(
+        this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item
+      );
+      if (item.parentRunId !== undefined && !admitted.deduplicated) {
+        this.#notifyParents([
+          {
+            parentRunId: item.parentRunId,
+            runId: admitted.runId,
+            taskId: item.taskId,
+            createdAt: this.#now(),
+          },
+        ]);
+      }
+      await this.#dispatch();
+      return admitted;
+    }
+
+    /** Enqueue a batch with one RPC and one dispatch pass. */
+    async enqueueMany(args: {
+      env: string;
+      /** Queue key of the addressed object, including a `#i` shard suffix. */
+      queue: string;
+      items: Array<{
+        taskId: string;
+        payload: string;
+        runId?: RunId;
+        delay?: number;
+        priority?: number;
+        idempotencyKey?: string;
+        idempotencyTtl?: number;
+        parent?: ParentRef;
+        tags?: string[];
+        replayOf?: RunId;
+        concurrencyKey?: string;
+        parentRunId?: RunId;
+        rootRunId?: RunId;
+        batchId?: BatchId;
+        /** The run settles against its batch object rather than its parent. */
+        batchSettle?: boolean;
+        /**
+         * Whether to record the new run on `parentRunId`'s child listing. A
+         * batch object turns it off past the first members it creates, so a
+         * batch with no size limit cannot grow the parent's storage without
+         * bound. Defaults to on, which is what every ordinary trigger wants.
+         */
+        recordOnParent?: boolean;
+        /** Record the child as one its parent parks on. */
+        waited?: boolean;
+      }>;
+    }): Promise<{ runIds: RunId[] }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "queue", key: args.queue });
+      this.#assertRole("queue", "enqueueMany");
+      const runIds: RunId[] = [];
+      const spawned: Array<{
+        parentRunId: RunId;
+        runId: RunId;
+        taskId: string;
+        createdAt: number;
+        waited?: boolean;
+      }> = [];
+      for (const item of args.items) {
+        // Awaiting between admissions lets other events interleave, so only an
+        // item that has to reach R2 takes the asynchronous path.
+        const admit = this.#needsSpill(item.payload)
+          ? await this.#spillTriggerPayload(item)
+          : item;
+        const admitted = this.#admit(admit);
+        runIds.push(admitted.runId);
+        if (
+          item.parentRunId !== undefined &&
+          !admitted.deduplicated &&
+          item.recordOnParent !== false
+        ) {
+          spawned.push({
+            parentRunId: item.parentRunId,
+            runId: admitted.runId,
+            taskId: item.taskId,
+            createdAt: this.#now(),
+            waited: item.waited,
+          });
+        }
+      }
+      this.#notifyParents(spawned);
+      await this.#dispatch();
+      return { runIds };
+    }
+
+    /**
+     * Tell each parent about the runs it triggered. The call is deferred
+     * because the parent is blocked on this enqueue while its task body runs:
+     * awaiting a call back into it here would deadlock.
+     */
+    #notifyParents(
+      spawned: Array<{
+        parentRunId: RunId;
+        runId: RunId;
+        taskId: string;
+        createdAt: number;
+        waited?: boolean;
+      }>
+    ): void {
+      if (spawned.length === 0) return;
+      const env = this.#who().env;
+      const byParent = new Map<RunId, typeof spawned>();
+      for (const child of spawned) {
+        let group = byParent.get(child.parentRunId);
+        if (!group) byParent.set(child.parentRunId, (group = []));
+        group.push(child);
+      }
+      for (const [parentRunId, group] of byParent) {
+        const notify = retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(env, parentRunId)) as RunStubApi;
+          return stub.recordChildren({
+            env,
+            runId: parentRunId,
+            children: group.map((c) => ({
+              runId: c.runId,
+              taskId: c.taskId,
+              createdAt: c.createdAt,
+              waited: c.waited,
+            })),
+          });
+        });
+        this.ctx.waitUntil(
+          notify.catch((err) =>
+            console.error(`[runmill] child record for parent ${parentRunId} failed`, err)
+          )
+        );
+      }
+    }
+
+    /** Whether a value has to leave SQLite, checked without touching R2. */
+    #needsSpill(value: string): boolean {
+      if (spillRef(value) !== undefined) return false;
+      return byteLength(value) > (spill?.threshold ?? MAX_INLINE_BYTES);
+    }
+
+    /**
+     * Move an oversized trigger payload to R2 before the synchronous insert.
+     * The spilled object is keyed by run id, so the run id is fixed here
+     * instead of inside `#admit`. A deduplicated enqueue creates no run, so
+     * its key is checked first and nothing is written for it.
+     */
+    async #spillTriggerPayload<
+      T extends { payload: string; runId?: RunId; idempotencyKey?: string },
+    >(item: T): Promise<T> {
+      if (item.idempotencyKey !== undefined && this.#dedupRun(item.idempotencyKey) !== undefined) {
+        return item;
+      }
+      const runId = item.runId ?? newRunId();
+      const payload = await this.#spill("payload", runId, item.payload);
+      return payload === item.payload ? { ...item, runId } : { ...item, runId, payload };
+    }
+
+    /** Run id held by a deduplication key that has not expired. */
+    #dedupRun(key: string): RunId | undefined {
+      const hit = this.#sql
+        .exec(`SELECT run_id, expires_at FROM idem WHERE key = ?`, key)
+        .toArray()[0] as { run_id: string; expires_at: number } | undefined;
+      if (!hit || Number(hit.expires_at) <= this.#now()) return undefined;
+      return String(hit.run_id) as RunId;
+    }
+
+    #admit(item: {
+      taskId: string;
+      payload: string;
+      runId?: RunId;
+      delay?: number;
+      priority?: number;
+      idempotencyKey?: string;
+      idempotencyTtl?: number;
+      parent?: ParentRef;
+      tags?: string[];
+      replayOf?: RunId;
+      concurrencyKey?: string;
+      parentRunId?: RunId;
+      rootRunId?: RunId;
+      batchId?: BatchId;
+      batchSettle?: boolean;
+    }): { runId: RunId; deduplicated: boolean } {
+      if (item.concurrencyKey !== undefined) {
+        const key = item.concurrencyKey;
+        if (key.length === 0 || key.length > MAX_CONCURRENCY_KEY_LENGTH) {
+          throw new EngineError(
+            `invalid concurrencyKey ${JSON.stringify(key)}; expected 1 to ${MAX_CONCURRENCY_KEY_LENGTH} characters`
+          );
+        }
+      }
+      if (item.tags !== undefined) {
+        if (item.tags.length > MAX_TAGS_PER_RUN) {
+          throw new EngineError(`too many tags (${item.tags.length}); max ${MAX_TAGS_PER_RUN}`);
+        }
+        for (const tag of item.tags) {
+          if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) {
+            throw new EngineError(
+              `invalid tag ${JSON.stringify(tag)}; expected 1 to ${MAX_TAG_LENGTH} characters`
+            );
+          }
+        }
+      }
+      const now = this.#now();
+      if (item.idempotencyKey !== undefined) {
+        const hit = this.#dedupRun(item.idempotencyKey);
+        if (hit !== undefined) return { runId: hit, deduplicated: true };
+      }
+      const runId = item.runId ?? newRunId();
+      const score = now + (item.delay ?? 0) - (item.priority ?? 0);
+      // The deduplication key and the queue item are one transaction. The key is
+      // a claim on a run that this statement pair is about to create, and it is
+      // not reentrant: once it exists, a retried trigger reads it, reports the
+      // enqueue deduplicated, and returns the run id. If the queue insert then
+      // threw, the key would outlive it and point at a run that was never
+      // enqueued, so every retry of that trigger would hand back a dead id and
+      // the work would simply never happen. Rolling both back is what keeps a
+      // failed enqueue retryable; reordering the two statements would not,
+      // because then a throw between them would create a run that the key was
+      // supposed to deduplicate.
+      this.ctx.storage.transactionSync(() => {
+        if (item.idempotencyKey !== undefined) {
+          this.#sql.exec(
+            `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)
+             ON CONFLICT(key) DO UPDATE SET run_id = excluded.run_id, expires_at = excluded.expires_at`,
+            item.idempotencyKey,
+            runId,
+            now + (item.idempotencyTtl ?? DEFAULT_IDEMPOTENCY_TTL_MS)
+          );
+          if (!this.#coupledWriteFault("queue-admit")) return;
+        }
+        // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
+        this.#sql.exec(
+          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle)
+           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          runId,
+          item.taskId,
+          item.payload,
+          score,
+          item.parent ? JSON.stringify(item.parent) : null,
+          now,
+          item.tags && item.tags.length ? JSON.stringify(item.tags) : null,
+          item.replayOf ?? null,
+          item.concurrencyKey ?? null,
+          item.parentRunId ?? null,
+          item.rootRunId ?? null,
+          item.batchId ?? null,
+          item.batchSettle ? "1" : null
+        );
+      });
+      return { runId, deduplicated: false };
+    }
+
+    /**
+     * User-supplied idempotency key for a run, for ctx.run visibility.
+     * Internal dedup keys (child spawns, schedule ticks) are not "user data".
+     */
+    #userIdemKey(runId: RunId): string | undefined {
+      const key = this.#idemKey(runId);
+      if (key === undefined || key.startsWith("child:") || key.startsWith("sched:")) return undefined;
+      return key;
+    }
+
+    /**
+     * Schedule that produced a run, read back from the tick's deduplication
+     * key. A schedule tick enqueues with `sched:<schedule key>:<tick>`, which
+     * is the only record of the origin, so dispatch turns it into a stamp the
+     * run keeps. The tick timestamp is the last segment, and a schedule key may
+     * itself contain colons.
+     */
+    #scheduleKeyOf(runId: RunId): string | undefined {
+      const key = this.#idemKey(runId);
+      if (key === undefined || !key.startsWith("sched:")) return undefined;
+      const end = key.lastIndexOf(":");
+      return end <= "sched:".length - 1 ? undefined : key.slice("sched:".length, end);
+    }
+
+    /** Deduplication key this shard holds for a run, whoever set it. */
+    #idemKey(runId: RunId): string | undefined {
+      const row = this.#sql.exec(`SELECT key FROM idem WHERE run_id = ?`, runId).toArray()[0] as
+        | { key: string }
+        | undefined;
+      return row ? String(row.key) : undefined;
+    }
+
+    /**
+     * Grant a new queue slot when a parked run asks to resume. A wake spends
+     * no rate token and ignores the paused flag: the rate limit meters new
+     * work, and a queue full of parked runs would otherwise never drain.
+     */
+    async acquire(runId: RunId): Promise<boolean> {
+      this.#assertRole("queue", "acquire");
+      this.#ensure();
+      const row = this.#loadItem(runId);
+      if (!row) return true; // An untracked run does not need a queue lease.
+      if (row.state === "executing") return true;
+      // A resuming run competes only inside its own lane.
+      if (this.#laneExecuting(row.concurrencyKey) < this.#concurrency()) {
+        this.#setState(runId, "executing");
+        return true;
+      }
+      // Keep the original score so a resumed run retains its queue position.
+      this.#setState(runId, "pending");
+      return false;
+    }
+
+    /** Release a run's slot as soon as it suspends. */
+    async release(runId: RunId): Promise<void> {
+      this.#assertRole("queue", "release");
+      this.#ensure();
+      if (this.#loadItem(runId)) this.#setState(runId, "parked");
+      await this.#dispatch();
+    }
+
+    async finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void> {
+      this.#assertRole("queue", "finish");
+      this.#ensure();
+      // Clear the key of a run that produced no result so callers can trigger
+      // the same work again.
+      if (status !== "completed") this.#sql.exec(`DELETE FROM idem WHERE run_id = ?`, runId);
+      this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
+      await this.#dispatch();
+    }
+
+    /**
+     * Remove an item that has not started executing, for a run canceled before
+     * dispatch. Returns false when this queue holds no such item, which lets a
+     * caller sweep every queue without knowing where the run was routed.
+     */
+    async cancelPending(runId: RunId): Promise<boolean> {
+      this.#ensure();
+      // A queue that never received work holds nothing to cancel.
+      if (metaGet(this.#sql, "do_role") === undefined) return false;
+      this.#assertRole("queue", "cancelPending");
+      const row = this.#loadItem(runId);
+      if (!row || row.state === "executing") return false;
+      this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
+      this.#sql.exec(`DELETE FROM idem WHERE run_id = ?`, runId);
+      await this.#dispatch();
+      return true;
+    }
+
+    /**
+     * Stop admitting work. Enqueues still record and deduplicate items, runs
+     * already executing keep their leases, and a parked run may still take a
+     * slot back: refusing it would strand the run in the middle of its body.
+     *
+     * The suffix keeps these apart from the run role's `resume`, because one
+     * class serves every role.
+     */
+    async pauseQueue(): Promise<QueueStats> {
+      this.#ensure();
+      // A queue that never received work can still be paused ahead of time.
+      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("queue", "pauseQueue");
+      metaSet(this.#sql, "paused", "1");
+      return this.stats();
+    }
+
+    /** Admit work again, starting with everything already due. */
+    async resumeQueue(): Promise<QueueStats> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("queue", "resumeQueue");
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'paused'`);
+      if (metaGet(this.#sql, "do_role") !== undefined) await this.#dispatch();
+      return this.stats();
+    }
+
+    async stats(): Promise<QueueStats> {
+      this.#ensure();
+      // The test harness may inspect queue names that were never contacted.
+      if (metaGet(this.#sql, "do_role") === undefined) {
+        return {
+          pending: 0,
+          executing: 0,
+          parked: 0,
+          duePending: 0,
+          lanes: 0,
+          paused: this.#paused(),
+        };
+      }
+      this.#assertRole("queue", "stats");
+      const count = (state: string) =>
+        Number(
+          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = ?`, state).toArray()[0]!
+            .n
+        );
+      const duePending = Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending' AND score <= ?`, this.#now())
+          .toArray()[0]!.n
+      );
+      // A NULL concurrency key groups as one value, so the default lane counts once.
+      const lanes = Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM (SELECT DISTINCT concurrency_key FROM queue_item)`)
+          .toArray()[0]!.n
+      );
+      return {
+        pending: count("pending"),
+        executing: count("executing"),
+        parked: count("parked"),
+        duePending,
+        lanes,
+        paused: this.#paused(),
+      };
+    }
+
+    #loadItem(runId: RunId): QueueRow | undefined {
+      const rows = this.#sql.exec(`SELECT * FROM queue_item WHERE run_id = ?`, runId).toArray();
+      if (!rows.length) return undefined;
+      const r = rows[0] as Record<string, unknown>;
+      return {
+        runId: String(r.run_id) as RunId,
+        taskId: String(r.task_id),
+        payload: String(r.payload),
+        score: Number(r.score),
+        state: r.state as QueueRow["state"],
+        started: !!r.started,
+        parent: r.parent === null ? undefined : (JSON.parse(String(r.parent)) as ParentRef),
+        tags:
+          r.tags === null || r.tags === undefined
+            ? undefined
+            : (JSON.parse(String(r.tags)) as string[]),
+        replayOf:
+          r.replay_of === null || r.replay_of === undefined ? undefined : (String(r.replay_of) as RunId),
+        concurrencyKey: laneOf(r.concurrency_key),
+        parentRunId: nullableText(r.parent_run_id) as RunId | undefined,
+        rootRunId: nullableText(r.root_run_id) as RunId | undefined,
+        batchId: nullableText(r.batch_id) as BatchId | undefined,
+        batchSettle: nullableText(r.batch_settle) === "1",
+        enqueuedAt: Number(r.enqueued_at),
+      };
+    }
+
+    #setState(runId: RunId, state: QueueRow["state"]): void {
+      this.#sql.exec(`UPDATE queue_item SET state = ? WHERE run_id = ?`, state, runId);
+    }
+
+    /** Executing items in one lane. Items without a key form their own lane. */
+    #laneExecuting(lane: Lane): number {
+      const row =
+        lane === undefined
+          ? this.#sql
+              .exec(
+                `SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing' AND concurrency_key IS NULL`
+              )
+              .toArray()[0]!
+          : this.#sql
+              .exec(
+                `SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing' AND concurrency_key = ?`,
+                lane
+              )
+              .toArray()[0]!;
+      return Number(row.n);
+    }
+
+    /**
+     * Pick the due pending items that may start now. Each lane holds up to the
+     * queue's concurrency limit, and admission gives every lane one item per
+     * round, so a deep backlog in one lane cannot starve another. Lanes are
+     * visited in order of their oldest due item, and items inside a lane in
+     * score order, which leaves a queue without concurrency keys on pure score
+     * order.
+     *
+     * A configured rate limit caps the whole round: admission needs both a
+     * lane slot and a token from the queue-wide window.
+     */
+    #admitDue(now: number): RunId[] {
+      const limit = this.#concurrency();
+      const rate = this.#rateLimit();
+      const budget = rate
+        ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
+        : Number.POSITIVE_INFINITY;
+      if (budget === 0) return [];
+      const executing = new Map<Lane, number>();
+      for (const raw of this.#sql
+        .exec(
+          `SELECT concurrency_key AS k, COUNT(*) AS n FROM queue_item
+           WHERE state = 'executing' GROUP BY concurrency_key`
+        )
+        .toArray()) {
+        const r = raw as Record<string, unknown>;
+        executing.set(laneOf(r.k), Number(r.n));
+      }
+      const waiting = new Map<Lane, RunId[]>();
+      for (const raw of this.#sql
+        .exec(
+          `SELECT run_id, concurrency_key FROM queue_item WHERE state = 'pending' AND score <= ?
+           ORDER BY score ASC`,
+          now
+        )
+        .toArray()) {
+        const r = raw as Record<string, unknown>;
+        const lane = laneOf(r.concurrency_key);
+        let items = waiting.get(lane);
+        if (!items) waiting.set(lane, (items = []));
+        items.push(String(r.run_id) as RunId);
+      }
+      const admitted: RunId[] = [];
+      const taken = new Map<Lane, number>();
+      for (;;) {
+        let progressed = false;
+        for (const [lane, items] of waiting) {
+          const at = taken.get(lane) ?? 0;
+          if (at >= items.length) continue;
+          const running = executing.get(lane) ?? 0;
+          if (running >= limit) continue;
+          admitted.push(items[at]!);
+          taken.set(lane, at + 1);
+          executing.set(lane, running + 1);
+          if (admitted.length >= budget) return admitted;
+          progressed = true;
+        }
+        if (!progressed) return admitted;
+      }
+    }
+
+    /**
+     * Fill free lane slots with due pending items. Start each run without
+     * awaiting its pass. Awaiting from the queue would block the run's release
+     * and finish callbacks, causing a deadlock.
+     */
+    async #dispatch(): Promise<void> {
+      const now = this.#now();
+      const rate = this.#rateLimit();
+      const paused = this.#paused();
+      // A paused queue admits nothing. Stale leases and the alarm below still
+      // run so in-flight work keeps its recovery path.
+      const admitted = paused ? [] : this.#admitDue(now);
+      // Only fresh admissions spend tokens. Waking a parked run and re-kicking
+      // a stale lease repeat work that was already admitted once.
+      if (rate && admitted.length > 0) this.#rateSpend(now, admitted.length, rate);
+      for (const runId of admitted) {
+        const row = this.#loadItem(runId)!;
+        this.#sql.exec(
+          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ? WHERE run_id = ?`,
+          now,
+          runId
+        );
+        // Create a stub for each attempt because a reset invalidates the old stub.
+        const kick = retryDOCall(async () => {
+          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+          if (row.started) return stub.resume();
+          await stub.start({
+            env: this.#who().env,
+            runId,
+            taskId: row.taskId,
+            payload: row.payload,
+            queue: this.#who().key,
+            parent: row.parent,
+            clockOffset: this.#clockOffset,
+            tags: row.tags,
+            idempotencyKey: this.#userIdemKey(runId),
+            replayOf: row.replayOf,
+            concurrencyKey: row.concurrencyKey,
+            scheduleKey: this.#scheduleKeyOf(runId),
+            parentRunId: row.parentRunId,
+            rootRunId: row.rootRunId,
+            batchId: row.batchId,
+            batchSettle: row.batchSettle,
+            createdAt: row.enqueuedAt,
+            dequeuedAt: now,
+          });
+        });
+        this.ctx.waitUntil(
+          kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
+        );
+      }
+      // Re-dispatch stale leases because the run object may have reset during
+      // execution. `start` is idempotent, and `resume` starts another pass.
+      // A stale item still occupies its lane slot, so re-kicking it stays
+      // within the lane's budget.
+      const leaseTimeout = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      const stale = this.#sql
+        .exec(
+          `SELECT run_id FROM queue_item WHERE state = 'executing'
+             AND leased_at IS NOT NULL AND leased_at + ? <= ?`,
+          leaseTimeout,
+          now
+        )
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
+      for (const runId of stale) {
+        const row = this.#loadItem(runId)!;
+        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+        console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
+        const kick = retryDOCall(async () => {
+          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+          await stub.start({
+            env: this.#who().env,
+            runId,
+            taskId: row.taskId,
+            payload: row.payload,
+            queue: this.#who().key,
+            parent: row.parent,
+            clockOffset: this.#clockOffset,
+            tags: row.tags,
+            idempotencyKey: this.#userIdemKey(runId),
+            replayOf: row.replayOf,
+            concurrencyKey: row.concurrencyKey,
+            scheduleKey: this.#scheduleKeyOf(runId),
+            parentRunId: row.parentRunId,
+            rootRunId: row.rootRunId,
+            batchId: row.batchId,
+            batchSettle: row.batchSettle,
+            createdAt: row.enqueuedAt,
+            dequeuedAt: now,
+          });
+          await stub.resume();
+        });
+        this.ctx.waitUntil(
+          kick.catch((err) =>
+            console.error(`[runmill] queue ${this.#who().key}: redispatch of ${runId} failed`, err)
+          )
+        );
+      }
+
+      // Set the alarm to the next pending score, lease expiry, or rate token.
+      const next = this.#sql
+        .exec(`SELECT MIN(score) AS s FROM queue_item WHERE state = 'pending' AND score > ?`, now)
+        .toArray()[0];
+      const nextScore = next && next.s !== null ? Number(next.s) : undefined;
+      const lease = this.#sql
+        .exec(`SELECT MIN(leased_at) AS l FROM queue_item WHERE state = 'executing'`)
+        .toArray()[0];
+      const nextLease =
+        lease && lease.l !== null ? Number(lease.l) + leaseTimeout : undefined;
+      const wake = [nextScore, nextLease, this.#nextRateWake(now, rate, paused)].filter(
+        (at): at is number => at !== undefined
+      );
+      if (wake.length > 0) {
+        await this.ctx.storage.setAlarm(
+          Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset)
+        );
+      }
+      this.#sampleDepth();
+      this.#checkDepth();
+    }
+
+    /**
+     * Record this shard's depth into its ring buffer. Every path that changes
+     * the queue ends in a dispatch, so enqueue bursts, admissions, releases,
+     * finishes, and the queue's own alarm all leave a sample without adding an
+     * alarm of their own. Readings inside one sample bucket collapse to their
+     * peak, so a burst that drains within the bucket still shows its height.
+     */
+    #sampleDepth(): void {
+      const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
+      const counts = this.#sql
+        .exec(
+          `SELECT
+             SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END) AS pending,
+             SUM(CASE WHEN state = 'executing' THEN 1 ELSE 0 END) AS executing
+           FROM queue_item`
+        )
+        .toArray()[0]!;
+      const pending = Number(counts.pending);
+      const executing = Number(counts.executing);
+      // A busy queue dispatches many times a second. The stored row only ever
+      // rises inside its bucket, so a reading that cannot raise it is dropped
+      // before it reaches SQLite. Losing this cache to an eviction costs one
+      // redundant upsert, which the MAX below makes harmless.
+      const last = this.#depthSample;
+      if (
+        last !== undefined &&
+        last.at === at &&
+        pending <= last.pending &&
+        executing <= last.executing
+      ) {
+        return;
+      }
+      this.#sql.exec(
+        `INSERT INTO queue_depth (at, pending, executing) VALUES (?, ?, ?)
+         ON CONFLICT(at) DO UPDATE SET
+           pending = MAX(pending, excluded.pending),
+           executing = MAX(executing, excluded.executing)`,
+        at,
+        pending,
+        executing
+      );
+      // Rows only accumulate when a new bucket opens, so the buffer is trimmed
+      // then rather than on every write.
+      if (last === undefined || last.at !== at) {
+        const kept = Number(
+          this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_depth`).toArray()[0]!.n
+        );
+        if (kept > QUEUE_DEPTH_SAMPLES) {
+          this.#sql.exec(
+            `DELETE FROM queue_depth WHERE at NOT IN
+               (SELECT at FROM queue_depth ORDER BY at DESC LIMIT ?)`,
+            QUEUE_DEPTH_SAMPLES
+          );
+        }
+      }
+      this.#depthSample = {
+        at,
+        pending: Math.max(pending, last?.at === at ? last.pending : 0),
+        executing: Math.max(executing, last?.at === at ? last.executing : 0),
+      };
+    }
+
+    /**
+     * This shard's depth ring buffer, oldest first. A shard that never
+     * received work reports an empty series instead of failing, the same way
+     * `stats` reports zeros for it.
+     */
+    async depthSeries(args: { since?: number; limit?: number } = {}): Promise<QueueDepthSample[]> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#assertRole("queue", "depthSeries");
+      const limit = Math.min(args.limit ?? QUEUE_DEPTH_SAMPLES, QUEUE_DEPTH_SAMPLES);
+      const rows = this.#sql
+        .exec(
+          `SELECT at, pending, executing FROM queue_depth WHERE at >= ?
+           ORDER BY at DESC LIMIT ?`,
+          args.since ?? 0,
+          limit
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return {
+            at: Number(r.at),
+            pending: Number(r.pending),
+            executing: Number(r.executing),
+          };
+        });
+      return rows.reverse();
+    }
+
+    /** Rules watching this shard, with the depth this shard must reach. */
+    #depthRules(base: string): Array<{ index: number; threshold: number }> {
+      const matches: Array<{ index: number; threshold: number }> = [];
+      for (let i = 0; i < alertRules.length; i++) {
+        const rule = alertRules[i]!;
+        if (rule.on !== "queue.depth") continue;
+        if (rule.queue !== undefined && rule.queue !== base) continue;
+        matches.push({ index: i, threshold: shardThreshold(rule, base) });
+      }
+      return matches;
+    }
+
+    /**
+     * Emit `queue.depth` when this shard's pending depth crosses a threshold
+     * from below. The crossing latches until depth falls back under the
+     * threshold, so a queue that stays deep alerts once instead of on every
+     * enqueue. The hub call is deferred: a dispatch that is itself part of a
+     * hub-initiated chain would deadlock on a reentrant call.
+     */
+    #checkDepth(): void {
+      const base = baseQueueName(this.#who().key);
+      const rules = this.#depthRules(base);
+      if (rules.length === 0) return;
+      const depth = Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending'`)
+          .toArray()[0]!.n
+      );
+      const raw = metaGet(this.#sql, "depth_alerted");
+      const latched = new Set<number>(raw === undefined ? [] : (JSON.parse(raw) as number[]));
+      const crossed: number[] = [];
+      let changed = false;
+      for (const rule of rules) {
+        if (depth >= rule.threshold) {
+          if (latched.has(rule.index)) continue;
+          latched.add(rule.index);
+          crossed.push(rule.threshold);
+          changed = true;
+        } else if (latched.delete(rule.index)) {
+          changed = true;
+        }
+      }
+      if (changed) metaSet(this.#sql, "depth_alerted", JSON.stringify([...latched]));
+      const env = this.#who().env;
+      for (const threshold of crossed) {
+        const event: AlertEvent = {
+          type: "queue.depth",
+          queue: base,
+          depth,
+          threshold,
+          at: this.#now(),
+        };
+        const notify = retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        });
+        this.ctx.waitUntil(
+          notify.catch((err) =>
+            console.error(`[runmill] queue.depth alert for "${base}" failed`, err)
+          )
+        );
+      }
+    }
+
+    /**
+     * When due work is held back by the rate limit, nothing else will wake the
+     * queue: no item becomes due and no run finishes. The oldest admission in
+     * the window frees a token exactly one window after it was spent.
+     */
+    #nextRateWake(
+      now: number,
+      rate: { max: number; per: number } | undefined,
+      paused: boolean
+    ): number | undefined {
+      if (!rate || paused) return undefined;
+      const due = Number(
+        this.#sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM queue_item WHERE state = 'pending' AND score <= ?`,
+            now
+          )
+          .toArray()[0]!.n
+      );
+      if (due === 0) return undefined;
+      const window = this.#rateWindow(now, rate.per);
+      if (window.length < rate.max) return undefined;
+      return window[window.length - rate.max]! + rate.per;
+    }
+
+    // Index methods
+
+    async upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#writeIndexRow(args.row);
+      this.#pruneReadRows();
+    }
+
+    /** Shared by the index and tag roles, which store the same row shape. */
+    #writeIndexRow(r: IndexRow): void {
+      this.#sql.exec(
+        `INSERT INTO index_run
+           (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
+            parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET
+           status = excluded.status,
+           queue = excluded.queue,
+           error_name = excluded.error_name,
+           updated_at = excluded.updated_at,
+           started_at = excluded.started_at,
+           finished_at = excluded.finished_at,
+           parent_run_id = excluded.parent_run_id,
+           concurrency_key = excluded.concurrency_key,
+           schedule_key = excluded.schedule_key,
+           tags = excluded.tags,
+           attempts = excluded.attempts,
+           batch_key = excluded.batch_key`,
+        r.runId,
+        r.taskId,
+        r.status,
+        r.queue ?? null,
+        r.errorName ?? null,
+        r.createdAt,
+        r.updatedAt,
+        r.startedAt ?? null,
+        r.finishedAt ?? null,
+        r.parentRunId ?? null,
+        r.concurrencyKey ?? null,
+        r.scheduleKey ?? null,
+        r.tags && r.tags.length ? JSON.stringify(r.tags) : null,
+        r.attempts ?? null,
+        r.batchKey ?? null
+      );
+    }
+
+    /** Read one stored index or tag row back into its wire shape. */
+    #readIndexRow(raw: unknown): IndexRow {
+      const r = raw as Record<string, unknown>;
+      return {
+        runId: String(r.run_id) as RunId,
+        taskId: String(r.task_id),
+        status: r.status as RunStatus,
+        queue: r.queue === null ? undefined : String(r.queue),
+        errorName: r.error_name === null ? undefined : String(r.error_name),
+        createdAt: Number(r.created_at),
+        updatedAt: Number(r.updated_at),
+        // Null for a live run, and for any row an engine before v10 wrote.
+        startedAt: r.started_at === null || r.started_at === undefined ? undefined : Number(r.started_at),
+        finishedAt:
+          r.finished_at === null || r.finished_at === undefined ? undefined : Number(r.finished_at),
+        // Null for a root run, for a lane-less or schedule-less run, and for
+        // any row an engine before v11 wrote.
+        parentRunId: nullableText(r.parent_run_id) as RunId | undefined,
+        concurrencyKey: nullableText(r.concurrency_key),
+        scheduleKey: nullableText(r.schedule_key),
+        // Null for an untagged run and for any row an engine before v12 wrote.
+        tags: tagsColumn(r.tags),
+        attempts:
+          r.attempts === null || r.attempts === undefined ? undefined : Number(r.attempts),
+        // Null for a run no batch started and for any row an engine before v14
+        // wrote.
+        batchKey: nullableText(r.batch_key) as BatchId | undefined,
+      };
+    }
+
+    async deleteIndexRun(runId: RunId): Promise<void> {
+      this.#ensure();
+      this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+    }
+
+    /**
+     * Append the optional row filters, shared by the index and tag reads. A row
+     * an engine wrote before the column existed holds NULL, so it drops out of
+     * that filter rather than matching by accident: parentage, lane, and
+     * schedule origin arrived in v11 and the batch key in v14.
+     */
+    #rowFilters(
+      args: {
+        rootOnly?: boolean;
+        concurrencyKey?: string;
+        scheduleKey?: string;
+        batchKey?: BatchId;
+      },
+      where: string[],
+      params: (string | number)[]
+    ): void {
+      if (args.rootOnly === true) where.push(`parent_run_id IS NULL`);
+      if (args.concurrencyKey !== undefined) {
+        where.push(`concurrency_key = ?`);
+        params.push(args.concurrencyKey);
+      }
+      if (args.scheduleKey !== undefined) {
+        where.push(`schedule_key = ?`);
+        params.push(args.scheduleKey);
+      }
+      if (args.batchKey !== undefined) {
+        where.push(`batch_key = ?`);
+        params.push(args.batchKey);
+      }
+    }
+
+    /**
+     * Each index and tag write removes terminal rows past their retention
+     * period. Run objects normally delete these rows themselves. The write
+     * cleanup handles missed deletes and older data. Non-terminal rows do not
+     * expire.
+     */
+    #pruneReadRows(): void {
+      const now = Date.now();
+      this.#sql.exec(
+        `DELETE FROM index_run
+         WHERE (status IN ('completed', 'canceled') AND updated_at < ?)
+            OR (status = 'failed' AND updated_at < ?)`,
+        now - retention.completedMs,
+        now - retention.failedMs
+      );
+    }
+
+    async indexQuery(args: {
+      env: string;
+      key: string;
+      since: number;
+      until: number;
+      status?: RunStatus;
+      taskId?: string;
+      rootOnly?: boolean;
+      concurrencyKey?: string;
+      scheduleKey?: string;
+      batchKey?: BatchId;
+      limit: number;
+    }): Promise<IndexRow[]> {
+      this.#ensure();
+      // Initialize the shard identity on read because an empty shard is valid.
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#assertRole("index", "indexQuery");
+      const where: string[] = [`updated_at >= ?`, `updated_at <= ?`];
+      const params: (string | number)[] = [args.since, args.until];
+      if (args.status) {
+        where.push(`status = ?`);
+        params.push(args.status);
+      }
+      if (args.taskId) {
+        where.push(`task_id = ?`);
+        params.push(args.taskId);
+      }
+      this.#rowFilters(args, where, params);
+      params.push(args.limit);
+      return this.#sql
+        .exec(
+          `SELECT * FROM index_run WHERE ${where.join(" AND ")}
+           ORDER BY updated_at DESC LIMIT ?`,
+          ...params
+        )
+        .toArray()
+        .map((raw) => this.#readIndexRow(raw));
+    }
+
+    /**
+     * One page of this shard's rows in run id order, for a caller that walks a
+     * shard to its end rather than taking the newest few.
+     *
+     * `indexQuery` answers a listing: newest first, capped, one call per shard.
+     * That shape cannot page, so a bulk action resolving a filter would either
+     * miss rows past the limit or hold every shard's rows in one reply. Run ids
+     * are UUIDv7 TypeIDs, so ordering by run id is ordering by creation time
+     * and `after` is a stable cursor: the same page read twice returns the same
+     * rows, and a resolve resumed after a reset continues where it stopped.
+     */
+    async indexScan(args: {
+      env: string;
+      key: string;
+      since: number;
+      until: number;
+      status?: RunStatus;
+      taskId?: string;
+      rootOnly?: boolean;
+      concurrencyKey?: string;
+      scheduleKey?: string;
+      batchKey?: BatchId;
+      /** Exclusive lower bound on run id. Omit for the first page. */
+      after?: RunId;
+      limit: number;
+    }): Promise<IndexRow[]> {
+      this.#ensure();
+      // Initialize the shard identity on read, because an empty shard is valid
+      // and a resolve walks buckets that may hold nothing at all.
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#assertRole("index", "indexScan");
+      const where: string[] = [`updated_at >= ?`, `updated_at <= ?`];
+      const params: (string | number)[] = [args.since, args.until];
+      if (args.status) {
+        where.push(`status = ?`);
+        params.push(args.status);
+      }
+      if (args.taskId) {
+        where.push(`task_id = ?`);
+        params.push(args.taskId);
+      }
+      this.#rowFilters(args, where, params);
+      if (args.after !== undefined) {
+        where.push(`run_id > ?`);
+        params.push(args.after);
+      }
+      params.push(args.limit);
+      return this.#sql
+        .exec(
+          `SELECT * FROM index_run WHERE ${where.join(" AND ")}
+           ORDER BY run_id ASC LIMIT ?`,
+          ...params
+        )
+        .toArray()
+        .map((raw) => this.#readIndexRow(raw));
+    }
+
+    /**
+     * Aggregate this shard's rows for the metrics plane. Counts are grouped
+     * inside the object and durations are sampled, so the reply stays a fixed
+     * small size no matter how many runs the shard holds. The caller merges
+     * one slice per index object.
+     */
+    async indexMetrics(args: {
+      env: string;
+      key: string;
+      since: number;
+      until: number;
+      /** Series bucket width. Bucket indexes are relative to `since`. */
+      bucketMs: number;
+    }): Promise<IndexMetricsSlice> {
+      this.#ensure();
+      // An empty shard is a valid read, so adopt the identity here too.
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#assertRole("index", "indexMetrics");
+      const buckets = this.#sql
+        .exec(
+          `SELECT CAST((updated_at - ?) / ? AS INTEGER) AS b, status, COUNT(*) AS n
+           FROM index_run WHERE updated_at >= ? AND updated_at <= ?
+           GROUP BY b, status`,
+          args.since,
+          Math.max(1, args.bucketMs),
+          args.since,
+          args.until
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return { bucket: Number(r.b), status: r.status as RunStatus, count: Number(r.n) };
+        });
+      const tasks = this.#sql
+        .exec(
+          `SELECT task_id, COUNT(*) AS n FROM index_run
+           WHERE updated_at >= ? AND updated_at <= ? GROUP BY task_id`,
+          args.since,
+          args.until
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return { taskId: String(r.task_id), runs: Number(r.n) };
+        });
+
+      // Newest finished rows first, so the sample is a recency slice when the
+      // shard holds more finished runs than the caps allow.
+      const samples: Array<{ taskId: string; at: number; durationMs: number }> = [];
+      const perTask = new Map<string, number>();
+      let capped = false;
+      for (const raw of this.#sql
+        .exec(
+          `SELECT task_id, updated_at, started_at, finished_at FROM index_run
+           WHERE updated_at >= ? AND updated_at <= ?
+             AND started_at IS NOT NULL AND finished_at IS NOT NULL
+           ORDER BY updated_at DESC LIMIT ?`,
+          args.since,
+          args.until,
+          // One extra row tells the caller a cap was reached.
+          METRICS_SAMPLES_PER_SHARD + 1
+        )
+        .toArray()) {
+        if (samples.length >= METRICS_SAMPLES_PER_SHARD) {
+          capped = true;
+          break;
+        }
+        const r = raw as Record<string, unknown>;
+        const taskId = String(r.task_id);
+        const taken = perTask.get(taskId) ?? 0;
+        if (taken >= METRICS_SAMPLES_PER_TASK_PER_SHARD) {
+          capped = true;
+          continue;
+        }
+        const durationMs = Number(r.finished_at) - Number(r.started_at);
+        // A run whose stamps came from different virtual clocks can read
+        // backwards. Drop it rather than let it drag a percentile negative.
+        if (durationMs < 0) continue;
+        perTask.set(taskId, taken + 1);
+        samples.push({ taskId, at: Number(r.updated_at), durationMs });
+      }
+      return { buckets, tasks, samples, capped };
+    }
+
+    // Schedule methods
+
+    /**
+     * Apply a schedule specification idempotently on each deployment.
+     * `active: false` disables the schedule in this environment but retains
+     * its specification.
+     */
+    async configureSchedule(args: {
+      env: string;
+      key: string;
+      taskId: string;
+      queue: string;
+      cron?: string;
+      everyMs?: number;
+      timezone?: string;
+      active: boolean;
+      payloadJson?: string;
+    }): Promise<ScheduleState> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "schedule", key: args.key });
+      this.#assertRole("schedule", "configureSchedule");
+      const now = this.#now();
+      const spec: ScheduleSpec = {
+        taskId: args.taskId,
+        queue: args.queue,
+        cron: args.cron,
+        everyMs: args.everyMs,
+        timezone: args.timezone,
+        active: args.active,
+        anchor: now,
+        payloadJson: args.payloadJson,
+      };
+      if (spec.active && spec.cron === undefined && spec.everyMs === undefined) {
+        throw new EngineError(`schedule "${args.key}" needs a cron expression or an interval`);
+      }
+      metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
+      const base = {
+        taskId: spec.taskId,
+        cron: spec.cron,
+        everyMs: spec.everyMs,
+        timezone: spec.timezone,
+      };
+      if (!spec.active) {
+        await this.ctx.storage.deleteAlarm();
+        await this.#unregisterWithHub();
+        return { active: false, ...base };
+      }
+      const next = this.#nextTick(spec, now);
+      metaSet(this.#sql, "next_tick", String(next));
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next - this.#clockOffset));
+      await this.#registerWithHub(spec.taskId, next);
+      return { active: true, nextTick: next, ...base };
+    }
+
+    async scheduleState(): Promise<ScheduleState> {
+      this.#ensure();
+      // A schedule absent from this environment has no stored state or ticks.
+      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      this.#assertRole("schedule", "scheduleState");
+      const spec = this.#loadScheduleSpec();
+      if (!spec) return { active: false };
+      const nextRaw = metaGet(this.#sql, "next_tick");
+      return {
+        active: spec.active,
+        taskId: spec.taskId,
+        cron: spec.cron,
+        everyMs: spec.everyMs,
+        timezone: spec.timezone,
+        nextTick: nextRaw === undefined ? undefined : Number(nextRaw),
+      };
+    }
+
+    /**
+     * Delete a dynamic schedule and its stored specification. This differs
+     * from deactivation, which retains the specification.
+     */
+    async deleteSchedule(): Promise<boolean> {
+      this.#assertRole("schedule", "deleteSchedule");
+      this.#ensure();
+      const existed = this.#loadScheduleSpec() !== undefined;
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick')`);
+      await this.ctx.storage.deleteAlarm();
+      await this.#unregisterWithHub();
+      return existed;
+    }
+
+    /**
+     * Run the tick and re-arm the alarm on demand. The alert hub's watchdog
+     * calls this to revive a schedule whose own alarm never fired, because one
+     * Durable Object cannot invoke another object's `alarm()`.
+     */
+    async kickSchedule(): Promise<ScheduleState> {
+      this.#ensure();
+      // The watchdog may hold a registry row for a schedule this deployment no
+      // longer configures. Report it as inactive instead of throwing.
+      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      this.#assertRole("schedule", "kickSchedule");
+      await this.#scheduleTick({ viaHub: true });
+      return this.scheduleState();
+    }
+
+    /**
+     * Keep the hub's watchdog registry current. A failed update only costs
+     * detection accuracy, so it never blocks the schedule.
+     */
+    async #registerWithHub(taskId: string, nextTick: number): Promise<void> {
+      const who = this.#who();
+      try {
+        await retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
+          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick });
+        });
+      } catch (err) {
+        console.error(`[runmill] schedule registry update for "${who.key}" failed`, err);
+      }
+    }
+
+    async #unregisterWithHub(): Promise<void> {
+      const who = this.#who();
+      try {
+        await retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
+          return hub.unregisterSchedule({ env: who.env, key: who.key });
+        });
+      } catch (err) {
+        console.error(`[runmill] schedule registry removal for "${who.key}" failed`, err);
+      }
+    }
+
+    #loadScheduleSpec(): ScheduleSpec | undefined {
+      const raw = metaGet(this.#sql, "schedule_spec");
+      return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleSpec);
+    }
+
+    #nextTick(spec: ScheduleSpec, from: number): number {
+      if (spec.cron !== undefined) {
+        const next = new Cron(spec.cron, { timezone: spec.timezone }).nextRun(new Date(from));
+        if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+        return next.getTime();
+      }
+      const every = spec.everyMs!;
+      const elapsed = Math.max(0, from - spec.anchor);
+      return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
+    }
+
+    /**
+     * Fire the latest due tick and expire older ticks when the object wakes
+     * late. A deterministic idempotency key prevents duplicate runs if an
+     * alarm fires twice.
+     *
+     * `viaHub` marks a tick the alert hub started. The hub is awaiting this
+     * call, so calling back into it would deadlock: it keeps its own registry
+     * row and reports the missed ticks itself.
+     */
+    async #scheduleTick(tickOpts: { viaHub?: boolean } = {}): Promise<void> {
+      const spec = this.#loadScheduleSpec();
+      if (!spec?.active) return;
+      const now = this.#now();
+      let next = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
+      const due: number[] = [];
+      while (next <= now && due.length < 1000) {
+        due.push(next);
+        next = this.#nextTick(spec, next);
+      }
+      if (due.length > 1) {
+        console.warn(
+          `[runmill] schedule ${this.#who().key}: ${due.length - 1} stale tick(s) expired`
+        );
+        // Report expired ticks because no run will exist for them.
+        if (!tickOpts.viaHub) await this.#alertScheduleMissed(spec, due);
+      }
+      if (due.length > 0) {
+        const tick = due[due.length - 1]!;
+        // The tick's idempotency key also routes it, so a repeated alarm
+        // reaches the shard that already holds the key and deduplicates.
+        const idempotencyKey = `sched:${this.#who().key}:${tick}`;
+        const shardKey = queueShardKey(
+          spec.queue,
+          shardIndexFor(idempotencyKey, shardsOf(spec.queue))
+        );
+        const queue = this.#stubFor(queueDOName(this.#who().env, shardKey)) as {
+          enqueue(item: {
+            env: string;
+            queue: string;
+            taskId: string;
+            payload: string;
+            idempotencyKey: string;
+          }): Promise<{ runId: RunId }>;
+        };
+        await queue.enqueue({
+          env: this.#who().env,
+          queue: shardKey,
+          taskId: spec.taskId,
+          payload: spec.payloadJson ?? superjson.stringify({ scheduledAt: new Date(tick) }),
+          idempotencyKey,
+        });
+      }
+      metaSet(this.#sql, "next_tick", String(next));
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next - this.#clockOffset));
+      if (!tickOpts.viaHub) await this.#registerWithHub(spec.taskId, next);
+    }
+
+    /** Emit `schedule.missed` without allowing alert errors to block the tick. */
+    async #alertScheduleMissed(spec: ScheduleSpec, due: number[]): Promise<void> {
+      if (!alertRules.some((r) => r.on === "schedule.missed")) return;
+      const who = this.#who();
+      const event: AlertEvent = {
+        type: "schedule.missed",
+        scheduleId: who.key,
+        taskId: spec.taskId,
+        missedTicks: due.length - 1,
+        lastMissedAt: due[due.length - 2]!,
+        at: this.#now(),
+      };
+      try {
+        await retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
+          return hub.notifyAlert({ env: who.env, event });
+        });
+      } catch (err) {
+        console.error(`[runmill] schedule.missed alert for "${who.key}" failed`, err);
+      }
+    }
+
+    // Alert methods
+
+    /**
+     * Route an engine event through the configured rules. Unthrottled rules
+     * deliver every occurrence. Throttled rules deliver the first occurrence
+     * immediately, then group the rest in a digest when the alarm closes the
+     * window.
+     */
+    async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      await this.#routeAlert(args.env, args.event);
+    }
+
+    /**
+     * Match an event against the rules and deliver or group it. Group state is
+     * stored before delivery is awaited so concurrent notifications cannot
+     * both send the first alert of a window.
+     */
+    async #routeAlert(envName: string, event: AlertEvent): Promise<void> {
+      const now = this.#now();
+      for (let i = 0; i < alertRules.length; i++) {
+        const rule = alertRules[i]!;
+        if (rule.on !== event.type) continue;
+        if (event.type === "queue.depth") {
+          if (rule.queue !== undefined && rule.queue !== event.queue) continue;
+          // The event names the shard threshold it crossed. Matching it exactly
+          // keeps two rules on one queue from each delivering both crossings.
+          if (shardThreshold(rule, event.queue) !== event.threshold) continue;
+        }
+        const key = this.#groupKey(i, event);
+        const row = this.#groupRow(key);
+        // An open throttle window, an acknowledged group, and a snoozed group
+        // all count the occurrence instead of delivering it.
+        if (row && (rule.throttleMs > 0 || this.#groupSuppressed(row, now))) {
+          this.#sql.exec(
+            `UPDATE alert_group SET suppressed = suppressed + 1, last_event = ? WHERE key = ?`,
+            JSON.stringify(event),
+            key
+          );
+          continue;
+        }
+        if (rule.throttleMs > 0) {
+          this.#sql.exec(
+            `INSERT INTO alert_group (key, rule_idx, window_start, suppressed, last_event, digest_at, acked, snoozed_until)
+             VALUES (?, ?, ?, 0, ?, ?, 0, NULL)`,
+            key,
+            i,
+            now,
+            JSON.stringify(event),
+            now + rule.throttleMs
+          );
+          await this.#armAlertAlarm();
+        }
+        await this.#deliver(rule.channels, { kind: "alert", env: envName, event });
+      }
+    }
+
+    /** Group row key. The rule index keeps two rules on one event apart. */
+    #groupKey(ruleIdx: number, event: AlertEvent): string {
+      return `${ruleIdx}:${alertGroupKey(event)}`;
+    }
+
+    #groupRow(key: string): Record<string, unknown> | undefined {
+      const rows = this.#sql.exec(`SELECT * FROM alert_group WHERE key = ?`, key).toArray();
+      return rows.length ? (rows[0] as Record<string, unknown>) : undefined;
+    }
+
+    /** An acknowledged or snoozed group delivers nothing. */
+    #groupSuppressed(row: Record<string, unknown>, now: number): boolean {
+      if (Number(row.acked ?? 0) === 1) return true;
+      const until = row.snoozed_until;
+      return until !== null && until !== undefined && Number(until) > now;
+    }
+
+    /**
+     * Close elapsed throttle windows. Groups with suppressed occurrences send
+     * one digest. Windows without suppressed events expire, so the next event
+     * sends an alert immediately. A snoozed group's window extends to the end
+     * of the snooze, so its digest reports everything the snooze held back.
+     */
+    async #flushDigests(): Promise<void> {
+      const envName = this.#who().env;
+      const now = this.#now();
+      const due = this.#sql.exec(`SELECT * FROM alert_group WHERE digest_at <= ?`, now).toArray();
+      for (const raw of due) {
+        const row = raw as Record<string, unknown>;
+        const key = String(row.key);
+        const snoozedUntil =
+          row.snoozed_until === null || row.snoozed_until === undefined
+            ? undefined
+            : Number(row.snoozed_until);
+        if (snoozedUntil !== undefined && snoozedUntil > now) {
+          this.#sql.exec(`UPDATE alert_group SET digest_at = ? WHERE key = ?`, snoozedUntil, key);
+          continue;
+        }
+        this.#sql.exec(`DELETE FROM alert_group WHERE key = ?`, key);
+        if (Number(row.acked ?? 0) === 1) continue; // An acknowledged window sends no digest.
+        const suppressed = Number(row.suppressed);
+        const rule = alertRules[Number(row.rule_idx)];
+        const event = JSON.parse(String(row.last_event)) as AlertEvent | null;
+        if (suppressed > 0 && rule && event) {
+          await this.#deliver(rule.channels, {
+            kind: "digest",
+            env: envName,
+            event,
+            count: suppressed,
+            windowMs: now - Number(row.window_start),
+          });
+        }
+      }
+    }
+
+    /**
+     * Deliver to each named channel with one inline attempt. A failed alert or
+     * digest moves to the outbox, which the hub alarm retries with backoff. A
+     * test delivery reports its outcome to the caller instead, so it is never
+     * queued.
+     */
+    async #deliver(
+      channels: string[],
+      delivery: AlertDelivery
+    ): Promise<Array<{ channel: string; ok: boolean; error?: string }>> {
+      const results: Array<{ channel: string; ok: boolean; error?: string }> = [];
+      for (const name of channels) {
+        const error = await this.#attempt(name, delivery);
+        const queued = error !== undefined && delivery.kind !== "test" && !!alertChannels[name];
+        this.#logAttempt(name, delivery, error === undefined ? "sent" : "failed", error);
+        if (queued) {
+          this.#sql.exec(
+            `INSERT INTO alert_outbox (due_at, attempts, channel, delivery) VALUES (?, ?, ?, ?)`,
+            this.#now() + this.#retryDelay(1),
+            1,
+            name,
+            JSON.stringify(delivery)
+          );
+          await this.#armAlertAlarm();
+        }
+        results.push({ channel: name, ok: error === undefined, error });
+      }
+      return results;
+    }
+
+    /** Send once. Returns the failure message, or undefined on success. */
+    async #attempt(name: string, delivery: AlertDelivery): Promise<string | undefined> {
+      const channel = alertChannels[name];
+      // An unknown channel name is a configuration error, not a flaky send, so
+      // it fails permanently instead of entering the outbox.
+      if (!channel) return `unknown alert channel "${name}"`;
+      try {
+        await channel.send(delivery, { vars: this.env as Record<string, unknown> });
+        return undefined;
+      } catch (err) {
+        const error = err instanceof Error ? err.message : String(err);
+        console.error(`[runmill] alert delivery via "${name}" failed: ${error}`);
+        return error;
+      }
+    }
+
+    /** Record one attempt. `"gave-up"` marks the last attempt of a delivery. */
+    #logAttempt(
+      name: string,
+      delivery: AlertDelivery,
+      status: AlertActivityRow["status"],
+      detail?: string
+    ): void {
+      this.#sql.exec(
+        `INSERT INTO alert_activity (at, kind, event_type, channel, status, detail)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        this.#now(),
+        delivery.kind,
+        delivery.event.type,
+        name,
+        status,
+        detail ?? null
+      );
+      this.#sql.exec(
+        `DELETE FROM alert_activity
+         WHERE seq <= (SELECT MAX(seq) FROM alert_activity) - ?`,
+        ALERT_ACTIVITY_CAP
+      );
+    }
+
+    /** Backoff after `attempts` failed sends, doubling up to the cap. */
+    #retryDelay(attempts: number): number {
+      return Math.min(ALERT_RETRY_BASE_MS * 2 ** (attempts - 1), ALERT_RETRY_MAX_MS);
+    }
+
+    /**
+     * Retry the deliveries whose backoff elapsed. A delivery that never
+     * succeeds is dropped after the attempt cap, and its last attempt is
+     * logged with a status of its own so the activity log shows it gave up.
+     */
+    async #drainOutbox(): Promise<void> {
+      const now = this.#now();
+      const due = this.#sql
+        .exec(`SELECT * FROM alert_outbox WHERE due_at <= ? ORDER BY seq`, now)
+        .toArray();
+      for (const raw of due) {
+        const row = raw as Record<string, unknown>;
+        const seq = Number(row.seq);
+        const channel = String(row.channel);
+        const attempts = Number(row.attempts) + 1;
+        const delivery = JSON.parse(String(row.delivery)) as AlertDelivery;
+        const error = await this.#attempt(channel, delivery);
+        if (error === undefined || attempts >= ALERT_DELIVERY_ATTEMPTS) {
+          // Retiring the outbox row and writing the terminal activity line are
+          // one transaction: the delete is what makes this row unreachable, so
+          // a throw in between would drop the `sent` or `gave-up` line from the
+          // activity feed with no later tick able to notice it is missing.
+          this.ctx.storage.transactionSync(() => {
+            this.#sql.exec(`DELETE FROM alert_outbox WHERE seq = ?`, seq);
+            this.#logAttempt(channel, delivery, error === undefined ? "sent" : "gave-up", error);
+          });
+          if (error !== undefined) {
+            console.error(
+              `[runmill] alert delivery via "${channel}" gave up after ${attempts} attempts`
+            );
+          }
+          continue;
+        }
+        this.#sql.exec(
+          `UPDATE alert_outbox SET attempts = ?, due_at = ? WHERE seq = ?`,
+          attempts,
+          now + this.#retryDelay(attempts),
+          seq
+        );
+        this.#logAttempt(channel, delivery, "failed", error);
+      }
+    }
+
+    /**
+     * One alarm serves the hub: it closes digest windows, retries queued
+     * deliveries, sweeps the schedule registry, and re-arms once for whichever
+     * of those comes first.
+     */
+    async #alertAlarm(): Promise<void> {
+      await this.#flushDigests();
+      await this.#drainOutbox();
+      await this.#sweepSchedules();
+      await this.#armAlertAlarm();
+    }
+
+    /** Arm the hub alarm for the earliest digest, retry, or sweep. */
+    async #armAlertAlarm(): Promise<void> {
+      const first = (sql: string): number | undefined => {
+        const value = this.#sql.exec(sql).toArray()[0]?.n;
+        return value === null || value === undefined ? undefined : Number(value);
+      };
+      const at = [
+        first(`SELECT MIN(digest_at) AS n FROM alert_group`),
+        first(`SELECT MIN(due_at) AS n FROM alert_outbox`),
+        this.#nextSweepAt(),
+      ].filter((value): value is number => value !== undefined);
+      if (at.length === 0) return;
+      await this.ctx.storage.setAlarm(
+        Math.max(Date.now() + 1, Math.min(...at) - this.#clockOffset)
+      );
+    }
+
+    /** Next watchdog sweep, or undefined while no schedule is registered. */
+    #nextSweepAt(): number | undefined {
+      const registered = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM schedule_registry`).toArray()[0]!.n
+      );
+      if (registered === 0) return undefined;
+      const stored = metaGet(this.#sql, "sweep_at");
+      if (stored !== undefined) return Number(stored);
+      const at = this.#now() + SCHEDULE_SWEEP_MS;
+      metaSet(this.#sql, "sweep_at", String(at));
+      return at;
+    }
+
+    /**
+     * Revive schedules whose next tick passed without their own alarm firing.
+     * Recovery matters even when no rule watches `schedule.missed`, so the
+     * sweep runs whenever schedules are registered and only the notification
+     * depends on a rule.
+     */
+    async #sweepSchedules(): Promise<void> {
+      const now = this.#now();
+      const stored = metaGet(this.#sql, "sweep_at");
+      if (stored !== undefined && now < Number(stored)) return;
+      metaSet(this.#sql, "sweep_at", String(now + SCHEDULE_SWEEP_MS));
+      const envName = this.#who().env;
+      const overdue = this.#sql
+        .exec(`SELECT * FROM schedule_registry WHERE next_tick + ? <= ?`, SCHEDULE_GRACE_MS, now)
+        .toArray();
+      for (const raw of overdue) {
+        const row = raw as Record<string, unknown>;
+        const key = String(row.key);
+        const nextTick = Number(row.next_tick);
+        console.warn(
+          `[runmill] schedule "${key}" is ${now - nextTick} ms past its tick; re-arming it`
+        );
+        let armed: number | undefined;
+        try {
+          armed = (
+            await retryDOCall(() =>
+              (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule()
+            )
+          ).nextTick;
+        } catch (err) {
+          console.error(`[runmill] re-arming schedule "${key}" failed`, err);
+        }
+        // A schedule that stays dead is reported at most once per sweep, not on
+        // every sweep, so pushing the row a full interval ahead is enough.
+        this.#sql.exec(
+          `UPDATE schedule_registry SET next_tick = ?, updated_at = ? WHERE key = ?`,
+          armed !== undefined && armed > now ? armed : now + SCHEDULE_SWEEP_MS,
+          now,
+          key
+        );
+        if (!alertRules.some((rule) => rule.on === "schedule.missed")) continue;
+        await this.#routeAlert(envName, {
+          type: "schedule.missed",
+          scheduleId: key,
+          taskId: row.task_id === null ? undefined : String(row.task_id),
+          missedTicks: 1,
+          lastMissedAt: nextTick,
+          overdueMs: now - nextTick,
+          at: now,
+        });
+      }
+    }
+
+    /**
+     * Record a schedule's next tick for the watchdog. Schedules refresh this
+     * on every configure and tick, which keeps the hub current without polling
+     * every schedule object on every sweep.
+     */
+    async registerSchedule(args: {
+      env: string;
+      key: string;
+      taskId: string;
+      nextTick: number;
+    }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      this.#sql.exec(
+        `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET
+           task_id = excluded.task_id,
+           next_tick = excluded.next_tick,
+           updated_at = excluded.updated_at`,
+        args.key,
+        args.taskId,
+        args.nextTick,
+        this.#now()
+      );
+      await this.#armAlertAlarm();
+    }
+
+    /**
+     * Every schedule key the watchdog knows about. Dynamic schedule keys are
+     * not derivable from a deployment's code, so this registry is the only
+     * enumeration of the schedules an environment created.
+     */
+    async listSchedules(args: { env: string }): Promise<string[]> {
+      this.#ensure();
+      // A hub that never saw an alert or a schedule holds no registry.
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      return this.#sql
+        .exec(`SELECT key FROM schedule_registry ORDER BY key`)
+        .toArray()
+        .map((row) => String((row as Record<string, unknown>).key));
+    }
+
+    /** Stop watching a schedule that was deleted or deactivated. */
+    async unregisterSchedule(args: { env: string; key: string }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, args.key);
+    }
+
+    /**
+     * Stop deliveries for a group's current window. The window still closes on
+     * schedule and sends no digest, so the next event opens a new window and
+     * alerts again. A rule without a throttle keeps no group of its own, so an
+     * acknowledgement creates one that holds only this state.
+     */
+    async ackAlert(args: { env: string; key: string }): Promise<{ ok: boolean; group?: AlertGroupRow }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      if (!this.#ensureGroup(args.key)) return { ok: false };
+      this.#sql.exec(`UPDATE alert_group SET acked = 1 WHERE key = ?`, args.key);
+      await this.#armAlertAlarm();
+      return { ok: true, group: this.#groupOf(args.key) };
+    }
+
+    /**
+     * Hold a group quiet until `until`. Occurrences still count, and the
+     * digest that fires when the snooze ends reports them.
+     */
+    async snoozeAlert(args: {
+      env: string;
+      key: string;
+      until: number;
+    }): Promise<{ ok: boolean; group?: AlertGroupRow }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      if (!this.#ensureGroup(args.key, args.until)) return { ok: false };
+      // The window has to outlast the snooze, or the digest would fire while
+      // the group is still quiet.
+      this.#sql.exec(
+        `UPDATE alert_group SET snoozed_until = ?, digest_at = MAX(digest_at, ?) WHERE key = ?`,
+        args.until,
+        args.until,
+        args.key
+      );
+      await this.#armAlertAlarm();
+      return { ok: true, group: this.#groupOf(args.key) };
+    }
+
+    /** Every open group with its window, counters, and control state. */
+    async listAlertGroups(args: { env: string }): Promise<AlertGroupRow[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      return this.#sql
+        .exec(`SELECT * FROM alert_group ORDER BY window_start DESC`)
+        .toArray()
+        .map((row) => this.#toGroup(row as Record<string, unknown>));
+    }
+
+    /**
+     * Row an ack or snooze acts on, created when the rule keeps no group of
+     * its own. The key carries the rule index, so a key naming no configured
+     * rule is rejected instead of leaving an orphan row behind.
+     */
+    #ensureGroup(key: string, digestAt?: number): boolean {
+      if (this.#groupRow(key)) return true;
+      const m = /^(\d+):/.exec(key);
+      const idx = m ? Number(m[1]) : -1;
+      const rule = alertRules[idx];
+      if (!rule) return false;
+      const now = this.#now();
+      this.#sql.exec(
+        `INSERT INTO alert_group (key, rule_idx, window_start, suppressed, last_event, digest_at, acked, snoozed_until)
+         VALUES (?, ?, ?, 0, 'null', ?, 0, NULL)`,
+        key,
+        idx,
+        now,
+        digestAt ?? now + (rule.throttleMs > 0 ? rule.throttleMs : ALERT_CONTROL_WINDOW_MS)
+      );
+      return true;
+    }
+
+    #groupOf(key: string): AlertGroupRow | undefined {
+      const row = this.#groupRow(key);
+      return row === undefined ? undefined : this.#toGroup(row);
+    }
+
+    #toGroup(row: Record<string, unknown>): AlertGroupRow {
+      const rule = alertRules[Number(row.rule_idx)];
+      const lastEvent = String(row.last_event);
+      return {
+        key: String(row.key),
+        rule: rule ? { on: rule.on, channels: rule.channels } : undefined,
+        windowStart: Number(row.window_start),
+        digestAt: Number(row.digest_at),
+        suppressed: Number(row.suppressed),
+        acked: Number(row.acked ?? 0) === 1,
+        snoozedUntil:
+          row.snoozed_until === null || row.snoozed_until === undefined
+            ? undefined
+            : Number(row.snoozed_until),
+        lastEvent: lastEvent === "null" ? undefined : (JSON.parse(lastEvent) as AlertEvent),
+      };
+    }
+
+    /** Send a test event to selected channels. */
+    async sendTestAlert(args: {
+      env: string;
+      channel: string;
+    }): Promise<{ ok: boolean; error?: string }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      const [result] = await this.#deliver([args.channel], {
+        kind: "test",
+        env: args.env,
+        event: { type: "test", at: Date.now() },
+      });
+      return { ok: result!.ok, error: result!.error };
+    }
+
+    /** Return recent delivery outcomes in newest-first order. */
+    async alertActivity(args: { env: string; limit?: number }): Promise<AlertActivityRow[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      return this.#sql
+        .exec(
+          `SELECT * FROM alert_activity ORDER BY seq DESC LIMIT ?`,
+          Math.min(args.limit ?? 100, ALERT_ACTIVITY_CAP)
+        )
+        .toArray()
+        .map((row) => ({
+          seq: Number(row.seq),
+          at: Number(row.at),
+          kind: row.kind as AlertDelivery["kind"],
+          eventType: row.event_type as AlertEvent["type"],
+          channel: String(row.channel),
+          status: row.status as "sent" | "failed",
+          detail: row.detail === null ? undefined : String(row.detail),
+        }));
+    }
+
+    // Waitpoint token methods
+
+    /**
+     * Record which run owns a user-keyed waitpoint and hand back a completion
+     * that arrived before this run parked. The registering run applies the
+     * result to its own waitpoint: it is awaiting this call, so completing the
+     * waitpoint from here would re-enter a run that is still suspending.
+     */
+    async registerToken(args: {
+      env: string;
+      key: string;
+      runId: RunId;
+    }): Promise<{ buffered?: string }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "token", key: args.key });
+      this.#assertRole("token", "registerToken");
+      // A later run may reuse a stable id, so its registration replaces the old one.
+      metaSet(this.#sql, "token_run", args.runId);
+      // A token is single use, so the row leaves with the first registration.
+      const buffered = this.#takeBufferedResult(args.key);
+      return buffered === undefined ? {} : { buffered };
+    }
+
+    /**
+     * Complete a waitpoint by its stable id. A completion that arrives before
+     * any run waits is buffered and delivered when a run registers on the id.
+     * Returns false when the token already produced a result: a run consumed
+     * it, or a buffered completion is already holding the slot. The first
+     * completion of a token wins and a later one cannot replace it.
+     */
+    async completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "token", key: args.key });
+      this.#assertRole("token", "completeTokenById");
+      const runId = metaGet(this.#sql, "token_run") as RunId | undefined;
+      if (runId !== undefined) {
+        const run = this.#stubFor(runDOName(args.env, runId)) as RunStubApi;
+        const completed = await run.completeWaitpoint(args.key, args.resultJson);
+        // Either outcome closes the token: the completion was delivered, or
+        // the run is no longer waiting on it, which is what a canceled run and
+        // an already consumed token both look like. A token nothing can resume
+        // does not belong in a list of what is outstanding. This runs after
+        // the completion, never before it.
+        await this.#unregisterWaitpoint(args.key);
+        return completed;
+      }
+      if (this.#bufferedResultLive(args.key)) return false;
+      const now = this.#now();
+      this.#sql.exec(
+        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
+        args.key,
+        args.resultJson,
+        now,
+        now + TOKEN_BUFFER_TTL_MS
+      );
+      // A completion with nobody waiting stays listed, as `buffered`: the
+      // result is now owed to a run rather than by one, and someone reading
+      // the list should see a token in that state instead of nothing at all.
+      await this.#registerWaitpoint({ tokenId: args.key, createdAt: now, state: "buffered" });
+      return true;
+    }
+
+    /**
+     * Read and remove the buffered completion for a token. An expired row
+     * counts as absent; either way the row is gone afterwards.
+     */
+    #takeBufferedResult(key: string): string | undefined {
+      const rows = this.#sql
+        .exec(`SELECT result, expires_at FROM token_result WHERE key = ?`, key)
+        .toArray();
+      const row = rows[0] as Record<string, unknown> | undefined;
+      if (row === undefined) return undefined;
+      this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
+      return Number(row.expires_at) <= this.#now() ? undefined : String(row.result);
+    }
+
+    // Waitpoint directory methods
+    //
+    // One object per environment lists the tokens that are still open. Every
+    // write into it is best effort, made after the call it follows has already
+    // decided its own result: a directory that is down, slow, or running older
+    // code costs a stale listing and never a lost completion.
+
+    /**
+     * Record a waitpoint token as open. Registration repeats: a run parked on
+     * a token registers on every replay pass, and `wait.createToken` registers
+     * on every pass that mints its JWT, so the row is an upsert. `createdAt`
+     * is kept from the first registration, and a later one only fills in what
+     * it knows, so a token minted outside a run gains its run and task when a
+     * run finally parks on it.
+     */
+    async registerWaitpoint(args: {
+      env: string;
+      tokenId: string;
+      runId?: RunId;
+      taskId?: string;
+      createdAt: number;
+      timeoutAt?: number;
+      state?: WaitpointState;
+    }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
+      this.#assertRole("tokendir", "registerWaitpoint");
+      this.#sql.exec(
+        `INSERT INTO token_directory
+           (token_id, run_id, task_id, state, created_at, timeout_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(token_id) DO UPDATE SET
+           run_id = COALESCE(excluded.run_id, run_id),
+           task_id = COALESCE(excluded.task_id, task_id),
+           state = excluded.state,
+           timeout_at = COALESCE(excluded.timeout_at, timeout_at),
+           updated_at = excluded.updated_at`,
+        args.tokenId,
+        args.runId ?? null,
+        args.taskId ?? null,
+        args.state ?? "outstanding",
+        args.createdAt,
+        args.timeoutAt ?? null,
+        this.#now()
+      );
+      this.#trimWaitpoints();
+    }
+
+    /**
+     * Drop a token that is no longer open: its completion was delivered, or a
+     * buffered completion it was holding has been consumed by a run.
+     */
+    async unregisterWaitpoint(args: { env: string; tokenId: string }): Promise<void> {
+      this.#ensure();
+      // A directory no call has ever reached holds nothing to remove, and
+      // adopting it here would create an object to delete a row from.
+      if (metaGet(this.#sql, "do_role") === undefined) return;
+      this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
+      this.#assertRole("tokendir", "unregisterWaitpoint");
+      this.#sql.exec(`DELETE FROM token_directory WHERE token_id = ?`, args.tokenId);
+    }
+
+    /** Open waitpoint tokens, newest first. */
+    async listWaitpoints(args: { env: string; limit?: number }): Promise<WaitpointRow[]> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
+      this.#assertRole("tokendir", "listWaitpoints");
+      this.#sweepWaitpoints();
+      return this.#sql
+        .exec(
+          `SELECT * FROM token_directory ORDER BY created_at DESC, token_id DESC LIMIT ?`,
+          Math.min(args.limit ?? 100, WAITPOINT_DIRECTORY_CAP)
+        )
+        .toArray()
+        .map((raw) => this.#waitpointRow(raw as Record<string, unknown>));
+    }
+
+    /** One token's row, or undefined when the directory does not list it. */
+    async getWaitpoint(args: { env: string; tokenId: string }): Promise<WaitpointRow | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
+      this.#assertRole("tokendir", "getWaitpoint");
+      this.#sweepWaitpoints();
+      const rows = this.#sql
+        .exec(`SELECT * FROM token_directory WHERE token_id = ?`, args.tokenId)
+        .toArray();
+      const row = rows[0] as Record<string, unknown> | undefined;
+      return row === undefined ? undefined : this.#waitpointRow(row);
+    }
+
+    /**
+     * Drop rows for tokens that can no longer be waiting. A timed out wait is
+     * discovered by the run itself, and an expired buffered completion by the
+     * token object, so neither of them calls the directory; the sweep is how
+     * both leave it. Reads pay for it, which keeps an idle environment's
+     * directory asleep instead of holding an alarm.
+     */
+    #sweepWaitpoints(): void {
+      const now = this.#now();
+      this.#sql.exec(
+        `DELETE FROM token_directory
+          WHERE (state = 'outstanding' AND timeout_at IS NOT NULL AND timeout_at <= ?)
+             OR (state = 'buffered' AND updated_at + ? <= ?)`,
+        now,
+        TOKEN_BUFFER_TTL_MS,
+        now
+      );
+    }
+
+    /**
+     * Keep the newest `WAITPOINT_DIRECTORY_CAP` rows and drop the rest. The
+     * count runs first so the common case, a directory under the cap, costs
+     * one aggregate rather than an ordered delete on every registration.
+     */
+    #trimWaitpoints(): void {
+      const rows = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM token_directory`).toArray()[0]!.n
+      );
+      if (rows <= WAITPOINT_DIRECTORY_CAP) return;
+      this.#sql.exec(
+        `DELETE FROM token_directory WHERE token_id IN (
+           SELECT token_id FROM token_directory ORDER BY created_at ASC, token_id ASC LIMIT ?
+         )`,
+        rows - WAITPOINT_DIRECTORY_CAP
+      );
+    }
+
+    #waitpointRow(row: Record<string, unknown>): WaitpointRow {
+      return {
+        tokenId: String(row.token_id),
+        runId: row.run_id === null ? undefined : (String(row.run_id) as RunId),
+        taskId: row.task_id === null ? undefined : String(row.task_id),
+        state: String(row.state) as WaitpointState,
+        createdAt: Number(row.created_at),
+        timeoutAt: row.timeout_at === null ? undefined : Number(row.timeout_at),
+        updatedAt: Number(row.updated_at),
+      };
+    }
+
+    /**
+     * Register a token in this environment's directory. Called from the run
+     * object when a run parks and from the token object when a completion is
+     * buffered, and swallowing its failures is the point: the caller has
+     * already done the thing that matters.
+     */
+    async #registerWaitpoint(args: {
+      tokenId: string;
+      runId?: RunId;
+      taskId?: string;
+      createdAt: number;
+      timeoutAt?: number;
+      state?: WaitpointState;
+    }): Promise<void> {
+      const env = this.#who().env;
+      try {
+        await retryDOCall(() => {
+          const dir = this.#stubFor(tokenDirDOName(env)) as TokenDirectoryStubApi;
+          return dir.registerWaitpoint({ env, ...args });
+        });
+      } catch (err) {
+        console.error(`[runmill] waitpoint directory write "${args.tokenId}" failed`, err);
+      }
+    }
+
+    /** Remove a token from the directory, with the same best-effort framing. */
+    async #unregisterWaitpoint(tokenId: string): Promise<void> {
+      const env = this.#who().env;
+      try {
+        await retryDOCall(() => {
+          const dir = this.#stubFor(tokenDirDOName(env)) as TokenDirectoryStubApi;
+          return dir.unregisterWaitpoint({ env, tokenId });
+        });
+      } catch (err) {
+        console.error(`[runmill] waitpoint directory removal "${tokenId}" failed`, err);
+      }
+    }
+
+    /** True when an unexpired completion is buffered. Expired rows are deleted. */
+    #bufferedResultLive(key: string): boolean {
+      const rows = this.#sql
+        .exec(`SELECT expires_at FROM token_result WHERE key = ?`, key)
+        .toArray();
+      const row = rows[0] as Record<string, unknown> | undefined;
+      if (row === undefined) return false;
+      if (Number(row.expires_at) > this.#now()) return true;
+      this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
+      return false;
+    }
+
+    // Batch methods
+    //
+    // One object per batch, named `${env}:batch:<batchId>`. The caller streams
+    // member specs in, seals the batch, and from there the object owns it: it
+    // enqueues the children from its own alarm loop, collects their outcomes as
+    // they settle, and completes one waitpoint on the waiting parent when the
+    // last one lands. That is what makes the parent wake once regardless of
+    // member count, and what keeps the parent's memo at a fixed size however
+    // many members the batch holds.
+
+    /**
+     * Add a slice of members. Appends are keyed by ordinal, so a slice that is
+     * retried after a Durable Object reset rewrites the same rows rather than
+     * adding the members twice, and a caller may stream a batch of any size in
+     * as many calls as it likes.
+     */
+    async appendBatchMembers(args: {
+      env: string;
+      batchId: BatchId;
+      /** Ordinal of the first member in this slice. */
+      start: number;
+      members: BatchMemberSpec[];
+    }): Promise<{ appended: number }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "appendBatchMembers");
+      const now = this.#now();
+      this.#ensureBatchRow(args.batchId, now);
+      if (this.#batchRow()!.sealed) {
+        throw new EngineError(`batch ${args.batchId} is sealed and takes no more members`);
+      }
+      for (let i = 0; i < args.members.length; i++) {
+        const member = args.members[i]!;
+        const bytes = byteLength(member.payload);
+        // A member payload becomes a run payload, so it carries the same bound
+        // a trigger payload does. Oversized values are rejected here rather
+        // than at dispatch, where half the batch would already be running.
+        if (bytes > MAX_INLINE_BYTES) {
+          throw new EngineError(
+            `batch member ${args.start + i} payload of ${bytes} bytes exceeds the ` +
+              `${MAX_INLINE_BYTES} byte limit for a run payload`
+          );
+        }
+        this.#sql.exec(
+          `INSERT OR IGNORE INTO batch_member
+             (ordinal, task_id, payload, options, state, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'pending-create', ?, ?)`,
+          args.start + i,
+          member.taskId,
+          member.payload,
+          member.options ? JSON.stringify(member.options) : null,
+          now,
+          now
+        );
+      }
+      const appended = this.#batchMemberCount();
+      this.#sql.exec(`UPDATE batch_meta SET appended = ?, updated_at = ?`, appended, now);
+      return { appended };
+    }
+
+    /**
+     * Close a batch to new members and start creating its children. A batch
+     * with a parent records the waitpoint it completes when it settles; a
+     * fire-and-forget batch records only the run that started it, so its
+     * members still carry parentage and a root.
+     */
+    async sealBatch(args: {
+      env: string;
+      batchId: BatchId;
+      total: number;
+      parent?: ParentRef;
+      parentRunId?: RunId;
+      rootRunId?: RunId;
+      clockOffset?: number;
+    }): Promise<BatchProgress> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "sealBatch");
+      if (args.clockOffset !== undefined && args.clockOffset > this.#clockOffset) {
+        this.#clockOffset = args.clockOffset;
+        metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+      }
+      const now = this.#now();
+      this.#ensureBatchRow(args.batchId, now);
+      const meta = this.#batchRow()!;
+      if (!meta.sealed) {
+        const appended = this.#batchMemberCount();
+        // A seal whose total disagrees with what arrived means a slice was
+        // lost. Refusing it fails the memoized step, which mints a new batch
+        // and streams the members again; this object stays unsealed and
+        // therefore never creates a run.
+        if (appended !== args.total) {
+          throw new EngineError(
+            `batch ${args.batchId} seal expected ${args.total} members but holds ${appended}`
+          );
+        }
+        this.#sql.exec(
+          `UPDATE batch_meta SET sealed = 1, total = ?, appended = ?,
+             parent_run_id = COALESCE(?, parent_run_id),
+             parent_env = COALESCE(?, parent_env),
+             parent_token = COALESCE(?, parent_token),
+             root_run_id = COALESCE(?, root_run_id),
+             updated_at = ?`,
+          args.total,
+          appended,
+          args.parentRunId ?? args.parent?.runId ?? null,
+          args.parent?.env ?? args.env,
+          args.parent?.token ?? null,
+          args.rootRunId ?? null,
+          now
+        );
+      }
+      await this.#settleBatchIfDone();
+      // The batch enters the environment's directory at the seal rather than at
+      // the first append: an unsealed batch creates nothing, so a caller that
+      // streamed members and then died left rows and no runs, which is not a
+      // batch anyone should be shown. By the seal the total and the member task
+      // ids are both final, so the row is right the first time it is written.
+      await this.#publishBatch();
+      await this.#armBatchAlarm();
+      return this.#batchProgress();
+    }
+
+    /** Live state of this batch, or undefined when nothing ever created it. */
+    async batchProgress(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined> {
+      this.#ensure();
+      // A name nothing has appended to holds no batch. Adopting it here would
+      // create an object just to report that it is empty.
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "batchProgress");
+      if (this.#batchRow() === undefined) return undefined;
+      // Heal on read, and it is the only heal a stranded batch can get. A batch
+      // waiting on children arms no alarm and receives no further settle calls
+      // once its last child has reported, so a batch left short by a lost
+      // counter bump has no reachable touch except somebody looking at it.
+      // When the recount shows every member terminal after all, this drives the
+      // settle the lost bump never triggered, which finally wakes the parent.
+      if (this.#repairBatchCounters()) {
+        await this.#settleBatchIfDone();
+        await this.#armBatchAlarm();
+      }
+      return this.#batchProgress();
+    }
+
+    /**
+     * One page of member outcomes in ordinal order. Only members that reached
+     * an outcome appear, so a batch still running returns what has settled so
+     * far and a settled batch returns every member.
+     */
+    async batchOutcomes(args: {
+      env: string;
+      batchId: BatchId;
+      cursor?: number;
+      limit?: number;
+    }): Promise<BatchOutcomePageRaw> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { outcomes: [] };
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "batchOutcomes");
+      const limit = batchOutcomeLimit(args.limit);
+      const from = Math.max(0, Math.floor(args.cursor ?? 0));
+      // One row past the page tells the caller whether another page exists
+      // without a second query and without guessing from the row count.
+      const rows = this.#sql
+        .exec(
+          `SELECT * FROM batch_member
+             WHERE ordinal >= ? AND state IN ('settled', 'failed-create')
+             ORDER BY ordinal ASC LIMIT ?`,
+          from,
+          limit + 1
+        )
+        .toArray()
+        .map((raw) => this.#batchOutcomeRow(raw as Record<string, unknown>));
+      const page = rows.slice(0, limit);
+      return { outcomes: page, cursor: rows.length > limit ? rows[limit]!.ordinal : undefined };
+    }
+
+    /**
+     * Record one member's terminal state. This replaces the parent replay a
+     * settling child used to cause: one row, one counter, and a check of
+     * whether the batch is now complete.
+     */
+    async settleBatchMember(args: {
+      env: string;
+      batchId: BatchId;
+      runId: RunId;
+      ok: boolean;
+      outputJson?: string;
+      error?: { name: string; message: string };
+    }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "settleBatchMember");
+      const row = this.#sql
+        .exec(`SELECT ordinal, state FROM batch_member WHERE run_id = ?`, args.runId)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (row === undefined) return;
+      const state = String(row.state) as BatchMemberState;
+      // A member settles once. A retried notification, or a cancel racing a
+      // completion, finds the outcome already recorded and writes nothing.
+      //
+      // What it must NOT do is return here. A batch waiting on children arms no
+      // alarm, so this call is the only thing that ever checks whether the
+      // batch is complete. If the outcome landed and the settle check then
+      // threw, an early return on the retry would leave the last member
+      // recorded, the batch never settled, and the parent parked with nothing
+      // able to wake it. Recording is what is idempotent; the check below runs
+      // either way, and is itself guarded on `settled_at` and `notified`.
+      if (state !== "settled" && state !== "failed-create") {
+        const canceled = args.ok === false && args.error?.name === CANCEL_ERROR.name;
+        this.#recordBatchOutcome(Number(row.ordinal), "settled", {
+          ok: args.ok,
+          outputJson: args.outputJson,
+          error: args.error,
+          canceled,
+        });
+      }
+      await this.#settleBatchIfDone();
+      await this.#armBatchAlarm();
+    }
+
+    /**
+     * Unwind a batch whose parent was canceled. See `#cancelOpenBatches` on the
+     * run side for the semantics this implements: seal, cancel what has not
+     * started, cancel what is running, keep what already finished, and settle
+     * the batch either way so nothing is left dangling.
+     */
+    async cancelBatch(args: { env: string; batchId: BatchId }): Promise<void> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return;
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "cancelBatch");
+      const meta = this.#batchRow();
+      if (meta === undefined) return;
+      // A batch already unwinding needs no second flag write, but it does need
+      // an alarm: the flag is the guard on this method, so if the unwind below
+      // threw after the flag landed, a bare return on the retry would leave a
+      // canceling batch with nothing armed to sweep it. Re-arming is idempotent
+      // and, unlike re-running the sweep, does not spend the sweep budget.
+      if (meta.canceling) {
+        await this.#armBatchAlarm();
+        return;
+      }
+      const now = this.#now();
+      // Sealing an unsealed batch fixes its total at what was streamed in, so
+      // a cancellation that lands mid-stream still has a denominator.
+      this.#sql.exec(
+        `UPDATE batch_meta SET canceling = 1, sealed = 1,
+           total = COALESCE(total, appended), updated_at = ?`,
+        now
+      );
+      // A cancellation is a status change, so the directory hears about it now
+      // rather than only when the unwind finishes.
+      await this.#publishBatch();
+      await this.#batchAlarm();
+    }
+
+    /** One drain tick: create, or unwind, then settle and re-arm. */
+    async #batchAlarm(): Promise<void> {
+      this.#assertRole("batch", "batchAlarm");
+      // Retention runs ahead of everything else: past the period there is
+      // nothing left to drain and the storage goes.
+      if (await this.#maybePruneBatch()) return;
+      const meta = this.#batchRow();
+      // An unsealed batch creates nothing. A caller that streamed members and
+      // then failed before sealing leaves an object holding rows and no runs,
+      // which is exactly what a partly written batch should cost.
+      if (meta === undefined || !meta.sealed) return;
+      if (meta.canceling) await this.#drainBatchCancel();
+      else await this.#drainBatchCreate();
+      await this.#settleBatchIfDone();
+      await this.#armBatchAlarm();
+    }
+
+    /**
+     * Enqueue the next slice of pending members. Members are grouped by target
+     * queue shard the way a spawn is, and a member whose enqueue fails
+     * permanently records a failed outcome instead of stalling its siblings.
+     */
+    async #drainBatchCreate(): Promise<void> {
+      const meta = this.#batchRow()!;
+      const rows = this.#sql
+        .exec(
+          `SELECT ordinal, task_id, payload, options, run_id FROM batch_member
+             WHERE state = 'pending-create' ORDER BY ordinal ASC LIMIT ?`,
+          batchCreateChunk
+        )
+        .toArray()
+        .map((raw) => raw as Record<string, unknown>);
+      if (rows.length === 0) return;
+      const who = this.#who();
+      const now = this.#now();
+
+      interface Pending {
+        ordinal: number;
+        taskId: string;
+        payload: string;
+        options?: BatchMemberOptions;
+        runId: RunId;
+      }
+      const byShard = new Map<string, Pending[]>();
+      for (const raw of rows) {
+        const ordinal = Number(raw.ordinal);
+        const taskId = String(raw.task_id);
+        const task = registry[taskId];
+        if (!task) {
+          // A task the deploy does not register can never run. Recording the
+          // member as failed keeps the batch moving and tells the caller which
+          // position could not start.
+          this.#recordBatchOutcome(ordinal, "failed-create", {
+            ok: false,
+            error: {
+              name: "EngineError",
+              message: `batch member ${ordinal}: unknown task "${taskId}"`,
+            },
+          });
+          continue;
+        }
+        // The run id is written before the enqueue, so a tick that is retried
+        // after a reset re-enqueues the same run rather than creating a second
+        // one. The queue's own dedup key makes the repeat a no-op.
+        const runId = (nullableText(raw.run_id) as RunId | undefined) ?? newRunId();
+        this.#sql.exec(`UPDATE batch_member SET run_id = ? WHERE ordinal = ?`, runId, ordinal);
+        const queue = task.queue ?? taskId;
+        const shardKey = queueShardKey(queue, shardIndexFor(`child:${runId}`, shardsOf(queue)));
+        let group = byShard.get(shardKey);
+        if (!group) byShard.set(shardKey, (group = []));
+        group.push({
+          ordinal,
+          taskId,
+          payload: String(raw.payload),
+          options: raw.options === null ? undefined : (JSON.parse(String(raw.options)) as BatchMemberOptions),
+          runId,
+        });
+      }
+
+      for (const [shardKey, group] of byShard) {
+        try {
+          await retryDOCall(() => {
+            const stub = this.#stubFor(queueDOName(who.env, shardKey)) as {
+              enqueueMany(args: Record<string, unknown>): Promise<unknown>;
+            };
+            return stub.enqueueMany({
+              env: who.env,
+              queue: shardKey,
+              items: group.map((member) => ({
+                taskId: member.taskId,
+                payload: member.payload,
+                runId: member.runId,
+                idempotencyKey: `child:${member.runId}`,
+                tags: member.options?.tags,
+                delay: member.options?.delay,
+                priority: member.options?.priority,
+                concurrencyKey: member.options?.concurrencyKey,
+                parentRunId: meta.parentRunId,
+                rootRunId: meta.rootRunId,
+                batchId: meta.batchId,
+                // The flag that repoints the child's terminal notification at
+                // this object instead of the run that made the batch call.
+                batchSettle: true,
+                waited: meta.parentToken !== undefined,
+                recordOnParent: member.ordinal < BATCH_CHILD_RECORD_CAP,
+              })),
+            });
+          });
+          // One transaction, same coupling as a member settle: the state moves
+          // are guarded on `pending-create`, and the counter add is relative to
+          // how many of them just matched. If the add threw after the moves
+          // landed, the retried tick would no longer see those members as
+          // pending, so `created` would stay short of the group forever. It is
+          // a progress number rather than a completion test, but a batch that
+          // reports fewer children created than it created is the same class of
+          // permanent lie, and it costs nothing to close.
+          this.ctx.storage.transactionSync(() => {
+            for (const member of group) {
+              // A child fast enough to settle before this line keeps its
+              // outcome: only a member still waiting to be created moves on.
+              this.#sql.exec(
+                `UPDATE batch_member SET state = 'created', updated_at = ?
+                   WHERE ordinal = ? AND state = 'pending-create'`,
+                now,
+                member.ordinal
+              );
+            }
+            if (this.#coupledWriteFault("batch-create", group.length)) {
+              this.#sql.exec(
+                `UPDATE batch_meta SET created = created + ?, updated_at = ?`,
+                group.length,
+                now
+              );
+            }
+          });
+        } catch (err) {
+          console.error(`[runmill] batch ${meta.batchId}: enqueue to ${shardKey} failed`, err);
+          const message = err instanceof Error ? err.message : String(err);
+          for (const member of group) {
+            this.#recordBatchOutcome(member.ordinal, "failed-create", {
+              ok: false,
+              error: { name: "EngineError", message: `batch member could not start: ${message}` },
+            });
+          }
+        }
+      }
+    }
+
+    /**
+     * One sweep of a canceled batch. Members that never started are canceled
+     * here; members already running are canceled through the ordinary run path
+     * and report back the way any other member does.
+     */
+    async #drainBatchCancel(): Promise<void> {
+      const meta = this.#batchRow()!;
+      const who = this.#who();
+      const pending = this.#sql
+        .exec(
+          `SELECT ordinal FROM batch_member WHERE state = 'pending-create' ORDER BY ordinal ASC LIMIT ?`,
+          batchCreateChunk
+        )
+        .toArray()
+        .map((raw) => Number((raw as Record<string, unknown>).ordinal));
+      for (const ordinal of pending) {
+        this.#recordBatchOutcome(ordinal, "settled", {
+          ok: false,
+          error: CANCEL_ERROR,
+          canceled: true,
+        });
+      }
+      const created = this.#sql
+        .exec(
+          `SELECT run_id FROM batch_member WHERE state = 'created' AND run_id IS NOT NULL
+             ORDER BY ordinal ASC LIMIT ?`,
+          batchCreateChunk
+        )
+        .toArray()
+        .map((raw) => String((raw as Record<string, unknown>).run_id) as RunId);
+      for (const runId of created) {
+        try {
+          await retryDOCall(() => {
+            const stub = this.#stubFor(runDOName(who.env, runId)) as RunCancelStubApi;
+            return stub.cancel();
+          });
+        } catch (err) {
+          console.error(`[runmill] batch ${meta.batchId}: cancel of ${runId} failed`, err);
+        }
+      }
+      const sweeps = meta.cancelSweeps + 1;
+      this.#sql.exec(`UPDATE batch_meta SET cancel_sweeps = ?, updated_at = ?`, sweeps, this.#now());
+      if (sweeps < BATCH_CANCEL_SWEEPS) return;
+      // A member whose child never reported back must not hold the batch open
+      // forever. After the sweep budget, whatever is left is recorded as
+      // canceled so the batch settles and the parent is released.
+      for (const raw of this.#sql
+        .exec(`SELECT ordinal FROM batch_member WHERE state NOT IN ('settled', 'failed-create')`)
+        .toArray()) {
+        this.#recordBatchOutcome(Number((raw as Record<string, unknown>).ordinal), "settled", {
+          ok: false,
+          error: CANCEL_ERROR,
+          canceled: true,
+        });
+      }
+    }
+
+    /**
+     * Complete the parent's single waitpoint once every member has settled.
+     * The payload is the summary, never the outcomes: those are paged off this
+     * object, because a batch has no size limit and a settled batch never
+     * changes.
+     */
+    async #settleBatchIfDone(): Promise<void> {
+      // Counters are never load-bearing for correctness. `settled` is checked
+      // against the members themselves before it is compared to the total, so a
+      // bump lost to a storage fault older than the transaction in
+      // `#recordBatchOutcome` cannot hold a finished batch open.
+      this.#repairBatchCounters();
+      const meta = this.#batchRow();
+      if (meta === undefined || !meta.sealed || meta.total === undefined) return;
+      if (meta.settled < meta.total) return;
+      const now = this.#now();
+      if (meta.settledAt === undefined) {
+        // The settle stamp and the retention clock are one transaction, and the
+        // clock is started before the directory write rather than after it.
+        // `settled_at` is the guard on this whole block, so if the clock write
+        // came after and threw, a retry would find the batch already stamped,
+        // skip the block, and never write `batch_prune_at`. `#batchPruneAt`
+        // would then return undefined forever, which arms no alarm and prunes
+        // no storage: the object would leak its members for good.
+        this.ctx.storage.transactionSync(() => {
+          this.#sql.exec(`UPDATE batch_meta SET settled_at = ?, updated_at = ?`, now, now);
+          if (meta.parentToken === undefined || meta.parentRunId === undefined) {
+            // A fire-and-forget batch has nobody to wake, so settled and
+            // notified are one fact and must land together: the directory
+            // publish below awaits, and a reader arriving during that await
+            // must never see a batch that is done but not finished.
+            this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
+          }
+          this.#armBatchPrune();
+        });
+        // The final counters reach the directory once, here. Everything a
+        // listing shows about a finished batch is in that row, which is what
+        // lets the object itself go away later.
+        await this.#publishBatch();
+      }
+      if (meta.notified) return;
+      if (meta.parentToken === undefined || meta.parentRunId === undefined) {
+        // A fire-and-forget batch has nobody to wake, so it is finished the
+        // moment its last member settles.
+        this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
+        return;
+      }
+      const parentEnv = meta.parentEnv ?? this.#who().env;
+      const totals = {
+        batchId: meta.batchId,
+        total: meta.total,
+        succeeded: meta.succeeded,
+        failed: meta.failed,
+        canceled: meta.canceled,
+      };
+      let delivered = false;
+      try {
+        delivered = await retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(parentEnv, meta.parentRunId!)) as RunStubApi;
+          return stub.completeWaitpoint(meta.parentToken!, superjson.stringify(totals));
+        });
+      } catch (err) {
+        console.error(`[runmill] batch ${meta.batchId}: parent wake failed`, err);
+      }
+      if (delivered) {
+        this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
+        return;
+      }
+      // Nothing was waiting. Either the parent has not created its waitpoint
+      // entry yet, which a retry fixes, or the parent is terminal, in which
+      // case the batch settles without waking anything.
+      const attempts = meta.notifyAttempts + 1;
+      this.#sql.exec(
+        `UPDATE batch_meta SET notify_attempts = ?, updated_at = ?`,
+        attempts,
+        now
+      );
+      let parentTerminal = false;
+      try {
+        const snapshot = await retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(parentEnv, meta.parentRunId!)) as RunCancelStubApi;
+          return stub.getState();
+        });
+        parentTerminal = isTerminalStatus(snapshot.status);
+      } catch {
+        // A parent with no state yet is not terminal; the retry covers it.
+      }
+      if (parentTerminal || attempts >= BATCH_NOTIFY_ATTEMPTS) {
+        this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
+      }
+    }
+
+    /**
+     * Wake this batch again if it still has members to create, a cancellation
+     * to finish, or a parent that has not accepted its completion yet. With
+     * none of those left the only wake still owed is the retention sweep, so
+     * the alarm lands on that instead of being dropped.
+     */
+    async #armBatchAlarm(): Promise<void> {
+      const meta = this.#batchRow();
+      if (meta === undefined || !meta.sealed) return;
+      const pending = Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM batch_member WHERE state = 'pending-create'`)
+          .toArray()[0]!.n
+      );
+      const outstanding = (meta.total ?? 0) - meta.settled;
+      let at: number | undefined;
+      if (meta.canceling && (pending > 0 || outstanding > 0)) {
+        at = Date.now() + BATCH_CANCEL_SWEEP_MS;
+      } else if (pending > 0) {
+        at = Date.now() + 1;
+      } else if (outstanding <= 0 && !meta.notified) {
+        at = Date.now() + BATCH_NOTIFY_BASE_MS * 2 ** Math.min(meta.notifyAttempts, 5);
+      } else {
+        at = this.#batchPruneAt();
+      }
+      if (at !== undefined) await this.ctx.storage.setAlarm(at);
+    }
+
+    /**
+     * Start the retention clock on a settled batch. Retention uses wall time,
+     * like a run's, so advancing a test clock cannot delete a batch in the
+     * middle of an assertion. A canceled batch expires on the same period: like
+     * a canceled run it takes the completed-run TTL.
+     */
+    #armBatchPrune(): void {
+      if (metaGet(this.#sql, "batch_prune_at") !== undefined) return;
+      metaSet(this.#sql, "batch_prune_at", String(Date.now() + retention.completedMs));
+    }
+
+    /** When this batch's storage is due to go, if the batch has settled. */
+    #batchPruneAt(): number | undefined {
+      const raw = metaGet(this.#sql, "batch_prune_at");
+      if (raw === undefined) return undefined;
+      const at = Number(raw);
+      return Number.isFinite(at) ? at : undefined;
+    }
+
+    /**
+     * Delete a settled batch's storage once its retention period is up, the way
+     * a terminal run vacuums itself.
+     *
+     * Nothing is archived and nothing is unwound: every member run owns its own
+     * retention, the parent was woken long ago, and the batch's headline already
+     * sits in the environment's directory. That row is what survives, so a
+     * pruned batch still lists and still opens; what is gone is the member
+     * outcomes, which is exactly what the period was about.
+     */
+    async #maybePruneBatch(): Promise<boolean> {
+      const at = this.#batchPruneAt();
+      if (at === undefined) return false;
+      if (Date.now() < at) return false;
+      await this.#clearStorage();
+      return true;
+    }
+
+    /**
+     * Send this batch's headline to the environment's directory. Written at the
+     * seal, at a cancellation, and once every member has settled, rather than on
+     * every drain tick, so a batch creating ten thousand children does not keep
+     * the hub awake; live counters come from this object, which is what a detail
+     * view reads anyway. Failures are swallowed, like every other directory
+     * write: a directory that is down costs a listing row and never a run.
+     */
+    async #publishBatch(): Promise<void> {
+      const meta = this.#batchRow();
+      if (meta === undefined) return;
+      const env = this.#who().env;
+      const row = batchDirectoryRow(this.#batchProgress());
+      try {
+        await retryDOCall(() => {
+          const dir = this.#stubFor(batchDirDOName(env)) as BatchDirectoryStubApi;
+          return dir.registerBatch({ env, row });
+        });
+      } catch (err) {
+        console.error(`[runmill] batch directory write "${meta.batchId}" failed`, err);
+      }
+    }
+
+    /** Create the batch row on the first call that touches this object. */
+    #ensureBatchRow(batchId: BatchId, now: number): void {
+      this.#sql.exec(
+        `INSERT OR IGNORE INTO batch_meta (batch_id, created_at, updated_at) VALUES (?, ?, ?)`,
+        batchId,
+        now,
+        now
+      );
+    }
+
+    #batchMemberCount(): number {
+      return Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM batch_member`).toArray()[0]!.n);
+    }
+
+    /** Members that have reached a terminal state, which is what `settled` counts. */
+    #settledBatchMembers(): number {
+      return Number(
+        this.#sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM batch_member WHERE state IN ('settled', 'failed-create')`
+          )
+          .toArray()[0]!.n
+      );
+    }
+
+    /**
+     * Recount a batch from its members and repair the meta row when the two
+     * disagree. The members are the record of what happened; `settled` and the
+     * three outcome columns are a cache of them, and completion is decided from
+     * that cache, so it must never be the only copy.
+     *
+     * `settled` counts a member in either terminal state, `settled` (a child
+     * that reported back) or `failed-create` (a member that could never start,
+     * which counts toward the total the same way, because the batch would
+     * otherwise never reach it). The check is that one indexed count, covered
+     * by `batch_member_state`, so the common case where nothing drifted costs a
+     * single aggregate however large the batch is.
+     *
+     * The outcome split is only recomputed when that count already disagreed.
+     * `succeeded` is `ok = 1`; the rest split on whether the recorded error is
+     * the cancellation error, which is the same predicate the write path uses
+     * and cannot be read out of an index, so it is paid only on the repair.
+     *
+     * Returns true when it changed anything, so callers can republish.
+     */
+    #repairBatchCounters(): boolean {
+      if (!this.#coupledWriteFault("batch-repair")) return false;
+      const meta = this.#batchRow();
+      if (meta === undefined) return false;
+      const settled = this.#settledBatchMembers();
+      if (settled === meta.settled) return false;
+      let succeeded = 0;
+      let canceled = 0;
+      let failed = 0;
+      for (const raw of this.#sql
+        .exec(
+          `SELECT ok, error FROM batch_member WHERE state IN ('settled', 'failed-create')`
+        )
+        .toArray()) {
+        const row = raw as Record<string, unknown>;
+        if (row.ok) {
+          succeeded++;
+          continue;
+        }
+        const text = nullableText(row.error);
+        const name =
+          text === undefined
+            ? undefined
+            : (JSON.parse(text) as { name?: string }).name;
+        if (name === CANCEL_ERROR.name) canceled++;
+        else failed++;
+      }
+      console.warn(
+        `[runmill] batch ${meta.batchId}: counter drift repaired; ` +
+          `settled ${meta.settled}->${settled}, succeeded ${meta.succeeded}->${succeeded}, ` +
+          `failed ${meta.failed}->${failed}, canceled ${meta.canceled}->${canceled}`
+      );
+      this.#sql.exec(
+        `UPDATE batch_meta SET settled = ?, succeeded = ?, failed = ?, canceled = ?, updated_at = ?`,
+        settled,
+        succeeded,
+        failed,
+        canceled,
+        this.#now()
+      );
+      return true;
+    }
+
+    /**
+     * Write one member's outcome and move the batch counters with it. The
+     * counter updates are relative, so a settle that interleaves with a drain
+     * tick composes instead of overwriting.
+     *
+     * The two statements are one transaction, and this is the site where that
+     * matters most in the whole engine. Completion is decided by `settled`
+     * reaching `total`, and a batch that is waiting on children arms no alarm,
+     * so nothing ever revisits it on its own. The member write is guarded on
+     * `state NOT IN ('settled', 'failed-create')`, so if it landed and the
+     * counter bump then threw, the guard would refuse the bump forever: the
+     * final child would be recorded settled, `settled` would stay one short of
+     * `total`, and the parent run would park with nobody left to wake it. Wake
+     * once becomes wake never. A throw inside `transactionSync` rolls the
+     * member write back with the bump, which leaves the member unsettled and
+     * therefore still reachable by the caller's retry.
+     */
+    #recordBatchOutcome(
+      ordinal: number,
+      state: "settled" | "failed-create",
+      outcome: {
+        ok: boolean;
+        outputJson?: string;
+        error?: { name: string; message: string };
+        canceled?: boolean;
+      }
+    ): void {
+      const now = this.#now();
+      const column = outcome.ok ? "succeeded" : outcome.canceled ? "canceled" : "failed";
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `UPDATE batch_member SET state = ?, ok = ?, output = ?, error = ?, updated_at = ?
+             WHERE ordinal = ? AND state NOT IN ('settled', 'failed-create')`,
+          state,
+          outcome.ok ? 1 : 0,
+          outcome.outputJson ?? null,
+          outcome.error ? JSON.stringify(outcome.error) : null,
+          now,
+          ordinal
+        );
+        if (this.#coupledWriteFault("batch-outcome", ordinal)) {
+          this.#sql.exec(
+            `UPDATE batch_meta SET settled = settled + 1, ${column} = ${column} + 1, updated_at = ?`,
+            now
+          );
+        }
+      });
+    }
+
+    #batchRow(): BatchMetaRow | undefined {
+      const raw = this.#sql.exec(`SELECT * FROM batch_meta LIMIT 1`).toArray()[0] as
+        | Record<string, unknown>
+        | undefined;
+      if (raw === undefined) return undefined;
+      return {
+        batchId: String(raw.batch_id) as BatchId,
+        parentRunId: nullableText(raw.parent_run_id) as RunId | undefined,
+        parentEnv: nullableText(raw.parent_env),
+        parentToken: nullableText(raw.parent_token),
+        rootRunId: nullableText(raw.root_run_id) as RunId | undefined,
+        sealed: !!raw.sealed,
+        total: raw.total === null ? undefined : Number(raw.total),
+        appended: Number(raw.appended),
+        created: Number(raw.created),
+        settled: Number(raw.settled),
+        succeeded: Number(raw.succeeded),
+        failed: Number(raw.failed),
+        canceled: Number(raw.canceled),
+        canceling: !!raw.canceling,
+        notified: !!raw.notified,
+        notifyAttempts: Number(raw.notify_attempts),
+        cancelSweeps: Number(raw.cancel_sweeps),
+        createdAt: Number(raw.created_at),
+        updatedAt: Number(raw.updated_at),
+        settledAt: raw.settled_at === null ? undefined : Number(raw.settled_at),
+      };
+    }
+
+    #batchProgress(): BatchProgress {
+      const meta = this.#batchRow()!;
+      const tasks = this.#sql
+        .exec(
+          `SELECT DISTINCT task_id FROM batch_member ORDER BY task_id ASC LIMIT ?`,
+          BATCH_TASK_SAMPLE + 1
+        )
+        .toArray()
+        .map((raw) => String((raw as Record<string, unknown>).task_id));
+      return {
+        batchId: meta.batchId,
+        parentRunId: meta.parentRunId,
+        sealed: meta.sealed,
+        appended: meta.appended,
+        total: meta.total,
+        created: meta.created,
+        settled: meta.settled,
+        succeeded: meta.succeeded,
+        failed: meta.failed,
+        canceled: meta.canceled,
+        done: meta.sealed && meta.total !== undefined && meta.settled >= meta.total,
+        notified: meta.notified,
+        notifyAttempts: meta.notifyAttempts,
+        canceling: meta.canceling,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        settledAt: meta.settledAt,
+        tasks: tasks.slice(0, BATCH_TASK_SAMPLE),
+        moreTasks: tasks.length > BATCH_TASK_SAMPLE,
+      };
+    }
+
+    #batchOutcomeRow(raw: Record<string, unknown>): BatchOutcomeRow {
+      const error = nullableText(raw.error);
+      return {
+        ordinal: Number(raw.ordinal),
+        taskId: String(raw.task_id),
+        runId: nullableText(raw.run_id) as RunId | undefined,
+        ok: !!raw.ok,
+        outputJson: nullableText(raw.output),
+        error: error === undefined ? undefined : (JSON.parse(error) as { name: string; message: string }),
+      };
+    }
+
+    // Batch directory methods
+    //
+    // One object per environment, `${env}:batchdir:hub`, holding one row per
+    // batch. It is the tokendir pattern: entities register themselves best
+    // effort, the newest rows are kept, and a listing never touches member
+    // data, so listing a thousand batches costs one read of one table.
+    //
+    // Unlike the other two directories this one outlives what it lists. A
+    // settled batch object is pruned on the retention period; its row here is
+    // not, so the listing keeps the newest `BATCH_DIRECTORY_CAP` batches as an
+    // audit trail whether or not their objects still hold members.
+
+    /** Record or update one batch's headline. */
+    async registerBatch(args: { env: string; row: BatchDirectoryRow }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "batchdir", key: "hub" });
+      this.#assertRole("batchdir", "registerBatch");
+      const row = args.row;
+      this.#sql.exec(
+        `INSERT INTO batch_directory
+           (batch_id, parent_run_id, status, total, created, settled,
+            succeeded, failed, canceled, tasks, more_tasks,
+            created_at, updated_at, settled_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(batch_id) DO UPDATE SET
+           parent_run_id = excluded.parent_run_id,
+           status = excluded.status,
+           total = excluded.total,
+           created = excluded.created,
+           settled = excluded.settled,
+           succeeded = excluded.succeeded,
+           failed = excluded.failed,
+           canceled = excluded.canceled,
+           tasks = excluded.tasks,
+           more_tasks = excluded.more_tasks,
+           updated_at = excluded.updated_at,
+           settled_at = excluded.settled_at`,
+        row.batchId,
+        row.parentRunId ?? null,
+        row.status,
+        row.total,
+        row.created,
+        row.settled,
+        row.succeeded,
+        row.failed,
+        row.canceled,
+        JSON.stringify(row.tasks),
+        row.moreTasks ? 1 : 0,
+        row.createdAt,
+        row.updatedAt,
+        row.settledAt ?? null
+      );
+      this.#trimBatchDirectory();
+    }
+
+    /** Batches in this environment, newest first. */
+    async listBatches(args: { env: string; limit?: number }): Promise<BatchDirectoryRow[]> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#adopt({ env: args.env, role: "batchdir", key: "hub" });
+      this.#assertRole("batchdir", "listBatches");
+      return this.#sql
+        .exec(
+          `SELECT * FROM batch_directory ORDER BY created_at DESC, batch_id DESC LIMIT ?`,
+          batchListLimit(args.limit)
+        )
+        .toArray()
+        .map((raw) => this.#batchDirectoryRow(raw as Record<string, unknown>));
+    }
+
+    /**
+     * One batch's directory row, or undefined when the directory never heard of
+     * it. This is what a detail view falls back to once retention has taken the
+     * batch object itself.
+     */
+    async getBatchRow(args: {
+      env: string;
+      batchId: BatchId;
+    }): Promise<BatchDirectoryRow | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "batchdir", key: "hub" });
+      this.#assertRole("batchdir", "getBatchRow");
+      const raw = this.#sql
+        .exec(`SELECT * FROM batch_directory WHERE batch_id = ?`, args.batchId)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      return raw === undefined ? undefined : this.#batchDirectoryRow(raw);
+    }
+
+    #batchDirectoryRow(raw: Record<string, unknown>): BatchDirectoryRow {
+      const tasks = nullableText(raw.tasks);
+      return {
+        batchId: String(raw.batch_id) as BatchId,
+        parentRunId: nullableText(raw.parent_run_id) as RunId | undefined,
+        status: String(raw.status) as BatchDirectoryStatus,
+        total: Number(raw.total),
+        created: Number(raw.created),
+        settled: Number(raw.settled),
+        succeeded: Number(raw.succeeded),
+        failed: Number(raw.failed),
+        canceled: Number(raw.canceled),
+        tasks: tasks === undefined ? [] : (JSON.parse(tasks) as string[]),
+        moreTasks: !!raw.more_tasks,
+        createdAt: Number(raw.created_at),
+        updatedAt: Number(raw.updated_at),
+        settledAt: raw.settled_at === null ? undefined : Number(raw.settled_at),
+      };
+    }
+
+    /**
+     * Keep the newest `BATCH_DIRECTORY_CAP` rows and drop the rest. The count
+     * runs first so the common case, a directory under the cap, costs one
+     * aggregate rather than an ordered delete on every registration.
+     */
+    #trimBatchDirectory(): void {
+      const rows = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM batch_directory`).toArray()[0]!.n
+      );
+      if (rows <= BATCH_DIRECTORY_CAP) return;
+      this.#sql.exec(
+        `DELETE FROM batch_directory WHERE batch_id IN (
+           SELECT batch_id FROM batch_directory ORDER BY created_at ASC, batch_id ASC LIMIT ?
+         )`,
+        rows - BATCH_DIRECTORY_CAP
+      );
+    }
+
+    // Bulk action methods
+    //
+    // One object per action, named `${env}:bulk:<bulkId>`. A bulk action is an
+    // operator operation over runs that already exist, so unlike a batch it
+    // creates no grouping, wakes no parent, and mints no batch id: a bulk
+    // replay produces ordinary runs that record what they were replayed from.
+    //
+    // The object owns the whole action. A selection arrives with its run ids
+    // and opens in `acting`. A filter opens in `resolving` and walks the
+    // environment's index objects a bounded slice per alarm tick, writing the
+    // runs it matched into `bulk_member` as a stable snapshot; when the walk
+    // reaches the end of the window it stops at `awaiting-confirmation`
+    // holding the true matched count and arms no alarm, because what happens
+    // next is a human decision. From `acting` the drain works through the
+    // members a chunk per tick, and the result of every target is a row.
+
+    /**
+     * Record a new action and start it. A selection begins acting at once; a
+     * filter begins resolving. Either way this returns as soon as the record
+     * exists, so the caller's request never waits on the work.
+     */
+    async createBulk(args: {
+      env: string;
+      bulkId: BulkId;
+      kind: BulkKind;
+      name?: string;
+      /** Targets named up front. Present for a selection action. */
+      runIds?: RunId[];
+      /** Runs to resolve from the index. Present for a filter action. */
+      filter?: BulkFilter;
+    }): Promise<BulkRecord> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "createBulk");
+      // Creation is idempotent: a call retried after a Durable Object reset
+      // finds the action already recorded rather than resolving it twice.
+      if (this.#bulkRow() !== undefined) return this.#bulkView();
+      const now = this.#now();
+      const selection = args.runIds !== undefined;
+      const filter = selection ? undefined : (args.filter ?? {});
+      // A filter with no bounds sweeps the last day, and the bounds it settled
+      // on are stored, so the record always says what it actually swept. An
+      // open upper bound reaches a little past now for the same reason the runs
+      // list does: a run whose object is on a virtual clock ahead of ours has
+      // an index row stamped in the near future.
+      const until = filter === undefined ? undefined : (filter.until ?? now + BULK_CLOCK_SLACK_MS);
+      const since = filter === undefined ? undefined : (filter.since ?? now - BULK_DEFAULT_WINDOW_MS);
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+      // The record and its members are one transaction. The record is the guard
+      // on this whole method: once it exists, a retried creation returns it and
+      // adds nothing. A selection whose member inserts threw after the record
+      // committed would therefore sit in `acting` with no members forever,
+      // matching nothing, arming no alarm, and never touching a single run the
+      // operator selected. Rolling both back leaves the creation retryable.
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `INSERT INTO bulk_meta
+             (bulk_id, kind, name, source, filter, status,
+              resolve_since, resolve_until, resolve_bucket, resolve_shard,
+              created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          args.bulkId,
+          args.kind,
+          args.name ?? null,
+          selection ? "selection" : "filter",
+          filter === undefined ? null : JSON.stringify(filter),
+          selection ? "acting" : "resolving",
+          since ?? null,
+          until ?? null,
+          since === undefined ? null : Math.floor(since / bucketMs),
+          since === undefined ? null : 0,
+          now,
+          now
+        );
+        // A selection's members exist from the start, deduplicated and in the
+        // order the caller sent them, which is what makes its matched total
+        // final the moment the action is created.
+        if (args.runIds !== undefined) {
+          this.#addBulkMembers(
+            args.runIds.map((runId) => ({ runId })),
+            now
+          );
+        }
+      });
+      await this.#publishBulk();
+      await this.#armBulkAlarm();
+      return this.#bulkView();
+    }
+
+    /** Live state of this action, or undefined when nothing ever created it. */
+    async bulkRecord(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
+      this.#ensure();
+      // A name nothing created holds no action. Adopting it here would build an
+      // object just to report that it is empty.
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "bulkRecord");
+      if (this.#bulkRow() === undefined) return undefined;
+      // Heal on read. An action whose counters were desynchronized before the
+      // coupled writes became transactions has no other reachable touch left:
+      // it is finished, so no alarm is armed and no drain will run again.
+      // Opening it is the repair. The recount is one index-covered aggregate,
+      // and a finished action republishes so the listing agrees with the
+      // detail view the operator is looking at.
+      if (this.#repairBulkCounters()) await this.#publishBulk();
+      return this.#bulkView();
+    }
+
+    /**
+     * One page of targets in ordinal order, whatever their state. Unlike batch
+     * outcomes this includes members that have not been acted on yet, because a
+     * progress view wants to show what is queued as well as what is done.
+     */
+    async bulkMembers(args: {
+      env: string;
+      bulkId: BulkId;
+      cursor?: number;
+      limit?: number;
+    }): Promise<BulkMemberPage> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { members: [] };
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "bulkMembers");
+      const limit = bulkMemberLimit(args.limit);
+      const from = Math.max(0, Math.floor(args.cursor ?? 0));
+      // One row past the page tells the caller whether another page exists
+      // without a second query and without guessing from the row count.
+      const rows = this.#sql
+        .exec(
+          `SELECT * FROM bulk_member WHERE ordinal >= ? ORDER BY ordinal ASC LIMIT ?`,
+          from,
+          limit + 1
+        )
+        .toArray()
+        .map((raw) => this.#bulkMemberRow(raw as Record<string, unknown>));
+      const page = rows.slice(0, limit);
+      return { members: page, cursor: rows.length > limit ? rows[limit]!.ordinal : undefined };
+    }
+
+    /**
+     * Let a filter action act on what it resolved. Confirming anything else is
+     * a no-op that returns the current record, so a double click costs nothing.
+     */
+    async confirmBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "confirmBulk");
+      const meta = this.#bulkRow();
+      if (meta === undefined) return undefined;
+      // Nothing outside these two states has a confirmation to give: a
+      // resolving action has not finished asking, and a finished one is
+      // finished. An action already `acting` falls through instead, because the
+      // status flip is the guard on this method: if it landed and the settle or
+      // the alarm below then threw, an early return on the retry would leave
+      // the action acting with pending members and nothing armed to drain them.
+      if (meta.status !== "awaiting-confirmation" && meta.status !== "acting") {
+        return this.#bulkView();
+      }
+      if (meta.status === "awaiting-confirmation") {
+        this.#sql.exec(
+          `UPDATE bulk_meta SET status = 'acting', updated_at = ?`,
+          this.#now()
+        );
+        await this.#publishBulk();
+      }
+      await this.#settleBulkIfDone(); // An action that matched nothing is done.
+      await this.#armBulkAlarm();
+      return this.#bulkView();
+    }
+
+    /**
+     * Stop an action.
+     *
+     * While resolving or awaiting confirmation this discards it outright:
+     * nothing has been acted on, so every member it had resolved is recorded as
+     * skipped for the reason `aborted` and the action finishes as `aborted`.
+     *
+     * While acting, abort stops the action from issuing NEW cancels or replays
+     * at the next member boundary, and no later than the next tick. Operations
+     * already issued are not undone: a run that was canceled stays canceled and
+     * a replay that was enqueued keeps running, because a bulk action drives
+     * ordinary runs and there is nothing to roll back. Whatever was never
+     * reached is recorded as skipped for the reason `aborted`, so the counters
+     * still add up to the matched total.
+     */
+    async abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "abortBulk");
+      const meta = this.#bulkRow();
+      if (meta === undefined) return undefined;
+      // A finished action cannot be aborted, and aborting twice changes nothing.
+      if (meta.status === "completed" || meta.status === "aborted") return this.#bulkView();
+      this.#sql.exec(`UPDATE bulk_meta SET aborting = 1, updated_at = ?`, this.#now());
+      if (meta.status === "acting") {
+        // A tick may be in flight. It sees the flag before its next member and
+        // stops; the alarm then finishes the action. Arming one here covers the
+        // case where no tick is running at all.
+        await this.ctx.storage.setAlarm(Date.now() + 1);
+        return this.#bulkView();
+      }
+      await this.#settleBulkIfDone();
+      return this.#bulkView();
+    }
+
+    /** One drain tick: resolve or act, then settle and re-arm. */
+    async #bulkAlarm(): Promise<void> {
+      this.#assertRole("bulk", "bulkAlarm");
+      const meta = this.#bulkRow();
+      if (meta === undefined) return;
+      if (!meta.aborting) {
+        if (meta.status === "resolving") await this.#drainBulkResolve();
+        else if (meta.status === "acting") await this.#drainBulkAct();
+      }
+      await this.#settleBulkIfDone();
+      await this.#armBulkAlarm();
+    }
+
+    /**
+     * Scan the next slice of index objects into the member snapshot.
+     *
+     * The walk goes oldest bucket to newest, shard by shard inside each bucket,
+     * and run id order inside each shard, which is creation order because a run
+     * id is a UUIDv7 TypeID. That gives the members a roughly chronological
+     * order and gives the walk a cursor that survives a reset. An arbitrary
+     * time range is legal here in a way it is not for `queryRuns`: that
+     * function fans out to every target at once and caps the count, while this
+     * one reads a bounded number of targets per tick and takes as many ticks as
+     * the range needs.
+     *
+     * A shard that cannot be read throws out of the tick rather than being
+     * skipped. The runtime retries the alarm, and the snapshot stays honest:
+     * an action must never call a partial sweep final.
+     */
+    async #drainBulkResolve(): Promise<void> {
+      const meta = this.#bulkRow()!;
+      const who = this.#who();
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+      const since = meta.resolveSince ?? 0;
+      const until = meta.resolveUntil ?? 0;
+      const lastBucket = Math.floor(until / bucketMs);
+      const filter = meta.filter ?? {};
+      let bucket = meta.resolveBucket ?? Math.floor(since / bucketMs);
+      let shard = meta.resolveShard ?? 0;
+      let cursor = meta.resolveCursor;
+      const now = this.#now();
+      for (let slice = 0; slice < bulkResolveSlice && bucket <= lastBucket; slice++) {
+        const target = { bucket, shard, after: cursor };
+        const rows = await retryDOCall(() => {
+          const stub = this.#stubFor(
+            indexDOName(who.env, target.bucket, target.shard)
+          ) as IndexScanStubApi;
+          return stub.indexScan({
+            env: who.env,
+            key: `${target.bucket}:${target.shard}`,
+            since,
+            until,
+            status: filter.status,
+            taskId: filter.taskId,
+            rootOnly: filter.rootOnly,
+            concurrencyKey: filter.concurrencyKey,
+            scheduleKey: filter.scheduleKey,
+            batchKey: filter.batchKey,
+            after: target.after,
+            limit: BULK_SCAN_PAGE,
+          });
+        });
+        // An abort that landed while this scan was in flight ends the walk
+        // here. A snapshot the action will never act on must not keep growing,
+        // and must not move the status of an action that is already finishing.
+        if (this.#bulkRow()!.aborting) return;
+        if (rows.length > 0) {
+          this.#addBulkMembers(
+            rows.map((row) => ({ runId: row.runId, taskId: row.taskId })),
+            now
+          );
+        }
+        if (rows.length === BULK_SCAN_PAGE) {
+          // A full page means the shard may hold more, so the next slice
+          // resumes on the same target from the last id read.
+          cursor = rows[rows.length - 1]!.runId;
+        } else {
+          cursor = undefined;
+          shard += 1;
+          if (shard >= shards) {
+            shard = 0;
+            bucket += 1;
+          }
+        }
+      }
+      this.#sql.exec(
+        `UPDATE bulk_meta SET resolve_bucket = ?, resolve_shard = ?, resolve_cursor = ?, updated_at = ?`,
+        bucket,
+        shard,
+        cursor ?? null,
+        now
+      );
+      if (bucket > lastBucket) {
+        // The window is swept. A filter action stops here holding the true
+        // matched count and arms no alarm: what happens next is a decision.
+        this.#sql.exec(
+          `UPDATE bulk_meta SET status = 'awaiting-confirmation', updated_at = ?`,
+          now
+        );
+        await this.#publishBulk();
+      }
+    }
+
+    /**
+     * Cancel or replay the next chunk of members. Every target reaches an
+     * outcome: a run that cannot be found or is already terminal is skipped
+     * with a reason rather than failing the action, and a target whose call
+     * fails after its retries is recorded as failed with the error. Neither
+     * stalls the members behind it.
+     */
+    async #drainBulkAct(): Promise<void> {
+      const meta = this.#bulkRow()!;
+      const rows = this.#sql
+        .exec(
+          `SELECT ordinal, run_id FROM bulk_member WHERE state = 'pending'
+             ORDER BY ordinal ASC LIMIT ?`,
+          bulkActChunk
+        )
+        .toArray()
+        .map((raw) => raw as Record<string, unknown>);
+      for (const raw of rows) {
+        // Checked per member rather than per tick, so an abort that lands mid
+        // tick stops the action at the next target instead of the next chunk.
+        if (this.#bulkRow()!.aborting) return;
+        const ordinal = Number(raw.ordinal);
+        const runId = String(raw.run_id) as RunId;
+        try {
+          this.#recordBulkOutcome(ordinal, await this.#actOnBulkTarget(meta.kind, runId));
+        } catch (err) {
+          console.error(`[runmill] bulk ${meta.bulkId}: ${meta.kind} of ${runId} failed`, err);
+          this.#recordBulkOutcome(ordinal, {
+            outcome: "failed",
+            error: {
+              name: err instanceof Error ? err.name : "Error",
+              message: err instanceof Error ? err.message : String(err),
+            },
+          });
+        }
+      }
+    }
+
+    /**
+     * Do one target's work through the ordinary engine paths: `cancel()` on the
+     * run object for a cancel, and `replaySource()` plus an enqueue carrying
+     * `replayOf` for a replay, which is the same pair the replay route uses. A
+     * bulk action reaches them from an alarm instead of from a request, and
+     * adds no semantics of its own.
+     */
+    async #actOnBulkTarget(
+      kind: BulkKind,
+      runId: RunId
+    ): Promise<{
+      outcome: BulkOutcome;
+      taskId?: string;
+      reason?: BulkSkipReason;
+      createdRunId?: RunId;
+    }> {
+      const env = this.#who().env;
+      const runStub = () => this.#stubFor(runDOName(env, runId)) as RunBulkStubApi;
+      if (kind === "cancel") {
+        let snapshot: RunSnapshot;
+        try {
+          snapshot = await retryDOCall(() => runStub().getState());
+        } catch (err) {
+          if (!isMissingRunError(err)) throw err;
+          // No object holds this run: it was never started, it was vacuumed, or
+          // the id is simply wrong. Nothing to cancel, and nothing failed.
+          //
+          // A run that is still queued also looks like this, and a bulk action
+          // does not sweep the queues for it the way the single-run cancel
+          // route does: that sweep costs one call per shard of every known
+          // queue, which is affordable once and not a hundred times a tick.
+          // Targets that come from the index have all started, so this is the
+          // shape of a stale or mistyped id rather than of live work.
+          return { outcome: "skipped", reason: "run-not-found" };
+        }
+        if (isTerminalStatus(snapshot.status)) {
+          return { outcome: "skipped", reason: "already-terminal", taskId: snapshot.taskId };
+        }
+        const { canceled } = await retryDOCall(() => runStub().cancel());
+        // The run object marks itself terminal first, so a run that settled
+        // between the read above and this call reports that it was not canceled.
+        return canceled
+          ? { outcome: "done", taskId: snapshot.taskId }
+          : { outcome: "skipped", reason: "already-terminal", taskId: snapshot.taskId };
+      }
+      let source: ReplaySource;
+      try {
+        source = await retryDOCall(() => runStub().replaySource());
+      } catch (err) {
+        if (!isMissingRunError(err)) throw err;
+        return { outcome: "skipped", reason: "run-not-found" };
+      }
+      // Prefer the task's current queue so a replay follows today's routing,
+      // exactly as a single-run replay does.
+      const task = registry[source.taskId];
+      const queue = task?.queue ?? source.queue ?? source.taskId;
+      const replayRunId = newRunId();
+      const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, shardsOf(queue)));
+      const enqueued = await retryDOCall(() => {
+        const stub = this.#stubFor(queueDOName(env, shardKey)) as QueueEnqueueStubApi;
+        return stub.enqueue({
+          env,
+          queue: shardKey,
+          taskId: source.taskId,
+          payload: source.payload,
+          runId: replayRunId,
+          tags: source.tags,
+          replayOf: runId,
+        });
+      });
+      return { outcome: "done", taskId: source.taskId, createdRunId: enqueued.runId };
+    }
+
+    /**
+     * Finish the action when there is nothing left to do. An aborting action
+     * records whatever it never reached as skipped, so `done + skipped +
+     * failed` equals `matched` however the action ended.
+     */
+    async #settleBulkIfDone(): Promise<void> {
+      // Counters are never load-bearing for correctness. Before an action is
+      // finalized its meta row is checked against the members themselves, so a
+      // bump lost to a storage fault older than the transaction below cannot
+      // finish an action with totals that do not add up.
+      this.#repairBulkCounters();
+      const meta = this.#bulkRow();
+      if (meta === undefined) return;
+      if (meta.status === "completed" || meta.status === "aborted") return;
+      const now = this.#now();
+      if (meta.aborting) {
+        // One transaction, because the three statements are coupled: the sweep
+        // is guarded on `state = 'pending'`, the counter add is relative to the
+        // number of rows that guard just matched, and the status flip closes
+        // the action to any further sweep. A throw partway through would leave
+        // members swept with no counter to show for them, or an action recorded
+        // aborted with pending members still inside it, and nothing retries far
+        // enough back to notice.
+        this.ctx.storage.transactionSync(() => {
+          const pending = this.#pendingBulkMembers();
+          if (pending > 0) {
+            this.#sql.exec(
+              `UPDATE bulk_member SET state = 'skipped', outcome = 'skipped', reason = 'aborted',
+                 updated_at = ? WHERE state = 'pending'`,
+              now
+            );
+            if (this.#coupledWriteFault("bulk-abort", pending)) {
+              this.#sql.exec(
+                `UPDATE bulk_meta SET skipped = skipped + ?, updated_at = ?`,
+                pending,
+                now
+              );
+            }
+          }
+          this.#sql.exec(
+            `UPDATE bulk_meta SET status = 'aborted', finished_at = ?, updated_at = ?`,
+            now,
+            now
+          );
+        });
+        await this.#publishBulk();
+        return;
+      }
+      if (meta.status !== "acting" || this.#pendingBulkMembers() > 0) return;
+      this.#sql.exec(
+        `UPDATE bulk_meta SET status = 'completed', finished_at = ?, updated_at = ?`,
+        now,
+        now
+      );
+      await this.#publishBulk();
+    }
+
+    /**
+     * Wake this action again while it has a window left to sweep or members
+     * left to act on. An action waiting for confirmation arms nothing, which is
+     * the point: it costs storage and no wakes until a human decides.
+     */
+    async #armBulkAlarm(): Promise<void> {
+      const meta = this.#bulkRow();
+      if (meta === undefined) return;
+      const more =
+        meta.status === "resolving" ||
+        (meta.status === "acting" && this.#pendingBulkMembers() > 0);
+      if (more) await this.ctx.storage.setAlarm(Date.now() + 1);
+    }
+
+    /**
+     * Add targets, in the order given, skipping any run already a member. The
+     * unique index on `run_id` is what deduplicates, so a selection naming the
+     * same run twice and a resolve meeting the same run in two buckets both
+     * cost one member. An ignored insert leaves a gap in the ordinals, which
+     * nothing minds: an ordinal orders and pages members, it does not count
+     * them.
+     */
+    #addBulkMembers(targets: Array<{ runId: RunId; taskId?: string }>, now: number): void {
+      let ordinal = Number(
+        this.#sql
+          .exec(`SELECT COALESCE(MAX(ordinal), -1) + 1 AS n FROM bulk_member`)
+          .toArray()[0]!.n
+      );
+      for (const target of targets) {
+        this.#sql.exec(
+          `INSERT OR IGNORE INTO bulk_member (ordinal, run_id, task_id, state, updated_at)
+           VALUES (?, ?, ?, 'pending', ?)`,
+          ordinal,
+          target.runId,
+          target.taskId ?? null,
+          now
+        );
+        ordinal++;
+      }
+      this.#sql.exec(
+        `UPDATE bulk_meta SET matched = (SELECT COUNT(*) FROM bulk_member), updated_at = ?`,
+        now
+      );
+    }
+
+    /**
+     * Write one target's outcome and move the counters with it. The counter
+     * update is relative, so it composes with whatever else touched the row.
+     *
+     * The two statements are one transaction because they are coupled in a way
+     * that a retry cannot repair. The member write is guarded on
+     * `state = 'pending'`, so once it lands the guard no longer matches: if the
+     * counter bump then threw, the alarm's retried tick would not even see this
+     * member, and the bump would be lost permanently. A throw inside
+     * `transactionSync` rolls both statements back, which leaves the member
+     * pending and lets the retried tick act on it again.
+     */
+    #recordBulkOutcome(
+      ordinal: number,
+      result: {
+        outcome: BulkOutcome;
+        taskId?: string;
+        reason?: BulkSkipReason;
+        error?: { name: string; message: string };
+        createdRunId?: RunId;
+      }
+    ): void {
+      const now = this.#now();
+      this.ctx.storage.transactionSync(() => {
+        this.#sql.exec(
+          `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
+             reason = ?, error = ?, created_run_id = ?, updated_at = ?
+           WHERE ordinal = ? AND state = 'pending'`,
+          result.outcome,
+          result.outcome,
+          result.taskId ?? null,
+          result.reason ?? null,
+          result.error ? JSON.stringify(result.error) : null,
+          result.createdRunId ?? null,
+          now,
+          ordinal
+        );
+        if (this.#coupledWriteFault("bulk-outcome", ordinal)) {
+          this.#sql.exec(
+            `UPDATE bulk_meta SET ${result.outcome} = ${result.outcome} + 1, updated_at = ?`,
+            now
+          );
+        }
+      });
+    }
+
+    #pendingBulkMembers(): number {
+      return Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM bulk_member WHERE state = 'pending'`)
+          .toArray()[0]!.n
+      );
+    }
+
+    /**
+     * Recount an action from its members and repair the meta row when the two
+     * disagree. The members are the record of what happened; the counters are a
+     * cache of them, and a cache that a storage fault could desynchronize
+     * before the coupled writes above became transactions.
+     *
+     * A member's `state` is its outcome, so the whole recount is one
+     * `GROUP BY state` covered by `bulk_member_state`, plus the row count for
+     * `matched`. That is cheap enough to run on every settle and on every
+     * detail read: it reads an index, never a member payload, and returns at
+     * most four rows however many targets the action holds.
+     *
+     * Returns true when it changed anything, so callers can republish.
+     */
+    #repairBulkCounters(): boolean {
+      if (!this.#coupledWriteFault("bulk-repair")) return false;
+      const meta = this.#bulkRow();
+      if (meta === undefined) return false;
+      let matched = 0;
+      let done = 0;
+      let skipped = 0;
+      let failed = 0;
+      for (const raw of this.#sql
+        .exec(`SELECT state, COUNT(*) AS n FROM bulk_member GROUP BY state`)
+        .toArray()) {
+        const row = raw as Record<string, unknown>;
+        const n = Number(row.n);
+        matched += n;
+        if (row.state === "done") done = n;
+        else if (row.state === "skipped") skipped = n;
+        else if (row.state === "failed") failed = n;
+      }
+      if (
+        meta.matched === matched &&
+        meta.done === done &&
+        meta.skipped === skipped &&
+        meta.failed === failed
+      ) {
+        return false;
+      }
+      console.warn(
+        `[runmill] bulk ${meta.bulkId}: counter drift repaired; ` +
+          `matched ${meta.matched}->${matched}, done ${meta.done}->${done}, ` +
+          `skipped ${meta.skipped}->${skipped}, failed ${meta.failed}->${failed}`
+      );
+      this.#sql.exec(
+        `UPDATE bulk_meta SET matched = ?, done = ?, skipped = ?, failed = ?, updated_at = ?`,
+        matched,
+        done,
+        skipped,
+        failed,
+        this.#now()
+      );
+      return true;
+    }
+
+    #bulkRow(): BulkMetaRow | undefined {
+      const raw = this.#sql.exec(`SELECT * FROM bulk_meta LIMIT 1`).toArray()[0] as
+        | Record<string, unknown>
+        | undefined;
+      if (raw === undefined) return undefined;
+      const filter = nullableText(raw.filter);
+      return {
+        bulkId: String(raw.bulk_id) as BulkId,
+        kind: String(raw.kind) as BulkKind,
+        name: nullableText(raw.name),
+        source: String(raw.source) as BulkSource,
+        filter: filter === undefined ? undefined : (JSON.parse(filter) as BulkFilter),
+        status: String(raw.status) as BulkStatus,
+        matched: Number(raw.matched),
+        done: Number(raw.done),
+        skipped: Number(raw.skipped),
+        failed: Number(raw.failed),
+        resolveSince: raw.resolve_since === null ? undefined : Number(raw.resolve_since),
+        resolveUntil: raw.resolve_until === null ? undefined : Number(raw.resolve_until),
+        resolveBucket: raw.resolve_bucket === null ? undefined : Number(raw.resolve_bucket),
+        resolveShard: raw.resolve_shard === null ? undefined : Number(raw.resolve_shard),
+        resolveCursor: nullableText(raw.resolve_cursor) as RunId | undefined,
+        aborting: !!raw.aborting,
+        createdAt: Number(raw.created_at),
+        updatedAt: Number(raw.updated_at),
+        finishedAt: raw.finished_at === null ? undefined : Number(raw.finished_at),
+      };
+    }
+
+    #bulkView(): BulkRecord {
+      const meta = this.#bulkRow()!;
+      return {
+        bulkId: meta.bulkId,
+        kind: meta.kind,
+        name: meta.name,
+        displayName: bulkLabel(meta),
+        source: meta.source,
+        filter: meta.filter,
+        status: meta.status,
+        matched: meta.matched,
+        done: meta.done,
+        skipped: meta.skipped,
+        failed: meta.failed,
+        pending: Math.max(0, meta.matched - meta.done - meta.skipped - meta.failed),
+        resolvedSince: meta.resolveSince,
+        resolvedUntil: meta.resolveUntil,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+        finishedAt: meta.finishedAt,
+      };
+    }
+
+    #bulkMemberRow(raw: Record<string, unknown>): BulkMemberRow {
+      const error = nullableText(raw.error);
+      return {
+        ordinal: Number(raw.ordinal),
+        runId: String(raw.run_id) as RunId,
+        taskId: nullableText(raw.task_id),
+        state: String(raw.state) as BulkMemberRow["state"],
+        outcome: nullableText(raw.outcome) as BulkOutcome | undefined,
+        reason: nullableText(raw.reason) as BulkSkipReason | undefined,
+        error:
+          error === undefined
+            ? undefined
+            : (JSON.parse(error) as { name: string; message: string }),
+        createdRunId: nullableText(raw.created_run_id) as RunId | undefined,
+        updatedAt: Number(raw.updated_at),
+      };
+    }
+
+    /**
+     * Send this action's headline to the environment's directory. Written when
+     * the action is created and whenever its status changes rather than on
+     * every tick, so a busy drain does not keep the hub awake; live counters
+     * come from this object, which is what a detail view reads anyway.
+     * Failures are swallowed, like every other directory write: a directory
+     * that is down costs a listing row and never an outcome.
+     */
+    async #publishBulk(): Promise<void> {
+      const meta = this.#bulkRow();
+      if (meta === undefined) return;
+      const env = this.#who().env;
+      const row: BulkDirectoryRow = {
+        bulkId: meta.bulkId,
+        kind: meta.kind,
+        name: meta.name,
+        displayName: bulkLabel(meta),
+        status: meta.status,
+        matched: meta.matched,
+        done: meta.done,
+        skipped: meta.skipped,
+        failed: meta.failed,
+        createdAt: meta.createdAt,
+        updatedAt: meta.updatedAt,
+      };
+      try {
+        await retryDOCall(() => {
+          const dir = this.#stubFor(bulkDirDOName(env)) as BulkDirectoryStubApi;
+          return dir.registerBulk({ env, row });
+        });
+      } catch (err) {
+        console.error(`[runmill] bulk directory write "${meta.bulkId}" failed`, err);
+      }
+    }
+
+    // Bulk directory methods
+    //
+    // One object per environment, `${env}:bulkdir:hub`, holding one row per
+    // action. It is the tokendir pattern: entities register themselves best
+    // effort, the newest rows are kept, and a listing never touches member
+    // data, so listing a thousand actions costs one read of one table.
+
+    /** Record or update one action's headline. */
+    async registerBulk(args: { env: string; row: BulkDirectoryRow }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "bulkdir", key: "hub" });
+      this.#assertRole("bulkdir", "registerBulk");
+      const row = args.row;
+      this.#sql.exec(
+        `INSERT INTO bulk_directory
+           (bulk_id, kind, name, status, matched, done, skipped, failed, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(bulk_id) DO UPDATE SET
+           name = excluded.name,
+           status = excluded.status,
+           matched = excluded.matched,
+           done = excluded.done,
+           skipped = excluded.skipped,
+           failed = excluded.failed,
+           updated_at = excluded.updated_at`,
+        row.bulkId,
+        row.kind,
+        row.name ?? null,
+        row.status,
+        row.matched,
+        row.done,
+        row.skipped,
+        row.failed,
+        row.createdAt,
+        row.updatedAt
+      );
+      this.#trimBulkDirectory();
+    }
+
+    /** Actions in this environment, newest first. */
+    async listBulk(args: { env: string; limit?: number }): Promise<BulkDirectoryRow[]> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#adopt({ env: args.env, role: "bulkdir", key: "hub" });
+      this.#assertRole("bulkdir", "listBulk");
+      return this.#sql
+        .exec(
+          `SELECT * FROM bulk_directory ORDER BY created_at DESC, bulk_id DESC LIMIT ?`,
+          bulkListLimit(args.limit)
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          const row = {
+            bulkId: String(r.bulk_id) as BulkId,
+            kind: String(r.kind) as BulkKind,
+            name: nullableText(r.name),
+            status: String(r.status) as BulkStatus,
+            matched: Number(r.matched),
+            done: Number(r.done),
+            skipped: Number(r.skipped),
+            failed: Number(r.failed),
+            createdAt: Number(r.created_at),
+            updatedAt: Number(r.updated_at),
+          };
+          return { ...row, displayName: bulkLabel(row) };
+        });
+    }
+
+    /**
+     * Keep the newest `BULK_DIRECTORY_CAP` rows and drop the rest. The count
+     * runs first so the common case, a directory under the cap, costs one
+     * aggregate rather than an ordered delete on every registration.
+     */
+    #trimBulkDirectory(): void {
+      const rows = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM bulk_directory`).toArray()[0]!.n
+      );
+      if (rows <= BULK_DIRECTORY_CAP) return;
+      this.#sql.exec(
+        `DELETE FROM bulk_directory WHERE bulk_id IN (
+           SELECT bulk_id FROM bulk_directory ORDER BY created_at ASC, bulk_id ASC LIMIT ?
+         )`,
+        rows - BULK_DIRECTORY_CAP
+      );
+    }
+
+    // Tag methods
+
+    /**
+     * Store a status row for a run with this tag and send the update to
+     * WebSocket subscribers.
+     */
+    async upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "tag", key: args.key });
+      this.#assertRole("tag", "upsertTagRun");
+      this.#writeIndexRow(args.row);
+      this.#pruneReadRows();
+      this.#broadcast({ type: "run", run: args.row });
+    }
+
+    /** Remove a deleted run from stored tag results and live views. */
+    async deleteTagRun(runId: RunId): Promise<void> {
+      this.#ensure();
+      this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      this.#broadcast({ type: "remove", runId });
+    }
+
+    /** List this tag's runs, newest activity first. */
+    async tagQuery(args: {
+      env: string;
+      key: string;
+      status?: RunStatus;
+      taskId?: string;
+      rootOnly?: boolean;
+      concurrencyKey?: string;
+      scheduleKey?: string;
+      batchKey?: BatchId;
+      limit?: number;
+    }): Promise<IndexRow[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "tag", key: args.key });
+      this.#assertRole("tag", "tagQuery");
+      return this.#tagRows(args);
+    }
+
+    #tagRows(args: {
+      status?: RunStatus;
+      taskId?: string;
+      rootOnly?: boolean;
+      concurrencyKey?: string;
+      scheduleKey?: string;
+      batchKey?: BatchId;
+      limit?: number;
+    }): IndexRow[] {
+      const where: string[] = [];
+      const params: (string | number)[] = [];
+      if (args.status !== undefined) {
+        where.push("status = ?");
+        params.push(args.status);
+      }
+      if (args.taskId !== undefined) {
+        where.push("task_id = ?");
+        params.push(args.taskId);
+      }
+      // A tag object stores the same row shape as an index shard, so the same
+      // filters apply to it.
+      this.#rowFilters(args, where, params);
+      const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      return this.#sql
+        .exec(
+          `SELECT * FROM index_run ${clause} ORDER BY updated_at DESC LIMIT ?`,
+          ...params,
+          Math.min(args.limit ?? 100, 1000)
+        )
+        .toArray()
+        .map((raw) => this.#readIndexRow(raw));
+    }
+  };
+}

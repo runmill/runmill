@@ -1,0 +1,143 @@
+---
+title: Schedules
+description: Run tasks on cron expressions or fixed intervals, with timezones, environment controls, and runtime-created schedules.
+---
+
+A schedule is a task with a recurrence. It appears in the task registry and
+supports manual triggers, steps, queues, and retries.
+
+```ts
+import { schedule } from "runmill";
+
+export const nightlyReport = schedule({
+  id: "nightly-report",
+  cron: "0 3 * * *",
+  timezone: "America/New_York",
+  run: async ({ scheduledAt }, { step }) => {
+    const stats = await step.do("aggregate", () => aggregate(scheduledAt));
+    await step.do("email", () => emailReport(stats));
+  },
+});
+
+export const heartbeat = schedule({
+  id: "heartbeat",
+  every: "15m", // run every 15 minutes
+  run: async ({ scheduledAt }) => ping(scheduledAt),
+});
+```
+
+Choose either `cron` or `every`. Runmill throws when a schedule has neither.
+`every` accepts values such as `"15m"`, `"2 hours"`, or
+`"1 day"`, as well as milliseconds. The `queue`, `retry`, and `enabled`
+options work as they do for tasks.
+
+Register schedule handles in `createRunmill({ tasks: [...] })` with the task
+handles.
+
+Each tick receives `{ scheduledAt }`. The value is a `Date` for the intended
+tick time, which can be earlier than the actual start when the schedule wakes
+late.
+
+## Environment gating with `enabled`
+
+Schedules run in every environment by default because the default `enabled`
+predicate is `() => true`. Add a predicate when preview or local deployments
+must not run the recurrence:
+
+```ts
+export const nightlyEmail = schedule({
+  id: "nightly-email",
+  cron: "0 3 * * *",
+  enabled: (env) => env.isProduction,       // don't email customers from previews
+  // enabled: (env) => env.name === "staging" || env.isProduction,
+  run: async ({ scheduledAt }) => emailCustomers(scheduledAt),
+});
+```
+
+The environment name resolves from `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`,
+then defaults to `"production"`. A plain `wrangler dev` process without
+`RUNMILL_ENV` therefore has `isProduction: true`. Set
+`RUNMILL_ENV=development` in `.dev.vars` to make local dev count as
+non-production.
+
+`enabled` controls only the recurrence. A disabled schedule remains manually
+triggerable through the dashboard or its task handle.
+
+## Reconciling on boot
+
+`reconcileSchedules()` arms enabled schedules and deactivates disabled ones.
+Without this call, a registered schedule remains inactive in that environment.
+The operation is idempotent, so call it once when a Worker isolate starts:
+
+```ts
+import { reconcileSchedules, withRunmill } from "runmill";
+
+let reconciled = false;
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
+    if (!reconciled) {
+      reconciled = true;
+      ctx.waitUntil(reconcileSchedules(env)); // once per isolate, idempotent
+    }
+    return withRunmill(env, ctx, () => handle(req));
+  },
+};
+```
+
+## Missed ticks
+
+If a schedule's Durable Object wakes with several overdue ticks, Runmill
+enqueues only the latest tick. It marks the older ticks as missed. Each tick
+uses a deterministic idempotency key, so two alarms for the same tick cannot
+create duplicate runs.
+
+Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
+Route that event through an alert rule if missed schedule work needs operator
+attention:
+
+```ts
+alerts: {
+  channels: { ops: webhook({ url: { secret: "OPS_WEBHOOK" } }) },
+  rules: [{ on: "schedule.missed", channels: ["ops"] }],
+},
+```
+
+## Dynamic schedules
+
+Static `schedule()` definitions cover recurrences you know at deploy time.
+For recurrences created at runtime, attach a schedule and payload to an
+existing task with the `schedules` API:
+
+```ts
+import { schedules, task } from "runmill";
+
+export const tenantReport = task({
+  id: "tenant-report",
+  run: async (payload: { orgId: string }) => buildReport(payload.orgId),
+});
+
+// Create or update. externalId is unique within the environment.
+await schedules.create(tenantReport, {
+  externalId: `org:${orgId}`,
+  cron: "0 8 * * MON",
+  timezone: "Europe/Paris",
+  payload: { orgId }, // enqueued verbatim on every tick
+});
+
+// Inspect:
+const s = await schedules.get(tenantReport, { externalId: `org:${orgId}` });
+// { externalId, taskId, active, cron?, everyMs?, timezone?, nextRunAt? } | undefined
+
+// Delete the schedule.
+await schedules.delete(tenantReport, { externalId: `org:${orgId}` });
+```
+
+`externalId` is the schedule key. Creating the same id again updates its
+recurrence instead of adding another schedule. Keys are scoped by environment,
+so preview and production schedules do not collide. Pass exactly one of `cron`
+or `every`. A dynamic schedule enqueues the stored `payload` on each tick,
+rather than `{ scheduledAt }`.
+
+All three calls read the ambient `withRunmill` context. Pass `{ env }` when
+calling from outside it.

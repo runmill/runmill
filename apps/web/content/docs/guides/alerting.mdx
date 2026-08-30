@@ -1,0 +1,195 @@
+---
+title: Alerting
+description: Send final run failures, missed schedule ticks, and queue backlogs to Slack, Discord, webhooks, email, or a custom channel.
+---
+
+Configure alerts in `createRunmill`. Channels name delivery destinations, and
+rules select the events sent to those channels. Channel factories come from
+`runmill/alerts`.
+
+```ts
+import { createRunmill } from "runmill";
+import { slack, email } from "runmill/alerts";
+
+export const Runmill = createRunmill({
+  tasks: [/* ... */],
+  alerts: {
+    channels: {
+      ops:  slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } }),
+      team: email({ to: ["oncall@example.com"] }),
+    },
+    rules: [
+      { on: "run.failed",      channels: ["ops"], throttle: "1h" },
+      { on: "schedule.missed", channels: ["ops", "team"] },
+      { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+    ],
+  },
+});
+```
+
+## Events
+
+Three event types exist:
+
+- **`run.failed`.** Fires after Runmill exhausts retries and marks the run
+  failed. A step that fails twice and succeeds on its third attempt does not
+  emit this event.
+- **`schedule.missed`.** Reports schedule ticks that Runmill dropped from an
+  overdue backlog, and schedules the watchdog found overdue. This event does
+  not require a run to exist.
+- **`queue.depth`.** Fires when a queue's pending depth crosses the rule's
+  `threshold`.
+
+## Queue depth
+
+```ts
+{ on: "queue.depth", channels: ["ops"], queue: "emails", threshold: 500 }
+{ on: "queue.depth", channels: ["ops"], threshold: 1000 }  // any queue
+```
+
+`threshold` is required and must be a whole number of at least 1. Omit `queue`
+to watch every queue in the deployment.
+
+The rule is edge triggered. It fires once when depth reaches the threshold and
+stays quiet while the queue remains deep. Once the depth falls back below the
+threshold, the next crossing alerts again. That replaces throttling, so a
+`queue.depth` rule takes no `throttle`.
+
+Depth counts items a queue admitted but has not started, including delayed
+ones. A queue with `shards: N` spreads items across N Durable Objects, and each
+shard only counts its own. Each shard therefore applies `ceil(threshold / N)`
+and alerts on its own crossing, mirroring how shards split the concurrency
+budget. A shard's event reports the base queue name, that shard's depth, and
+the per-shard threshold, so a sharded queue can alert more than once for one
+backlog.
+
+## Throttling
+
+Without `throttle`, Runmill sends every occurrence. With it, Runmill groups
+events by task id and error name. Different error names for the same task use
+separate groups.
+
+- The first occurrence in a window sends immediately.
+- Later occurrences are combined into one digest when the window closes. The
+  digest includes the count, time window, and latest error.
+- If no further events arrive in the window, the next event starts a new
+  window and sends immediately.
+
+## Built-in channels
+
+All webhook URLs accept a `SecretRef`. Pass a literal string or
+`{ secret: "BINDING_NAME" }`. The latter reads the Worker secret when Runmill
+sends the alert. Keep webhook URLs out of source control.
+
+```ts
+import { slack, discord, webhook, email } from "runmill/alerts";
+
+slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } });   // posts human-readable text
+discord({ webhookUrl: { secret: "DISCORD_WEBHOOK" } });  // same text as `content`
+webhook({ url: { secret: "OPS_HOOK" }, headers: { "X-Auth": "..." } }); // POSTs the raw delivery JSON
+email({
+  to: ["oncall@example.com"],
+  from: "alerts@myapp.com",   // or set the RUNMILL_ALERT_FROM var
+  binding: "ALERT_EMAIL",     // send_email binding name; this is the default
+  subjectPrefix: "[runmill]", // default
+});
+```
+
+Email uses a Cloudflare Email Service `send_email` binding. Add the binding to
+your Wrangler config and use an allowed sender address for `from`. A missing
+secret or binding marks the delivery as failed.
+
+## Custom channels
+
+A custom channel implements `{ type, send }`. The `send` method receives the
+delivery and the Worker variables:
+
+```ts
+import type { AlertChannel } from "runmill/alerts";
+import { formatAlertText } from "runmill/alerts";
+
+const pagerduty: AlertChannel = {
+  type: "pagerduty",
+  async send(delivery, { vars }) {
+    await fetch("https://events.pagerduty.com/v2/enqueue", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        routing_key: vars.PAGERDUTY_KEY,
+        event_action: "trigger",
+        payload: { summary: formatAlertText(delivery), severity: "error", source: "runmill" },
+      }),
+    });
+  },
+};
+```
+
+`delivery` is an `AlertDelivery`. Its `kind` is `"alert"`, `"digest"`, or
+`"test"`. It also contains `env` and the triggering `event`. Digests include
+`count` and `windowMs`. If `send` throws, Runmill records a failed attempt and
+queues the delivery for retry.
+
+## Acknowledge and snooze
+
+Each throttle window is an alert group, keyed by the rule and the event's
+fingerprint. Two controls quiet a group without changing the deployment:
+
+- **Acknowledge.** Deliveries stop for the group's current window. The window
+  still closes on schedule and sends no digest, so the next event after it
+  alerts again.
+- **Snooze.** Deliveries stop until a timestamp. Occurrences still count, and
+  the digest that fires when the snooze ends reports everything it held back.
+
+Both work on a rule without a throttle too. Such a rule keeps no group of its
+own, so the acknowledgement or snooze creates one that holds only that state
+and quiets the rule for one hour or until the snooze ends.
+
+```bash
+# Group keys contain colons, so encode them in the path.
+curl https://myapp.com/admin/runmill/api/alerts/groups \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+
+curl -X POST "https://myapp.com/admin/runmill/api/alerts/groups/0%3Asend-receipt%3AStepError/snooze" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"for": "2h"}'
+```
+
+`/ack` takes no body. `/snooze` takes `{ until }` as epoch milliseconds or
+`{ for: "2h" }` as a duration.
+
+## Dead schedule watchdog
+
+Every reconciled schedule registers its next tick with the alert hub, and the
+hub sweeps that registry hourly. A schedule whose next tick is more than 30
+minutes past due has lost its own alarm. The hub then re-arms it, which fires
+the due tick and restores its recurrence.
+
+Recovery runs whenever schedules are registered, with or without an alert rule.
+Only the notification depends on a rule: with a `schedule.missed` rule, the
+sweep also reports the schedule id and how overdue it was. A schedule that
+stays dead is reported at most once per sweep.
+
+## Delivery, testing, and the activity log
+
+Each delivery gets one immediate attempt. A failed alert or digest moves to the
+hub's outbox and retries on an alarm, backing off from 30 seconds and doubling
+up to one hour between attempts. Runmill gives up after 8 attempts in total.
+Every attempt is recorded: `failed` for an attempt that will be retried,
+`gave-up` for the last attempt of a delivery that never succeeded. The
+dashboard keeps the 500 most recent attempts on its Alerts page.
+
+A test delivery is never queued. It reports its outcome to the caller instead,
+and a channel name that no configuration defines fails without retrying.
+
+Send a test delivery from the dashboard's **Send test** button or the API:
+
+```bash
+curl -X POST https://myapp.com/admin/runmill/api/alerts/test \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"channel": "ops"}'
+```
+
+`GET {basePath}/api/alerts/activity?limit=100` returns the log, newest first.
+Every alert route requires the API key.

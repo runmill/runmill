@@ -1,0 +1,178 @@
+/**
+ * Alert channel factories for `createRunmill({ alerts })`.
+ *
+ *   import { slack, email } from "runmill/alerts";
+ *   alerts: {
+ *     channels: {
+ *       ops:  slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } }),
+ *       team: email({ to: ["oncall@example.com"] }),
+ *     },
+ *     rules: [
+ *       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
+ *       { on: "schedule.missed", channels: ["ops", "team"] },
+ *       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+ *     ],
+ *   }
+ *
+ * Custom channels implement `AlertChannel` with a `type` and `send` method.
+ * The alert hub Durable Object calls `send`.
+ */
+import type { AlertChannel, AlertDelivery } from "@runmill/engine";
+
+export type {
+  AlertChannel,
+  AlertDelivery,
+  AlertEvent,
+  AlertEventType,
+  AlertGroupRow,
+  AlertRule,
+  AlertsConfig,
+} from "@runmill/engine";
+
+/**
+ * A literal value or a Worker binding name that Runmill resolves when it
+ * sends the alert. Use a binding reference to keep credentials out of source.
+ */
+export type SecretRef = string | { secret: string };
+
+function resolveRef(ref: SecretRef, vars: Record<string, unknown>, what: string): string {
+  if (typeof ref === "string") return ref;
+  const value = vars[ref.secret];
+  if (typeof value !== "string" || value === "") {
+    throw new Error(`${what}: secret binding "${ref.secret}" is not set`);
+  }
+  return value;
+}
+
+function humanDuration(ms: number): string {
+  if (ms >= 3_600_000) return `${Math.round(ms / 3_600_000)}h`;
+  if (ms >= 60_000) return `${Math.round(ms / 60_000)}m`;
+  return `${Math.round(ms / 1000)}s`;
+}
+
+/** Format an alert for Slack, Discord, and email channels. */
+export function formatAlertText(delivery: AlertDelivery): string {
+  const prefix = `[runmill:${delivery.env}]`;
+  const e = delivery.event;
+  switch (e.type) {
+    case "run.failed": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} ${delivery.count} more "${e.taskId}" failure(s) in the last ${window} ` +
+          `(latest: ${e.error.name}: ${e.error.message}, run ${e.runId})`
+        );
+      }
+      return `${prefix} run failed: ${e.taskId}. ${e.error.name}: ${e.error.message} (run ${e.runId})`;
+    }
+    case "schedule.missed": {
+      const overdue =
+        e.overdueMs === undefined ? "" : ` and is ${humanDuration(e.overdueMs)} overdue`;
+      return (
+        `${prefix} schedule "${e.scheduleId}" missed ${e.missedTicks} tick(s)${overdue}. ` +
+        `last missed ${new Date(e.lastMissedAt).toISOString()}`
+      );
+    }
+    case "queue.depth": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} queue "${e.queue}" crossed a depth of ${e.threshold} ` +
+          `${delivery.count} more time(s) in the last ${window} (latest depth: ${e.depth})`
+        );
+      }
+      return `${prefix} queue "${e.queue}" has ${e.depth} pending run(s), at or above ${e.threshold}`;
+    }
+    case "test":
+      return `${prefix} test alert. Delivery succeeded.`;
+  }
+}
+
+async function postJson(url: string, body: unknown, headers?: Record<string, string>): Promise<void> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw new Error(`webhook responded ${res.status}`);
+}
+
+/** Slack incoming webhook. */
+export function slack(opts: { webhookUrl: SecretRef }): AlertChannel {
+  return {
+    type: "slack",
+    async send(delivery, { vars }) {
+      const url = resolveRef(opts.webhookUrl, vars, "slack channel");
+      await postJson(url, { text: formatAlertText(delivery) });
+    },
+  };
+}
+
+/** Discord webhook. */
+export function discord(opts: { webhookUrl: SecretRef }): AlertChannel {
+  return {
+    type: "discord",
+    async send(delivery, { vars }) {
+      const url = resolveRef(opts.webhookUrl, vars, "discord channel");
+      await postJson(url, { content: formatAlertText(delivery) });
+    },
+  };
+}
+
+/** Send the complete `AlertDelivery` value as JSON in a POST request. */
+export function webhook(opts: { url: SecretRef; headers?: Record<string, string> }): AlertChannel {
+  return {
+    type: "webhook",
+    async send(delivery, { vars }) {
+      const url = resolveRef(opts.url, vars, "webhook channel");
+      await postJson(url, delivery, opts.headers);
+    },
+  };
+}
+
+/**
+ * Send through a Cloudflare Email Service Workers binding. `from` must use a
+ * domain the binding permits. Pass it here or set `RUNMILL_ALERT_FROM`.
+ */
+export function email(opts: {
+  to: string[];
+  from?: string;
+  /** send_email binding name (default "ALERT_EMAIL"). */
+  binding?: string;
+  subjectPrefix?: string;
+}): AlertChannel {
+  return {
+    type: "email",
+    async send(delivery, { vars }) {
+      const bindingName = opts.binding ?? "ALERT_EMAIL";
+      const sender = vars[bindingName] as { send(message: unknown): Promise<void> } | undefined;
+      if (!sender || typeof sender.send !== "function") {
+        throw new Error(`email channel: send_email binding "${bindingName}" is not configured`);
+      }
+      const from =
+        opts.from ?? (typeof vars.RUNMILL_ALERT_FROM === "string" ? vars.RUNMILL_ALERT_FROM : undefined);
+      if (!from) {
+        throw new Error(`email channel: pass from: or set the RUNMILL_ALERT_FROM var`);
+      }
+      const text = formatAlertText(delivery);
+      const subject = `${opts.subjectPrefix ?? "[runmill]"} ${delivery.event.type}${
+        delivery.kind === "digest" ? " digest" : ""
+      }`;
+      const { EmailMessage } = await import("cloudflare:email");
+      for (const to of opts.to) {
+        const raw = [
+          `From: ${from}`,
+          `To: ${to}`,
+          `Subject: ${subject}`,
+          `Message-ID: <${crypto.randomUUID()}@runmill>`,
+          `Date: ${new Date().toUTCString()}`,
+          `MIME-Version: 1.0`,
+          `Content-Type: text/plain; charset=utf-8`,
+          ``,
+          text,
+        ].join("\r\n");
+        await sender.send(new EmailMessage(from, to, raw));
+      }
+    },
+  };
+}

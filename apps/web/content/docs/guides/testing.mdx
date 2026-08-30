@@ -1,0 +1,141 @@
+---
+title: Testing
+description: Test Runmill tasks with virtual time, injected step failures, and waitpoint completion.
+---
+
+`runmill/test` runs the engine under Vitest and
+`@cloudflare/vitest-pool-workers`. Task code and Durable Object code execute as
+they do in a Worker. The test engine replaces the clock and can inject step
+failures.
+
+## Setup
+
+Install Vitest with the Workers pool. Configure the pool to use a Worker entry
+that exports your `createRunmill` class.
+
+```bash
+npm i -D vitest @cloudflare/vitest-pool-workers
+```
+
+```ts
+// vitest.config.ts
+import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+
+export default defineWorkersConfig({
+  test: {
+    // Collecting the next test file rebuilds the Worker and reloads the
+    // Durable Object namespace. Serial execution prevents that reload from
+    // interrupting a running test.
+    fileParallelism: false,
+    poolOptions: {
+      workers: {
+        main: "./src/worker.ts", // exports the Runmill Durable Object class
+        singleWorker: true,
+        // Parked runs keep suspension promises pending, which prevents the
+        // pool from restoring a per-test storage snapshot.
+        // Each engine uses unique environment-prefixed Durable Object names.
+        isolatedStorage: false,
+        miniflare: {
+          compatibilityDate: "2025-08-01",
+          compatibilityFlags: ["nodejs_compat"],
+          durableObjects: {
+            RUNMILL: { className: "Runmill", useSQLite: true },
+          },
+        },
+      },
+    },
+  },
+});
+```
+
+`singleWorker: true` and `isolatedStorage: false` are required. Each
+`createTestEngine()` uses a unique storage prefix, so tests do not share
+Runmill state even though the Workers pool shares storage.
+
+## A first test
+
+```ts
+import { describe, it, expect } from "vitest";
+import { createTestEngine } from "runmill/test";
+import { onboardingDrip } from "../src/jobs/onboarding-drip";
+
+describe("onboarding drip", () => {
+  it("nudges after two days", async () => {
+    const engine = await createTestEngine();
+
+    const run = await engine.trigger(onboardingDrip, { userId: "u1" });
+    await engine.settle();                            // run work due now
+    expect(run.step("welcome-email").status).toBe("completed");
+    expect(run.status).toBe("waiting");               // parked on wait.for("2 days")
+
+    await engine.advance("2 days");                   // advance virtual time
+    await engine.settle();
+    expect(run.step("nudge-email").status).toBe("completed");
+    expect(await run.result()).toEqual({ done: true });
+  });
+});
+```
+
+After each action, call `settle()` before asserting. It drives every queue until
+no work can run at the current virtual time. The default real-time timeout is
+10 seconds and `{ timeoutMs }` overrides it. `settle()` advances step retry
+delays, but it does not advance sleeps or complete waitpoints. Use `advance()`
+and `completeWaitpoint()` for those.
+
+## Engine methods
+
+```ts
+const engine = await createTestEngine({
+  env: { DB: testDb() },   // extra bindings task bodies see on ctx.env
+  envName: "test",         // visible to `enabled` and ctx.environment
+});
+```
+
+- **`engine.trigger(handle, payload?, opts?)`.** Starts a run and returns a
+  `TestRun`. Omit the payload for a void-payload task. The method evaluates
+  `enabled` against the public environment name and throws `TaskDisabledError`
+  when the task is disabled.
+- **`engine.settle(opts?)`.** Runs all work eligible at the current virtual
+  time.
+- **`engine.advance(duration)`.** Moves virtual time forward. Sleeps wake,
+  delayed runs become eligible, retry delays elapse, and reconciled schedules
+  tick. Call `settle()` afterward.
+- **`engine.completeWaitpoint(tokenId, payload)`.** Completes a
+  `wait.forToken` by its stable id, before or after a run parks on it. It
+  throws if that id already produced a result.
+- **`engine.failStep(stepId, { times?, error? })`.** Makes the first `times`
+  attempts throw the supplied error, then runs the step body. `times` defaults
+  to `1`.
+
+  ```ts
+  engine.failStep("welcome-email", { times: 2, error: new Error("smtp down") });
+  const run = await engine.trigger(onboardingDrip, { userId: "u2" });
+  await engine.settle(); // advances through both retry delays
+  expect(run.step("welcome-email").attempts).toBe(3);
+  ```
+
+- **`engine.tick(scheduleHandle)`.** Fires a schedule once at the current
+  virtual time without applying its `enabled` predicate.
+- **`engine.reconcileSchedules()`.** Arms schedule recurrences for the test
+  environment. After this call, advancing past an interval produces a tick.
+- **`engine.now()`.** Returns the virtual time in epoch milliseconds.
+
+Task bodies receive the same context fields as deployed tasks. These include
+`ctx.run`, `ctx.environment`, metadata methods, and the step callback's
+`attempt`. Injected failures increment that step attempt number. By default,
+`ctx.environment` is `{ name: "test", isProduction: false }`. Set `envName` to
+override it.
+
+## `TestRun`
+
+`trigger()` and `tick()` return a `TestRun`. Each `settle()` refreshes it.
+
+- `run.status` is `"queued"` before dispatch and then reports the engine status:
+  `running`, `waiting`, `completed`, `failed`, `canceled`, or `pending-version`.
+- `run.step(id)` returns `{ status, attempts, output, error }` for one step. It
+  throws if the engine has not recorded that step.
+- `run.metadata` contains decoded metadata from the last refresh.
+- `await run.result()` returns the typed output or rejects if the run failed or
+  was canceled.
+- `run.runId` and `run.taskId` identify the run and task. `run.refresh()`
+  fetches the current snapshot.

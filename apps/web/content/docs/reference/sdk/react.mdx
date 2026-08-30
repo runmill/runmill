@@ -1,0 +1,169 @@
+---
+title: runmill/react
+description: Render live runs, stream chunks, tag lists, and browser-triggered tasks with React hooks.
+---
+
+These hooks wrap the WebSocket subscriptions from `runmill/client`. Keep the
+admin API key on the backend. Pass a scoped public token from
+`handle.publicAccessToken`, `run.publicToken()`, or `publicToken()` to the
+browser. Use `typeof task` as a hook's generic argument to type its payload and
+output. Import the task with `import type` so Worker code does not enter the
+client bundle.
+
+Install React 18 or later only when using this entry point.
+
+```tsx
+import { useRun } from "runmill/react";
+import type { importCsv } from "../../worker/src/jobs";
+
+function ImportStatus({ runId, token }: { runId: string; token: string }) {
+  const { run, error } = useRun<typeof importCsv>(runId, { accessToken: token });
+  if (error) return <p>connection lost</p>;
+  if (!run) return <p>loading...</p>;
+  return <p>{run.status}: {String(run.metadata.progress ?? 0)}%</p>;
+}
+```
+
+## RunmillProvider
+
+```ts
+function RunmillProvider(props: {
+  baseUrl?: string;
+  connect?: ConnectFn;
+  children?: ReactNode;
+}): ReactNode
+```
+
+Sets the handler mount and WebSocket connector for descendant hooks. Without a
+provider, hooks use `/admin/runmill` and the browser WebSocket constructor. Add
+the provider for another mount path or a custom connector.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | `"/admin/runmill"` | Handler mount. Relative paths resolve against the page origin. |
+| `connect` | `ConnectFn` | `new WebSocket` | Custom WebSocket connector for tests or other runtimes. |
+| `children` | `ReactNode` | none | Provider subtree. |
+
+## UseRunOptions
+
+Options shared by `useRun`, `useRunWithStreams`, and `useRunsWithTag`:
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `accessToken` | `string` | none | Scoped public token. Run hooks require `run:<id>`, and the tag hook requires `tag:<tag>`. The token is optional only outside production when `RUNMILL_API_KEY` is unset. |
+| `baseUrl` | `string` | provider's | Overrides the provider's `baseUrl` for this hook. |
+
+## useRun
+
+```ts
+function useRun<T = unknown>(
+  runId: string | undefined,
+  opts?: UseRunOptions
+): { run?: PublicRun<OutputOf<T>>; error?: Error }
+```
+
+Returns live status, decoded metadata, and typed output. Set `T` to
+`typeof someTask` to type `run.output` as that task's return value. With
+`runId: undefined`, the hook returns an empty state and does not connect.
+`run` remains `undefined` until the first snapshot arrives. A connection
+failure sets `error`. The hook closes its subscription on unmount and reconnects
+when `runId`, `baseUrl`, or `accessToken` changes.
+
+## useRunWithStreams
+
+```ts
+function useRunWithStreams<T = unknown>(
+  runId: string | undefined,
+  opts?: UseRunOptions
+): { run?: PublicRun<OutputOf<T>>; streams: Record<string, string[]>; error?: Error }
+```
+
+Returns the same run state as `useRun` plus stream chunks grouped by name. The
+initial snapshot includes stored chunks. New chunks then arrive by index.
+
+```tsx
+const { streams } = useRunWithStreams<typeof generateReport>(runId, { accessToken });
+return <pre>{(streams.report ?? []).join("")}</pre>;
+```
+
+## useRunsWithTag
+
+```ts
+function useRunsWithTag(
+  tag: string | undefined,
+  opts?: UseRunOptions
+): TagSubscriptionState // { runs: IndexRow[]; error?: Error }
+```
+
+Returns a live list of runs with one tag, sorted by `updatedAt` descending. The
+hook can subscribe before the tag has any runs. Retention removes deleted runs
+from the list. With `tag: undefined`, the hook returns an empty state and does
+not connect.
+
+## useTaskTrigger
+
+```ts
+function useTaskTrigger<T = unknown>(opts: { accessToken: string; baseUrl?: string }): {
+  trigger: (payload: PayloadOf<T>) => Promise<{ runId: string } | undefined>;
+  run?: PublicRun<OutputOf<T>>;
+  error?: Error;
+}
+```
+
+Triggers from the browser with a public token scoped as
+`{ trigger: taskId }`. The scope supplies the task id, so this hook has no
+`taskId` argument. A successful response includes a run-read token, and the
+hook uses it to populate the live `run` value.
+
+- `trigger(payload)` posts plain JSON. It resolves to `{ runId }` on success.
+  If the token has the wrong scope or the request fails, it returns `undefined`
+  and sets `error`.
+- `run` is the live view of the last run started by this hook. It has the same
+  shape as the value returned by `useRun`.
+- `error` is the latest trigger or subscription error.
+
+```tsx
+const { trigger, run } = useTaskTrigger<typeof submitFeedback>({ accessToken: token });
+// <button onClick={() => trigger({ text })}>Send</button>; run?.status tracks it live
+```
+
+## taskIdFromToken
+
+```ts
+function taskIdFromToken(token: string): string | undefined
+```
+
+Reads the task id from a trigger token's JWT claims without verifying its
+signature. It returns `undefined` for a malformed token or a token with another
+scope. Use this only for display logic. The server still verifies the token.
+
+## PayloadOf and OutputOf
+
+```ts
+type PayloadOf<T>  // payload a task handle accepts
+type OutputOf<T>   // value a task handle returns
+```
+
+Both take `typeof someTask` and resolve `unknown` for any other type. The hooks
+use them internally, and components can use them for their own props:
+
+```tsx
+import type { PayloadOf, OutputOf } from "runmill/react";
+import type { importCsv } from "../../worker/src/jobs";
+
+type Input = PayloadOf<typeof importCsv>;   // { url: string }
+type Result = OutputOf<typeof importCsv>;   // { rows: number }
+```
+
+For a task defined with `schema`, `PayloadOf` is the schema's input type, the
+same value `trigger` accepts, before defaults and transforms apply. `OutputOf`
+is the task's return type. The main `runmill` entry exports both as well.
+
+## Re-exported types
+
+```ts
+export type { PublicRun, ConnectFn };
+```
+
+`PublicRun<O>` is the decoded run view, and `ConnectFn` is the WebSocket
+connector type. See the `runmill/client` reference for their definitions.

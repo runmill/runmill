@@ -1,0 +1,357 @@
+import type { BatchId, RunId } from "../id";
+import type { SerializedError } from "../serialize";
+import type { DurationInput } from "../duration";
+import type {
+  BatchMemberOptions,
+  BatchMemberSpec,
+  BatchOutcomePageRaw,
+  BatchOutcomeQuery,
+  BatchRunResult,
+  BatchTriggerResult,
+} from "../batch";
+
+export type StepKind = "step" | "sleep" | "token";
+
+/**
+ * One memoized operation inside a run. Its key combines the hashed step id
+ * with that id's occurrence count. Reordering steps does not change the key,
+ * so completed results remain available after a deploy.
+ */
+export interface MemoEntry {
+  key: string;
+  /** Plain step id, for diagnostics and drift messages. */
+  id: string;
+  kind: StepKind;
+  /** Encounter order recorded when the entry was created, used for drift warnings. */
+  seq: number;
+  /**
+   * `completed` stores a cached result. `failed` is terminal after a step
+   * error, abort, or timeout. `pending` means a retry, sleep, or token wait is
+   * parked.
+   */
+  status: "completed" | "failed" | "pending";
+  attempts: number;
+  /** SuperJSON-encoded step result when status is `completed`. */
+  result?: string;
+  /** Last (or final) error. */
+  error?: SerializedError;
+  /** Retry, wake, or token timeout timestamp in epoch milliseconds. */
+  resumeAt?: number;
+  /** External waitpoint id for a token entry. */
+  tokenId?: string;
+  /** Whether `AbortRunError` stopped retries for this entry. */
+  aborted?: boolean;
+  createdAt: number;
+}
+
+/**
+ * Memo persistence is synchronous to match Durable Object SQLite.
+ * Implementations must return copies because the executor mutates its working
+ * set.
+ */
+export interface MemoStore {
+  all(): MemoEntry[];
+  put(entry: MemoEntry): void;
+}
+
+/**
+ * Boundary of one execution inside a run, reported by the executor as it
+ * happens. A step emits one span per execution, so a step retried three times
+ * emits three; a wait emits one span that opens where the run parks and closes
+ * where it resumes, across two replay passes.
+ */
+export interface SpanEvent {
+  /** Memo key of the operation this span measures. */
+  key: string;
+  /** `child` marks the wait a `triggerAndWait` parks on. */
+  kind: "step" | "wait" | "child";
+  /** Step id, `$sleep`, or the token step id. */
+  name: string;
+  /** Execution number inside the memo entry. A wait always reports 1. */
+  execution: number;
+  startedAt: number;
+  /** Unset while the span is open. A host must never move a closed span. */
+  endedAt?: number;
+  status: "running" | "waiting" | "completed" | "failed";
+  error?: SerializedError;
+  /** Run a `child` span waits for. */
+  childRunId?: RunId;
+  /** Wake time a wait was parked for. The close time is the real resume. */
+  resumeAt?: number;
+  /** External waitpoint id of a token wait. */
+  tokenId?: string;
+}
+
+export interface RetryOptions {
+  /** Total attempts including the first. A value of 3 permits two retries. */
+  maxAttempts?: number;
+  backoff?: "exponential" | "fixed";
+  minDelay?: DurationInput;
+  maxDelay?: DurationInput;
+}
+
+export interface ResolvedRetry {
+  maxAttempts: number;
+  backoff: "exponential" | "fixed";
+  minDelayMs: number;
+  maxDelayMs: number;
+}
+
+export interface StepOptions {
+  retry?: RetryOptions;
+}
+
+/** Attempt information passed to a step callback. */
+export interface StepContext {
+  /** Attempt number for this step, starting at 1. */
+  attempt: number;
+}
+
+export interface TokenOptions {
+  /** Stable id that an API or dashboard can use to complete the waitpoint. */
+  id?: string;
+  timeout?: DurationInput;
+  /** `"fail"` makes a timeout throw `WaitpointTimeoutError`. */
+  onTimeout?: "fail";
+}
+
+export interface StepApi {
+  do<T>(id: string, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
+  do<T>(id: string, opts: StepOptions, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
+}
+
+export interface WaitApi {
+  for(duration: DurationInput): Promise<void>;
+  until(date: Date): Promise<void>;
+  forToken<T = unknown>(opts?: TokenOptions): Promise<T>;
+}
+
+/** Outcome of an awaited child run. A failed child does not fail its parent. */
+export type ChildResult =
+  | { ok: true; output: unknown }
+  | { ok: false; error: { name: string; message: string } };
+
+export type LogLevel = "debug" | "info" | "warn" | "error";
+
+export interface LoggerApi {
+  debug(message: string, data?: Record<string, unknown>): void;
+  info(message: string, data?: Record<string, unknown>): void;
+  warn(message: string, data?: Record<string, unknown>): void;
+  error(message: string, data?: Record<string, unknown>): void;
+}
+
+export interface MetadataApi {
+  set(key: string, value: unknown): void;
+  append(key: string, value: unknown): void;
+  /** Current value of a key, including writes from this replay pass. */
+  get<T = unknown>(key: string): T | undefined;
+  /** Snapshot of all current metadata. */
+  current(): Record<string, unknown>;
+}
+
+/**
+ * Facts about the run. Every field stays fixed across replay passes except
+ * `attempt`, which increases when the task body retries.
+ */
+export interface RunInfo {
+  /** Run id used by the dashboard and APIs. */
+  id: string;
+  taskId: string;
+  /** Queue the run dispatched through. */
+  queue: string;
+  /** Task body attempt, starting at 1. Step retries do not change it. */
+  attempt: number;
+  /** Trigger time, fixed when the run is created. */
+  createdAt: Date;
+  tags: string[];
+  idempotencyKey?: string;
+  /** Fairness lane on the run's queue, when the trigger set one. */
+  concurrencyKey?: string;
+  /**
+   * Top of this run's parent chain. A run with no parent is its own root.
+   * Unset for a run whose parent recorded no root, which is any run started
+   * before storage v11.
+   */
+  rootId?: string;
+}
+
+export interface EnvironmentInfo {
+  name: string;
+  isProduction: boolean;
+}
+
+/** A source accepted by `stream()`. Chunks are delivered live and persisted. */
+export type StreamSource =
+  | ReadableStream<unknown>
+  | AsyncIterable<unknown>
+  | Iterable<unknown>;
+
+export interface TaskContext<Env = unknown> {
+  step: StepApi;
+  wait: WaitApi;
+  env: Env;
+  /** Identifies the current run and its execution settings. */
+  run: RunInfo;
+  /** Which environment this run executes in. */
+  environment: EnvironmentInfo;
+  /** Writes to the stored run log, Workers Logs, and `wrangler tail`. */
+  logger: LoggerApi;
+  /** Small key-value records exposed in run snapshots and live updates. */
+  metadata: MetadataApi;
+  /**
+   * Consume a stream or iterable. Each chunk is sent to current subscribers
+   * and stored for later subscribers. The source is consumed again on replay,
+   * and chunks overwrite prior values at the same index. The promise resolves
+   * with the number of chunks written by the current pass.
+   */
+  stream(name: string, source: StreamSource): Promise<number>;
+  /**
+   * Spawn a child run and release the parent's queue slot until the child
+   * settles. The spawn is memoized, so replay does not create another child.
+   */
+  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  /**
+   * Stream every member into one batch object, seal it, and park until the
+   * whole batch settles. The parent wakes once, whatever the member count,
+   * because the batch object completes a single waitpoint on it rather than
+   * every child completing one of its own.
+   *
+   * The result is the batch's totals plus a paged `outcomes` accessor. A
+   * failed member is an `{ ok: false }` row rather than a parent failure.
+   */
+  batchTriggerAndWait(
+    items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
+  ): Promise<BatchRunResult>;
+  /**
+   * Start a batch without waiting for it. The call returns as soon as the
+   * batch is sealed, and its object creates the child runs in the background.
+   */
+  batchTrigger(
+    items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
+  ): Promise<BatchTriggerResult>;
+}
+
+export type SuspendReason = "sleep" | "retry" | "token" | "run-retry";
+
+export type ReplayOutcome =
+  | { type: "completed"; output: string; runAttempts: number }
+  | { type: "failed"; error: SerializedError; aborted: boolean; runAttempts: number }
+  | {
+      type: "suspended";
+      reason: SuspendReason;
+      /** Memo key for the parked operation. Run retries omit it. */
+      key?: string;
+      /** Replay time. Tokens without a timeout omit it and require an external wake. */
+      resumeAt?: number;
+      runAttempts: number;
+      /** Task body error that ended this attempt. Only `run-retry` carries one. */
+      error?: SerializedError;
+    };
+
+export interface ReplayOptions<P = unknown, Env = unknown> {
+  run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;
+  /** SuperJSON-encoded payload fixed when the run is created. */
+  payload: string;
+  store: MemoStore;
+  /** Clock used by waits and retries. Tests can provide a virtual clock. */
+  now: () => number;
+  /**
+   * Task-level retry config. Applies per step (each step gets its own budget,
+   * overridable via StepOptions) and to the task body. A body with no steps
+   * gets the same retry budget as one step.
+   */
+  retry?: RetryOptions;
+  /** Task body failures recorded before this pass. */
+  runAttempts?: number;
+  /**
+   * Values for `ctx.run` and `ctx.environment`. Unit tests may omit them, in
+   * which case the executor creates local placeholder values.
+   */
+  runInfo?: {
+    id: string;
+    taskId: string;
+    queue: string;
+    /** Epoch ms trigger time. */
+    createdAt: number;
+    tags: string[];
+    idempotencyKey?: string;
+    concurrencyKey?: string;
+    rootId?: string;
+    env: string;
+  };
+  /**
+   * Persisted SuperJSON metadata at the start of the pass. Reads also include
+   * writes made during the current pass.
+   */
+  initialMetadata?: Record<string, string>;
+  env?: Env;
+  warn?: (message: string) => void;
+  /**
+   * Host hook that enqueues awaited child runs. If it is absent,
+   * `triggerAndWait` rejects with `EngineError`. Batch members do not come
+   * through here: they are created by the batch object itself.
+   */
+  spawnChildren?: (
+    items: Array<{ childRunId: RunId; taskId: string; payload: string }>
+  ) => Promise<void>;
+  /**
+   * Host hook that streams the members of one batch into its object and seals
+   * it. It is the side effect the `$spawn` memo guards, so it runs once per
+   * batch however many times the run replays, and it must be idempotent per
+   * `(batchId, ordinal)` so a partial append that is retried adds no member
+   * twice. Without it, `batchTriggerAndWait` rejects with `EngineError`.
+   *
+   * `waitToken` is the waitpoint the batch completes when it settles. A
+   * fire-and-forget batch passes none and nothing parks on it.
+   */
+  createBatch?: (args: {
+    batchId: BatchId;
+    members: BatchMemberSpec[];
+    waitToken?: string;
+  }) => Promise<void>;
+  /**
+   * Host hook that reads one page of a settled batch's outcomes. A settled
+   * batch never changes, so this is not memoized: every replay pass reads the
+   * same rows straight from the batch object.
+   */
+  readBatchOutcomes?: (batchId: BatchId, query: BatchOutcomeQuery) => Promise<BatchOutcomePageRaw>;
+  /** Store a `ctx.logger` line and its optional SuperJSON data. */
+  emitLog?: (level: LogLevel, message: string, dataJson?: string) => void;
+  /**
+   * Record a span boundary. The hook is synchronous, like the log and metadata
+   * hooks, so timing capture never adds an await to the executor. A host
+   * upserts on `key` plus `execution` and must keep a closed span closed,
+   * because a later pass reports the same completed wait again.
+   */
+  emitSpan?: (span: SpanEvent) => void;
+  /** Store a `ctx.metadata` operation with a SuperJSON value. */
+  metadataOp?: (op: "set" | "append", key: string, valueJson: string) => void;
+  /**
+   * Store a `ctx.stream` chunk by stream name and index. Replay rewrites the
+   * same indices, so storage must upsert each pair.
+   */
+  emitStreamChunk?: (stream: string, index: number, data: string) => void;
+  /**
+   * Notify the host to remove stored chunks at indices greater than or equal
+   * to `count`.
+   */
+  emitStreamEnd?: (stream: string, count: number) => void;
+  /**
+   * Serialized byte size above which a step result is handed to `spillValue`
+   * instead of being memoized inline. Without both fields, every result is
+   * memoized inline.
+   */
+  spillThreshold?: number;
+  /**
+   * Host hook that stores an oversized step result outside the memo. It
+   * returns the reference persisted in the result's place. The executor awaits
+   * it only for results above `spillThreshold`, so a host that cannot store
+   * them may throw here.
+   */
+  spillValue?: (kind: "step", value: string) => Promise<string>;
+  /**
+   * Test hook called before each step attempt. A returned error fails the
+   * attempt as if the step callback threw it.
+   */
+  injectStepFailure?: (stepId: string, attempt: number) => Error | undefined;
+}

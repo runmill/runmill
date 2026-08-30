@@ -1,0 +1,562 @@
+import type { BatchId, BulkId, RunId } from "@runmill/engine";
+export type { BatchId, BulkId, RunId } from "@runmill/engine";
+export { isBatchId, isBulkId, isRunId } from "@runmill/engine/id";
+/**
+ * Typed HTTP client for triggering tasks and inspecting runs from Node.js,
+ * Bun, or another Worker. A type-only import of the task module gives
+ * `trigger` its task ID, payload, and output types.
+ *
+ *   import { createClient } from "runmill/client";
+ *   import type * as jobs from "../../worker/src/jobs";
+ *   const client = createClient<typeof jobs>({ url, apiKey });
+ *   await client.trigger("send-receipt", { orderId, to });
+ *
+ * The client encodes payloads with SuperJSON, preserving values such as
+ * `Date`, `Map`, and `BigInt`.
+ */
+import superjson from "superjson";
+import type {
+  BatchDirectoryRow,
+  BatchMemberOutcome,
+  BatchOutcomePage,
+  BatchOutcomePageRaw,
+  BatchProgress,
+  BatchTriggerResult,
+  BulkDetail,
+  BulkDirectoryRow,
+  BulkFilter,
+  BulkRecord,
+  BulkStartResult,
+  IndexRow,
+  MetricsRange,
+  QueuesMetrics,
+  RunStatus,
+  RunTrace,
+  RunsMetrics,
+  WaitpointRow,
+} from "@runmill/engine";
+import { decodeRun, type PublicRun } from "./subscriptions";
+
+export type {
+  BatchDirectoryRow,
+  BatchDirectoryStatus,
+  BatchMemberOutcome,
+  BatchOutcomePage,
+  BatchProgress,
+  BatchTriggerResult,
+  BulkDetail,
+  BulkDirectoryRow,
+  BulkFilter,
+  BulkKind,
+  BulkMemberRow,
+  BulkMemberState,
+  BulkOutcome,
+  BulkRecord,
+  BulkSkipReason,
+  BulkSource,
+  BulkStartResult,
+  BulkStatus,
+  RunTrace,
+  RunTraceHeader,
+  RunChildRef,
+  TraceSpan,
+  TraceSpanKind,
+  TraceSpanStatus,
+  MetricsRange,
+  QueueDepthPoint,
+  QueueDepthSeries,
+  QueuesMetrics,
+  RunsMetrics,
+  RunsSeriesPoint,
+  TaskDurationStats,
+  WaitpointRow,
+  WaitpointState,
+} from "@runmill/engine";
+
+export {
+  RunSubscription,
+  TagSubscription,
+  decodeRun,
+  type ConnectFn,
+  type RunSubscriptionState,
+  type SubscriptionOptions,
+  type TagSubscriptionState,
+} from "./subscriptions";
+
+type Entry<T> = T extends { def: { id: infer Id extends string; run: (payload: infer P, ctx: never) => infer R } }
+  ? string extends Id
+    ? never // Exclude non-literal IDs that would widen the task ID union.
+    : { id: Id; payload: P; output: Awaited<R> }
+  : never;
+type Entries<M> = { [K in keyof M]: Entry<M[K]> }[keyof M];
+/** Literal task IDs exported by the task module. */
+export type TaskIds<M> = Entries<M>["id"];
+type PayloadFor<M, I> = Extract<Entries<M>, { id: I }>["payload"];
+type OutputFor<M, I> = Extract<Entries<M>, { id: I }>["output"];
+
+export interface ClientOptions {
+  /** Absolute handler mount, e.g. "https://myapp.com/admin/runmill". */
+  url: string;
+  apiKey: string;
+  /** Fetch implementation. Defaults to `globalThis.fetch`. */
+  fetch?: (input: string, init?: RequestInit) => Promise<Response>;
+}
+
+export interface ClientTriggerOptions {
+  idempotencyKey?: string;
+  delay?: string;
+  tags?: string[];
+  /**
+   * Fairness lane on the queue. Each distinct key gets the queue's full
+   * concurrency limit; runs without a key share one default lane.
+   */
+  concurrencyKey?: string;
+  /** Route through a different configured queue (trigger-time override). */
+  queue?: string;
+  /** Lifetime of the returned `token` (default "15m"). */
+  publicTokenExpiresIn?: string;
+  force?: boolean;
+}
+
+export interface TriggeredRun {
+  runId: RunId;
+  deduplicated: boolean;
+  /** Token that grants read access to this run. Not required in open mode. */
+  token: string;
+}
+
+/** Queue depth and limits as reported by `GET /api/queues`. */
+export interface ClientQueue {
+  name: string;
+  pending: number;
+  executing: number;
+  parked: number;
+  /** Lanes summed over every shard of the queue. */
+  lanes: number;
+  /** True only when every shard is paused. */
+  paused: boolean;
+  concurrency: number;
+  rateLimit?: { max: number; per: number };
+  /** Durable Objects this queue spreads across. */
+  shards: number;
+}
+
+export interface ClientRunsListOptions {
+  task?: string;
+  status?: RunStatus;
+  since?: string;
+  tag?: string;
+  /** Runs started by one batch trigger. Sent as `batch=`. */
+  batch?: BatchId;
+  limit?: number;
+}
+
+/**
+ * Where a batch detail's headline came from. `object` is the batch's own
+ * object, which is live. `directory` is the row a pruned batch left behind:
+ * final counters, no member outcomes. `index` is a batch from before storage
+ * v15, counted from its member index rows.
+ */
+export type ClientBatchDetailSource = "object" | "directory" | "index";
+
+/**
+ * One batch from `GET /api/batches/:id`: its headline, the first page of its
+ * member runs, and, while its object is still there, live progress.
+ */
+export interface ClientBatchDetail {
+  batch: BatchDirectoryRow;
+  runs: IndexRow[];
+  /** Absent unless `source` is `object`. */
+  progress?: BatchProgress;
+  source: ClientBatchDetailSource;
+}
+
+export class RunmillClientError extends Error {
+  override readonly name = "RunmillClientError";
+  constructor(
+    readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
+  const base = opts.url.replace(/\/+$/, "");
+  const doFetch = opts.fetch ?? ((input: string, init?: RequestInit) => fetch(input, init));
+  const headers = { Authorization: `Bearer ${opts.apiKey}`, "Content-Type": "application/json" };
+
+  async function call(path: string, init?: RequestInit): Promise<Response> {
+    const res = await doFetch(`${base}${path}`, { ...init, headers: { ...headers, ...init?.headers } });
+    if (res.status === 401) throw new RunmillClientError(401, "unauthorized. Check the apiKey");
+    return res;
+  }
+
+  async function expectOk<T>(res: Response): Promise<T> {
+    if (!res.ok) {
+      const body = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new RunmillClientError(res.status, body.error ?? `request failed (${res.status})`);
+    }
+    return res.json() as Promise<T>;
+  }
+
+  /** Both bulk starters post the same body; only the kind and shape differ. */
+  async function startBulkAction(
+    kind: "replay" | "cancel",
+    target: RunId[] | { filter: BulkFilter },
+    name?: string
+  ): Promise<BulkStartResult> {
+    const res = await call("/api/bulk", {
+      method: "POST",
+      body: JSON.stringify(
+        Array.isArray(target)
+          ? { kind, name, runIds: target }
+          : { kind, name, filter: target.filter }
+      ),
+    });
+    return expectOk<BulkStartResult>(res);
+  }
+
+  return {
+    /** Start a run. TypeScript checks the payload against the task signature. */
+    async trigger<I extends TaskIds<M> & string>(
+      taskId: I,
+      payload: PayloadFor<M, I>,
+      triggerOpts: ClientTriggerOptions = {}
+    ): Promise<TriggeredRun> {
+      const res = await call(`/api/tasks/${encodeURIComponent(taskId)}/trigger`, {
+        method: "POST",
+        body: JSON.stringify({
+          payloadSuperjson: superjson.stringify(payload),
+          idempotencyKey: triggerOpts.idempotencyKey,
+          delay: triggerOpts.delay,
+          tags: triggerOpts.tags,
+          concurrencyKey: triggerOpts.concurrencyKey,
+          queue: triggerOpts.queue,
+          publicTokenExpiresIn: triggerOpts.publicTokenExpiresIn,
+          force: triggerOpts.force,
+        }),
+      });
+      return expectOk<TriggeredRun>(res);
+    },
+
+    runs: {
+      /** Decoded run details, or `undefined` if the run is unknown or expired. */
+      async get<I extends TaskIds<M> & string = TaskIds<M> & string>(
+        runId: RunId
+      ): Promise<PublicRun<OutputFor<M, I>> | undefined> {
+        const res = await call(`/api/runs/${encodeURIComponent(runId)}`);
+        if (res.status === 404) return undefined;
+        const body = await expectOk<{ run: unknown }>(res);
+        return decodeRun<OutputFor<M, I>>(body.run);
+      },
+
+      /**
+       * Waterfall view of one run: lifecycle stamps, a flat span list linked
+       * through `parentId`, log lines, and child runs. Returns `undefined` for
+       * an unknown run. A `run:<id>` token may read its own run's trace.
+       */
+      async trace(runId: RunId, traceOpts: { logs?: number } = {}): Promise<RunTrace | undefined> {
+        const qs = traceOpts.logs !== undefined ? `?logs=${traceOpts.logs}` : "";
+        const res = await call(`/api/runs/${encodeURIComponent(runId)}/trace${qs}`);
+        if (res.status === 404) return undefined;
+        const body = await expectOk<{ trace: RunTrace }>(res);
+        return body.trace;
+      },
+
+      /**
+       * Stop a run. Returns false when it already reached a terminal state.
+       * Requires the API key.
+       */
+      async cancel(runId: RunId): Promise<boolean> {
+        const res = await call(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+        const body = await expectOk<{ canceled: boolean }>(res);
+        return body.canceled;
+      },
+
+      /**
+       * Start a new run of the same task with the same tags, and return its
+       * run ID. Requires the API key. Throws `RunmillClientError` with status
+       * 404 when the source run is unknown.
+       *
+       * Without `payload` the source run's stored payload is reused as it was
+       * recorded. With it, the value replaces the payload and is validated
+       * against the task's schema, which answers 400 on a mismatch.
+       */
+      async replay(runId: RunId, replayOpts: { payload?: unknown } = {}): Promise<RunId> {
+        const res = await call(`/api/runs/${encodeURIComponent(runId)}/replay`, {
+          method: "POST",
+          body:
+            "payload" in replayOpts
+              ? JSON.stringify({ payloadSuperjson: superjson.stringify(replayOpts.payload) })
+              : undefined,
+        });
+        const body = await expectOk<{ runId: RunId }>(res);
+        return body.runId;
+      },
+
+      async list(listOpts: ClientRunsListOptions = {}): Promise<IndexRow[]> {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(listOpts)) {
+          if (v !== undefined) params.set(k, String(v));
+        }
+        const qs = params.size > 0 ? `?${params}` : "";
+        const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
+        return body.runs;
+      },
+    },
+
+    queues: {
+      /** Every configured queue and every task's default queue. */
+      async list(): Promise<ClientQueue[]> {
+        const body = await expectOk<{ queues: ClientQueue[] }>(await call("/api/queues"));
+        return body.queues;
+      },
+
+      /**
+       * Stop admitting new runs on a queue. Triggers still enqueue. Throws
+       * `RunmillClientError` with status 404 for an unknown queue.
+       */
+      async pause(name: string): Promise<ClientQueue> {
+        const res = await call(`/api/queues/${encodeURIComponent(name)}/pause`, { method: "POST" });
+        return (await expectOk<{ queue: ClientQueue }>(res)).queue;
+      },
+
+      /** Admit work again, starting with everything already due. */
+      async resume(name: string): Promise<ClientQueue> {
+        const res = await call(`/api/queues/${encodeURIComponent(name)}/resume`, { method: "POST" });
+        return (await expectOk<{ queue: ClientQueue }>(res)).queue;
+      },
+    },
+
+    batches: {
+      /**
+       * Batches in this environment, newest first, from the directory hub. A
+       * batch is the set of runs one `batch.triggerAndWait` or `batch.trigger`
+       * call started. The directory is written best effort and capped, so treat
+       * the list as a view rather than a ledger, and read a row's counters as
+       * of its last status change rather than as of its last member. Requires
+       * the API key.
+       */
+      async list(listOpts: { limit?: number } = {}): Promise<BatchDirectoryRow[]> {
+        const params = new URLSearchParams();
+        if (listOpts.limit !== undefined) params.set("limit", String(listOpts.limit));
+        const qs = params.size > 0 ? `?${params}` : "";
+        return (
+          await expectOk<{ batches: BatchDirectoryRow[] }>(await call(`/api/batches${qs}`))
+        ).batches;
+      },
+
+      /**
+       * One batch's headline, its member runs, and its live progress, or
+       * `undefined` when no object, no directory row, and no member run carries
+       * the id. A batch started moments ago answers from its object, before any
+       * member has reached the index; one retention has pruned answers from its
+       * directory row with no outcomes left to page. `since` widens the member
+       * search only for a batch that registered nothing, which is one from
+       * before storage v15.
+       */
+      async get(
+        batchId: BatchId,
+        getOpts: { limit?: number; since?: string } = {}
+      ): Promise<ClientBatchDetail | undefined> {
+        const params = new URLSearchParams();
+        if (getOpts.limit !== undefined) params.set("limit", String(getOpts.limit));
+        if (getOpts.since !== undefined) params.set("since", getOpts.since);
+        const qs = params.size > 0 ? `?${params}` : "";
+        const res = await call(`/api/batches/${encodeURIComponent(batchId)}${qs}`);
+        if (res.status === 404) return undefined;
+        return expectOk<ClientBatchDetail>(res);
+      },
+
+      /**
+       * One page of member outcomes in ordinal order. Pass the returned
+       * `cursor` for the next page; its absence means the last page. Outputs
+       * arrive SuperJSON-encoded and are decoded here.
+       */
+      async outcomes(
+        batchId: BatchId,
+        pageOpts: { cursor?: number; limit?: number } = {}
+      ): Promise<BatchOutcomePage> {
+        const params = new URLSearchParams();
+        if (pageOpts.cursor !== undefined) params.set("cursor", String(pageOpts.cursor));
+        if (pageOpts.limit !== undefined) params.set("limit", String(pageOpts.limit));
+        const qs = params.size > 0 ? `?${params}` : "";
+        const page = await expectOk<BatchOutcomePageRaw>(
+          await call(`/api/batches/${encodeURIComponent(batchId)}/outcomes${qs}`)
+        );
+        return {
+          outcomes: page.outcomes.map((row): BatchMemberOutcome => {
+            const head = { ordinal: row.ordinal, taskId: row.taskId, runId: row.runId };
+            return row.ok
+              ? {
+                  ...head,
+                  ok: true,
+                  output: row.outputJson === undefined ? undefined : superjson.parse(row.outputJson),
+                }
+              : { ...head, ok: false, error: row.error ?? { name: "Error", message: "member failed" } };
+          }),
+          cursor: page.cursor,
+        };
+      },
+    },
+
+    bulk: {
+      /**
+       * Replay runs that already exist: either a list of run ids, or every run
+       * a filter matches. Returns the action's id as soon as it is recorded;
+       * the work happens on the action's own alarm.
+       *
+       * A filter action pauses at `awaiting-confirmation` holding the true
+       * matched count, so `confirm` is what starts it acting. A selection acts
+       * straight away. Requires the API key.
+       */
+      async replay(
+        target: RunId[] | { filter: BulkFilter },
+        startOpts: { name?: string } = {}
+      ): Promise<BulkStartResult> {
+        return startBulkAction("replay", target, startOpts.name);
+      },
+
+      /**
+       * Cancel runs that already exist, in the same two shapes as `replay`. A
+       * target that already reached a terminal state is skipped rather than
+       * failed. Requires the API key.
+       */
+      async cancel(
+        target: RunId[] | { filter: BulkFilter },
+        startOpts: { name?: string } = {}
+      ): Promise<BulkStartResult> {
+        return startBulkAction("cancel", target, startOpts.name);
+      },
+
+      /**
+       * One action's live record and a page of its targets, or `undefined`
+       * when no action holds the id. Pass the returned `cursor` for the next
+       * page.
+       */
+      async get(bulkId: BulkId, pageOpts: { cursor?: number; limit?: number } = {}): Promise<BulkDetail | undefined> {
+        const params = new URLSearchParams();
+        if (pageOpts.cursor !== undefined) params.set("cursor", String(pageOpts.cursor));
+        if (pageOpts.limit !== undefined) params.set("limit", String(pageOpts.limit));
+        const qs = params.size > 0 ? `?${params}` : "";
+        const res = await call(`/api/bulk/${encodeURIComponent(bulkId)}${qs}`);
+        if (res.status === 404) return undefined;
+        return expectOk<BulkDetail>(res);
+      },
+
+      /**
+       * Actions in the environment, newest first. The directory is written
+       * best effort and capped, so treat the list as a view rather than a
+       * ledger; `get` is the authority on one action.
+       */
+      async list(listOpts: { limit?: number } = {}): Promise<BulkDirectoryRow[]> {
+        const qs = listOpts.limit !== undefined ? `?limit=${listOpts.limit}` : "";
+        const body = await expectOk<{ actions: BulkDirectoryRow[] }>(await call(`/api/bulk${qs}`));
+        return body.actions;
+      },
+
+      /** Let a filter action act on what it resolved. */
+      async confirm(bulkId: BulkId): Promise<BulkRecord> {
+        const res = await call(`/api/bulk/${encodeURIComponent(bulkId)}/confirm`, {
+          method: "POST",
+        });
+        return (await expectOk<{ bulk: BulkRecord }>(res)).bulk;
+      },
+
+      /**
+       * Stop an action. Before it acts this discards it; while it is acting it
+       * stops issuing new operations and records the rest as skipped.
+       * Operations already issued are not undone.
+       */
+      async abort(bulkId: BulkId): Promise<BulkRecord> {
+        const res = await call(`/api/bulk/${encodeURIComponent(bulkId)}/abort`, { method: "POST" });
+        return (await expectOk<{ bulk: BulkRecord }>(res)).bulk;
+      },
+    },
+
+    /**
+     * Start one batch of a single task with many payloads. Every payload is
+     * validated against the task's schema server side, and a rejection names
+     * the positions that failed. Requires the API key or a `trigger:` token.
+     */
+    async batchTrigger<I extends TaskIds<M> & string>(
+      taskId: I,
+      payloads: Array<PayloadFor<M, I>>
+    ): Promise<BatchTriggerResult> {
+      const res = await call(`/api/tasks/${encodeURIComponent(taskId)}/batch-trigger`, {
+        method: "POST",
+        body: JSON.stringify({ payloadsSuperjson: superjson.stringify(payloads) }),
+      });
+      return expectOk<BatchTriggerResult>(res);
+    },
+
+    metrics: {
+      /**
+       * Runs by status over the range, bucketed, plus per-task duration
+       * percentiles. Requires the API key.
+       */
+      async runs(metricsOpts: { range?: MetricsRange } = {}): Promise<RunsMetrics> {
+        const qs = metricsOpts.range !== undefined ? `?range=${metricsOpts.range}` : "";
+        const body = await expectOk<{ metrics: RunsMetrics }>(await call(`/api/metrics/runs${qs}`));
+        return body.metrics;
+      },
+
+      /** Depth series per queue, shards summed. Requires the API key. */
+      async queues(metricsOpts: { range?: MetricsRange } = {}): Promise<QueuesMetrics> {
+        const qs = metricsOpts.range !== undefined ? `?range=${metricsOpts.range}` : "";
+        const body = await expectOk<{ metrics: QueuesMetrics }>(
+          await call(`/api/metrics/queues${qs}`)
+        );
+        return body.metrics;
+      },
+    },
+
+    waitpoints: {
+      /**
+       * Open waitpoint tokens in the environment, newest first: minted,
+       * parked on, or holding a completion that arrived before any run waited.
+       * Requires the API key. The directory is written best effort and capped,
+       * so treat the list as a view rather than a ledger.
+       */
+      async list(listOpts: { limit?: number } = {}): Promise<WaitpointRow[]> {
+        const qs = listOpts.limit !== undefined ? `?limit=${listOpts.limit}` : "";
+        const body = await expectOk<{ waitpoints: WaitpointRow[] }>(
+          await call(`/api/waitpoints${qs}`)
+        );
+        return body.waitpoints;
+      },
+
+      /**
+       * One token's directory row plus whether a completion is buffered for
+       * it. Returns `undefined` when the directory does not list the id, which
+       * a completed or timed out token also looks like.
+       */
+      async get(
+        tokenId: string
+      ): Promise<{ waitpoint: WaitpointRow; buffered: boolean } | undefined> {
+        const res = await call(`/api/waitpoints/${encodeURIComponent(tokenId)}`);
+        if (res.status === 404) return undefined;
+        return expectOk<{ waitpoint: WaitpointRow; buffered: boolean }>(res);
+      },
+
+      /**
+       * Complete a waitpoint by its stable ID. Returns false only when that ID
+       * already produced a result; a completion that arrives before any run
+       * parks on it is held for the first run that does.
+       */
+      async complete(tokenId: string, payload: unknown): Promise<boolean> {
+        const res = await call(`/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        if (res.status === 404) return false;
+        await expectOk(res);
+        return true;
+      },
+    },
+  };
+}
+
+export type RunmillClient<M = Record<string, unknown>> = ReturnType<typeof createClient<M>>;
+export type { PublicRun };

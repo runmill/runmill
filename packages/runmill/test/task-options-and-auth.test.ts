@@ -1,0 +1,255 @@
+/**
+ * Schema validation, queue overrides, task context fields, waitpoint URLs,
+ * automatic run tokens, and production authentication defaults.
+ */
+import { env, SELF } from "cloudflare:test";
+import { describe, expect, it } from "vitest";
+import superjson from "superjson";
+import {
+  createRunmillHandler,
+  EngineQueueUnknownError,
+  PayloadValidationError,
+  verifyPublicToken,
+  wait,
+  withRunmill,
+} from "../src/index";
+import { createTestEngine } from "../src/test";
+import {
+  approvals,
+  awaitToken,
+  introspect,
+  signup,
+  sendReceipt,
+  stubbornStep,
+} from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ENV: string;
+    RUNMILL_API_KEY: string;
+  }
+}
+
+const testVars = () => env as unknown as Record<string, unknown>;
+const admin = { Authorization: "Bearer rm_test_key", "Content-Type": "application/json" };
+
+describe("schema payloads (Standard Schema)", () => {
+  it("rejects an invalid payload with issue paths, before anything enqueues", async () => {
+    await expect(
+      signup.trigger({ email: "not-an-email" } as never, { env: testVars() })
+    ).rejects.toThrow(PayloadValidationError);
+  });
+
+  it("parses the payload: the run body sees defaults applied", async () => {
+    const run = await signup.trigger({ email: "a@b.c" }, { env: testVars() });
+    expect(await run.result()).toEqual({ email: "a@b.c", plan: "free" });
+  });
+
+  it("HTTP trigger returns 400 with issues on invalid payloads", async () => {
+    const res = await SELF.fetch("https://app/admin/runmill/api/tasks/signup/trigger", {
+      method: "POST",
+      headers: admin,
+      body: JSON.stringify({ payload: { email: 42 } }),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string; issues: unknown[] };
+    expect(body.error).toContain("signup");
+    expect(body.issues.length).toBeGreaterThan(0);
+  });
+
+  it("malformed JSON bodies are a 400, not a silent empty payload", async () => {
+    const res = await SELF.fetch("https://app/admin/runmill/api/tasks/signup/trigger", {
+      method: "POST",
+      headers: admin,
+      body: "{not json",
+    });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe("task queue overrides", () => {
+  it("routes through the named queue on override, visible on ctx.run.queue", async () => {
+    const run = await introspect.trigger(undefined, { env: testVars(), queue: "bulk" });
+    const out = (await run.result()) as { queue: string };
+    expect(out.queue).toBe("bulk");
+  });
+
+  it("rejects an override naming a queue the deploy never configured", async () => {
+    await expect(
+      sendReceipt.trigger({ orderId: "x", to: "y" }, { env: testVars(), queue: "nope" })
+    ).rejects.toThrow(EngineQueueUnknownError);
+  });
+});
+
+describe("task context and metadata", () => {
+  it("exposes run identity, queue, tags, idempotency key, and env", async () => {
+    const run = await introspect.trigger(undefined, {
+      env: testVars(),
+      tags: ["team:core"],
+      idempotencyKey: `intro-${Date.now()}`,
+    });
+    const out = (await run.result()) as Record<string, unknown>;
+    expect(out.runId).toBe(run.runId);
+    expect(out.taskId).toBe("introspect");
+    expect(out.queue).toBe("introspect"); // The default queue uses the task ID.
+    expect(out.attempt).toBe(1);
+    expect(out.tags).toEqual(["team:core"]);
+    expect(String(out.idempotencyKey)).toMatch(/^intro-/);
+    expect(out.createdAtIsDate).toBe(true);
+    expect(out.envName).toBe("sdktest");
+    // metadata.get sees writes from this pass; current() returns the whole map.
+    expect(out.metaWho).toBe("introspect");
+    expect(out.metaLog).toEqual(["a", "b"]);
+    expect(out.metaKeys).toEqual(["log", "who"]);
+  });
+
+  it("carries a trigger concurrency key to ctx.run and the run snapshot", async () => {
+    const run = await introspect.trigger(undefined, { env: testVars(), concurrencyKey: "org-42" });
+    const out = (await run.result()) as Record<string, unknown>;
+    expect(out.concurrencyKey).toBe("org-42");
+    expect((await run.state()).concurrencyKey).toBe("org-42");
+  });
+
+  // No per-test timeout override: settling twice through the retry backoff is
+  // the slowest thing this suite does under full load, and an override below
+  // the config's testTimeout has tripped where the config value would not.
+  it("step callbacks receive their attempt number", async () => {
+    const engine = await createTestEngine();
+    const run = await engine.trigger(stubbornStep);
+    await engine.settle();
+    await engine.advance("2s"); // past the 1s retry backoff
+    await engine.settle();
+    expect(await run.result()).toBe(2); // succeeded on attempt 2
+    expect(run.step("wobble").attempts).toBe(2);
+  });
+});
+
+describe("wait.createToken", () => {
+  it("returns an ID, JWT, and URL that completes the run", async () => {
+    const run = await approvals.trigger(undefined, { env: testVars() });
+
+    // Wait for the run to park and publish its token metadata.
+    let approvalUrl: string | undefined;
+    const deadline = Date.now() + 20_000;
+    while (approvalUrl === undefined && Date.now() < deadline) {
+      try {
+        const snap = await run.state();
+        const raw = snap.metadata.approvalUrl;
+        if (raw !== undefined) approvalUrl = superjson.parse(raw) as string;
+      } catch {
+        // The run may still be queued.
+      }
+      if (approvalUrl === undefined) await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(approvalUrl).toBeDefined();
+    // Without RUNMILL_PUBLIC_URL, the URL is a path. Its query token allows
+    // a webhook to post without an Authorization header.
+    expect(approvalUrl!).toMatch(/^\/admin\/runmill\/api\/waitpoints\/.+\/complete\?token=/);
+    const res = await SELF.fetch(`https://app${approvalUrl}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ok: true }),
+    });
+    expect(res.status).toBe(200);
+    expect(await run.result()).toEqual({ approved: true, hadJwt: true });
+  });
+
+  it("allows completion of only its own waitpoint", async () => {
+    const run = await approvals.trigger(undefined, { env: testVars() });
+    let url: string | undefined;
+    const deadline = Date.now() + 20_000;
+    while (url === undefined && Date.now() < deadline) {
+      try {
+        const snap = await run.state();
+        const raw = snap.metadata.approvalUrl;
+        if (raw !== undefined) url = superjson.parse(raw) as string;
+      } catch {}
+      if (url === undefined) await new Promise((r) => setTimeout(r, 50));
+    }
+    const token = new URL(`https://app${url}`).searchParams.get("token")!;
+    const res = await SELF.fetch(
+      `https://app/admin/runmill/api/waitpoints/some-other-waitpoint/complete?token=${token}`,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }
+    );
+    expect(res.status).toBe(401);
+    // Clean up: complete the real one so no run lingers parked.
+    await SELF.fetch(`https://app${url}`, { method: "POST", body: JSON.stringify({ ok: false }) });
+  });
+
+  it("creates a token outside a run and completes it before the task waits", async () => {
+    const token = await withRunmill(testVars(), undefined, () =>
+      wait.createToken({ timeout: "1h" })
+    );
+    expect(token.id).toMatch(/^wpt_[0-9a-hjkmnp-tv-z]{26}$/);
+    const claims = await verifyPublicToken(token.publicAccessToken, "rm_test_key");
+    expect(claims?.scope).toBe(`waitpoint:${token.id}`);
+    expect(token.url).toMatch(/^\/admin\/runmill\/api\/waitpoints\/.+\/complete\?token=/);
+
+    // The approval lands before any run parks on the token. The directory
+    // holds it, so the flow does not depend on the run getting there first.
+    const early = await SELF.fetch(`https://app${token.url}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ok: true, by: "early-bird" }),
+    });
+    expect(early.status).toBe(200);
+    expect(await early.json()).toEqual({ completed: true });
+
+    const run = await awaitToken.trigger({ token: { id: token.id } }, { env: testVars() });
+    expect(await run.result({ timeoutMs: 10_000 })).toBe("approved by early-bird");
+  });
+
+  it("throws outside a task, withRunmill, and an env option", async () => {
+    await expect(wait.createToken()).rejects.toThrow(/withRunmill/);
+  });
+});
+
+describe("automatic publicAccessToken", () => {
+  it("every trigger returns a run-read JWT when a signing secret exists", async () => {
+    const run = await sendReceipt.trigger({ orderId: "tok-1", to: "a@b.c" }, { env: testVars() });
+    expect(run.publicAccessToken).toBeDefined();
+    const claims = await verifyPublicToken(run.publicAccessToken!, "rm_test_key");
+    expect(claims?.scope).toBe(`run:${run.runId}`);
+    expect(claims?.env).toBe("sdktest");
+    // JWT NumericDate values use seconds, not milliseconds.
+    expect(claims!.exp).toBeLessThan(Date.now()); // ms value would exceed now
+    expect(claims!.exp).toBeGreaterThan(Date.now() / 1000);
+  });
+});
+
+describe("production authentication", () => {
+  it("returns 403 when production has no API key", async () => {
+    const handler = createRunmillHandler();
+    const res = await handler(
+      new Request("https://app/admin/runmill/api/runs"),
+      { RUNMILL: env.RUNMILL, RUNMILL_ENV: "production" }
+    );
+    expect(res?.status).toBe(403);
+    const body = (await res!.json()) as { error: string };
+    expect(body.error).toContain("RUNMILL_API_KEY");
+  });
+
+  it("non-production without a key stays open (dev mode)", async () => {
+    const handler = createRunmillHandler();
+    const res = await handler(
+      new Request("https://app/admin/runmill/api/tasks"),
+      { RUNMILL: env.RUNMILL, RUNMILL_ENV: "devmode" }
+    );
+    expect(res?.status).toBe(200);
+  });
+
+  it("open mode still mints the scoped tokens the dashboard needs", async () => {
+    const handler = createRunmillHandler();
+    const res = await handler(
+      new Request("https://app/admin/runmill/api/tokens", {
+        method: "POST",
+        body: JSON.stringify({ scope: "run:open-mode-run" }),
+      }),
+      { RUNMILL: env.RUNMILL, RUNMILL_ENV: "devmode" }
+    );
+    expect(res?.status).toBe(200);
+    const { token } = (await res!.json()) as { token: string };
+    expect(token.split(".")).toHaveLength(3);
+  });
+});

@@ -1,0 +1,277 @@
+---
+title: CLI
+description: Initialize a project, trigger tasks, list runs, and control runs with the runmill command line.
+---
+
+The `runmill` npm package includes the CLI. It requires Node 18 or newer and
+runs through `npx` without a separate global installation.
+
+```bash
+npx runmill init                          # update Wrangler config and create a starter task
+npx runmill trigger <task-id> [flags]     # trigger a task over the HTTP API
+npx runmill runs [flags]                  # list runs over the HTTP API
+npx runmill trace <run-id> [flags]        # print one run's span tree
+npx runmill cancel <run-id> [flags]       # stop a run over the HTTP API
+npx runmill replay <run-id> [flags]       # start the same task and payload again
+npx runmill queues [pause|resume <queue>] # list queues, or stop and restart admissions
+npx runmill help                          # usage (also: no args, --help, -h)
+```
+
+An unknown command prints the usage text and exits with code 1. All errors print
+to stderr with the `runmill:` prefix and exit with code 1.
+
+## runmill init
+
+Run this command at the project root. It exits with an error if the current
+directory has no `package.json`. Re-running it does not duplicate Wrangler
+entries or overwrite existing starter files.
+
+### 1. Wrangler config
+
+The command looks for `wrangler.jsonc`, then `wrangler.json`.
+
+- **`wrangler.toml` only.** The CLI edits nothing. It prints the TOML entries
+  for you to add because it edits only JSON configs.
+
+  ```toml
+  compatibility_flags = ["nodejs_compat"]
+
+  [[durable_objects.bindings]]
+  name = "RUNMILL"
+  class_name = "Runmill"
+
+  [[migrations]]
+  tag = "runmill-v1"
+  new_sqlite_classes = ["Runmill"]
+  ```
+
+- **No config.** The CLI creates `wrangler.jsonc` with the three required
+  entries.
+
+- **JSON config found.** The CLI accepts comments and trailing commas, then
+  adds only the missing entries:
+
+  1. `compatibility_flags` contains `"nodejs_compat"`.
+  2. `durable_objects.bindings` contains `{ "name": "RUNMILL", "class_name": "Runmill" }`.
+     Runmill matches an existing binding by its `name`.
+  3. A migration lists `Runmill` in `new_sqlite_classes` or `new_classes`.
+     Otherwise, the CLI appends `{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }`.
+
+  If nothing is missing it reports `already wired` and leaves the file alone.
+
+- If the existing config contains `//` or `/* */` comments, the CLI leaves it
+  unchanged because JSON serialization would remove those comments. It writes
+  the merged config to `wrangler.runmill.jsonc` for you to review and apply.
+
+### 2. Starter files
+
+Creates two starter files under `src/jobs/` when a `src/` directory exists, otherwise `jobs/`:
+
+| File | Contents |
+|---|---|
+| `example.ts` | A `hello-runmill` task using `task()`, `step.do`, and `wait.for` |
+| `runmill.ts` | The setup module. It exports the Durable Object class from `createRunmill({ tasks: [...] })` and the handler from `createRunmillHandler()`. |
+
+Existing files are not overwritten.
+
+Finally, it prints the Worker entry changes you must make. Re-export `Runmill`,
+wrap `fetch()` in `withRunmill`, and mount `runmillHandler`. It also prints
+these follow-up commands:
+
+```bash
+npx wrangler types   # adds RUNMILL: DurableObjectNamespace to Env
+npx wrangler dev     # dashboard at http://localhost:8787/admin/runmill
+npx runmill trigger hello-runmill --payload '{"name":"world"}'
+```
+
+## runmill trigger
+
+```bash
+runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
+                          [--queue q] [--concurrency-key k] [--url ...] [--key ...]
+```
+
+Sends `POST /api/tasks/<task-id>/trigger` to the connected Runmill deployment.
+
+| Flag | Description |
+|---|---|
+| `--payload '<json>'` | Task payload. The CLI validates the JSON before sending and reports `--payload is not valid JSON: ...` on failure. |
+| `--idempotency-key <k>` | Deduplication key sent as `idempotencyKey` |
+| `--delay <duration>` | Delay before the run starts, such as `5m`, `30s`, or `2 days` |
+| `--tag <t>` | Tag for the run. Repeat the flag to send more than one tag. `--tag a --tag b` sends `["a", "b"]`. Other flags use their last supplied value. |
+| `--queue <q>` | Route through a different configured queue. The CLI sends this as `queue`, and the server rejects unknown queues with `400`. |
+| `--concurrency-key <k>` | Fairness lane on the queue, sent as `concurrencyKey`. See [Concurrency keys](/docs/concepts/queues#concurrency-keys). |
+| `--url <url>` / `--key <key>` | Connection overrides. See [Connection resolution](#connection-resolution). |
+
+Output:
+
+```text
+run 9f2c1e0a-...
+```
+
+or, when the idempotency key matched an existing run:
+
+```text
+run 9f2c1e0a-... (deduplicated)
+```
+
+For an API error, the CLI prints
+`runmill: <status> from <url>/api/tasks/<id>/trigger: <error>`. Common statuses
+are `404` for an unknown task, `403` for a disabled task, `401` for an invalid
+key, and `400` for a rejected payload or unknown queue.
+
+## runmill runs
+
+```bash
+runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50] [--url ...] [--key ...]
+```
+
+Sends `GET /api/runs` with any of these forwarded as query parameters:
+
+| Flag | Description |
+|---|---|
+| `--task <id>` | Filter by task id |
+| `--status <s>` | Filter by status: `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
+| `--since <duration>` | Activity window. The server defaults to `24h` and ignores this option for tag queries. |
+| `--tag <t>` | Filter by tag |
+| `--limit <n>` | Maximum rows. The server default is `100`. |
+| `--url <url>` / `--key <key>` | Connection overrides |
+
+Output is a padded table with newest activity first. The CLI prints `no runs`
+when the result is empty.
+
+| Column | Contents |
+|---|---|
+| `run` | First 8 characters of the run id |
+| `task` | Task id |
+| `status` | Run status |
+| `error` | Error name of the final failure, blank otherwise |
+| `updated` | Last activity as an ISO-8601 timestamp |
+
+```text
+run       task        status     error       updated
+9f2c1e0a  send-email  failed     FetchError  2026-08-27T14:03:24.321Z
+c81ad200  send-email  completed              2026-08-27T13:59:01.005Z
+```
+
+## runmill trace
+
+```bash
+runmill trace <run-id> [--logs 100] [--url ...] [--key ...]
+```
+
+Sends `GET /api/runs/:id/trace` and prints the run's spans as an indented tree.
+`--logs <n>` caps the log lines the server counts; the server default is 500.
+
+The first line names the run, its task, and its status. The second carries the
+lifecycle: creation time, queue wait, and run duration. Spans follow, indented
+by depth, each with its kind, name, duration, status, and error name where one
+exists. A span with no end time prints `open`. The last line counts log lines
+and child runs.
+
+```text
+run run_01k3xt9v8m...  generate-report  failed
+created 2026-08-28T10:00:00.000Z  queued 20ms  ran 1.5s
+  queue queued       20ms  completed
+  attempt attempt 1  1.5s  failed  StepError
+    step gather      30ms  completed
+    step save        12ms  failed  StepError
+2 log lines, 0 child runs
+```
+
+## runmill cancel
+
+```bash
+runmill cancel <run-id> [--url ...] [--key ...]
+```
+
+Sends `POST /api/runs/:id/cancel`, which requires the admin key. A queued run
+leaves its queue before it starts; a running or waiting run becomes `canceled`.
+
+```text
+canceled 9f2c1e0a-...
+```
+
+A run that already completed, failed, or was canceled prints:
+
+```text
+9f2c1e0a-... already finished
+```
+
+## runmill replay
+
+```bash
+runmill replay <run-id> [--url ...] [--key ...]
+```
+
+Sends `POST /api/runs/:id/replay`, which requires the admin key. It starts a new
+run of the same task with the same payload and tags, and prints the new run id.
+
+```text
+run c81ad200-... (replay of 9f2c1e0a-...)
+```
+
+An unknown or expired source run prints
+`runmill: 404 from <url>/api/runs/<id>/replay: run not found`.
+
+## runmill queues
+
+```bash
+runmill queues [--url ...] [--key ...]
+runmill queues pause <queue> [--url ...] [--key ...]
+runmill queues resume <queue> [--url ...] [--key ...]
+```
+
+Without an action, the command sends `GET /api/queues` and prints a padded
+table of every known queue. It prints `no queues` when the deployment has none.
+
+| Column | Contents |
+|---|---|
+| `queue` | Queue name |
+| `pending` | Items admitted to the queue but not started |
+| `executing` | Runs holding a concurrency slot |
+| `parked` | Runs waiting on a sleep, waitpoint, retry delay, or child runs |
+| `concurrency` | Configured concurrency limit |
+| `rate` | Rate limit as `max/window`, blank when unlimited |
+| `state` | `paused`, or blank while the queue admits work |
+
+```text
+queue       pending  executing  parked  concurrency  rate        state
+emails      3        2          1       10           100/60000ms
+send-email  0        0          0       100
+```
+
+`pause` and `resume` send `POST /api/queues/:name/pause` or `/resume`, which
+require the admin key, and print the queue's new state:
+
+```text
+emails is paused
+```
+
+A paused queue still accepts triggers. It starts no new run until it resumes.
+An unknown queue name prints
+`runmill: 404 from <url>/api/queues/<name>/pause: unknown queue "<name>"`.
+
+## Connection resolution
+
+`trigger`, `runs`, `cancel`, `replay`, and `queues` resolve the target URL and
+API key independently. Each uses
+the first available value in this order:
+
+1. `--url` / `--key` flags
+2. `RUNMILL_URL` / `RUNMILL_API_KEY` in the process environment
+3. `RUNMILL_URL` / `RUNMILL_API_KEY` from `.env`, then `.dev.vars`, in the
+   current directory. `.env` wins when both files define a variable. The CLI
+   strips single or double quotes around values.
+4. Default URL `http://localhost:8787/admin/runmill`
+
+Trailing slashes on the URL are stripped. The URL should include your mount
+path, which defaults to `/admin/runmill`.
+
+The key is optional. Without one, the CLI omits the `Authorization` header.
+Omitting the key works only when the server has no `RUNMILL_API_KEY` and its
+environment is not production. A production deployment without a key returns
+`403`. When the CLI resolves a key, it sends `Authorization: Bearer <key>`.
+
+If it cannot reach the deployment, the CLI reports the target URL and suggests
+checking `wrangler dev`, `--url`, and `RUNMILL_URL`.

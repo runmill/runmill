@@ -1,0 +1,8 @@
+# Copy this file to .dev.vars. Wrangler loads it during local development.
+
+# Bearer key for the HTTP API + dashboard. Leave unset for open access in dev.
+# RUNMILL_API_KEY=dev-secret
+
+# Where the "ops" alert channel delivers. Grab a URL from https://webhook.site
+# to watch run.failed notifications arrive.
+# RUNMILL_ALERT_WEBHOOK=https://webhook.site/your-uuid

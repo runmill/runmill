@@ -1,0 +1,476 @@
+/**
+ * Dashboard-only type stubs for `@runmill/engine`. Resolving the engine
+ * barrel during type checking would load Worker runtime modules into a DOM
+ * program. Vite uses the real package at build time.
+ *
+ * Keep these types in sync with:
+ *   packages/engine/src/id.ts             (RunId, WaitpointId, BatchId)
+ *   packages/engine/src/replay/types.ts   (MemoEntry, StepKind)
+ *   packages/engine/src/read/index-plane.ts (IndexRow)
+ *   packages/engine/src/read/metrics-plane.ts (metrics shapes)
+ *  *   packages/engine/src/batch.ts          (batch object shapes)
+ *   packages/engine/src/bulk.ts           (bulk action shapes)
+ *   packages/engine/src/serialize.ts      (SerializedError)
+ *   packages/engine/src/do/runmill.ts     (RunStatus, RunSnapshot, LogLine, WaitpointRow)
+ *   packages/engine/src/do/trace.ts       (RunTrace and its parts, RunAttemptRecord)
+ */
+export type RunId = `run_${string}`;
+export type WaitpointId = `wpt_${string}`;
+export type BatchId = `batch_${string}`;
+export type BulkId = `bulk_${string}`;
+export declare function isRunId(value: string): value is RunId;
+export declare function isWaitpointId(value: string): value is WaitpointId;
+export declare function isBatchId(value: string): value is BatchId;
+export declare function isBulkId(value: string): value is BulkId;
+
+export type RunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "pending-version";
+
+export interface SerializedError {
+  name: string;
+  message: string;
+  stack?: string;
+}
+
+export type StepKind = "step" | "sleep" | "token";
+
+export interface MemoEntry {
+  key: string;
+  id: string;
+  kind: StepKind;
+  seq: number;
+  status: "completed" | "failed" | "pending";
+  attempts: number;
+  result?: string;
+  error?: SerializedError;
+  resumeAt?: number;
+  tokenId?: string;
+  aborted: boolean;
+  createdAt: number;
+}
+
+/** One task body attempt of a run. Step retries stay inside one attempt. */
+export interface RunAttemptRecord {
+  /** Attempt number, starting at 1. */
+  attempt: number;
+  startedAt: number;
+  /** Unset while the attempt is running or parked. */
+  endedAt?: number;
+  /** Error that ended the attempt. Unset for the attempt that finished the run. */
+  error?: SerializedError;
+}
+
+/** Retry policy with the engine defaults filled in. */
+export interface ResolvedRetry {
+  maxAttempts: number;
+  backoff: "exponential" | "fixed";
+  minDelayMs: number;
+  maxDelayMs: number;
+}
+
+/** Full run state, as `getState()` and `GET /api/runs/:id` return it. */
+export interface RunSnapshot {
+  id: RunId;
+  taskId: string;
+  status: RunStatus;
+  /** SuperJSON-encoded trigger payload, resolved like `output`. */
+  payloadJson: string;
+  /** SuperJSON-encoded output (completed only). */
+  output?: string;
+  error?: SerializedError;
+  runAttempts: number;
+  steps: MemoEntry[];
+  /** SuperJSON-encoded values by key (metadata.set/append). */
+  metadata: Record<string, string>;
+  tags: string[];
+  /** Persisted stream chunks by name, in order (replayed-then-live). */
+  streams: Record<string, string[]>;
+  /** Run this one replays, set when the run was started by `runs.replay`. */
+  replayOf?: RunId;
+  /** Fairness lane the run dispatched through, when one was set. */
+  concurrencyKey?: string;
+  /** Deduplication key the trigger supplied. Internal keys are not reported. */
+  idempotencyKey?: string;
+  /** Queue the run dispatched through, without its shard suffix. */
+  queueName?: string;
+  /** Retry policy of the deployed task. Absent when the task is gone. */
+  retry?: ResolvedRetry;
+  /** Run that triggered this one. Absent for a root run. */
+  parentRunId?: RunId;
+  /** Top of the parent chain. A root run reports itself. */
+  rootRunId?: RunId;
+  /** Batch trigger that started this run. Absent when none did. */
+  batchId?: BatchId;
+  /** Trigger time: when the queue accepted the item. */
+  createdAt: number;
+  /** Queue admission, ahead of the first replay pass. */
+  dequeuedAt?: number;
+  /** First replay pass. Unset for a run that never executed. */
+  startedAt?: number;
+  /** First time the run reached a terminal status. */
+  finishedAt?: number;
+  /** One record per task body attempt, oldest first. */
+  attempts: RunAttemptRecord[];
+}
+
+export interface IndexRow {
+  runId: RunId;
+  taskId: string;
+  status: RunStatus;
+  queue?: string;
+  errorName?: string;
+  createdAt: number;
+  updatedAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+  /** Run that triggered this one. Absent for a root run and pre-v11 rows. */
+  parentRunId?: RunId;
+  /** Fairness lane the run dispatched through. */
+  concurrencyKey?: string;
+  /** Schedule that produced the run, by schedule id. */
+  scheduleKey?: string;
+  /** Batch that started the run. Absent for a run no batch started and pre-v14 rows. */
+  batchKey?: BatchId;
+  /** Tags the run carries. Absent for an untagged run and pre-v12 rows. */
+  tags?: string[];
+  /** Task body attempts opened, counting one in flight. Absent pre-v12. */
+  attempts?: number;
+}
+
+export type MetricsRange = "6h" | "12h" | "24h";
+
+export interface RunsSeriesPoint {
+  at: number;
+  counts: Record<RunStatus, number>;
+  total: number;
+}
+
+export interface TaskDurationStats {
+  taskId: string;
+  runs: number;
+  sampled: number;
+  p50?: number;
+  p95?: number;
+}
+
+export interface RunsMetrics {
+  range: MetricsRange;
+  since: number;
+  until: number;
+  bucketMs: number;
+  series: RunsSeriesPoint[];
+  totals: Record<RunStatus, number>;
+  tasks: TaskDurationStats[];
+  sampleCap: number;
+  truncated: boolean;
+}
+
+export interface QueueDepthPoint {
+  at: number;
+  pending: number;
+  executing: number;
+}
+
+export interface QueueDepthSeries {
+  name: string;
+  shards: number;
+  points: QueueDepthPoint[];
+}
+
+export interface QueuesMetrics {
+  range: MetricsRange;
+  since: number;
+  until: number;
+  bucketMs: number;
+  queues: QueueDepthSeries[];
+}
+
+/**
+ * Where one batch stands, as a single word a listing can show. `creating`
+ * covers streaming members in and enqueueing their child runs, `running` is
+ * every member created with some still live, `settled` is every member
+ * finished, and `canceled` is a batch whose parent was canceled.
+ */
+export type BatchDirectoryStatus = "creating" | "running" | "settled" | "canceled";
+
+/**
+ * One batch as the environment's directory lists it, which is what
+ * `GET /api/batches` returns. The counters are as of the batch's last status
+ * change rather than its last member: a batch still creating children shows
+ * what it held when it was sealed, and the detail read is what is live.
+ */
+export interface BatchDirectoryRow {
+  batchId: BatchId;
+  /** Run that made the batch call. Absent for a batch started outside a run. */
+  parentRunId?: RunId;
+  status: BatchDirectoryStatus;
+  /** Members the batch holds. Final once the batch is sealed. */
+  total: number;
+  /** Members whose child run has been enqueued. */
+  created: number;
+  /** Members that reached an outcome: `succeeded + failed + canceled`. */
+  settled: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  /** Distinct member task ids, alphabetical, capped by the engine's sample. */
+  tasks: string[];
+  /** True when the batch runs more distinct tasks than `tasks` names. */
+  moreTasks: boolean;
+  createdAt: number;
+  updatedAt: number;
+  /** First time every member had settled. */
+  settledAt?: number;
+}
+
+/** Live state of one batch object, as `GET /api/batches/:id` reports it. */
+export interface BatchProgress {
+  batchId: BatchId;
+  /** Run that made the batch call. Absent for a batch started outside a run. */
+  parentRunId?: RunId;
+  /** True once the caller finished streaming members. */
+  sealed: boolean;
+  /** Members appended so far. Equal to `total` once sealed. */
+  appended: number;
+  /** Final member count. Absent until the batch is sealed. */
+  total?: number;
+  /** Members whose child run has been enqueued. */
+  created: number;
+  /** Members that reached an outcome: `succeeded + failed + canceled`. */
+  settled: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  /** True once the batch is sealed and every member has settled. */
+  done: boolean;
+  /** True once the waiting parent took the completion, or there is none. */
+  notified: boolean;
+  /** Attempts made so far at completing the parent's waitpoint. */
+  notifyAttempts: number;
+  /** True while a parent cancellation is unwinding the batch. */
+  canceling: boolean;
+  createdAt: number;
+  updatedAt: number;
+  /** First time every member had settled. */
+  settledAt?: number;
+  /** Distinct member task ids, alphabetical, capped by the engine's sample. */
+  tasks: string[];
+  /** True when the batch runs more distinct tasks than `tasks` names. */
+  moreTasks: boolean;
+}
+
+/** One member's outcome as the batch object stores it, output still encoded. */
+export interface BatchOutcomeRow {
+  /** Position in the batch from zero, in the order the members came in. */
+  ordinal: number;
+  taskId: string;
+  /** Child run. Absent for a member whose run could not be created. */
+  runId?: RunId;
+  ok: boolean;
+  /** SuperJSON-encoded output of a member that completed. */
+  outputJson?: string;
+  error?: { name: string; message: string };
+}
+
+/** One page of stored outcome rows, as `GET /api/batches/:id/outcomes` returns it. */
+export interface BatchOutcomePageRaw {
+  outcomes: BatchOutcomeRow[];
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+/** One member's outcome with its output decoded. */
+export type BatchMemberOutcome<O = unknown> = {
+  ordinal: number;
+  taskId: string;
+  runId?: RunId;
+} & ({ ok: true; output: O } | { ok: false; error: { name: string; message: string } });
+
+/** One page of decoded outcomes. */
+export interface BatchOutcomePage<O = unknown> {
+  outcomes: Array<BatchMemberOutcome<O>>;
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+/** What a fire-and-forget batch call reports once the batch is sealed. */
+export interface BatchTriggerResult {
+  batchId: BatchId;
+  total: number;
+}
+
+/** What a bulk action does to each run it resolved. */
+export type BulkKind = "replay" | "cancel";
+
+/** Where the action's targets came from. */
+export type BulkSource = "selection" | "filter";
+
+/** Lifecycle of one bulk action. */
+export type BulkStatus =
+  | "resolving"
+  | "awaiting-confirmation"
+  | "acting"
+  | "completed"
+  | "aborted";
+
+/** Lifecycle of one target row. `pending` is a target not acted on yet. */
+export type BulkMemberState = "pending" | "done" | "skipped" | "failed";
+
+/** What happened to one target. */
+export type BulkOutcome = "done" | "skipped" | "failed";
+
+/** Why a target was skipped rather than acted on. */
+export type BulkSkipReason = "already-terminal" | "run-not-found" | "aborted";
+
+/** The runs a filter action sweeps: the serializable half of a runs query. */
+export interface BulkFilter {
+  since?: number;
+  until?: number;
+  status?: RunStatus;
+  taskId?: string;
+  rootOnly?: boolean;
+  concurrencyKey?: string;
+  scheduleKey?: string;
+  batchKey?: BatchId;
+}
+
+/** One bulk action as its object reports it. */
+export interface BulkRecord {
+  bulkId: BulkId;
+  kind: BulkKind;
+  name?: string;
+  /** `name`, or a generated label such as `Replay 3,241 runs`. */
+  displayName: string;
+  source: BulkSource;
+  filter?: BulkFilter;
+  status: BulkStatus;
+  /** Final and stable once the action leaves `resolving`. */
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  pending: number;
+  resolvedSince?: number;
+  resolvedUntil?: number;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
+
+/** One target and what the action did to it. */
+export interface BulkMemberRow {
+  ordinal: number;
+  runId: RunId;
+  taskId?: string;
+  state: BulkMemberState;
+  outcome?: BulkOutcome;
+  reason?: BulkSkipReason;
+  error?: { name: string; message: string };
+  /** Run a replay created for this target. */
+  createdRunId?: RunId;
+  updatedAt: number;
+}
+
+/** One action as the environment's directory lists it. */
+export interface BulkDirectoryRow {
+  bulkId: BulkId;
+  kind: BulkKind;
+  name?: string;
+  displayName: string;
+  status: BulkStatus;
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** One action's record with a page of its targets. */
+export interface BulkDetail {
+  bulk: BulkRecord;
+  members: BulkMemberRow[];
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+/** What starting a bulk action reports, before any target has been touched. */
+export interface BulkStartResult {
+  bulkId: BulkId;
+}
+
+export interface LogLine {
+  seq: number;
+  pass: number;
+  level: string;
+  message: string;
+  data?: string;
+  at: number;
+}
+
+export type TraceSpanKind = "queue" | "attempt" | "retry-gap" | "step" | "wait" | "child";
+
+export type TraceSpanStatus = "running" | "waiting" | "completed" | "failed" | "canceled";
+
+export interface TraceSpan {
+  id: string;
+  parentId?: string;
+  kind: TraceSpanKind;
+  name: string;
+  startedAt: number;
+  endedAt?: number;
+  attempt?: number;
+  status: TraceSpanStatus;
+  error?: SerializedError;
+  resultJson?: string;
+  childRunId?: RunId;
+  meta?: Record<string, string | number | boolean>;
+}
+
+export interface RunTraceHeader {
+  id: RunId;
+  taskId: string;
+  status: RunStatus;
+  createdAt: number;
+  dequeuedAt?: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface RunChildRef {
+  runId: RunId;
+  taskId: string;
+  createdAt: number;
+  waited: boolean;
+  status?: RunStatus;
+}
+
+/** What a token in the environment's waitpoint directory is doing. */
+export type WaitpointState = "outstanding" | "buffered";
+
+/** One waitpoint token as the directory recorded it. */
+export interface WaitpointRow {
+  tokenId: string;
+  /** Run that minted or parked on the token. Absent while neither has happened. */
+  runId?: RunId;
+  taskId?: string;
+  state: WaitpointState;
+  createdAt: number;
+  /** When the parked run's wait times out. Absent for a wait with no timeout. */
+  timeoutAt?: number;
+  updatedAt: number;
+}
+
+export interface RunTrace {
+  run: RunTraceHeader;
+  spans: TraceSpan[];
+  logs: LogLine[];
+  children: RunChildRef[];
+  /** True when the span cap dropped the run's oldest span rows. */
+  truncated: boolean;
+}

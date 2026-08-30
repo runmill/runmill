@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+/**
+ * Dependency-free CLI for Node.js 18 and newer.
+ *
+ *   npx runmill init       configures Wrangler and creates a starter task
+ *   npx runmill trigger    starts a task through the HTTP API
+ *   npx runmill runs       lists runs through the HTTP API
+ *   npx runmill trace      prints one run's span tree
+ *   npx runmill cancel     stops a run through the HTTP API
+ *   npx runmill replay     starts the same task and payload again
+ *   npx runmill queues     lists queues, and pauses or resumes one
+ *
+ * The package ships TypeScript source for the library, but this file is plain
+ * ESM so `npx runmill` works without a TypeScript loader.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import process from "node:process";
+import { formatTrace } from "./trace-tree.mjs";
+
+const args = process.argv.slice(2);
+const command = args[0];
+
+// Argument parsing
+
+function parseFlags(rest) {
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg.startsWith("--")) {
+      const key = arg.slice(2);
+      const next = rest[i + 1];
+      const value = next !== undefined && !next.startsWith("--") ? (i++, next) : true;
+      // A run accepts multiple --tag flags. Other repeated flags use the last value.
+      if (key === "tag" && flags.tag !== undefined) flags.tag = [].concat(flags.tag, value);
+      else flags[key] = value;
+    } else {
+      positional.push(arg);
+    }
+  }
+  return { flags, positional };
+}
+
+// Environment and connection settings
+
+function readDotEnv() {
+  const vars = {};
+  for (const file of [".env", ".dev.vars"]) {
+    if (!existsSync(file)) continue;
+    for (const line of readFileSync(file, "utf8").split("\n")) {
+      const m = /^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)\s*$/.exec(line);
+      if (m) vars[m[1]] ??= m[2].replace(/^["']|["']$/g, "");
+    }
+  }
+  return vars;
+}
+
+function connection(flags) {
+  const dotenv = readDotEnv();
+  const url = (
+    flags.url ??
+    process.env.RUNMILL_URL ??
+    dotenv.RUNMILL_URL ??
+    "http://localhost:8787/admin/runmill"
+  ).replace(/\/+$/, "");
+  const key = flags.key ?? process.env.RUNMILL_API_KEY ?? dotenv.RUNMILL_API_KEY;
+  return { url, key };
+}
+
+async function api(conn, path, init) {
+  const headers = { "Content-Type": "application/json" };
+  if (conn.key) headers.Authorization = `Bearer ${conn.key}`;
+  let res;
+  try {
+    res = await fetch(`${conn.url}${path}`, { ...init, headers });
+  } catch (err) {
+    fail(
+      `could not reach ${conn.url}. Start the Worker with wrangler dev, or set --url or RUNMILL_URL.\n  ${err.message}`
+    );
+  }
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    fail(`${res.status} from ${conn.url}${path}: ${body.error ?? JSON.stringify(body)}`);
+  }
+  return body;
+}
+
+function fail(message) {
+  console.error(`runmill: ${message}`);
+  process.exit(1);
+}
+
+// Project setup
+
+/** Remove comments and trailing commas before parsing a Wrangler JSON config. */
+function parseJsonc(text) {
+  const noComments = text
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*\/\/.*$/gm, "")
+    .replace(/([^:"])\/\/.*$/gm, "$1");
+  return JSON.parse(noComments.replace(/,\s*([}\]])/g, "$1"));
+}
+
+function hasComments(text) {
+  return /(^|[^:"])\/\/|\/\*/.test(text);
+}
+
+function initWranglerConfig() {
+  const candidates = ["wrangler.jsonc", "wrangler.json"];
+  const found = candidates.find((f) => existsSync(f));
+  if (!found && existsSync("wrangler.toml")) {
+    console.log("wrangler.toml detected. The CLI only edits JSON configs.\nAdd these settings:\n");
+    console.log(
+      [
+        `compatibility_flags = ["nodejs_compat"]`,
+        ``,
+        `[[durable_objects.bindings]]`,
+        `name = "RUNMILL"`,
+        `class_name = "Runmill"`,
+        ``,
+        `[[migrations]]`,
+        `tag = "runmill-v1"`,
+        `new_sqlite_classes = ["Runmill"]`,
+      ].join("\n")
+    );
+    return { changed: false };
+  }
+
+  const file = found ?? "wrangler.jsonc";
+  const original = found ? readFileSync(file, "utf8") : undefined;
+  let config;
+  try {
+    config = original !== undefined ? parseJsonc(original) : {};
+  } catch (err) {
+    fail(`could not parse ${file}: ${err.message}`);
+  }
+
+  let changed = false;
+  config.compatibility_flags ??= [];
+  if (!config.compatibility_flags.includes("nodejs_compat")) {
+    config.compatibility_flags.push("nodejs_compat");
+    changed = true;
+  }
+  config.durable_objects ??= {};
+  config.durable_objects.bindings ??= [];
+  if (!config.durable_objects.bindings.some((b) => b.name === "RUNMILL")) {
+    config.durable_objects.bindings.push({ name: "RUNMILL", class_name: "Runmill" });
+    changed = true;
+  }
+  config.migrations ??= [];
+  const migrated = config.migrations.some((m) =>
+    [...(m.new_sqlite_classes ?? []), ...(m.new_classes ?? [])].includes("Runmill")
+  );
+  if (!migrated) {
+    config.migrations.push({ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] });
+    changed = true;
+  }
+
+  if (!changed) {
+    console.log(`${file} already has the RUNMILL binding, migration, and nodejs_compat`);
+    return { changed: false };
+  }
+
+  const output = `${JSON.stringify(config, null, 2)}\n`;
+  if (original !== undefined && hasComments(original)) {
+    // Preserve comments by writing the merged result to a separate file.
+    const suggested = "wrangler.runmill.jsonc";
+    writeFileSync(suggested, output);
+    console.log(`${file} contains comments that JSON serialization would remove.`);
+    console.log(`Wrote the proposed config to ${suggested}. Review and apply the changes.`);
+    return { changed: false };
+  }
+  writeFileSync(file, output);
+  console.log(`${found ? "updated" : "created"} ${file} with the RUNMILL binding, migration, and nodejs_compat`);
+  return { changed: true };
+}
+
+const EXAMPLE_TASK = `import { task, wait } from "runmill";
+
+export const helloRunmill = task({
+  id: "hello-runmill",
+  run: async (payload: { name: string }, { step }) => {
+    const greeting = await step.do("compose", () => \`Hello, \${payload.name}!\`);
+    await wait.for("5 seconds"); // The wake time persists while the Worker is inactive.
+    return { greeting };
+  },
+});
+`;
+
+const RUNMILL_ENTRY = `/**
+ * Export Runmill from your Worker entry so the RUNMILL Durable Object
+ * binding can find it. Mount runmillHandler inside withRunmill().
+ */
+import { createRunmill, createRunmillHandler } from "runmill";
+import { helloRunmill } from "./example";
+
+export const Runmill = createRunmill({
+  tasks: [helloRunmill],
+});
+
+export const runmillHandler = createRunmillHandler();
+`;
+
+function scaffold() {
+  const root = existsSync("src") ? "src" : ".";
+  const dir = join(root, "jobs");
+  const files = [
+    [join(dir, "example.ts"), EXAMPLE_TASK],
+    [join(dir, "runmill.ts"), RUNMILL_ENTRY],
+  ];
+  for (const [path, content] of files) {
+    if (existsSync(path)) {
+      console.log(`${path} already exists. Left it unchanged.`);
+      continue;
+    }
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+    console.log(`scaffolded ${path}`);
+  }
+  return dir;
+}
+
+function initCommand() {
+  if (!existsSync("package.json")) {
+    fail("no package.json found. Run this command at your project root");
+  }
+  initWranglerConfig();
+  const dir = scaffold();
+  console.log(`
+Wire your Worker entry:
+
+  import { withRunmill } from "runmill";
+  import { runmillHandler } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+  export { Runmill } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+
+  export default {
+    async fetch(req, env, ctx) {
+      return withRunmill(env, ctx, async () => {
+        const handled = await runmillHandler(req, env);
+        if (handled) return handled;
+        return new Response("app routes here");
+      });
+    },
+  };
+
+Then:
+  npx wrangler types        # adds RUNMILL: DurableObjectNamespace to Env
+  npx wrangler dev          # dashboard at http://localhost:8787/admin/runmill
+  npx runmill trigger hello-runmill --payload '{"name":"world"}'
+`);
+}
+
+// Trigger and run commands
+
+async function triggerCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const taskId = positional[0];
+  if (!taskId) fail(`usage: runmill trigger <task-id> [--payload '<json>'] [--url <url>] [--key <key>]`);
+  let payload;
+  if (flags.payload !== undefined) {
+    try {
+      payload = JSON.parse(flags.payload);
+    } catch {
+      fail(`--payload is not valid JSON: ${flags.payload}`);
+    }
+  }
+  const conn = connection(flags);
+  const body = await api(conn, `/api/tasks/${encodeURIComponent(taskId)}/trigger`, {
+    method: "POST",
+    body: JSON.stringify({
+      payload,
+      idempotencyKey: flags["idempotency-key"],
+      delay: flags.delay,
+      queue: flags.queue,
+      concurrencyKey: flags["concurrency-key"],
+      tags: flags.tag ? [].concat(flags.tag) : undefined,
+    }),
+  });
+  console.log(`run ${body.runId}${body.deduplicated ? " (deduplicated)" : ""}`);
+}
+
+async function runsCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const conn = connection(flags);
+  const params = new URLSearchParams();
+  for (const key of ["task", "status", "since", "tag", "limit"]) {
+    if (flags[key] !== undefined) params.set(key, String(flags[key]));
+  }
+  const qs = params.size > 0 ? `?${params}` : "";
+  const { runs } = await api(conn, `/api/runs${qs}`);
+  if (!runs.length) {
+    console.log("no runs");
+    return;
+  }
+  const rows = runs.map((r) => [
+    r.runId.slice(0, 8),
+    r.taskId,
+    r.status,
+    r.errorName ?? "",
+    new Date(r.updatedAt).toISOString(),
+  ]);
+  printTable(["run", "task", "status", "error", "updated"], rows);
+}
+
+/** Print rows under headers, padding every column to its widest cell. */
+function printTable(headers, rows) {
+  const widths = headers.map((h, i) => Math.max(h.length, ...rows.map((row) => row[i].length)));
+  const line = (cells) => cells.map((c, i) => c.padEnd(widths[i])).join("  ");
+  console.log(line(headers));
+  for (const row of rows) console.log(line(row));
+}
+
+async function traceCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const runId = positional[0];
+  if (!runId) fail(`usage: runmill trace <run-id> [--logs 100] [--url <url>] [--key <key>]`);
+  const conn = connection(flags);
+  const qs = flags.logs !== undefined ? `?logs=${encodeURIComponent(flags.logs)}` : "";
+  const { trace } = await api(conn, `/api/runs/${encodeURIComponent(runId)}/trace${qs}`);
+  console.log(formatTrace(trace));
+}
+
+async function queuesCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const action = positional[0];
+  const conn = connection(flags);
+
+  if (action === "pause" || action === "resume") {
+    const name = positional[1];
+    if (!name) fail(`usage: runmill queues ${action} <queue> [--url <url>] [--key <key>]`);
+    const { queue } = await api(conn, `/api/queues/${encodeURIComponent(name)}/${action}`, {
+      method: "POST",
+    });
+    console.log(`${queue.name} is ${queue.paused ? "paused" : "running"}`);
+    return;
+  }
+  if (action !== undefined) fail(`unknown queues action "${action}". Use pause or resume`);
+
+  const { queues } = await api(conn, "/api/queues");
+  if (!queues.length) {
+    console.log("no queues");
+    return;
+  }
+  const rows = queues.map((q) => [
+    q.name,
+    String(q.pending),
+    String(q.executing),
+    String(q.parked),
+    String(q.concurrency),
+    q.rateLimit ? `${q.rateLimit.max}/${q.rateLimit.per}ms` : "",
+    q.paused ? "paused" : "",
+  ]);
+  printTable(["queue", "pending", "executing", "parked", "concurrency", "rate", "state"], rows);
+}
+
+async function cancelCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const runId = positional[0];
+  if (!runId) fail(`usage: runmill cancel <run-id> [--url <url>] [--key <key>]`);
+  const conn = connection(flags);
+  const body = await api(conn, `/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+  console.log(body.canceled ? `canceled ${runId}` : `${runId} already finished`);
+}
+
+async function replayCommand(rest) {
+  const { flags, positional } = parseFlags(rest);
+  const runId = positional[0];
+  if (!runId) {
+    fail(`usage: runmill replay <run-id> [--payload '<json>'] [--url <url>] [--key <key>]`);
+  }
+  // Without --payload the API reuses the stored payload. With it, the value
+  // replaces the payload and the task's schema validates it.
+  let body;
+  if (flags.payload !== undefined) {
+    let payload;
+    try {
+      payload = JSON.parse(flags.payload);
+    } catch {
+      fail(`--payload is not valid JSON: ${flags.payload}`);
+    }
+    body = JSON.stringify({ payload });
+  }
+  const conn = connection(flags);
+  const result = await api(conn, `/api/runs/${encodeURIComponent(runId)}/replay`, {
+    method: "POST",
+    body,
+  });
+  console.log(`run ${result.runId} (replay of ${runId})`);
+}
+
+// Command dispatch
+
+const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
+
+Usage:
+  runmill init                              update Wrangler config and create a starter task
+  runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
+                            [--queue q] [--concurrency-key k]
+  runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50]
+  runmill trace <run-id> [--logs 100]       print the run's span tree with log and child counts
+  runmill cancel <run-id>                   stop a queued, running, or waiting run
+  runmill replay <run-id> [--payload '<json>']
+                                            start the same task again, with the stored payload
+                                            unless --payload replaces it
+  runmill queues                            list queues with depth, limits, and paused state
+  runmill queues pause <queue>              stop admitting new runs on a queue
+  runmill queues resume <queue>             admit work again
+
+Every command except init reads --url and --key first, then RUNMILL_URL and
+RUNMILL_API_KEY from the process environment, .env, or .dev.vars. The default
+URL is http://localhost:8787/admin/runmill.
+`;
+
+switch (command) {
+  case "init":
+    initCommand();
+    break;
+  case "trigger":
+    await triggerCommand(args.slice(1));
+    break;
+  case "runs":
+    await runsCommand(args.slice(1));
+    break;
+  case "trace":
+    await traceCommand(args.slice(1));
+    break;
+  case "cancel":
+    await cancelCommand(args.slice(1));
+    break;
+  case "replay":
+    await replayCommand(args.slice(1));
+    break;
+  case "queues":
+    await queuesCommand(args.slice(1));
+    break;
+  case undefined:
+  case "help":
+  case "--help":
+  case "-h":
+    console.log(HELP);
+    break;
+  default:
+    fail(`unknown command "${command}"\n\n${HELP}`);
+}

@@ -1,0 +1,204 @@
+---
+title: Child runs
+description: Start child tasks, wait for their results, and batch work while preserving input order and output types.
+---
+
+From inside a running task, you can start another task as a child run and wait
+for its result. The parent releases its queue slot while parked. Its Worker
+invocation ends until the child settles.
+
+## `triggerAndWait`
+
+Call `triggerAndWait` on the child task handle. TypeScript infers the child's
+payload and output types.
+
+```ts
+import { task } from "runmill";
+import { renderInvoice } from "./invoices";
+
+export const closeOrder = task({
+  id: "close-order",
+  run: async (payload: { orderId: string }, { step }) => {
+    await step.do("mark-closed", () => db.closeOrder(payload.orderId));
+
+    const invoice = await renderInvoice.triggerAndWait({ orderId: payload.orderId });
+
+    if (!invoice.ok) {
+      // A failed child is returned, not thrown. The parent decides what to do.
+      return { closed: true, invoiced: false, reason: invoice.error.message };
+    }
+    return { closed: true, invoiced: true, url: invoice.output.url };
+  },
+});
+```
+
+The result is a `ChildOutcome<O>`:
+
+```ts
+type ChildOutcome<O> =
+  | { ok: true; output: O }
+  | { ok: false; error: { name: string; message: string } };
+```
+
+After a child exhausts its retries, the parent receives
+`{ ok: false, error }`. The child failure does not fail the parent unless your
+code throws or returns its own failure.
+
+`triggerAndWait` only works inside a running task. Calling it from application
+code throws and directs you to `trigger()`. To start a child without waiting
+for it, call `child.trigger(payload, { env: ctx.env })`. Task execution does
+not inherit the application request context, so pass `ctx.env` explicitly.
+
+Runmill stores the child run id before the parent waits. Replay therefore
+returns the same child rather than starting another one. Deploying while the
+parent waits does not create a duplicate child.
+
+## Batches
+
+A batch is the set of runs one call creates together. To fan out, bind payloads
+with `.with()` and pass the list to `batch.triggerAndWait`:
+
+```ts
+import { batch, task } from "runmill";
+import { resizeImage } from "./images";
+
+export const processGallery = task({
+  id: "process-gallery",
+  run: async (payload: { imageIds: string[] }) => {
+    const result = await batch.triggerAndWait(
+      payload.imageIds.map((id) => resizeImage.with({ imageId: id, width: 1200 }))
+    );
+
+    return { total: result.total, failed: result.failed };
+  },
+});
+```
+
+`.with()` takes optional per-member trigger options as a second argument, so one
+member can carry its own tags, delay, priority, or concurrency key:
+
+```ts
+resizeImage.with({ imageId: id }, { concurrencyKey: tenantId, tags: ["gallery"] });
+```
+
+### The batch is an object
+
+A batch is not a bag of children the parent tracks. It is a Durable Object of
+its own, named `${env}:batch:<batchId>`, and that is what makes batches of any
+size work:
+
+1. The caller streams member specs into the batch object in chunks and seals it.
+   The parent's memoized spawn step shrinks to `{ batchId, total }`, a few dozen
+   bytes at any size, so a large batch cannot hit the 1 MiB row ceiling.
+2. The batch object enqueues the children from its own alarm loop, about 100 per
+   tick, grouped by target queue shard. A member whose enqueue fails permanently
+   is recorded as a failed outcome rather than stalling its siblings.
+3. Children settle against the batch object rather than against the parent: a
+   terminal child is one counter increment plus one outcome row.
+
+### Wake-once semantics
+
+The last member to settle completes a single `$batch:<batchId>` waitpoint on the
+waiting parent. The parent therefore wakes exactly once, whatever the member
+count.
+
+That is the property the design exists for. When every child completed its own
+waitpoint, a batch of N children woke the parent N times, and each wake replayed
+the whole task body over every completed step. A batch of ten thousand cost
+O(N x completed steps) of replay. Now it costs one wake.
+
+### A summary, plus paged outcomes
+
+Because a batch has no size limit, the outcomes are not all in memory at once.
+`batch.triggerAndWait` resolves with a summary and a paged accessor:
+
+```ts
+const result = await batch.triggerAndWait([
+  resizeImage.with({ imageId: "a" }),
+  resizeImage.with({ imageId: "b" }),
+]);
+
+result.batchId;   // "batch_01k9...", carried by both children
+result.total;     // 2
+result.succeeded; // 2
+result.failed;    // 0
+result.canceled;  // 0
+
+let cursor: number | undefined;
+do {
+  const page = await result.outcomes({ cursor, limit: 100 });
+  for (const outcome of page.outcomes) {
+    // outcome.ordinal is the member's position in the input array.
+    if (!outcome.ok) console.warn(outcome.ordinal, outcome.error.message);
+  }
+  cursor = page.cursor;
+} while (cursor !== undefined);
+```
+
+`succeeded + failed + canceled` always equals `total`. A failed member is a row
+in the outcomes, never a parent failure. Paging is safe on every replay pass
+without memoizing anything, because a settled batch is immutable.
+
+### Fire-and-forget batches
+
+`batch.trigger` starts a batch without waiting for it and returns as soon as the
+batch is sealed, so it returns at the same speed for ten members and ten
+million:
+
+```ts
+const { batchId, total } = await batch.trigger(
+  imageIds.map((id) => resizeImage.with({ imageId: id }))
+);
+```
+
+Inside a run the call is memoized, so replay reports the same batch and creates
+nothing twice. Outside one, the environment comes from `withRunmill` or an `env`
+option, so request handlers and cron code can start a batch too. Over HTTP the
+same thing is `POST /api/tasks/:id/batch-trigger` with a `payloads` array, which
+validates every payload against the task's schema and names the offending
+positions if any fail.
+
+Nothing waits on a fire-and-forget batch, so it finishes the moment its last
+member settles.
+
+### Cancellation
+
+Canceling a run that is waiting on a batch unwinds the batch rather than
+stranding it. Members that have not started are canceled outright, members that
+are already running are canceled through the ordinary run path, and members that
+already finished keep their outcomes. The batch settles either way, so nothing
+dangles.
+
+### Reading a batch back
+
+The batch id is how a batch reads back later. Every member run carries it, so
+`runs.list({ batchKey })` and `GET /api/runs?batch=<id>` go straight to the
+members.
+
+The environment also keeps a directory of its batches, which is what the
+dashboard's Batches page and
+[`batches.list`](/docs/reference/sdk/runmill#batcheslist) read: one row per
+batch, newest first, with its status and counters.
+[`batches.get`](/docs/reference/sdk/runmill#batchesget) opens one batch for live
+progress, and `batches.outcomes` pages its members from outside the run that
+started it.
+
+A settled batch object is pruned on the `retention.completedRuns` period, the
+way a terminal run is. Its directory row is not, so a batch keeps listing and
+keeps opening long after; what is gone after the prune is the per-member
+outcomes. See [Retention](/docs/guides/retention).
+
+## Same-queue safety
+
+Parent and child runs can share a constrained queue:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [processGallery, resizeImage],
+  queues: { images: { concurrency: 2 } }, // both tasks use the "images" limit
+});
+```
+
+While the parent is parked on `triggerAndWait`, it releases its concurrency
+slot. The queue can then dispatch its children, even when they use the same
+queue. See [Queues](/docs/concepts/queues) for the slot rules.

@@ -1,0 +1,270 @@
+/**
+ * A bulk action is an operator operation over runs that already exist: replay
+ * everything that failed in the last hour, cancel the twelve runs selected in
+ * the dashboard. Storage v16 gives each action an object of its own,
+ * `${env}:bulk:<bulkId>`, which resolves its targets, drains them on its own
+ * alarm, and records one outcome per target.
+ *
+ * A bulk action is not a batch. A batch is runs created together by code and
+ * has a waiting parent; a bulk replay mints ordinary runs and wakes nobody.
+ * The two stay separate on purpose, so neither concept has to carry the
+ * other's semantics.
+ *
+ * These types are the wire shapes shared by the bulk object, the SDK, the
+ * HTTP handler, and the browser client. They live in their own module so
+ * `do/runmill.ts` and the read planes can name them without an import cycle.
+ */
+import type { BatchId, BulkId, RunId } from "./id";
+import type { RunStatus } from "./do/runmill";
+
+/**
+ * Index objects one resolve tick scans. Each unit is one paged read of one
+ * bucket-shard target, so a tick costs a bounded number of sub-requests
+ * whatever time range the filter covers. This is pacing, not a cap: a wider
+ * range costs more ticks, never a bigger tick.
+ */
+export const BULK_RESOLVE_SLICE = 8;
+
+/** Rows one index scan returns per target before the cursor advances. */
+export const BULK_SCAN_PAGE = 500;
+
+/**
+ * Members one act tick works through. The loop re-arms while members remain,
+ * so action size costs ticks rather than one long call.
+ */
+export const BULK_ACT_CHUNK = 100;
+
+/**
+ * Run ids a single `POST /api/bulk` body may carry. This bounds request
+ * parsing and nothing else: an action has no size limit, a filter action has
+ * no bound at all, and a caller with more ids than this posts several actions.
+ */
+export const BULK_MAX_SELECTION = 10_000;
+
+/** Member rows one page returns when the caller names no limit. */
+export const BULK_MEMBER_PAGE = 100;
+
+/** Ceiling on a caller-supplied member page size. */
+export const BULK_MEMBER_PAGE_MAX = 1_000;
+
+/** Directory rows one listing returns when the caller names no limit. */
+export const BULK_LIST_LIMIT = 100;
+
+/** Ceiling on a caller-supplied listing size. */
+export const BULK_LIST_LIMIT_MAX = 500;
+
+/**
+ * Rows the environment's bulk directory keeps. Past this, registering drops
+ * the oldest, so the listing is the newest actions rather than all of them.
+ * Nothing on the acting path reads the directory, so a dropped row costs a
+ * line in a listing and nothing else.
+ */
+export const BULK_DIRECTORY_CAP = 2_000;
+
+/**
+ * Window a filter action sweeps when the filter names no time bounds. The
+ * resolved bounds are recorded on the action, so the record always says what
+ * it actually swept.
+ */
+export const BULK_DEFAULT_WINDOW_MS = 86_400_000;
+
+/**
+ * Slack added past `until` when the filter names no upper bound, so runs whose
+ * object sits on a virtual clock ahead of ours are still swept. The runs list
+ * widens its own window the same way.
+ */
+export const BULK_CLOCK_SLACK_MS = 3_600_000;
+
+/** What a bulk action does to each run it resolved. */
+export type BulkKind = "replay" | "cancel";
+
+/**
+ * Where the action's targets came from. A `selection` names its run ids up
+ * front and starts acting immediately; a `filter` resolves its targets from
+ * the index and pauses for a human before it acts.
+ */
+export type BulkSource = "selection" | "filter";
+
+/**
+ * Lifecycle of one action.
+ *
+ * `resolving` walks the index building a stable member snapshot,
+ * `awaiting-confirmation` holds the true matched count and waits for a human,
+ * `acting` drains the members, `completed` has an outcome for every member,
+ * and `aborted` stopped early. Selection actions never pass through the first
+ * two: their members exist at creation, so they open in `acting`.
+ */
+export type BulkStatus =
+  | "resolving"
+  | "awaiting-confirmation"
+  | "acting"
+  | "completed"
+  | "aborted";
+
+/** Lifecycle of one member row. `pending` is a target not acted on yet. */
+export type BulkMemberState = "pending" | "done" | "skipped" | "failed";
+
+/** What happened to one member. */
+export type BulkOutcome = "done" | "skipped" | "failed";
+
+/**
+ * Why a member was skipped rather than acted on. Skipping is not failure: a
+ * cancel of a run that already finished did what was asked of it, and a run id
+ * with no object behind it cannot be acted on at all.
+ *
+ * `already-terminal` is a cancel of a run that had already settled,
+ * `run-not-found` a run id no object holds (never started, vacuumed, or simply
+ * wrong), and `aborted` a member the action never reached because a human
+ * stopped it.
+ */
+export type BulkSkipReason = "already-terminal" | "run-not-found" | "aborted";
+
+/**
+ * The runs a filter action sweeps. It is the serializable half of `RunsQuery`:
+ * the environment comes from the action's own object and there is no limit,
+ * because a filter action takes every run that matches.
+ *
+ * `since` and `until` are inclusive `updatedAt` bounds in epoch milliseconds.
+ * Omitting them sweeps the last `BULK_DEFAULT_WINDOW_MS`, and whatever bounds
+ * the action resolved are recorded on the record.
+ */
+export interface BulkFilter {
+  since?: number;
+  until?: number;
+  status?: RunStatus;
+  taskId?: string;
+  rootOnly?: boolean;
+  concurrencyKey?: string;
+  scheduleKey?: string;
+  batchKey?: BatchId;
+}
+
+/** One bulk action as its object reports it. */
+export interface BulkRecord {
+  bulkId: BulkId;
+  kind: BulkKind;
+  /** Name a caller supplied. Absent when the action was started without one. */
+  name?: string;
+  /** `name`, or a generated label such as `Replay 3,241 runs`. */
+  displayName: string;
+  source: BulkSource;
+  /** The filter a filter action resolved from. Absent for a selection. */
+  filter?: BulkFilter;
+  status: BulkStatus;
+  /**
+   * Members resolved so far. Final and stable once the action leaves
+   * `resolving`, which is what makes the progress denominator trustworthy.
+   */
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  /** Members with no outcome yet: `matched - done - skipped - failed`. */
+  pending: number;
+  /** Inclusive `updatedAt` bounds this action swept. Absent for a selection. */
+  resolvedSince?: number;
+  resolvedUntil?: number;
+  createdAt: number;
+  updatedAt: number;
+  /** First time the action reached `completed` or `aborted`. */
+  finishedAt?: number;
+}
+
+/** One target and what the action did to it. */
+export interface BulkMemberRow {
+  /** Position in the action from zero, in the order the targets were resolved. */
+  ordinal: number;
+  runId: RunId;
+  /** Task of the target run, once the action has read it. */
+  taskId?: string;
+  state: BulkMemberState;
+  outcome?: BulkOutcome;
+  /** Machine-readable reason for a skip. */
+  reason?: BulkSkipReason;
+  /** Serialized error of a member that failed after retries. */
+  error?: { name: string; message: string };
+  /** Run a replay created for this target. */
+  createdRunId?: RunId;
+  updatedAt: number;
+}
+
+/** One page of member rows in ordinal order. */
+export interface BulkMemberPage {
+  members: BulkMemberRow[];
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+/** Paging arguments accepted by every member reader. */
+export interface BulkMemberQuery {
+  /** Ordinal to resume from. Omit for the first page. */
+  cursor?: number;
+  /** Rows to return. Defaults to 100 and is capped at 1,000. */
+  limit?: number;
+}
+
+/** One action as the environment's directory lists it. */
+export interface BulkDirectoryRow {
+  bulkId: BulkId;
+  kind: BulkKind;
+  name?: string;
+  displayName: string;
+  status: BulkStatus;
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** What starting a bulk action reports, before any target has been touched. */
+export interface BulkStartResult {
+  bulkId: BulkId;
+}
+
+/** One action's record with a page of its members. */
+export interface BulkDetail {
+  bulk: BulkRecord;
+  members: BulkMemberRow[];
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+/**
+ * Label for an action whose caller supplied no name. The count is included
+ * only once it is final, so an action still resolving reads as "Replay runs"
+ * rather than claiming a total it has not finished counting.
+ */
+export function bulkDisplayName(kind: BulkKind, matched?: number, name?: string): string {
+  if (name !== undefined && name !== "") return name;
+  const verb = kind === "replay" ? "Replay" : "Cancel";
+  if (matched === undefined) return `${verb} runs`;
+  return `${verb} ${matched.toLocaleString("en-US")} ${matched === 1 ? "run" : "runs"}`;
+}
+
+/**
+ * Label for one action, applying the rule that a count is shown only once it
+ * is final. Both the action's own record and its directory row read it through
+ * here, so a listing and a detail view never disagree about what to call it.
+ */
+export function bulkLabel(row: {
+  kind: BulkKind;
+  name?: string;
+  status: BulkStatus;
+  matched: number;
+}): string {
+  return bulkDisplayName(row.kind, row.status === "resolving" ? undefined : row.matched, row.name);
+}
+
+/** Normalize a caller-supplied member page size. */
+export function bulkMemberLimit(limit?: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) return BULK_MEMBER_PAGE;
+  return Math.min(Math.max(1, Math.floor(limit)), BULK_MEMBER_PAGE_MAX);
+}
+
+/** Normalize a caller-supplied directory listing size. */
+export function bulkListLimit(limit?: number): number {
+  if (limit === undefined || !Number.isFinite(limit)) return BULK_LIST_LIMIT;
+  return Math.min(Math.max(1, Math.floor(limit)), BULK_LIST_LIMIT_MAX);
+}

@@ -1,0 +1,330 @@
+---
+title: Steps and waits
+description: Store step results, retry failed work, and park runs on sleeps or external waitpoints.
+---
+
+A **step** is a checkpointed unit inside a run. The engine executes your task
+function with memoized replay. Each time the run wakes, the function runs from
+the top. Completed steps return stored results, and execution continues at the
+first unfinished point.
+
+## Durable steps
+
+After a wait, retry, crash, or deployment, Runmill starts the task function
+from the top. A completed `step.do` returns its stored result instead of
+running its callback again. Code between steps runs again on every pass.
+
+Put side effects inside steps. An email send, charge, or API call written as a
+bare `await` runs again after every wait, retry, and deployment:
+
+```ts
+run: async (payload, { step }) => {
+  // This bare call runs on every replay pass. After the wait wakes,
+  // the customer gets charged a second time.
+  await chargeCustomer(payload.customerId);
+
+  // step.do runs once. Later passes return the stored result.
+  const receipt = await step.do("charge", () => chargeCustomer(payload.customerId));
+
+  await wait.for("1 day");
+  await step.do("follow-up", () => sendFollowUp(receipt));
+};
+```
+
+Pure or cheap computation can stay outside a step. It recomputes from stored
+step results on each pass.
+
+Runmill does not keep a JavaScript process alive during a wait. JavaScript also
+does not let the engine intercept an arbitrary `await`. `step.do` marks the
+operations whose results Runmill must store. A bare `await` has no stored
+result and runs again when the task replays.
+
+## `step.do`
+
+```ts
+export const importCsv = task({
+  id: "import-csv",
+  run: async (payload: { url: string }, { step }) => {
+    const rows = await step.do("fetch", () => fetchCsv(payload.url));
+    const count = await step.do("upsert", () => upsertRows(rows));
+    return { imported: count };
+  },
+});
+```
+
+`step.do(id, fn)` runs `fn` once, stores the result, and returns that result on
+later replay passes. Put API calls, database writes, email delivery, and other
+side effects inside a step. Results use
+SuperJSON, so `Date`, `Map`, `Set`, `BigInt`, `RegExp`, and `undefined`
+survive the round trip intact.
+
+Steps run sequentially. Await each step before starting the next. Starting a
+step while another step is active throws `EngineError`. To run work in
+parallel, use [child runs](/docs/concepts/child-runs).
+
+## Per-step retries
+
+A failing step uses its own retry budget and delay. Between attempts, the run
+suspends and does not consume compute.
+
+The retry budget comes from three layers: the built-in default, the task's
+`retry`, and a per-step override.
+
+```ts
+export const charge = task({
+  id: "charge",
+  retry: { maxAttempts: 5, minDelay: "10s" }, // task-level base for every step
+  run: async (payload: { customerId: string }, { step }) => {
+    // This step overrides the task budget:
+    await step.do("call-psp", { retry: { maxAttempts: 2, backoff: "fixed" } }, () =>
+      psp.charge(payload.customerId)
+    );
+  },
+});
+```
+
+`RetryOptions`:
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `maxAttempts` | `3` | Total attempts, including the first. A value of 3 permits the initial attempt and two retries. |
+| `backoff` | `"exponential"` | `"exponential"` doubles the delay each attempt. `"fixed"` always waits `minDelay`. |
+| `minDelay` | `"5s"` | Delay before the first retry. |
+| `maxDelay` | `"10m"` | Cap on the exponential delay. |
+
+The exponential delay before retry *n* is `minDelay * 2^(n-1)`, capped at
+`maxDelay`.
+
+The step callback receives its 1-indexed attempt number:
+
+```ts
+await step.do("upsert", ({ attempt }) => {
+  if (attempt > 1) logger.warn("retrying upsert", { attempt });
+  return upsertRows(rows);
+});
+```
+
+The task body gets the same budget. An error thrown outside a step counts as a
+body failure. A retry replays the function and reuses completed step results.
+
+## Step failure with `StepError` and `AbortRunError`
+
+When a step exhausts its attempts, Runmill throws `StepError` into the task
+body. Catch it when the workflow needs a compensating action:
+
+```ts
+import { StepError } from "runmill";
+
+run: async (payload, { step }) => {
+  try {
+    await step.do("reserve-inventory", () => reserve(payload.sku));
+  } catch (err) {
+    if (err instanceof StepError) {
+      // err.stepId === "reserve-inventory", err.attempts, err.cause
+      await step.do("notify-oos", () => notifyOutOfStock(payload));
+      return { ok: false };
+    }
+    throw err;
+  }
+};
+```
+
+An uncaught `StepError` fails the run. Runmill does not retry the task body
+after a step has exhausted its own attempts because replay would return the
+same stored failure.
+
+To fail immediately without burning retry budget, throw `AbortRunError`:
+
+```ts
+import { AbortRunError } from "runmill";
+
+await step.do("validate", () => {
+  if (!payload.email.includes("@")) {
+    throw new AbortRunError("invalid email; retrying will not help");
+  }
+});
+```
+
+An `AbortRunError` is never retried, at the step or the run level.
+
+## Durable sleeps
+
+```ts
+await wait.for("2 days");           // duration: "30s", "10m", "2 days", or ms
+await wait.until(new Date("2026-09-01T09:00:00Z"));
+```
+
+`wait.for` and `wait.until` park the run on a Durable Object alarm. The
+Worker invocation ends, and the run releases its queue slot. Its stored state
+survives deployments.
+
+## Waitpoints with `wait.forToken`
+
+A waitpoint pauses a run until a human, webhook, or another system completes
+it.
+
+```ts
+import { task, wait, WaitpointTimeoutError } from "runmill";
+
+export const approveExpense = task({
+  id: "approve-expense",
+  run: async (payload: { key: string; amount: number }) => {
+    try {
+      const decision = await wait.forToken<{ approved: boolean; by: string }>({
+        id: payload.key,      // stable external id
+        timeout: "3 days",    // optional; omit to wait forever
+      });
+      return decision.approved ? `approved by ${decision.by}` : "rejected";
+    } catch (err) {
+      if (err instanceof WaitpointTimeoutError) return "expired";
+      throw err;
+    }
+  },
+});
+```
+
+Complete it from app code by its id:
+
+```ts
+import { wait } from "runmill";
+
+// e.g. in the route your approval UI posts to
+const completed = await wait.complete(expenseKey, { approved: true, by: "dana" });
+// false only when that id already produced a result
+```
+
+External callers can complete waitpoints through
+`POST /admin/runmill/api/waitpoints/:id/complete`. The request body becomes the
+completion value.
+
+On timeout, `wait.forToken` throws a catchable `WaitpointTimeoutError`. The
+error includes `tokenId`. If task code does not catch it, the run fails.
+
+## Completion URLs with `wait.createToken`
+
+Use `wait.createToken` when a Slack action, approval email, or third-party
+webhook needs a completion URL:
+
+```ts
+import { metadata, wait } from "runmill";
+
+run: async (payload: { amount: number }) => {
+  const token = await wait.createToken({ timeout: "7 days" });
+  metadata.set("approveUrl", token.url); // store the URL for an approval UI
+  const decision = await wait.forToken<{ approved: boolean; by: string }>(token);
+  return decision.approved ? `approved by ${decision.by}` : "rejected";
+};
+```
+
+`createToken({ id?, timeout?, expiresIn? })` returns `{ id,
+publicAccessToken, url, timeout }`:
+
+- `url` is a completion webhook. `POST` a JSON body to
+  it and that body becomes the waitpoint's completion payload, resuming the
+  run. A JWT scoped to completing exactly this waitpoint rides in `?token=`,
+  so the caller needs no API key. Treat the URL as a secret. It is absolute
+  when `RUNMILL_PUBLIC_URL` is set, otherwise a path under the handler's
+  mount.
+- `publicAccessToken` is the scoped JWT for a browser that calls the completion
+  API. Runmill also returns it in keyless development mode, where the server
+  does not require it.
+- `id` defaults to a random `wpt_` id that remains stable across replay
+  passes. Pass `id` to choose your own.
+- `expiresIn` controls the JWT and URL lifetime. It defaults to the `timeout`,
+  else `"24h"`.
+- `timeout` limits how long a run parks on the token. When it elapses,
+  `wait.forToken` throws a catchable `WaitpointTimeoutError`, and an uncaught
+  one fails the run.
+
+### Creating a token before the run exists
+
+`wait.createToken` also works in ordinary backend code. Outside a task it takes
+the environment from `withRunmill` or an explicit `{ env }`, generates a fresh
+`wpt_` id, and mints the same JWT and URL. Create the token, send it out, then
+trigger the task that waits on it:
+
+```ts
+import { wait } from "runmill";
+
+const token = await wait.createToken({ timeout: "7 days", env });
+await sendApprovalEmail(token.url);
+await reviewExpense.trigger({ expenseId, token: { id: token.id } });
+```
+
+A `WaitToken` is plain JSON, so a trigger payload can carry it and the task
+passes it to `wait.forToken`. Sending the whole token stores its JWT in the run
+payload. Payloads are private, so that is safe, but `{ id, timeout }` is all
+`wait.forToken` reads. Calling `wait.createToken` with no task context, no
+`withRunmill`, and no `{ env }` throws.
+
+### Completions that arrive before the wait
+
+A completion never has to wait for the run to reach its waitpoint. When nothing
+is parked on the token yet, the token directory stores the result and gives it
+to the first run that parks on that id, which resumes immediately. The flow
+above is therefore race free: the approver can click before the task runs.
+
+- A stored completion is single use. The run that receives it consumes it, and
+  a later run on the same id waits for a new completion.
+- The first completion wins. Completing a token that already produced a result
+  returns `false` and changes nothing, whether that result is still stored or
+  a run already consumed it.
+- A stored completion expires after 30 days. Past that it counts as absent, and
+  a run parking on the id waits for a new completion.
+
+### Listing outstanding tokens
+
+Each environment keeps a directory of the waitpoint tokens that are still open:
+minted by `wait.createToken`, parked on by a run, or holding a completion that
+arrived before any run waited. Read it with `waitpoints.list()` from
+application code, `GET /api/waitpoints` over HTTP, or the dashboard's Tokens
+page, which also completes a token from its row.
+
+```ts
+import { waitpoints } from "runmill";
+
+const open = await waitpoints.list({ env });
+// [{ tokenId: "expense-42", runId, taskId, state: "outstanding", createdAt, timeoutAt }]
+```
+
+A token leaves the directory when its completion is delivered, and a timed out
+wait or an expired stored completion is swept on the next read. `state` is
+`buffered` for a token whose completion is being held for the first run to park
+on it.
+
+The directory exists to answer "what is still waiting", not to run anything. It
+is written best effort, off the path that executes a task, and keeps the newest
+2,000 rows per environment, so a token can be missing from the list and still
+complete normally by id.
+
+## Replay rules
+
+Code between steps runs on every replay pass. Runmill stores only step results.
+Keep side effects inside `step.do`. Keep code between steps cheap and
+deterministic.
+
+```ts
+run: async (payload, { step }) => {
+  console.log("this line runs on every replay pass");
+  const user = await step.do("load-user", () => db.getUser(payload.userId)); // runs once
+  const name = user.name.trim(); // recomputed each pass from the stored result
+  await wait.for("1 day");
+  await step.do("send", () => sendEmail(name)); // runs once
+};
+```
+
+Replay has these consequences:
+
+- **Runmill matches steps by id, not position.** Each stored key combines a
+  hash of its id with an occurrence counter. The second
+  `step.do("poll", ...)` in a loop uses occurrence 1. Reordering steps logs a
+  drift warning but does not discard their stored results. Renaming a step
+  gives it a new key and runs it again.
+- **SuperJSON preserves supported values.** A step that returns a `Date`
+  gives you a real `Date` on replay rather than a string, so code between
+  steps receives the same type on every pass.
+- **A wait does not throw at suspension.** When the run parks, the awaited
+  promise never settles inside that pass. `try/catch` and `finally` blocks
+  around a `wait` cannot intercept the suspension.
+  Do not use `Promise.race` to continue past a wait or step. If code continues
+  after suspension, the engine skips later engine calls and logs a warning.

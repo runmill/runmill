@@ -1,0 +1,1012 @@
+/**
+ * HTTP handler for task triggers, run queries, waitpoint completion,
+ * realtime subscriptions, alerts, schedules, and the embedded dashboard.
+ * Mount it inside your Worker router. API routes accept `RUNMILL_API_KEY` as
+ * a Bearer token or a public JWT scoped to the requested resource. A `?token=`
+ * query parameter is read as a scoped JWT only, never as the API key.
+ */
+import superjson from "superjson";
+import {
+  alertDOName,
+  isBatchId,
+  isBulkId,
+  isMetricsRange,
+  isRunId,
+  parseDuration,
+  retryDOCall,
+  runDOName,
+  scheduleDOName,
+  tagDOName,
+  tokenDOName,
+  BULK_MAX_SELECTION,
+  DEFAULT_BATCH_LIST_LIMIT,
+  METRICS_RANGES,
+  RUN_STATUSES,
+  type AlertActivityRow,
+  type AlertGroupRow,
+  type BulkFilter,
+  type BulkKind,
+  type LogLine,
+  type MetricsRange,
+  type RunId,
+  type RunSnapshot,
+  type RunStatus,
+} from "@runmill/engine";
+import { configureSdk, sdkConfig } from "./config";
+import { serveDashboard } from "./dashboard/serve";
+import { resolveEnvInfo } from "./env";
+import { destroyEnvironment } from "./environments";
+import { allRegisteredTasks, getRegisteredTask } from "./registry";
+import {
+  mintPublicToken,
+  parseScopeString,
+  signingSecret,
+  signingSecretOrFallback,
+  verifyPublicToken,
+} from "./public-tokens";
+import { batches, batchOutcomesRaw, startBatch } from "./batches";
+import { bulk, startBulk } from "./bulk";
+import { metrics } from "./metrics";
+import { queues } from "./queues";
+import { runs } from "./runs";
+import { waitpoints } from "./waitpoints";
+import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
+import {
+  EngineQueueUnknownError,
+  parseTaskPayload,
+  PayloadValidationError,
+  TaskDisabledError,
+} from "./task";
+import { queueNameOf } from "./queue";
+
+export interface HandlerOptions {
+  /** Mount path. Defaults to `"/admin/runmill"`. */
+  basePath?: string;
+  /**
+   * Serve the embedded dashboard SPA at the mount path (default true).
+   * This does not authenticate the HTML response. Protect the mount with
+   * application middleware or Cloudflare Access. API routes still enforce
+   * `RUNMILL_API_KEY`.
+   */
+  dashboard?: boolean;
+}
+
+interface RunStub {
+  getState(): Promise<RunSnapshot>;
+  logs(opts?: { limit?: number }): Promise<LogLine[]>;
+  fetch(req: Request): Promise<Response>;
+}
+
+interface AlertHubStub {
+  sendTestAlert(args: { env: string; channel: string }): Promise<{ ok: boolean; error?: string }>;
+  alertActivity(args: { env: string; limit?: number }): Promise<AlertActivityRow[]>;
+  listAlertGroups(args: { env: string }): Promise<AlertGroupRow[]>;
+  ackAlert(args: { env: string; key: string }): Promise<{ ok: boolean; group?: AlertGroupRow }>;
+  snoozeAlert(args: {
+    env: string;
+    key: string;
+    until: number;
+  }): Promise<{ ok: boolean; group?: AlertGroupRow }>;
+}
+
+const alertHub = (ns: DurableObjectNamespace, envName: string): AlertHubStub =>
+  ns.get(ns.idFromName(alertDOName(envName))) as unknown as AlertHubStub;
+
+const json = (body: unknown, status = 200): Response =>
+  Response.json(body, { status });
+
+/**
+ * Read the `range` parameter shared by the metrics routes. It is a small enum
+ * rather than a free duration, so a typo is reported instead of silently
+ * widening or narrowing the chart. A missing parameter takes the default.
+ */
+function readRange(url: URL): { range?: MetricsRange } | { error: string } {
+  const raw = url.searchParams.get("range");
+  if (raw === null || raw === "") return {};
+  if (!isMetricsRange(raw)) {
+    return { error: `range must be one of ${METRICS_RANGES.map((r) => `"${r}"`).join(", ")}` };
+  }
+  return { range: raw };
+}
+
+/** Fields a bulk filter accepts, which are the runs query minus env and limit. */
+const BULK_FILTER_FIELDS = [
+  "since",
+  "until",
+  "status",
+  "taskId",
+  "rootOnly",
+  "concurrencyKey",
+  "scheduleKey",
+  "batchKey",
+] as const;
+
+/**
+ * Read the `filter` half of a bulk action body. An unknown field is rejected
+ * rather than ignored: a caller who sends `task` where the query calls it
+ * `taskId` would otherwise get an action that swept every run in the window,
+ * which is the one mistake a bulk action must not make quietly.
+ */
+function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string } {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { error: "filter must be an object" };
+  }
+  const input = raw as Record<string, unknown>;
+  const unknown = Object.keys(input).filter(
+    (key) => !(BULK_FILTER_FIELDS as readonly string[]).includes(key)
+  );
+  if (unknown.length > 0) {
+    return {
+      error: `filter has unknown fields: ${unknown.join(", ")}. Accepted: ${BULK_FILTER_FIELDS.join(", ")}`,
+    };
+  }
+  const filter: BulkFilter = {};
+  for (const key of ["since", "until"] as const) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+      return { error: `filter.${key} must be an epoch timestamp in milliseconds` };
+    }
+    filter[key] = value;
+  }
+  if (filter.since !== undefined && filter.until !== undefined && filter.until < filter.since) {
+    return { error: "filter.until must not be before filter.since" };
+  }
+  if (input.status !== undefined) {
+    if (typeof input.status !== "string" || !RUN_STATUSES.includes(input.status as RunStatus)) {
+      return { error: `filter.status must be one of ${RUN_STATUSES.join(", ")}` };
+    }
+    filter.status = input.status as RunStatus;
+  }
+  for (const key of ["taskId", "concurrencyKey", "scheduleKey"] as const) {
+    const value = input[key];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || value === "") {
+      return { error: `filter.${key} must be a non-empty string` };
+    }
+    filter[key] = value;
+  }
+  if (input.rootOnly !== undefined) {
+    if (typeof input.rootOnly !== "boolean") return { error: "filter.rootOnly must be a boolean" };
+    filter.rootOnly = input.rootOnly;
+  }
+  if (input.batchKey !== undefined) {
+    if (typeof input.batchKey !== "string" || !isBatchId(input.batchKey)) {
+      return { error: `filter.batchKey must be a batch id (got "${String(input.batchKey)}")` };
+    }
+    filter.batchKey = input.batchKey;
+  }
+  return { filter };
+}
+
+export function createRunmillHandler(opts: HandlerOptions = {}) {
+  const basePath = (opts.basePath ?? "/admin/runmill").replace(/\/+$/, "");
+  // Waitpoint URL builders use the registered mount path.
+  configureSdk({ basePath });
+
+  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+    const url = new URL(req.url);
+    if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
+      return undefined; // Let the caller handle routes outside this mount.
+    }
+    const vars = env as Record<string, unknown>;
+    const envInfo = resolveEnvInfo(vars);
+    const ns = vars[sdkConfig().binding] as DurableObjectNamespace | undefined;
+    if (!ns) return json({ error: `missing DO binding "${sdkConfig().binding}"` }, 500);
+
+    // The API key grants access to every route. Public JWTs grant one scope.
+    // WebSocket clients may pass a scoped JWT in the query string because
+    // browsers cannot set an Authorization header during the upgrade. The API
+    // key is never read from the query string: URLs reach logs, referrers, and
+    // copied links.
+    const rawKey = vars.RUNMILL_API_KEY;
+    const apiKey = typeof rawKey === "string" && rawKey.length > 0 ? rawKey : undefined;
+    const authHeader = req.headers.get("Authorization");
+    const bearer = authHeader?.startsWith("Bearer ")
+      ? authHeader.slice("Bearer ".length)
+      : undefined;
+    // Keyless non-production environments use open mode. Production remains
+    // locked when no API key is configured.
+    const openMode = apiKey === undefined && !envInfo.isProduction;
+    const isAdmin = openMode || (apiKey !== undefined && bearer === apiKey);
+    const jwtSecret = signingSecret(vars);
+    const presentedJwt = bearer ?? url.searchParams.get("token") ?? undefined;
+    const claims =
+      !isAdmin && presentedJwt !== undefined && jwtSecret !== undefined
+        ? await verifyPublicToken(presentedJwt, jwtSecret)
+        : undefined;
+    const allow = (scope: string): boolean =>
+      isAdmin || (claims !== undefined && claims.env === envInfo.name && claims.scope === scope);
+
+    const rest = url.pathname.slice(basePath.length);
+    let m: RegExpExecArray | null;
+
+    // Explain a production configuration with no usable credentials. If a
+    // signing key exists, scoped JWT routes still work and admin routes return
+    // 401 below.
+    if (apiKey === undefined && envInfo.isProduction && jwtSecret === undefined && rest.startsWith("/api")) {
+      return json(
+        {
+          error:
+            "RUNMILL_API_KEY is not set. The API is locked in production. " +
+            "Set it with `wrangler secret put RUNMILL_API_KEY`.",
+        },
+        403
+      );
+    }
+
+    // POST /api/tokens mints a scoped JWT for a browser. WebSocket clients
+    // need a credential in the query string, and only a scoped token belongs
+    // there.
+    if (rest === "/api/tokens" && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      let body: { scope?: unknown; expiresIn?: unknown };
+      try {
+        body = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const scope = typeof body.scope === "string" ? parseScopeString(body.scope) : undefined;
+      if (!scope) {
+        return json(
+          {
+            error:
+              'scope must be one of "run:<id>", "tag:<tag>", "trigger:<taskId>", "waitpoint:<id>"',
+          },
+          400
+        );
+      }
+      const expiresIn = body.expiresIn;
+      if (expiresIn !== undefined) {
+        if (typeof expiresIn !== "string") {
+          return json({ error: "expiresIn must be a duration string" }, 400);
+        }
+        try {
+          parseDuration(expiresIn);
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      }
+      const token = await mintPublicToken(scope, {
+        secret: signingSecretOrFallback(vars),
+        env: envInfo.name,
+        expiresIn,
+      });
+      return json({ token });
+    }
+
+    // POST /api/tasks/:id/trigger
+    if ((m = /^\/api\/tasks\/([^/]+)\/trigger$/.exec(rest)) && req.method === "POST") {
+      const taskId = decodeURIComponent(m[1]!);
+      if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
+      const task = getRegisteredTask(taskId);
+      if (!task) return json({ error: `unknown task "${m[1]}"` }, 404);
+      // Return 400 for malformed JSON instead of treating it as an empty payload.
+      let body: {
+        payload?: unknown;
+        /** SuperJSON payload sent by `runmill/client`. */
+        payloadSuperjson?: string;
+        idempotencyKey?: string;
+        delay?: string;
+        tags?: string[];
+        concurrencyKey?: string;
+        queue?: string;
+        publicTokenExpiresIn?: string;
+        force?: boolean;
+      };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const payload =
+        body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
+      try {
+        const run = await task.trigger(payload, {
+          env: vars,
+          idempotencyKey: body.idempotencyKey,
+          delay: body.delay,
+          tags: body.tags,
+          concurrencyKey: body.concurrencyKey,
+          queue: body.queue,
+          publicTokenExpiresIn: body.publicTokenExpiresIn,
+          force: body.force,
+        });
+        // Exchange a trigger token for a run token with the same expiry so
+        // the browser can subscribe to the run it started. Admin and open-mode
+        // callers receive the token minted by `trigger`.
+        const followToken =
+          !isAdmin && claims !== undefined && jwtSecret !== undefined
+            ? await mintPublicToken(
+                { run: run.runId },
+                { secret: jwtSecret, env: envInfo.name, expiresAt: claims.exp }
+              )
+            : run.publicAccessToken;
+        return json({ runId: run.runId, deduplicated: run.deduplicated, token: followToken });
+      } catch (err) {
+        if (err instanceof TaskDisabledError) return json({ error: err.message }, 403);
+        if (err instanceof PayloadValidationError) {
+          return json({ error: err.message, issues: err.issues }, 400);
+        }
+        if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        throw err;
+      }
+    }
+
+    // POST /api/tasks/:id/batch-trigger starts one batch of the same task with
+    // many payloads. Every payload runs the task's schema, and a single bad
+    // one rejects the whole call with its position, because a batch that
+    // silently dropped members would be worse than one that never started.
+    if ((m = /^\/api\/tasks\/([^/]+)\/batch-trigger$/.exec(rest)) && req.method === "POST") {
+      const taskId = decodeURIComponent(m[1]!);
+      if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
+      const task = getRegisteredTask(taskId);
+      if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
+      // A disabled task refuses a batch for the same reason it refuses a single
+      // trigger, and refuses it before any member reaches the batch object.
+      if (task.def.enabled && !task.def.enabled(envInfo)) {
+        return json(
+          {
+            error: `task "${taskId}" is disabled in environment "${envInfo.name}"`,
+          },
+          403
+        );
+      }
+      let body: { payloads?: unknown; payloadsSuperjson?: string };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const payloads =
+        body.payloadsSuperjson !== undefined
+          ? superjson.parse(body.payloadsSuperjson)
+          : body.payloads;
+      if (!Array.isArray(payloads)) {
+        return json({ error: "body needs a payloads array" }, 400);
+      }
+      const schema = task.def.schema;
+      const parsed: unknown[] = [];
+      const issues: Array<{ index: number; issues: readonly unknown[] }> = [];
+      for (let i = 0; i < payloads.length; i++) {
+        if (!schema) {
+          parsed.push(payloads[i]);
+          continue;
+        }
+        try {
+          parsed.push(await parseTaskPayload(schema, payloads[i], taskId));
+        } catch (err) {
+          if (err instanceof PayloadValidationError) issues.push({ index: i, issues: err.issues });
+          else throw err;
+        }
+      }
+      if (issues.length > 0) {
+        return json(
+          {
+            error: `invalid payloads for task "${taskId}" at ${issues
+              .map((issue) => issue.index)
+              .join(", ")}`,
+            issues,
+          },
+          400
+        );
+      }
+      try {
+        const started = await startBatch(
+          parsed.map((payload) => ({ taskId, payload: superjson.stringify(payload) })),
+          { env: vars }
+        );
+        return json(started);
+      } catch (err) {
+        if (err instanceof TaskDisabledError) return json({ error: err.message }, 403);
+        throw err;
+      }
+    }
+
+    // GET /api/runs?task=&status=&since=&tag=&root=1&ckey=&schedule=&batch=&limit=
+    if (rest === "/api/runs" && req.method === "GET") {
+      const tagParam = url.searchParams.get("tag") ?? undefined;
+      // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
+      // queries require the API key.
+      const authorized =
+        isAdmin || (tagParam !== undefined && allow(`tag:${tagParam}`));
+      if (!authorized) return json({ error: "unauthorized" }, 401);
+      // `root=1` is a flag: any other value leaves parentage unfiltered. The
+      // three index columns behind these filters arrived in storage v11, so
+      // runs recorded before it match none of them.
+      const rootOnly = url.searchParams.get("root") === "1" ? true : undefined;
+      // A malformed batch id is rejected rather than passed down as a key
+      // nothing can match, which would read as "this batch is empty".
+      const batchParam = url.searchParams.get("batch") ?? undefined;
+      if (batchParam !== undefined && !isBatchId(batchParam)) {
+        return json({ error: `malformed batch id "${batchParam}"` }, 400);
+      }
+      const rows = await runs.list({
+        env: vars,
+        task: url.searchParams.get("task") ?? undefined,
+        status: (url.searchParams.get("status") as RunStatus | null) ?? undefined,
+        since: url.searchParams.get("since") ?? "24h",
+        tag: url.searchParams.get("tag") ?? undefined,
+        rootOnly,
+        concurrencyKey: url.searchParams.get("ckey") ?? undefined,
+        scheduleKey: url.searchParams.get("schedule") ?? undefined,
+        batchKey: batchParam,
+        limit: Number(url.searchParams.get("limit") ?? 100),
+      });
+      return json({ runs: rows });
+    }
+
+    // GET /api/tags/:tag/stream returns a live run list over WebSocket.
+    if ((m = /^\/api\/tags\/([^/]+)\/stream$/.exec(rest)) && req.method === "GET") {
+      const tag = decodeURIComponent(m[1]!);
+      if (!allow(`tag:${tag}`)) return json({ error: "unauthorized" }, 401);
+      const stub = ns.get(ns.idFromName(tagDOName(envInfo.name, tag))) as unknown as RunStub;
+      // Put tag identity on the upgrade URL so clients may subscribe before
+      // any run has used the tag.
+      const target = new URL(req.url);
+      target.searchParams.set("env", envInfo.name);
+      target.searchParams.set("tag", tag);
+      return stub.fetch(new Request(target, req));
+    }
+
+    // GET /api/runs/:id[?logs=1] and GET /api/runs/:id/stream
+    if ((m = /^\/api\/runs\/([^/]+)(\/stream)?$/.exec(rest)) && req.method === "GET") {
+      const runId = decodeURIComponent(m[1]!);
+      if (!allow(`run:${runId}`)) return json({ error: "unauthorized" }, 401);
+      if (!isRunId(runId)) return json({ error: "run not found" }, 404);
+      const stub = ns.get(
+        ns.idFromName(runDOName(envInfo.name, runId))
+      ) as unknown as RunStub;
+      if (m[2]) return stub.fetch(req); // Forward the WebSocket upgrade.
+      try {
+        const run = await stub.getState();
+        const logs =
+          url.searchParams.get("logs") === "1" ? await stub.logs() : undefined;
+        return json({ run, logs });
+      } catch {
+        return json({ error: "run not found" }, 404);
+      }
+    }
+
+    // GET /api/runs/:id/trace[?logs=<n>] returns the waterfall view: lifecycle
+    // stamps, a flat span list, log lines, and child runs. A `run:<id>` token
+    // reads its own run's trace, matching GET /api/runs/:id.
+    if ((m = /^\/api\/runs\/([^/]+)\/trace$/.exec(rest)) && req.method === "GET") {
+      const runId = decodeURIComponent(m[1]!);
+      if (!allow(`run:${runId}`)) return json({ error: "unauthorized" }, 401);
+      if (!isRunId(runId)) return json({ error: `malformed run id "${runId}"` }, 400);
+      // A missing or unparsable limit falls back to the engine's own cap.
+      const limit = Number(url.searchParams.get("logs"));
+      const trace = await runs.trace(runId, {
+        env: vars,
+        logs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      });
+      if (!trace) return json({ error: "run not found" }, 404);
+      return json({ trace });
+    }
+
+    // POST /api/runs/:id/cancel stops a queued, running, or waiting run.
+    if ((m = /^\/api\/runs\/([^/]+)\/cancel$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const runId = decodeURIComponent(m[1]!);
+      if (!isRunId(runId)) return json({ canceled: false });
+      const { canceled } = await runs.cancel(runId, { env: vars });
+      return json({ canceled });
+    }
+
+    // POST /api/runs/:id/replay starts the same task again. An empty body
+    // reuses the stored payload. A body of { payload } or { payloadSuperjson }
+    // replaces it, taking the same validation the trigger route applies, so a
+    // schema task answers 400 with its issue list.
+    if ((m = /^\/api\/runs\/([^/]+)\/replay$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const runId = decodeURIComponent(m[1]!);
+      if (!isRunId(runId)) return json({ error: "run not found" }, 404);
+      let body: { payload?: unknown; payloadSuperjson?: string };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const override =
+        body.payloadSuperjson !== undefined
+          ? { payload: superjson.parse(body.payloadSuperjson) }
+          : "payload" in body
+            ? { payload: body.payload }
+            : {};
+      try {
+        const replayed = await runs.replay(runId, { env: vars, ...override });
+        if (!replayed) return json({ error: "run not found" }, 404);
+        return json({ runId: replayed.runId });
+      } catch (err) {
+        if (err instanceof PayloadValidationError) {
+          return json({ error: err.message, issues: err.issues }, 400);
+        }
+        throw err;
+      }
+    }
+
+    // GET /api/waitpoints?limit= lists the environment's open waitpoint
+    // tokens, newest first. Like the run and queue listings this is an
+    // environment-wide view, so it takes the admin key rather than a
+    // waitpoint-scoped public token, which is a credential for completing one
+    // token and has no business enumerating the rest.
+    if (rest === "/api/waitpoints" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const limit = Number(url.searchParams.get("limit") ?? 100);
+      return json({
+        waitpoints: await waitpoints.list({
+          env: vars,
+          limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+        }),
+      });
+    }
+
+    // GET /api/waitpoints/:id reads one token's directory row. A 404 means the
+    // directory does not list the id, which is what a completed, timed out, or
+    // never registered token looks like; completion by id still works.
+    if ((m = /^\/api\/waitpoints\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const key = decodeURIComponent(m[1]!);
+      const waitpoint = await waitpoints.get(key, { env: vars });
+      if (!waitpoint) return json({ error: `unknown waitpoint "${key}"` }, 404);
+      // The row's own state answers this, so the read stays one call and does
+      // not wake the token object to ask it.
+      return json({ waitpoint, buffered: waitpoint.state === "buffered" });
+    }
+
+    // POST /api/waitpoints/:id/complete uses the body as the result payload.
+    // A JWT from wait.createToken may complete only its own waitpoint.
+    // An empty request body completes the waitpoint with {}.
+    if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
+      const key = decodeURIComponent(m[1]!);
+      if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
+      let payload: unknown;
+      try {
+        const text = await req.text();
+        payload = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const completed = await retryDOCall(() => {
+        const dir = ns.get(ns.idFromName(tokenDOName(envInfo.name, key))) as unknown as {
+          completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+        };
+        return dir.completeTokenById({
+          env: envInfo.name,
+          key,
+          resultJson: superjson.stringify(payload),
+        });
+      });
+      return json({ completed }, completed ? 200 : 404);
+    }
+
+    // GET /api/batches?limit= lists the environment's batches, newest first,
+    // from the directory hub. The listing never touches member data and takes
+    // no time range: the directory holds the newest batches whenever they ran.
+    // Like the runs list and the metrics routes this is an environment-wide
+    // view, so it takes the admin key rather than a resource-scoped public
+    // token.
+    if (rest === "/api/batches" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const limit = Number(url.searchParams.get("limit") ?? DEFAULT_BATCH_LIST_LIMIT);
+      const rows = await batches.list({
+        env: vars,
+        limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      });
+      return json({ batches: rows });
+    }
+
+    // GET /api/batches/:id/outcomes?cursor=&limit= pages one batch's member
+    // outcomes in ordinal order. A settled batch never changes, so a page read
+    // once reads the same forever.
+    if ((m = /^\/api\/batches\/([^/]+)\/outcomes$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const batchId = decodeURIComponent(m[1]!);
+      if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
+      const cursorParam = url.searchParams.get("cursor");
+      const limitParam = url.searchParams.get("limit");
+      const cursor = cursorParam === null ? undefined : Number(cursorParam);
+      const limit = limitParam === null ? undefined : Number(limitParam);
+      if (cursor !== undefined && (!Number.isFinite(cursor) || cursor < 0)) {
+        return json({ error: "cursor must be a whole number of at least 0" }, 400);
+      }
+      // The outputs stay SuperJSON encoded on the wire, the way a run's output
+      // does, so a browser client decodes Dates and Maps rather than receiving
+      // whatever JSON.stringify made of them.
+      const page = await batchOutcomesRaw(batchId, {
+        env: vars,
+        cursor,
+        limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+      });
+      return json(page);
+    }
+
+    // GET /api/batches/:id?limit=&since= returns one batch's headline, the
+    // first page of its member runs, and, while the batch object is still
+    // there, its live progress. `detail.source` says which of the three the
+    // headline came from:
+    //
+    // - `object`: the batch's own object, live, with outcomes still pageable.
+    // - `directory`: retention has pruned the object. The row it left behind
+    //   holds the final counters; the member outcomes are gone, so
+    //   `/outcomes` answers an empty page. The member runs still list while
+    //   their own retention keeps them.
+    // - `index`: a batch from before storage v15, which registered nothing.
+    //   Its headline is counted from the member index rows inside `since`,
+    //   which defaults to 24 hours and is ignored for the other two.
+    if ((m = /^\/api\/batches\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const batchId = decodeURIComponent(m[1]!);
+      if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
+      const limit = Number(url.searchParams.get("limit") ?? 100);
+      const detail = await batches.get(batchId, {
+        env: vars,
+        since: url.searchParams.get("since") ?? undefined,
+        runs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      });
+      if (!detail) return json({ error: `unknown batch "${batchId}"` }, 404);
+      return json(detail);
+    }
+
+    // POST /api/bulk starts one bulk action over runs that already exist,
+    // either { kind, name?, runIds: [] } or { kind, name?, filter }. It returns
+    // the id as soon as the action is recorded: resolving a filter and acting
+    // on the targets both happen on the action's own alarm, so a set of any
+    // size costs one short request. Environment wide, so admin only, like the
+    // cancel and replay routes it drives.
+    if (rest === "/api/bulk" && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      let body: { kind?: unknown; name?: unknown; runIds?: unknown; filter?: unknown };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      if (body.kind !== "replay" && body.kind !== "cancel") {
+        return json({ error: 'kind must be "replay" or "cancel"' }, 400);
+      }
+      const kind = body.kind as BulkKind;
+      if (body.name !== undefined && (typeof body.name !== "string" || body.name === "")) {
+        return json({ error: "name must be a non-empty string" }, 400);
+      }
+      const name = body.name as string | undefined;
+      const hasIds = body.runIds !== undefined;
+      const hasFilter = body.filter !== undefined;
+      if (hasIds === hasFilter) {
+        return json({ error: "body needs exactly one of runIds or filter" }, 400);
+      }
+      if (hasIds) {
+        if (!Array.isArray(body.runIds)) return json({ error: "runIds must be an array" }, 400);
+        if (body.runIds.length === 0) {
+          return json({ error: "runIds must name at least one run" }, 400);
+        }
+        // The only bound on the whole path, and it bounds request parsing
+        // rather than the action: a caller with more ids posts more actions,
+        // and a filter action has no bound at all.
+        if (body.runIds.length > BULK_MAX_SELECTION) {
+          return json(
+            {
+              error:
+                `runIds takes at most ${BULK_MAX_SELECTION} ids per request ` +
+                `(got ${body.runIds.length}). Post several actions, or send a filter.`,
+            },
+            400
+          );
+        }
+        for (let i = 0; i < body.runIds.length; i++) {
+          const id = body.runIds[i];
+          if (typeof id !== "string" || !isRunId(id)) {
+            return json({ error: `runIds[${i}] is not a run id: "${String(id)}"` }, 400);
+          }
+        }
+        const started = await startBulk(kind, body.runIds as RunId[], { env: vars, name });
+        return json(started);
+      }
+      const parsed = readBulkFilter(body.filter);
+      if ("error" in parsed) return json({ error: parsed.error }, 400);
+      const started = await startBulk(kind, { filter: parsed.filter }, { env: vars, name });
+      return json(started);
+    }
+
+    // GET /api/bulk?limit= lists the environment's bulk actions, newest first,
+    // from the directory hub. The listing never touches member data.
+    if (rest === "/api/bulk" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const limit = Number(url.searchParams.get("limit") ?? 100);
+      const actions = await bulk.list({
+        env: vars,
+        limit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      });
+      return json({ actions });
+    }
+
+    // POST /api/bulk/:id/confirm lets a filter action act on what it resolved,
+    // and /abort stops an action. Both answer with the action's fresh record.
+    if ((m = /^\/api\/bulk\/([^/]+)\/(confirm|abort)$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const bulkId = decodeURIComponent(m[1]!);
+      if (!isBulkId(bulkId)) return json({ error: `malformed bulk id "${bulkId}"` }, 400);
+      const record =
+        m[2] === "confirm"
+          ? await bulk.confirm(bulkId, { env: vars })
+          : await bulk.abort(bulkId, { env: vars });
+      if (!record) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
+      return json({ bulk: record });
+    }
+
+    // GET /api/bulk/:id?cursor=&limit= returns one action's live record and a
+    // page of its targets, each with its outcome and, for a replay, the run it
+    // created. Counters come from the action's own object, so they are live
+    // rather than as fresh as the last directory write.
+    if ((m = /^\/api\/bulk\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const bulkId = decodeURIComponent(m[1]!);
+      if (!isBulkId(bulkId)) return json({ error: `malformed bulk id "${bulkId}"` }, 400);
+      const cursorParam = url.searchParams.get("cursor");
+      const limitParam = url.searchParams.get("limit");
+      const cursor = cursorParam === null ? undefined : Number(cursorParam);
+      const limit = limitParam === null ? undefined : Number(limitParam);
+      if (cursor !== undefined && (!Number.isFinite(cursor) || cursor < 0)) {
+        return json({ error: "cursor must be a whole number of at least 0" }, 400);
+      }
+      const detail = await bulk.get(bulkId, {
+        env: vars,
+        cursor,
+        limit: limit !== undefined && Number.isFinite(limit) ? limit : undefined,
+      });
+      if (!detail) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
+      return json(detail);
+    }
+
+    // POST /api/alerts/test sends a test alert from the dashboard.
+    if (rest === "/api/alerts/test" && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const body = (await req.json().catch(() => ({}))) as { channel?: string };
+      if (typeof body.channel !== "string" || body.channel === "") {
+        return json({ error: "body needs a channel name" }, 400);
+      }
+      const result = await alertHub(ns, envInfo.name).sendTestAlert({
+        env: envInfo.name,
+        channel: body.channel,
+      });
+      return json(result, result.ok ? 200 : 502);
+    }
+
+    // GET /api/alerts/activity?limit= lists recent deliveries, newest first.
+    if (rest === "/api/alerts/activity" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const activity = await alertHub(ns, envInfo.name).alertActivity({
+        env: envInfo.name,
+        limit: Number(url.searchParams.get("limit") ?? 100),
+      });
+      return json({ activity });
+    }
+
+    // GET /api/alerts/groups lists open throttle, ack, and snooze groups.
+    if (rest === "/api/alerts/groups" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const groups = await alertHub(ns, envInfo.name).listAlertGroups({ env: envInfo.name });
+      return json({ groups });
+    }
+
+    // POST /api/alerts/groups/:key/ack and /snooze control one group. Group
+    // keys contain colons, so they arrive URL-encoded in the path segment.
+    if ((m = /^\/api\/alerts\/groups\/([^/]+)\/(ack|snooze)$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const key = decodeURIComponent(m[1]!);
+      const hub = alertHub(ns, envInfo.name);
+      if (m[2] === "ack") {
+        const acked = await hub.ackAlert({ env: envInfo.name, key });
+        if (!acked.ok) return json({ error: `unknown alert group "${key}"` }, 404);
+        return json({ group: acked.group });
+      }
+      let body: { until?: unknown; for?: unknown };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      let until: number;
+      if (typeof body.until === "number") {
+        until = body.until;
+        if (!Number.isFinite(until) || until <= Date.now()) {
+          return json({ error: "until must be a future epoch timestamp in milliseconds" }, 400);
+        }
+      } else if (typeof body.for === "string") {
+        try {
+          until = Date.now() + parseDuration(body.for);
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
+      } else {
+        return json({ error: 'body needs { until: <epoch ms> } or { for: "2h" }' }, 400);
+      }
+      const snoozed = await hub.snoozeAlert({ env: envInfo.name, key, until });
+      if (!snoozed.ok) return json({ error: `unknown alert group "${key}"` }, 404);
+      return json({ group: snoozed.group });
+    }
+
+    // GET /api/alerts/channels lists channel names and types without secrets.
+    if (rest === "/api/alerts/channels" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      return json({ channels: sdkConfig().alertChannels });
+    }
+
+    // GET /api/tasks lists the deployed task registry.
+    if (rest === "/api/tasks" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const tasks = allRegisteredTasks().map((handle) => ({
+        id: handle.id,
+        queue: queueNameOf(handle.def.queue, handle.id),
+        kind: handle instanceof ScheduleHandle ? "schedule" : "task",
+        // Whether a trigger validates its payload is a property of the
+        // deployed task, so the registry answers it rather than the caller
+        // discovering it from a 400.
+        hasSchema: handle.def.schema !== undefined,
+      }));
+      return json({ tasks });
+    }
+
+    // GET /api/environment names the environment this deployment serves. One
+    // deployment serves exactly one environment, so there is nothing to
+    // enumerate here; the dashboard reads it to label its environment switcher
+    // without minting a throwaway token to read the `env` claim. Environment
+    // wide, so it takes the admin key like the other environment wide reads.
+    if (rest === "/api/environment" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      return json({ name: envInfo.name, isProduction: envInfo.isProduction });
+    }
+
+    // GET /api/queues lists every known queue with its depth and limits.
+    if (rest === "/api/queues" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      return json({ queues: await queues.list({ env: vars }) });
+    }
+
+    // GET /api/metrics/runs?range=24h returns the runs-by-status series and
+    // per-task duration percentiles. Like the unfiltered run list and the
+    // queue list it feeds, this is an environment-wide view, so it takes the
+    // admin key rather than a resource-scoped public token.
+    if (rest === "/api/metrics/runs" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const parsed = readRange(url);
+      if ("error" in parsed) return json({ error: parsed.error }, 400);
+      return json({ metrics: await metrics.runs({ range: parsed.range, env: vars }) });
+    }
+
+    // GET /api/metrics/queues?range=24h returns each queue's depth series with
+    // its shards summed. Admin only, for the same reason.
+    if (rest === "/api/metrics/queues" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const parsed = readRange(url);
+      if ("error" in parsed) return json({ error: parsed.error }, 400);
+      return json({ metrics: await metrics.queues({ range: parsed.range, env: vars }) });
+    }
+
+    // POST /api/queues/:name/pause and /resume return the queue's fresh stats.
+    if ((m = /^\/api\/queues\/([^/]+)\/(pause|resume)$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const name = decodeURIComponent(m[1]!);
+      const info =
+        m[2] === "pause"
+          ? await queues.pause(name, { env: vars })
+          : await queues.resume(name, { env: vars });
+      if (!info) return json({ error: `unknown queue "${name}"` }, 404);
+      return json({ queue: info });
+    }
+
+    // POST /api/environments/:name/destroy wipes the state of the environment
+    // named in the path, which is not the one serving the request. Retiring a
+    // branch environment is the point of the route, so the body must echo the
+    // name back and a request aimed at this deployment's own production
+    // environment needs a second acknowledgement.
+    if ((m = /^\/api\/environments\/([^/]+)\/destroy$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const name = decodeURIComponent(m[1]!);
+      let body: { confirm?: unknown; since?: unknown; iKnowThisIsProduction?: unknown };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      if (body.confirm !== name) {
+        return json({ error: `body needs { "confirm": "${name}" } to match the path` }, 400);
+      }
+      if (body.since !== undefined && typeof body.since !== "string") {
+        return json({ error: "since must be a duration string" }, 400);
+      }
+      if (envInfo.isProduction && name === envInfo.name && body.iKnowThisIsProduction !== true) {
+        return json(
+          {
+            error:
+              `"${name}" is this deployment's production environment. ` +
+              'Add { "iKnowThisIsProduction": true } to destroy it.',
+          },
+          400
+        );
+      }
+      const summary = await destroyEnvironment(name, {
+        confirm: name,
+        since: body.since,
+        env: vars,
+      });
+      return json({ environment: name, summary });
+    }
+
+    // GET /api/schedules combines registered schedules with their current state.
+    if (rest === "/api/schedules" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const schedules = await Promise.all(
+        allRegisteredSchedules().map(async (handle) => {
+          const base = {
+            id: handle.id,
+            taskId: handle.id,
+            cron: handle.scheduleDef.cron,
+            everyMs:
+              handle.scheduleDef.every !== undefined
+                ? parseDuration(handle.scheduleDef.every)
+                : undefined,
+            timezone: handle.scheduleDef.timezone,
+          };
+          try {
+            const stub = ns.get(ns.idFromName(scheduleDOName(envInfo.name, handle.id))) as unknown as {
+              scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
+            };
+            const state = await stub.scheduleState();
+            return {
+              ...base,
+              active: state.active,
+              nextTick: state.nextTick,
+              everyMs: state.everyMs ?? base.everyMs,
+            };
+          } catch {
+            // A schedule is inactive until this environment reconciles it.
+            return { ...base, active: false };
+          }
+        })
+      );
+      return json({ schedules });
+    }
+
+    // POST /api/schedules/:id/kick runs the schedule's tick now and re-arms
+    // its alarm. This is the recovery the alert hub's watchdog performs, given
+    // a hand operated surface: a schedule whose alarm was lost re-arms, and a
+    // schedule whose next tick is still ahead re-arms without producing a run,
+    // because the tick is what is due, not the button. Dynamic schedule keys
+    // work here too, so the id is not checked against the static registry.
+    if ((m = /^\/api\/schedules\/([^/]+)\/kick$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const id = decodeURIComponent(m[1]!);
+      const stub = ns.get(ns.idFromName(scheduleDOName(envInfo.name, id))) as unknown as {
+        kickSchedule(): Promise<{
+          active: boolean;
+          nextTick?: number;
+          taskId?: string;
+          cron?: string;
+          everyMs?: number;
+          timezone?: string;
+        }>;
+      };
+      const state = await stub.kickSchedule();
+      // A schedule this environment never configured reports no task, which is
+      // the only way an unknown id differs from a deactivated one.
+      if (state.taskId === undefined) return json({ error: `unknown schedule "${id}"` }, 404);
+      return json({ schedule: { id, ...state } });
+    }
+
+    // Everything else under the mount is the dashboard SPA (GET only).
+    if (opts.dashboard !== false && req.method === "GET") {
+      const page = serveDashboard(rest, basePath);
+      if (page) return page;
+    }
+
+    return json({ error: "not found" }, 404);
+  };
+}

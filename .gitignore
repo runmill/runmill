@@ -1,0 +1,11 @@
+.firecrawl
+node_modules/
+.turbo/
+dist/
+*.log
+.wrangler/
+.next/
+apps/web/out/
+.dev.vars
+.env
+.env.*

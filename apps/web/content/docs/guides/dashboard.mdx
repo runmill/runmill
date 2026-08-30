@@ -1,0 +1,424 @@
+---
+title: Dashboard
+description: Serve the Runmill operations dashboard from your Worker.
+---
+
+The `runmill` package includes the dashboard assets. `createRunmillHandler`
+serves them at its mount path, so `wrangler deploy` publishes the dashboard
+with the Worker.
+
+```ts
+import { createRunmillHandler, withRunmill } from "runmill";
+
+const runmillApi = createRunmillHandler(); // mounts at /admin/runmill
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
+    return withRunmill(env, ctx, async () => {
+      const handled = await runmillApi(req, env);
+      if (handled) return handled;
+      return new Response("not found", { status: 404 });
+    });
+  },
+};
+```
+
+Open `https://your-worker.example.com/admin/runmill`. Under `wrangler dev`,
+open `http://localhost:8787/admin/runmill`. The mount root and any unknown path
+land on the runs list.
+
+## The shell
+
+A fixed nav rail sits beside the routed page and answers where you are, which
+environment you are pointed at, and what you can press.
+
+- **Environment switcher.** `GET /api/environment` reports the environment this
+  deployment serves, and the switcher lists it. One deployment serves one
+  environment, so the list holds a single entry; the production one carries a
+  `prod` mark. A `?env=` in the address pins a selection while it names an
+  environment this mount knows.
+- **Destinations.** Runs, Tasks, Queues, Schedules, Batches, Bulk actions,
+  Tokens, Alerts, Metrics. Runs is the landing page. Batches and Bulk actions
+  sit next to each other and are not the same screen: a batch is runs created
+  together by code, a bulk action is an operator operation over runs that
+  already exist.
+- **Footer.** A search button that opens the command palette, a light and dark
+  toggle beside it, and hints for the two shortcuts the shell binds: the palette
+  chord and `esc` to dismiss.
+
+## Runs
+
+A dense table over one page of the run index, with a count in the header, a
+live marker, and a refresh button. Foreground polling refreshes every 12
+seconds, and a running or waiting row pulses its status dot. Load more grows the
+window by 100 rows at a time, to a ceiling of 1000.
+
+The filter bar carries status (multi-select), task, queue, tag, and a time
+range of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
+another run triggered.
+
+Filters the run index can answer travel with the request: one status, task,
+tag, root-only, concurrency key, schedule origin, and batch. Two or more
+statuses and the queue name are matched over the fetched page instead, and
+those controls carry a `client` marker that explains the narrower scope. A tag
+query reads the tag object, which is not bucketed by time, so the range does
+not narrow it.
+
+**More filters** opens a second row:
+
+- **Run id.** Enter or Open jumps straight to that run.
+- **Schedule.** The schedule that produced the run.
+- **Batch.** The batch trigger that started the run. The field validates what
+  you type as a batch id and only a whole one reaches the query, so a
+  half-pasted id narrows nothing and says why.
+- **Concurrency key.** Exact match on the fairness lane.
+- **Idempotency key.** Disabled, because the key is stored on the run rather
+  than on the index row. Open the run by id to read it.
+
+**Columns** toggles the optional columns: Created, Queue time, Duration, Queue,
+Lane, Batch, Error, and Updated. Run, Task, and Status are locked on, and Lane
+and Batch stay hidden until the picker turns them on. A Batch cell links to the
+rest of that batch, so the table stays dense and the id is one toggle away.
+
+### The bulk bar
+
+Each row has a checkbox, and the header checkbox takes the page. A selection
+opens a bar with **Cancel** and **Replay**, and `esc` clears the selection.
+
+Neither button loops. Both post one bulk action and hand off to that action's
+page, where progress, per-target outcomes, and links to the runs a replay
+created all live. A selection of ten thousand ids and a filter matching a
+million runs are the same request: the action is a Durable Object with an alarm,
+and nothing is held open in the browser.
+
+The same bar carries **Cancel all matching** and **Replay all matching**
+whenever a filter is active, even with nothing selected. Those post the current
+filter rather than a list of ids, so they reach every run it matches with no
+ceiling at all.
+
+The affordance is honest about its scope. A bulk action resolves its targets by
+walking the run index, so it answers exactly the filters the index is keyed by:
+one status, task, root-only, concurrency key, schedule, batch, and the time
+range as a `since`. The queue name, the tag, the run id box, more than one
+status, and the idempotency key narrow this page but cannot be sent, and the bar
+replaces the two buttons with an **unavailable** marker naming them rather than
+quietly sweeping wider than the screen shows.
+
+Before it acts, a filter action counts. The side sheet says nothing is touched
+yet, lists the filter in words, and its button reads **Resolve targets**. The
+action then walks the index into a stable snapshot and stops, and its page shows
+the true matched total on a **Confirm** button. That number is counted, not
+estimated. **Abort** discards it.
+
+## Run detail
+
+The left half is a trace waterfall on one shared time axis. The right half is
+an inspector over whatever is selected.
+
+### The trace waterfall
+
+A lifecycle strip leads: Triggered, Dequeued, Started, Finished, with the gap
+between each pair, so queue latency and start latency read without arithmetic.
+Under it, a toolbar reports wall clock and billed compute, holds the log
+control, and carries the legend.
+
+The rows, in the order they nest:
+
+- A queue-time lead-in from the trigger to admission.
+- One bar per attempt, with the steps of that attempt inside it.
+- Wait spans, hatched and framed as parked: the run holds no slot, and the
+  inspector reports `0ms parked` for them.
+- Retry backoff between attempts, drawn as a dashed gap.
+- Child run spans, expandable to a summary row that resolves the child's task
+  and status and links to it.
+- Log lines, interleaved under the span that was covering them, each with a
+  tick on the axis. The `logs` / `errors` / `off` control decides how many.
+
+### The inspector
+
+Clicking a row selects that span; the run itself is the default selection, and
+a span can be cleared back to it. The three tabs bind to keys `1`, `2`, and
+`3`.
+
+- **Overview.** For the run: status, attempts, wall clock, billed compute, the
+  lifecycle strip, the error, one line per failed attempt, and payload and
+  output panels. For a span: start and end offsets, duration, the attempt it
+  ran under, the parked note, a link to the child run, and its result and
+  properties.
+- **Detail.** Run id, task, queue, concurrency and idempotency keys, tags,
+  retry policy, parent and root run, replay origin, environment, and trigger
+  time.
+- **Context.** The run as one JSON document: metadata, steps, stream names, and
+  trace counts. The bulky values keep their own panels.
+
+An error renders as a card with the name and message, a copy button, and a
+chevron that expands the stack. A parked wait whose token something outside is
+expected to complete gets a **Complete waitpoint** action, which takes a JSON
+value and resolves `wait.forToken`.
+
+`[` and `]` step to the previous and next run in the last 24 hours, matching
+the header arrows.
+
+Status, metadata, and stream frames arrive over the run WebSocket. The socket
+carries no spans, so a meaningful transition schedules a refetch of the
+snapshot and the trace, and a visible tab polls as a fallback while the run is
+still moving.
+
+### Replay and cancel
+
+**Replay** opens a right side sheet. The payload editor starts from the run's
+stored payload and reads `as recorded` until you touch it. Left alone, the
+replay reuses the stored value byte for byte, including a spilled one. Edited,
+it takes the trigger path: the task's schema judges it, and a `400` renders its
+issues under the editor, one line per path.
+
+**Cancel** appears while the run has not finished and asks for confirmation
+first. A step already executing finishes and its result is discarded; the run
+cannot be resumed afterwards, only replayed.
+
+## Metrics
+
+A range control of 6h, 12h, or 24h governs the page. Under the header, a live
+strip carries counts of runs still running and still waiting, failures in the
+range, the p95 of the busiest task, total runs, the queue count, a sparkline of
+runs per bucket, and whether the polls are streaming or paused with a hidden
+tab.
+
+Below it:
+
+- **Runs by status.** A stacked area over the range. Each run counts once, in
+  the bucket holding its last status change.
+- **Stat tiles.** Completed, failed, canceled, success rate, busiest task, and
+  the peak bucket.
+- **Duration per task.** p50 and p95 bars for the busiest tasks, with run and
+  sample counts. A task sampled past the cap says so.
+- **Queue depth.** Pending and executing sparklines per queue, on one scale
+  inside a queue. Shards sample as they dispatch, so the rightmost number is
+  the newest sample rather than a live reading.
+- **Alert activity.** The most recent deliveries, with a link through to the
+  Alerts page.
+
+## Tasks
+
+The registry this deployment declares: task id, kind, and default queue, with a
+filter box, a link to that task's runs, and a **Trigger** button.
+
+Trigger opens a side sheet with a JSON payload editor and the options the
+trigger route reads: idempotency key, delay, concurrency key, and comma
+separated tags. A task with a schema answers a rejected payload with `400`, and
+the sheet lists the issues against the fields they name. A queued run reports
+its id and links to it; a repeated idempotency key says so instead of starting
+another run.
+
+## Queues
+
+One row per queue: a 24 hour depth trail and its peak, then live pending,
+executing, and parked counts, the concurrency limit, the rate limit, the shard
+count, and the paused state. Each row has a **Pause** or **Resume** button. A
+paused queue keeps accepting triggers and dispatches nothing; runs already
+executing finish, and resuming drains everything already due.
+
+The counters come from the queue list and are live. The sparkline comes from
+the depth metrics and lags behind them.
+
+## Schedules
+
+Each registered recurrence with its task, cadence, timezone, armed state, next
+tick, and last run. The last run is read from the run index by schedule origin
+over a seven day window. **Kick** runs the tick and re-arms the alarm, the same
+recovery the alert watchdog performs; a schedule whose next tick is still ahead
+re-arms without producing a run.
+
+A schedule reads as inactive until your Worker reconciles it in that
+environment.
+
+## Batches
+
+One row per batch, newest first, with a status filter of Creating, Running,
+Settled, or Canceled. A batch is the set of runs one `batch.triggerAndWait` or
+`batch.trigger` call created together, and the row carries the short batch id,
+the member task ids, the status, the member count, an outcome mix bar, when the
+batch was created, and when it settled. A batch that runs more distinct tasks
+than the row names ends its task list with `+more`.
+
+The page reads the environment's batch directory, one row per batch, so it has
+no time window: the newest batches are the newest batches whenever they ran. The
+directory is written when a batch seals, is canceled, and settles, not on every
+tick, so a row's counters are as of the last transition and a batch still
+creating children reads behind itself. It polls every 8 seconds and keeps the
+newest 2,000 batches. A batch recorded before engine storage v15 registered
+nothing and never appears here, though it still opens by id.
+
+### Batch detail
+
+Clicking a row opens the batch. The page reads the batch object, so its numbers
+are live, and it polls every 2 seconds until the batch settles and then stops,
+because a settled batch never changes again.
+
+A progress bar sits at the top and changes vocabulary with the phase. While
+children are still being enqueued it measures **created** against the members
+streamed in, with the remainder marked not created, because that is the honest
+question at that moment. Once every child exists it measures **succeeded**,
+**failed**, and **canceled** against the total, with the remainder still
+running. A canceled batch says so in a line under the bar.
+
+Below it: the member task ids, a link to the run that made the batch call,
+when it was created and settled, how many members were streamed in and whether
+the batch is sealed, how many child runs exist, and whether the waiting parent
+has taken its single wake. Then the member runs themselves, with status chips
+and errors, and an **Open in Runs** button that takes the batch id to the runs
+list for the full member set with the list's own filters.
+
+A settled batch object is pruned on the completed-run retention period. Its
+directory row is not, so the page still opens: it shows the final counters and
+says the object is gone, and the per-member outcomes are no longer there. A
+batch from before storage v15 opens too, counted from the member runs still in
+the index.
+
+## Bulk actions
+
+One row per bulk action, newest first, with filters for kind (Replay or Cancel)
+and status. A bulk action is an operator operation over runs that already exist,
+started either from the runs list's bulk bar or from `bulk.replay` and
+`bulk.cancel` in your own code.
+
+Each row carries the kind, the action's name (a caller-supplied one, or a
+generated label such as `Replay 3,241 runs`), the status, a progress bar of
+done, skipped, and failed against the matched total, when it was created, and
+when it finished. The page reads the environment's action directory, which like
+the batch directory is written on status changes and capped at the newest 2,000
+rows, and polls every 8 seconds.
+
+### Bulk action detail
+
+Clicking a row opens the action. Everything here reads the action's own object
+rather than the directory, so the counters are live while it drains; the poll
+runs every 2 seconds and stops once the action reaches Completed or Aborted.
+
+The progress bar splits the matched total into done, skipped, and failed, with
+the remainder pending. Skipped is not failure, and the caption says so: a cancel
+of a run that had already finished did what was asked of it. Under it sit the
+kind, whether the targets came from a selection or a filter, the created and
+finished times, and, for a filter action, the filter in words plus the exact
+`updatedAt` window it actually swept.
+
+The targets table lists one row per run in resolve order: the target run id, its
+task, an outcome chip, and a detail column that carries either the skip reason
+in words (**already finished**, **no run object**, **never reached**) or the
+error a failed operation ended with. A replay's row links to the run it created.
+An outcome filter narrows the table to done, skipped, failed, or pending, and
+**Load more** pages the targets 100 at a time.
+
+Two buttons live in the header while the action is unfinished.
+
+- **Confirm** appears only at Awaiting confirmation, and its label carries the
+  true matched count. The dialog spells out what is about to happen and states
+  that the count was resolved from the index rather than estimated.
+- **Abort** is available while the action is resolving, awaiting confirmation,
+  or acting. Its dialog says which of the two things it will do: before the
+  action acts it discards it outright, and while it is acting it stops issuing
+  new operations at the next target and records the rest as skipped. Operations
+  already issued are not undone, because a bulk action drives ordinary runs and
+  there is nothing to roll back.
+
+## Alerts
+
+Three tables, in the order the question is usually asked.
+
+- **Groups.** Open groups with the rule they belong to, the channels it
+  notifies, the count of suppressed occurrences, the grouping window, and the
+  state. **Ack** marks a group handled. **Snooze** holds it quiet for 1, 8, or
+  24 hours; occurrences still count, and the digest that fires when the snooze
+  ends reports them.
+- **Channels.** Channel names and types, without exposing secrets, each with a
+  test delivery button.
+- **Activity.** The last 100 deliveries, newest first, with the failure detail.
+
+## Tokens
+
+The outstanding list comes from the environment's waitpoint directory through
+`GET /api/waitpoints`, newest first: the token id, its state, the run parked on
+it when one has, the task, its age, and when it times out. A token enters the
+directory when `wait.createToken` mints it or a run parks on it, and leaves
+when the completion is delivered or the wait times out. A row whose state is
+**buffered** is one whose completion arrived before any run waited; it is being
+held for the first run to park on the id.
+
+The directory is written best effort, off the path that runs a task, and keeps
+the newest 2,000 rows per environment. The page says so: a missing token is
+still completable by id.
+
+**Complete a token** takes a token id and a JSON result and posts to the
+completion route, whether or not the token appears in the list. The Complete
+button on a row fills the id in for you. An empty body
+completes with an empty object. A completion for a token no run has parked on
+yet is buffered and delivered to the first run that waits on the id.
+
+## Command palette
+
+Press `⌘K` on macOS or `Ctrl+K` elsewhere. The palette does three things:
+pasting a run id opens that run, typing part of a task id opens the runs list
+filtered to it, and every nav destination is reachable without the mouse.
+Matching is fuzzy, so `brec` finds `billing.reconcile`. It also toggles the
+theme.
+
+## Sharing a view
+
+View state lives in the query string, so a pasted link reproduces what the
+sender was looking at. The things being viewed are routes (`/runs/:runId`,
+`/batches/:batchId`, `/bulk/:bulkId`), and transient state such as bulk
+checkboxes and a page window stays out of the URL.
+
+| Screen | Keys |
+| --- | --- |
+| Shell | `env` |
+| Runs list | `status`, `task`, `queue`, `tag`, `range`, `root`, `morefilters`, `colpicker`, `hide`, `runid`, `schedule`, `batch`, `ckey`, `ikey` |
+| Run detail | `tab`, `span`, `logs`, `expand`, `replay` |
+| Metrics | `mrange` |
+| Batches | `status` |
+| Bulk actions | `kind`, `status` |
+| Bulk action detail | `outcome` |
+| Queues, schedules, tasks | `q`, plus `trigger` on tasks |
+| Tokens | `token` |
+
+A key left at its default stays out of the address. An unknown span id or a
+`?trigger=` naming a task this deployment does not register degrades to the
+plain view rather than to an error.
+
+## Authentication
+
+The handler serves the dashboard HTML without authentication. Protect the
+mount path with your middleware or [Cloudflare
+Access](https://developers.cloudflare.com/cloudflare-one/policies/access/).
+
+When the Worker has a `RUNMILL_API_KEY` secret, every admin API route requires
+it as a Bearer token. After a `401`, the dashboard asks for the key, stores it
+in that browser's `localStorage`, and retries. It prompts again if the server
+later rejects the stored key.
+
+A WebSocket upgrade carries its credential in the query string, where the admin
+key does not belong. Before opening the run live tail, the dashboard exchanges
+the stored key for a run-scoped token through `POST /api/tokens` and passes that
+token instead.
+
+If `RUNMILL_API_KEY` is not set, the API is open only outside production. In
+production, admin requests return `403`. If `RUNMILL_SIGNING_KEY` is set,
+routes that accept scoped public tokens still work and admin routes return
+`401`. Set the admin key with:
+
+```bash
+wrangler secret put RUNMILL_API_KEY
+```
+
+## Configuration
+
+```ts
+createRunmillHandler({
+  basePath: "/admin/runmill", // default; move the mount anywhere
+  dashboard: false,           // serve the API without the dashboard
+});
+```
+
+With `dashboard: false`, the handler continues to serve triggers, runs,
+waitpoints, alerts, and schedules. Unknown GET paths under the mount return
+`404` instead of the dashboard HTML.

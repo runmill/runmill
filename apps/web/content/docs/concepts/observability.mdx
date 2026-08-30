@@ -1,0 +1,291 @@
+---
+title: Observability
+description: Record run logs and metadata, then stream incremental output to the dashboard and API clients.
+---
+
+Each run stores logs, metadata, stream chunks, and step states. The dashboard,
+WebSocket routes, and runs API read that stored data.
+
+## Logger
+
+Import `logger` directly or use `ctx.logger` inside the task body:
+
+```ts
+import { logger, task } from "runmill";
+
+export const importCsv = task({
+  id: "import-csv",
+  run: async (payload: { url: string }, { step }) => {
+    logger.info("starting import", { url: payload.url }); // structured data
+    const rows = await step.do("fetch", () => fetchCsv(payload.url));
+    logger.debug("fetched", { count: rows.length });
+    try {
+      await step.do("upsert", () => upsertRows(rows));
+    } catch (err) {
+      logger.error("upsert gave up", { message: (err as Error).message });
+      throw err;
+    }
+  },
+});
+```
+
+The four levels are `debug`, `info`, `warn`, and `error`. Each call takes a
+message and an optional data object. Runmill serializes the data with
+SuperJSON.
+
+Inside a run, Runmill stores log lines and mirrors them to `console` for
+`wrangler tail` and Workers Logs. Outside a run, `logger` writes only to the
+console. Shared helpers can therefore call the same logger in both places.
+
+Runmill stores at most 2,000 log lines per run and removes the oldest lines
+when the limit is reached. Set `logs: { keep }` on `createRunmill` to change
+the limit. Each stored line includes its replay pass number.
+Code between steps runs again each time a run wakes, so it can produce the same
+log call on multiple passes. Put a log call inside `step.do` when it should
+run once. Leave it between steps when each replay pass should create a line.
+
+## Metadata
+
+`metadata` stores small key-value state on the run. Use it for progress,
+phase names, or other values a UI reads before the run completes.
+
+```ts
+import { metadata, task } from "runmill";
+
+export const migrate = task({
+  id: "migrate",
+  run: async (payload: { tables: string[] }, { step }) => {
+    metadata.set("phase", "copying");
+    for (const [i, table] of payload.tables.entries()) {
+      await step.do(`copy-${table}`, () => copyTable(table));
+      metadata.set("progress", (i + 1) / payload.tables.length);
+      metadata.append("done", table); // appends to an array under "done"
+    }
+    metadata.set("phase", "finished");
+    return { done: metadata.get<string[]>("done"), state: metadata.current() };
+  },
+});
+```
+
+- `metadata.set(key, value)` overwrites the key.
+- `metadata.append(key, value)` pushes onto an array under the key. It wraps
+  an existing non-array value before appending.
+- `metadata.get(key)` reads one key from persisted state plus this pass's
+  writes.
+- `metadata.current()` returns a snapshot of the whole map.
+
+The ambient `metadata` import and `ctx.metadata` are the same API.
+
+Values are SuperJSON-serialized, updates broadcast immediately to live
+subscribers, and the current map is part of every run snapshot. Metadata
+calls only work inside a running task.
+
+## Streams
+
+`stream(name, source)` sends incremental output to live subscribers and stores
+it for later subscribers. Sources can include response text, progress output,
+or generated rows.
+
+```ts
+import { stream, task } from "runmill";
+
+export const generateReport = task({
+  id: "generate-report",
+  run: async (payload: { prompt: string }, { step }) => {
+    const llmResponse = await callLlm(payload.prompt); // ReadableStream
+    const chunks = await stream("report", llmResponse); // resolves with chunk count
+    return { chunks };
+  },
+});
+```
+
+`source` can be a `ReadableStream`, an `AsyncIterable`, or a plain
+`Iterable`. String chunks pass through. Runmill decodes
+`Uint8Array` and `ArrayBuffer` chunks as text, including multi-byte sequences
+split across chunks. It JSON-stringifies other values. Runmill stores up to
+10,000 chunks per stream; set `streams: { keep }` on `createRunmill` to change
+the limit. The limit does not stop delivery to current subscribers.
+
+Streams are not memoized. Unlike `step.do`, a replay pass that reaches
+the `stream()` call again consumes the source created during that pass. Chunks are
+addressed by index, so the later pass overwrites the earlier one in place and
+trims any stale tail. The stored stream therefore matches the last pass. If
+producing the source is expensive, store the assembled result in a step so a
+later pass can reuse it.
+
+## Traces and spans
+
+Alongside logs, metadata, and streams, a run records the shape of its own
+execution: when the queue admitted it, how many task-body attempts it took, and
+every step, wait, and child run inside each attempt. That record is the run's
+trace, and the dashboard draws it as a waterfall.
+
+A trace contains these spans:
+
+- **Queue.** One span from the trigger to the moment the queue admitted the
+  run. It measures time spent waiting for a slot, not work.
+- **Attempt.** One span per task-body attempt, covering the steps, waits, and
+  child runs of that attempt. A run whose body was retried has several.
+- **Retry gap.** The backoff between one attempt ending and the next starting,
+  so a run that spent most of its life in backoff reads that way.
+- **Step.** One span per step execution. A step that failed twice and succeeded
+  on the third try leaves three spans under the same step id, so its retries
+  stay visible instead of collapsing into a single attempt count.
+- **Wait.** One span per sleep or waitpoint, opening where the run parked and
+  closing at the resume that actually happened, not at the wake time the run
+  was aiming for.
+- **Child.** A reference span for a run this run started, carrying the child's
+  run id so a client can follow the link. See
+  [Child runs](/docs/concepts/child-runs).
+
+Spans come back flat and ordered by start time, with parentage in a `parentId`
+field, so a client builds the tree in one pass. Log lines come with them and
+interleave by timestamp, and each line carries the replay pass that produced
+it.
+
+### Why spans and not step counts
+
+Every pass re-executes the task body from the top while completed steps return
+their stored results instead of running again. See
+[Steps and waits](/docs/concepts/steps-and-waits). A step's stored entry
+therefore says what the step settled on, not how the run got there: one entry
+can cover several executions spread across several passes.
+
+Span records are what show the real work. Each one is stamped with the attempt
+and the replay pass that opened it, so a step that ran once and a step that ran
+four times across two passes look different in a trace even when their stored
+entries look alike.
+
+### A wait is parked, not busy
+
+A parked run holds no process. Its Durable Object sleeps with an alarm set, so
+the wait costs nothing until the alarm fires or a completion arrives. A wait
+span therefore measures wall-clock park time rather than compute: a three-day
+approval is a three-day span and close to zero execution. Reading a long wait
+span as expensive work is the one mistake worth avoiding.
+
+A span with no end stamp is still open, which is how a run parked at this
+moment reads.
+
+A run keeps its newest 20,000 span rows, configurable with `trace.keep`. A run
+that writes more drops the oldest and reports `truncated: true` on the trace.
+
+### Reading a trace
+
+```ts
+import { runs } from "runmill";
+
+const trace = await runs.trace(runId);
+for (const span of trace?.spans ?? []) {
+  console.log(span.kind, span.name, span.status, span.startedAt, span.endedAt);
+}
+```
+
+Over HTTP, use `GET /admin/runmill/api/runs/:id/trace`. See
+[HTTP API](/docs/reference/http-api#get-apirunsidtrace) for every field of
+every span kind and [runs.trace](/docs/reference/sdk/runmill#runstrace) for the
+SDK signature.
+
+## Run identity
+
+The task context identifies the current run. `ctx.run` contains `id`,
+`taskId`, `queue`, `attempt`, `createdAt`, `tags`, `idempotencyKey`, and
+`concurrencyKey`. `attempt` starts at 1, and `createdAt` is the trigger time as
+a `Date`.
+`ctx.environment` contains `name` and `isProduction`. See
+[Tasks](/docs/concepts/tasks#run-context-ctxrun-and-ctxenvironment).
+
+## Reading run data
+
+### Dashboard
+
+The Worker serves run lists and per-run details at `/admin/runmill`. Logs,
+metadata, and stream chunks update while the run is active.
+
+### WebSocket subscriptions
+
+Each run accepts a WebSocket upgrade at
+`GET /admin/runmill/api/runs/:id/stream`. The first event is a full
+`snapshot`. Later `status`, `log`, `metadata`, `metadata-append`, `stream`, and
+`stream-end` events include sequence numbers. A `metadata` event carries the
+new stored value, while `metadata-append` carries only the appended element.
+
+`GET /admin/runmill/api/tags/:tag/stream` sends a snapshot of the tag's runs,
+then `run` updates and `remove` deletions. Browsers pass a scoped public
+token from the backend, such as one from `run.publicToken()`, in the
+`?token=` query parameter. Browser WebSocket constructors cannot set upgrade
+headers.
+
+### Runs API
+
+Read run data from Worker code with `runs`:
+
+```ts
+import { runs } from "runmill";
+
+const recent = await runs.list({ status: "failed", since: "24h" });
+const detail = await runs.get(runId); // status, steps, metadata, tags, streams
+```
+
+Over HTTP, use `GET /admin/runmill/api/runs` for lists and
+`GET /admin/runmill/api/runs/:id?logs=1` for full detail including the log
+lines.
+
+A run is `running`, `waiting`, `completed`, `failed`, `canceled`, or
+`pending-version`. The last three terminal states end the run: `completed` and
+`canceled` expire on the completed-run retention period, and `failed` expires on
+the failed-run period.
+
+### Cancel and replay
+
+```ts
+import { runs } from "runmill";
+
+const { canceled } = await runs.cancel(runId); // false when the run settled already
+const replay = await runs.replay(runId);       // undefined when the run is unknown
+```
+
+`runs.cancel` removes a queued run from its queue and marks a running or
+waiting run `canceled` with the error `RunCanceled`. The run releases its queue
+slot, broadcasts the status change on its live tail, and reports
+`{ ok: false }` to a parent waiting on it. A step already executing finishes,
+and its result is discarded.
+
+`runs.replay` starts a new run of the same task with the same payload and tags,
+and the new run records the source id in `RunSnapshot.replayOf`.
+
+Over HTTP, use `POST /admin/runmill/api/runs/:id/cancel` and
+`POST /admin/runmill/api/runs/:id/replay`, or the `runmill cancel` and
+`runmill replay` CLI commands. All of them require the admin key.
+
+### Batches and bulk actions
+
+Two things above a single run are observable in their own right, and they are
+deliberately separate concepts.
+
+A **batch** is runs created together by code: one `batch.triggerAndWait` or
+`batch.trigger` call, one `batch_` id, one Durable Object holding its members. It
+reports live progress while it is creating and settling children, and a summary
+plus paged member outcomes once it is done. See
+[Child runs](/docs/concepts/child-runs).
+
+A **bulk action** is an operator operation over runs that already exist: replay
+everything that failed in the last hour, cancel the twelve runs selected in the
+dashboard. It has its own `bulk_` id and object, one outcome row per target, and
+a confirmation gate that holds the true matched count before anything is
+touched. A bulk replay mints ordinary runs and never mints a batch.
+
+```ts
+import { batches, bulk } from "runmill";
+
+await batches.list({ limit: 50 });  // newest batches, with counters
+await batches.get(batchId);         // live progress and member runs
+
+await bulk.list({ limit: 50 });     // newest actions
+await bulk.get(bulkId);             // live counters and one page of targets
+```
+
+Each environment keeps a directory of both, so a listing costs one read of one
+table whatever the batches and actions hold. Both directories keep the newest
+2,000 rows and are written best effort off the correctness path: a directory
+that is down costs a listing row and never a run.

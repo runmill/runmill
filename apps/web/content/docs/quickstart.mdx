@@ -1,0 +1,174 @@
+---
+title: Quickstart
+description: Install Runmill, configure your Worker, and trigger a durable task.
+---
+
+## Install
+
+```bash
+npm install runmill
+```
+
+## Initialize
+
+```bash
+npx runmill init
+```
+
+Run this at your project root, which must contain a `package.json`. The command
+updates your Wrangler configuration and creates two starter files.
+
+### Wrangler configuration
+
+The command adds these entries:
+
+```jsonc
+{
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+}
+```
+
+The CLI edits `wrangler.jsonc` or `wrangler.json` in place and creates
+`wrangler.jsonc` if neither file exists. If the existing JSON config contains
+comments, the CLI leaves it alone and writes the merged result to
+`wrangler.runmill.jsonc`. Review that file and apply its changes to your
+config. For `wrangler.toml`, the CLI prints the TOML entries for you to add.
+
+### Starter files
+
+The command creates a starter task and Runmill setup module under `src/jobs/`:
+
+```ts
+// src/jobs/example.ts
+import { task, wait } from "runmill";
+
+export const helloRunmill = task({
+  id: "hello-runmill",
+  run: async (payload: { name: string }, { step }) => {
+    const greeting = await step.do("compose", () => `Hello, ${payload.name}!`);
+    await wait.for("5 seconds"); // parks until a Durable Object alarm wakes the run
+    return { greeting };
+  },
+});
+```
+
+```ts
+// src/jobs/runmill.ts
+import { createRunmill, createRunmillHandler } from "runmill";
+import { helloRunmill } from "./example";
+
+export const Runmill = createRunmill({
+  tasks: [helloRunmill],
+});
+
+export const runmillHandler = createRunmillHandler();
+```
+
+`createRunmill` returns the Durable Object class named by the Wrangler binding.
+Its `tasks` array is the registry for this deployment. Add every task and
+schedule that Runmill should execute. `createRunmillHandler` handles the
+dashboard, run API, external triggers, and waitpoint completion requests.
+
+## Wire your Worker entry
+
+Re-export the `Runmill` class, mount the handler, and wrap your fetch handler
+in `withRunmill`. The wrapper supplies `env` to Runmill APIs called during
+the request:
+
+```ts
+// src/worker.ts
+import { withRunmill } from "runmill";
+import { runmillHandler } from "./jobs/runmill";
+import { helloRunmill } from "./jobs/example";
+
+export { Runmill } from "./jobs/runmill";
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+    return withRunmill(env, ctx, async () => {
+      const handled = await runmillHandler(req, env);
+      if (handled) return handled;
+
+      const url = new URL(req.url);
+      if (url.pathname === "/hello") {
+        const run = await helloRunmill.trigger({ name: "world" });
+        return Response.json({ runId: run.runId });
+      }
+
+      return new Response("app routes here");
+    });
+  },
+};
+```
+
+The handler returns `undefined` for requests outside its mount path (default
+`/admin/runmill`), so your own routes fall through untouched.
+
+Optionally regenerate your `Env` types so `RUNMILL` shows up:
+
+```bash
+npx wrangler types
+```
+
+## Run it
+
+```bash
+npx wrangler dev
+```
+
+Open the dashboard at [http://localhost:8787/admin/runmill](http://localhost:8787/admin/runmill).
+The local Worker runs tasks, steps, waits, and WebSocket subscriptions. You can
+inspect them in the same dashboard used after deployment.
+
+## Trigger your first task
+
+From code, anywhere inside `withRunmill`:
+
+```ts
+const run = await helloRunmill.trigger({ name: "world" });
+const output = await run.result(); // { greeting: "Hello, world!" }
+```
+
+Instead of annotating the payload type, you can pass a `schema` from any
+[Standard Schema](https://standardschema.dev) library, including Zod, Valibot,
+or ArkType. Runmill validates every trigger before it enqueues a run. The
+schema also supplies the payload type. See
+[Tasks](/docs/concepts/tasks) for details.
+
+Or from the CLI, over the HTTP API:
+
+```bash
+npx runmill trigger hello-runmill --payload '{"name":"world"}'
+npx runmill runs
+```
+
+The CLI defaults to `http://localhost:8787/admin/runmill`. Use `--url` to point
+it at a deployed Worker, or set `RUNMILL_URL` in the environment, `.env`, or
+`.dev.vars`. Pass `--key` or set `RUNMILL_API_KEY` when the Worker has an API
+key.
+
+Watch the run in the dashboard. The `compose` step completes, the run parks on
+its 5-second wait, then wakes and finishes.
+
+## Deploy
+
+```bash
+npx wrangler deploy
+```
+
+The deployed Worker now serves the dashboard and API at `/admin/runmill`.
+Protect the dashboard route with your middleware or Cloudflare Access.
+
+The API rejects production requests until you set an admin key:
+
+```bash
+npx wrangler secret put RUNMILL_API_KEY
+```
+
+Outside production, an unset key enables open development mode. Set
+`RUNMILL_ENV` to a non-production name in local and preview environments so
+they do not resolve to `"production"` by default.

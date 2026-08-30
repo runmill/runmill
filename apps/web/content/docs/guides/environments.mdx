@@ -1,0 +1,115 @@
+---
+title: Environments
+description: How Runmill separates state by environment name and how to retire an environment you no longer deploy.
+---
+
+Runmill namespaces every Durable Object by an environment name, resolved in
+this order:
+
+```
+RUNMILL_ENV  ??  WORKERS_CI_BRANCH  ??  "production"
+```
+
+One deployment therefore holds many environments at once: production, a local
+`development`, and one per preview branch. They share a namespace binding but
+never share runs, queues, schedules, tags, waitpoints, or alerts.
+
+Nothing expires an environment on its own. Its runs age out under
+[retention](/docs/guides/retention), and its queues and schedules stay until
+you remove them.
+
+## Destroying an environment
+
+`destroyEnvironment` wipes the stored state of everything one environment
+owns. Use it when a preview branch is merged and its environment will never be
+deployed again.
+
+```ts
+import { destroyEnvironment } from "runmill";
+
+const summary = await destroyEnvironment("feature-checkout", {
+  confirm: "feature-checkout",
+  env,
+});
+// { runs: 412, queues: 3, schedules: 1, tags: 7, tokens: 2, indexBuckets: 8640 }
+```
+
+The environment named in the first argument is the one that is destroyed. The
+bindings in `env` (or the ambient `withRunmill` context) only supply the
+Durable Object namespace, so a Worker in any environment can retire any other
+environment in the same namespace.
+
+### The confirm echo
+
+`confirm` must equal the environment name exactly. Anything else throws
+`EngineError` before the first object is touched. This echo is the only thing
+between a mistyped variable and a deleted environment, so do not compute it
+from the same expression you pass as the name.
+
+### What the call does, in order
+
+1. Pauses every known queue, on every shard, so nothing new dispatches.
+2. Walks the run index over the `since` window and destroys each run: its
+   archive is written when `retention.archiveTo` is configured, its spilled R2
+   objects are deleted, and its index and tag rows are removed. Each run
+   reports the waitpoint tokens it parked on, and those token directories are
+   wiped too.
+3. Wipes the tag objects the destroyed runs named.
+4. Deletes and wipes every schedule: the registered ones from your code and
+   the dynamic ones from the alert hub's schedule registry.
+5. Wipes every queue shard, after the runs, so no queue can re-dispatch a run
+   that is halfway deleted.
+6. Wipes the run index objects in the window, then the alert hub. The hub goes
+   last because step 4 reads its registry.
+
+Every step is idempotent. If the call is interrupted, run it again.
+
+### The since window
+
+`since` sets how far back the run index is walked. It defaults to `"90d"`.
+Runs whose last status change falls outside the window are not found; neither
+are the token directories of runs that retention already removed. Both age out
+on their own retention periods.
+
+The window also decides the cost of the call. Runmill buckets the run index by
+hour across four shards, so a 90 day window visits about 8,600 index objects.
+Pass a window close to your longest retention period, and a shorter one when a
+single request cannot make that many subrequests. Repeating the call with a
+different window is safe.
+
+### Emptied, not deleted
+
+Cloudflare has no API for deleting a Durable Object identity. "Destroy" means
+wiping stored state, so the objects survive as empty ones. An empty object
+that is never addressed again holds no storage and never bills, and a name
+reused later starts from scratch. After the call:
+
+- `runs.get` and `GET /api/runs/:id` report the runs as unknown.
+- `queues.list` reports zero depth and `paused: false`.
+- Schedules report `active: false`.
+- A waitpoint completion arriving late buffers on a fresh token directory and
+  wakes nothing, because the run that parked on it is gone.
+
+### Over HTTP
+
+```bash
+curl -X POST https://app.example.com/admin/runmill/api/environments/feature-checkout/destroy \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "confirm": "feature-checkout", "since": "30d" }'
+```
+
+The route runs in the environment that serves the request and destroys the one
+in the path, which is the point: a branch environment has no deployment left
+to call from. A tool built for that job can also be pointed at production by
+accident, so a request whose path names the serving deployment's own
+production environment is refused unless the body also sets
+`"iKnowThisIsProduction": true`.
+
+See [POST /api/environments/:name/destroy](/docs/reference/http-api).
+
+### No CLI command
+
+The CLI has no destroy command. A shell history entry is too easy to recall
+with the wrong argument, so this operation stays in code and in an
+authenticated HTTP call.

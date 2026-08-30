@@ -1,0 +1,45 @@
+{
+  "name": "runmill",
+  "version": "0.0.0",
+  "description": "Background jobs, schedules, and durable workflows for Cloudflare Workers.",
+  "license": "MIT",
+  "homepage": "https://runmill.dev",
+  "author": "Mendy Landa",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "runmill": "./bin/runmill.mjs"
+  },
+  "exports": {
+    ".": "./src/index.ts",
+    "./alerts": "./src/alerts.ts",
+    "./client": "./src/client/index.ts",
+    "./react": "./src/react/index.ts",
+    "./test": "./src/test/index.ts"
+  },
+  "scripts": {
+    "test": "vitest run && bun test test-cli",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@runmill/engine": "workspace:*",
+    "superjson": "^2.2.2"
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.8.19",
+    "@cloudflare/workers-types": "^4.20250801.0",
+    "@types/react": "^19.0.0",
+    "react": "^19.0.0",
+    "typescript": "^5.6.0",
+    "vitest": "~3.2.0",
+    "zod": "^4.4.3"
+  }
+}

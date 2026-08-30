@@ -1,0 +1,255 @@
+---
+title: runmill/test
+description: Run tasks under @cloudflare/vitest-pool-workers with virtual time, step failure injection, and waitpoint completion.
+---
+
+`runmill/test` runs task and Durable Object code under
+`@cloudflare/vitest-pool-workers`. The test engine controls time and can inject
+step failures.
+
+```ts
+import { describe, expect, it } from "vitest";
+import { createTestEngine } from "runmill/test";
+import { onboardingDrip } from "./fixtures/worker";
+
+it("runs a drip", async () => {
+  const engine = await createTestEngine();
+
+  const run = await engine.trigger(onboardingDrip, { userId: "u1" });
+  await engine.settle();
+  expect(run.step("welcome-email").status).toBe("completed");
+  expect(run.status).toBe("waiting"); // parked on wait.for("2 days")
+
+  await engine.advance("2 days");
+  await engine.settle();
+  expect(await run.result()).toEqual({ done: true });
+});
+```
+
+## Required Vitest configuration
+
+Tests must run under `@cloudflare/vitest-pool-workers`. Its main Worker module
+must call `createRunmill` so tasks are registered and the Durable Object class
+is exported.
+
+```ts
+// vitest.config.ts
+import { defineWorkersConfig } from "@cloudflare/vitest-pool-workers/config";
+
+export default defineWorkersConfig({
+  test: {
+    // Collecting the next test file rebuilds the main Worker and reloads the
+    // Durable Object namespace. Serial execution keeps that reload from
+    // interrupting a running test.
+    fileParallelism: false,
+    poolOptions: {
+      workers: {
+        main: "./test/fixtures/worker.ts", // exports Runmill and your tasks
+        singleWorker: true,
+        // Parked runs keep suspension promises pending during sleeps and
+        // waitpoints. Per-test storage restoration cannot pass them. Tests
+        // use unique environment-prefixed Durable Object names instead.
+        isolatedStorage: false,
+        miniflare: {
+          compatibilityDate: "2025-08-01",
+          compatibilityFlags: ["nodejs_compat"], // required for AsyncLocalStorage
+          durableObjects: {
+            RUNMILL: { className: "Runmill", useSQLite: true },
+          },
+        },
+      },
+    },
+  },
+});
+```
+
+These three settings are required:
+
+- **`isolatedStorage: false`.** The Workers pool normally stacks and restores
+  storage for each test. It cannot restore past a run parked on a promise that
+  is intentionally still pending. `createTestEngine` isolates tests with a
+  unique internal environment prefix instead.
+- **`singleWorker: true`.** All test files share one Worker and Durable Object
+  namespace. The unique environment prefix keeps their Runmill state separate.
+- **`fileParallelism: false`.** Collecting another file rebuilds the main
+  Worker and reloads the Durable Object namespace. If that overlaps a running
+  test, it terminates in-flight Durable Object calls.
+
+## Environment name
+
+Each engine uses a unique prefix for Durable Object names. Task `enabled`
+predicates and `ctx.environment` see the public name `"test"` by default, with
+`isProduction: false`. Set `TestEngineOptions.envName` to change it. A task
+enabled only in production therefore rejects `engine.trigger` with
+`TaskDisabledError` unless the test uses a production environment name.
+
+## createTestEngine
+
+```ts
+function createTestEngine(opts?: TestEngineOptions): Promise<TestEngine>
+```
+
+Creates an isolated engine. Under the Workers pool, it starts with the bindings
+from `cloudflare:test` and overlays `opts.env`. Outside the pool, pass the
+Durable Object namespace through `opts.env`. The function throws if it cannot
+find that binding.
+
+### TestEngineOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | `Record<string, unknown>` | `{}` | Extra bindings for `ctx.env`. These override pool bindings with the same name. |
+| `envName` | `string` | `"test"` | Name `enabled` predicates see. |
+| `binding` | `string` | SDK setting, usually `"RUNMILL"` | Durable Object namespace binding name. |
+
+## TestEngine
+
+```ts
+class TestEngine {
+  readonly envName: string; // the public environment name
+  now(): number;
+  trigger<P, O>(handle: TaskHandle<P, O>, payload: P,
+    opts?: Omit<TriggerOptions, "env" | "force">): Promise<TestRun<O>>;
+  tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>>;
+  reconcileSchedules(): Promise<void>;
+  advance(duration: DurationInput): Promise<void>;
+  settle(opts?: { timeoutMs?: number }): Promise<void>;
+  completeWaitpoint(tokenId: string, payload: unknown): Promise<void>;
+  failStep(stepId: string, opts?: { times?: number; error?: Error }): void;
+}
+```
+
+### now
+
+```ts
+now(): number
+```
+
+Returns virtual time in epoch milliseconds. It equals `Date.now()` plus the
+time added by calls to `advance()`.
+
+### trigger
+
+```ts
+trigger<P, O>(
+  handle: TaskHandle<P, O>,
+  payload: P,
+  opts?: Omit<TriggerOptions, "env" | "force">
+): Promise<TestRun<O>>
+```
+
+Triggers a task in the test environment. Runmill evaluates `enabled` against
+the public `envName` and throws `TaskDisabledError` when disabled. `opts`
+accepts trigger options other than `env` and `force`, including `delay`,
+`idempotencyKey`, `tags`, and `concurrencyKey`. Omit the payload argument for a
+void-payload task, as in `engine.trigger(cleanup)`.
+
+### tick
+
+```ts
+tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>>
+```
+
+Fires a schedule once with `{ scheduledAt: new Date(engine.now()) }`. This
+explicit tick does not apply the schedule's `enabled` predicate. To test the
+recurrence and predicate, call `reconcileSchedules()` and then `advance()`.
+
+### reconcileSchedules
+
+```ts
+reconcileSchedules(): Promise<void>
+```
+
+Arms recurrences in the test environment after evaluating each schedule's
+`enabled` predicate against `envName`. Afterward, advancing past a schedule's
+interval makes it tick.
+
+### advance
+
+```ts
+advance(duration: DurationInput): Promise<void>
+```
+
+Moves engine time forward for waits, retry delays, delayed triggers, and
+reconciled schedules. The test engine updates queue clocks first, then schedule
+clocks, and then run clocks. Call `settle()` afterward to execute eligible
+work.
+
+### settle
+
+```ts
+settle(opts?: { timeoutMs?: number }): Promise<void>
+```
+
+Runs all work eligible at the current virtual time. It advances step retry
+delays, so multiple retry attempts can complete within one call. Sleeps and
+waitpoints remain parked until `advance()` or `completeWaitpoint()` moves them.
+The method stops after the queues have no runnable work or throws if it exceeds
+`timeoutMs`, which defaults to 10,000 milliseconds of real time. It refreshes
+every tracked `TestRun` before returning.
+
+### completeWaitpoint
+
+```ts
+completeWaitpoint(tokenId: string, payload: unknown): Promise<void>
+```
+
+Completes a user-keyed waitpoint created by `wait.forToken({ id })`. It throws
+when no waitpoint with that id is pending in this test environment.
+
+### failStep
+
+```ts
+failStep(stepId: string, opts?: { times?: number; error?: Error }): void
+```
+
+Makes the first `times` attempts of a step throw `error`, then runs the step
+body. `times` defaults to `1`, and `error` defaults to
+`new Error('injected failure: step "<id>"')`. The injection applies only to
+this test engine.
+
+```ts
+engine.failStep("welcome-email", { times: 2, error: new Error("smtp down") });
+const run = await engine.trigger(onboardingDrip, { userId: "u2" });
+await engine.settle(); // advances through both retry delays
+expect(run.step("welcome-email").attempts).toBe(3);
+```
+
+## TestRun
+
+`engine.trigger()` and `engine.tick()` return a `TestRun` containing the latest
+run snapshot. `settle()` and `result()` refresh that snapshot.
+
+```ts
+class TestRun<O = unknown> {
+  get runId(): string;
+  get taskId(): string;
+  get status(): RunStatus | "queued";
+  get metadata(): Record<string, unknown>;
+  step(id: string): StepView;
+  result(opts?: { timeoutMs?: number }): Promise<O>;
+  refresh(): Promise<RunSnapshot | undefined>;
+}
+```
+
+- **`status`.** Status at the last refresh, or `"queued"` before dispatch.
+- **`metadata`.** SuperJSON-decoded metadata at the last refresh.
+- **`step(id)`.** Attempts, status, and decoded output for one step. It throws
+  if the engine has not recorded that step and includes the current run status
+  in the error.
+- **`result(opts?)`.** Polls for completion with a 30-second default timeout,
+  refreshes the view, and returns the typed result. It throws `RunFailedError`
+  when the run fails.
+- **`refresh()`.** Fetches the current snapshot. If the queue has not dispatched
+  the run, it keeps the previous view.
+
+### StepView
+
+```ts
+interface StepView {
+  status: "completed" | "failed" | "pending";
+  attempts: number;
+  output?: unknown; // SuperJSON-decoded step result
+  error?: { name: string; message: string };
+}
+```

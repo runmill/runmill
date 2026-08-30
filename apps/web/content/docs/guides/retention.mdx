@@ -1,0 +1,64 @@
+---
+title: Retention
+description: Configure how long Runmill keeps finished runs and whether it archives them to R2.
+---
+
+Runmill keeps completed runs for 14 days and failed runs for 60 days by
+default. It deletes them after that period unless you configure R2 archiving.
+Canceled runs use the completed-run period.
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [/* ... */],
+  retention: {
+    completedRuns: "14d",     // default
+    failedRuns: "60d",        // default; failures remain available longer
+    archiveTo: "R2_ARCHIVE",  // optional R2 binding name; omit = delete outright
+  },
+});
+```
+
+## Deletion and archiving
+
+When a run reaches a terminal status, its Durable Object schedules a deletion
+alarm. Retention uses wall-clock time. Advancing the virtual clock in
+`runmill/test` does not delete runs.
+
+When the alarm fires, the run:
+
+1. If `archiveTo` names an R2 binding, Runmill writes a JSON summary to
+   `runmill/{env}/runs/{YYYY-MM}/{runId}.json`. The file contains the
+   environment, archive time, run snapshot, and logs. If the write fails,
+   Runmill keeps the run and retries in one hour.
+2. It deletes every object the run spilled to R2 under
+   `runmill/spill/{env}/{runId}/`. See [Large
+   payloads](/docs/guides/large-payloads).
+3. It removes the run from the main index and each tag index. Live tag
+   subscribers receive a `remove` event.
+4. It deletes the run's Durable Object storage. A later request finds an
+   uninitialized run object.
+
+The main index and tag indexes also remove expired terminal rows when they
+receive a write. This catches stale rows left behind when a run could not
+remove its own index entries. Active runs do not expire from the indexes.
+
+## After deletion
+
+After deletion, lookup methods cannot distinguish the run from an id that never
+existed:
+
+- `runs.get(runId)` inside a Worker and `client.runs.get(runId)` return
+  `undefined`.
+- `GET {basePath}/api/runs/:id` is a 404.
+- The dashboard reports that the run was not found and may have been removed
+  by retention.
+- It no longer appears in `runs.list` or tag lists.
+
+If you configured `archiveTo`, the JSON summary remains in R2 after Runmill
+deletes the run. Add the binding to your Wrangler configuration:
+
+```jsonc
+{
+  "r2_buckets": [{ "binding": "R2_ARCHIVE", "bucket_name": "my-runmill-archive" }]
+}
+```

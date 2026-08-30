@@ -1,0 +1,701 @@
+/**
+ * Typed client for the Runmill HTTP API. Requests include the admin API key
+ * from localStorage. A 401 response updates the store used by the key prompt.
+ */
+import superjson from "superjson";
+import type {
+  BatchDirectoryRow,
+  BatchProgress,
+  BulkDetail,
+  BulkDirectoryRow,
+  BulkFilter,
+  BulkKind,
+  BulkRecord,
+  MetricsRange,
+  QueuesMetrics,
+  RunsMetrics,
+  RunTrace,
+  WaitpointRow,
+} from "runmill/client";
+import { baseUrl } from "./base";
+
+/**
+ * Trace, metrics, batch, and bulk shapes come straight from the engine through
+ * the SDK, because the waterfall, the charts, the batches pages, and the bulk
+ * actions pages consume them exactly as `GET /api/runs/:id/trace`,
+ * `GET /api/metrics/*`, `GET /api/batches`, and `GET /api/bulk` return them.
+ * Everything else on this client is declared locally.
+ */
+export type {
+  BatchDirectoryRow,
+  BatchDirectoryStatus,
+  BatchProgress,
+  BulkDetail,
+  BulkDirectoryRow,
+  BulkFilter,
+  BulkKind,
+  BulkMemberRow,
+  BulkMemberState,
+  BulkOutcome,
+  BulkRecord,
+  BulkSkipReason,
+  BulkSource,
+  BulkStatus,
+  MetricsRange,
+  QueueDepthPoint,
+  QueueDepthSeries,
+  QueuesMetrics,
+  RunChildRef,
+  RunsMetrics,
+  RunsSeriesPoint,
+  RunTrace,
+  RunTraceHeader,
+  TaskDurationStats,
+  TraceSpan,
+  TraceSpanKind,
+  TraceSpanStatus,
+  WaitpointRow,
+  WaitpointState,
+} from "runmill/client";
+
+/**
+ * Where a batch detail's headline came from. `object` is the batch's own
+ * object, which is live and still holds its member outcomes. `directory` is
+ * the row a batch left behind once retention pruned the object: final counters,
+ * no outcomes. `index` is a batch from before engine storage v15, which
+ * registered nothing and is counted from its member index rows.
+ */
+export type BatchDetailSource = "object" | "directory" | "index";
+
+/** One batch from `GET /api/batches/:id`. */
+export interface BatchDetail {
+  batch: BatchDirectoryRow;
+  /** Member index rows, newest activity first. */
+  runs: RunListRow[];
+  /** Live counters from the batch object. Absent unless `source` is `object`. */
+  progress?: BatchProgress;
+  source: BatchDetailSource;
+}
+
+export type RunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "pending-version";
+
+/**
+ * Summary returned by the runs list endpoint. One index-plane row: everything
+ * here is written by the run object into its index shard, so the list renders
+ * without touching a single run object.
+ */
+export interface RunListRow {
+  runId: string;
+  taskId: string;
+  status: RunStatus;
+  queue?: string;
+  errorName?: string;
+  createdAt: number;
+  updatedAt: number;
+  /** First replay pass. Absent for a run that never executed. */
+  startedAt?: number;
+  /** First terminal status. Absent while the run is still live. */
+  finishedAt?: number;
+  /**
+   * Run that triggered this one. Absent for a root run, and for any run
+   * recorded before the index carried parentage (engine storage v11).
+   */
+  parentRunId?: string;
+  /** Fairness lane the run dispatched through, when one was set. */
+  concurrencyKey?: string;
+  /** Schedule that produced the run, by schedule id. */
+  scheduleKey?: string;
+  /**
+   * Batch trigger that started the run. Absent for a run no batch started, and
+   * for any run recorded before the index carried the key (engine storage v14).
+   */
+  batchKey?: string;
+  /**
+   * Tags the run was triggered with. Absent for an untagged run, and for any
+   * run recorded before the index carried tags (engine storage v12).
+   */
+  tags?: string[];
+  /**
+   * Task body attempts the run opened, counting one in flight. Absent for any
+   * run recorded before the index carried it (engine storage v12).
+   */
+  attempts?: number;
+}
+
+export interface SerializedError {
+  name: string;
+  message: string;
+  stack?: string;
+}
+
+/** One memoized step from the run's replay log. */
+export interface StepEntry {
+  key: string;
+  id: string;
+  kind: string;
+  seq: number;
+  status: string;
+  attempts: number;
+  /** SuperJSON-encoded step result. */
+  result?: string;
+  error?: SerializedError;
+  resumeAt?: number;
+  tokenId?: string;
+  createdAt: number;
+}
+
+/** One task body attempt of a run. Step retries stay inside one attempt. */
+export interface RunAttemptRecord {
+  /** Attempt number, starting at 1. */
+  attempt: number;
+  startedAt: number;
+  /** Unset while the attempt is running or parked. */
+  endedAt?: number;
+  /** Error that ended the attempt. Unset for the attempt that finished the run. */
+  error?: SerializedError;
+}
+
+/** Retry policy of the deployed task, with the engine defaults filled in. */
+export interface ResolvedRetry {
+  maxAttempts: number;
+  backoff: "exponential" | "fixed";
+  minDelayMs: number;
+  maxDelayMs: number;
+}
+
+/** Full run snapshot returned by `GET /api/runs/:id`. String fields use SuperJSON. */
+export interface RunDetail {
+  id: string;
+  taskId: string;
+  status: RunStatus;
+  /** SuperJSON-encoded trigger payload, resolved like the output. */
+  payloadJson: string;
+  output?: string;
+  error?: SerializedError;
+  runAttempts: number;
+  steps: StepEntry[];
+  metadata: Record<string, string>;
+  tags: string[];
+  streams: Record<string, string[]>;
+  /** Run this one replays, set when a replay started it. */
+  replayOf?: string;
+  /** Fairness lane the run dispatched through, when one was set. */
+  concurrencyKey?: string;
+  /** Deduplication key the trigger supplied. Internal keys are not reported. */
+  idempotencyKey?: string;
+  /** Queue the run dispatched through, without its shard suffix. */
+  queueName?: string;
+  /**
+   * Retry policy the deployed task declares. Absent when this deployment no
+   * longer registers the task, because the policy lives on the task.
+   */
+  retry?: ResolvedRetry;
+  /** Run that triggered this one, awaited or not. Absent for a root run. */
+  parentRunId?: string;
+  /**
+   * Top of the parent chain. A root run reports itself. Absent for a child
+   * whose parent recorded no root, which is any run from before storage v11.
+   */
+  rootRunId?: string;
+  /** Batch trigger that started this run. Absent when none did. */
+  batchId?: string;
+  /** Trigger time: when the queue accepted the item. */
+  createdAt: number;
+  /** Queue admission, ahead of the first replay pass. */
+  dequeuedAt?: number;
+  /** First replay pass. Unset for a run that never executed. */
+  startedAt?: number;
+  /** First time the run reached a terminal status. */
+  finishedAt?: number;
+  /** One record per task body attempt, oldest first. */
+  attempts: RunAttemptRecord[];
+}
+
+export interface LogLine {
+  seq: number;
+  pass: number;
+  level: string;
+  message: string;
+  /** SuperJSON-encoded structured data, if provided. */
+  data?: string;
+  at: number;
+}
+
+export interface TaskInfo {
+  id: string;
+  queue: string;
+  kind: "task" | "schedule";
+  /** True when the deployed task declares a payload schema. */
+  hasSchema: boolean;
+}
+
+export interface ScheduleInfo {
+  id: string;
+  taskId?: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  active: boolean;
+  nextTick?: number;
+}
+
+/** The one environment this deployment serves, from `GET /api/environment`. */
+export interface EnvironmentInfo {
+  name: string;
+  isProduction: boolean;
+}
+
+export interface AlertChannelInfo {
+  name: string;
+  type: string;
+}
+
+/** One queue with its depth and limits, summed over the queue's shards. */
+export interface QueueInfo {
+  name: string;
+  pending: number;
+  executing: number;
+  /** Runs holding no slot while they wait on a sleep, token, or child. */
+  parked: number;
+  lanes: number;
+  paused: boolean;
+  concurrency: number;
+  rateLimit?: { max: number; per: number };
+  shards: number;
+}
+
+export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "test";
+
+/** Latest occurrence stored on an alert group. Fields vary by `type`. */
+export interface AlertEvent {
+  type: AlertEventType;
+  at: number;
+  taskId?: string;
+  runId?: string;
+  error?: { name: string; message: string };
+  scheduleId?: string;
+  missedTicks?: number;
+  queue?: string;
+  depth?: number;
+  threshold?: number;
+}
+
+/** One open throttle, ack, or snooze group from `GET /api/alerts/groups`. */
+export interface AlertGroupRow {
+  /** `<rule index>:<event group key>`. Contains colons, so encode it in URLs. */
+  key: string;
+  /** Absent when the deployment no longer configures the owning rule. */
+  rule?: { on: AlertEventType; channels: string[] };
+  windowStart: number;
+  digestAt: number;
+  suppressed: number;
+  acked: boolean;
+  snoozedUntil?: number;
+  lastEvent?: AlertEvent;
+}
+
+export interface AlertActivityRow {
+  seq: number;
+  at: number;
+  kind: "alert" | "digest" | "test";
+  eventType: string;
+  channel: string;
+  /** `"gave-up"` marks the last attempt of a delivery that never succeeded. */
+  status: "sent" | "failed" | "gave-up";
+  detail?: string;
+}
+
+const KEY_STORAGE = "runmill:apiKey";
+
+// Scoped WebSocket tokens, one promise per scope for the page session.
+const scopedTokens = new Map<string, Promise<string>>();
+
+export function getApiKey(): string | undefined {
+  return localStorage.getItem(KEY_STORAGE) ?? undefined;
+}
+
+export function setApiKey(key: string): void {
+  if (key) localStorage.setItem(KEY_STORAGE, key);
+  else localStorage.removeItem(KEY_STORAGE);
+  // Tokens minted from the previous key no longer represent this session.
+  scopedTokens.clear();
+  authState = { ...authState, unauthorized: false, version: authState.version + 1 };
+  emitAuth();
+}
+
+// Authentication state consumed through useSyncExternalStore.
+
+export interface AuthState {
+  unauthorized: boolean;
+  version: number;
+}
+
+let authState: AuthState = { unauthorized: false, version: 0 };
+const authListeners = new Set<() => void>();
+const emitAuth = () => {
+  for (const l of [...authListeners]) l();
+};
+
+export const authStore = {
+  subscribe(listener: () => void): () => void {
+    authListeners.add(listener);
+    return () => authListeners.delete(listener);
+  },
+  getSnapshot(): AuthState {
+    return authState;
+  },
+};
+
+/**
+ * One Standard Schema complaint about a payload, as the trigger and replay
+ * routes return them. `path` is the field it applies to; a top level issue has
+ * none.
+ */
+export interface PayloadIssue {
+  message: string;
+  path?: Array<string | number | { key: string | number }>;
+}
+
+/** Field path of an issue as dotted text, or "" for a top level one. */
+export function issuePath(issue: PayloadIssue): string {
+  return (issue.path ?? [])
+    .map((seg) => String(typeof seg === "object" && seg !== null && "key" in seg ? seg.key : seg))
+    .join(".");
+}
+
+export class ApiError extends Error {
+  override readonly name = "ApiError";
+  constructor(
+    readonly status: number,
+    message: string,
+    /** Schema issues on a 400 from a route that validates a payload. */
+    readonly issues?: PayloadIssue[]
+  ) {
+    super(message);
+  }
+}
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  const key = getApiKey();
+  const res = await fetch(`${baseUrl()}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      ...init?.headers,
+    },
+  });
+  if (res.status === 401) {
+    authState = { ...authState, unauthorized: true, version: authState.version + 1 };
+    emitAuth();
+    throw new ApiError(401, "unauthorized");
+  }
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      issues?: PayloadIssue[];
+    };
+    throw new ApiError(res.status, body.error ?? `request failed (${res.status})`, body.issues);
+  }
+  return res.json() as Promise<T>;
+}
+
+/**
+ * Exchange the stored key for a scoped JWT. WebSocket upgrades carry their
+ * credential in the query string, where the admin key does not belong. Pass
+ * `refresh` after a failed connection to drop a stale or expired token.
+ */
+export function scopedToken(scope: string, opts: { refresh?: boolean } = {}): Promise<string> {
+  if (opts.refresh === true) scopedTokens.delete(scope);
+  const cached = scopedTokens.get(scope);
+  if (cached !== undefined) return cached;
+  const pending = call<{ token: string }>("/api/tokens", {
+    method: "POST",
+    body: JSON.stringify({ scope }),
+  })
+    .then((r) => r.token)
+    .catch((err: unknown) => {
+      scopedTokens.delete(scope);
+      throw err;
+    });
+  scopedTokens.set(scope, pending);
+  return pending;
+}
+
+/** Decode a SuperJSON string for display. Return the raw string if decoding fails. */
+export function decodeSuperjson(encoded: string | undefined): unknown {
+  if (encoded === undefined) return undefined;
+  try {
+    return superjson.parse(encoded);
+  } catch {
+    return encoded;
+  }
+}
+
+export interface RunsListParams {
+  task?: string;
+  status?: RunStatus;
+  since?: string;
+  tag?: string;
+  /** Keep only runs no other run triggered. Sent as `root=1`. */
+  root?: boolean;
+  /** Exact fairness lane, sent as `ckey`. */
+  concurrencyKey?: string;
+  /** Exact schedule id, sent as `schedule`. */
+  scheduleKey?: string;
+  /** Exact batch id. The wire key matches the field, so it needs no mapping. */
+  batch?: string;
+  limit?: number;
+}
+
+/**
+ * Trigger options the HTTP route accepts alongside the payload. Every field is
+ * optional and omitted rather than sent empty, because the route reads a
+ * missing key as "use the task's own setting".
+ */
+export interface TriggerOptions {
+  /** Deduplication key. A repeat within the window returns the first run. */
+  idempotencyKey?: string;
+  /** Duration string, such as `"30s"` or `"2h"`, before the run is queued. */
+  delay?: string;
+  tags?: string[];
+  /** Fairness lane the run dispatches through. */
+  concurrencyKey?: string;
+}
+
+export const api = {
+  runs: {
+    list: (opts: RunsListParams = {}) => {
+      const params = new URLSearchParams();
+      // `root` is a flag the API reads as the literal "1", and the two key
+      // filters have shorter names on the wire than in this client.
+      const { root, concurrencyKey, scheduleKey, ...rest } = opts;
+      for (const [k, v] of Object.entries(rest)) {
+        if (v !== undefined) params.set(k, String(v));
+      }
+      if (root === true) params.set("root", "1");
+      if (concurrencyKey !== undefined) params.set("ckey", concurrencyKey);
+      if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
+      const qs = params.size > 0 ? `?${params}` : "";
+      return call<{ runs: RunListRow[] }>(`/api/runs${qs}`).then((r) => r.runs);
+    },
+    get: (runId: string, withLogs = false) =>
+      call<{ run: RunDetail; logs?: LogLine[] }>(
+        `/api/runs/${encodeURIComponent(runId)}${withLogs ? "?logs=1" : ""}`
+      ),
+    /**
+     * The waterfall view: lifecycle stamps, a flat span list, log lines, and
+     * child runs. `logs` caps how many lines come back; the engine applies its
+     * own cap when it is left off.
+     */
+    trace: (runId: string, opts: { logs?: number } = {}) => {
+      const qs = opts.logs === undefined ? "" : `?logs=${opts.logs}`;
+      return call<{ trace: RunTrace }>(
+        `/api/runs/${encodeURIComponent(runId)}/trace${qs}`
+      ).then((r) => r.trace);
+    },
+    cancel: (runId: string) =>
+      call<{ canceled: boolean }>(`/api/runs/${encodeURIComponent(runId)}/cancel`, {
+        method: "POST",
+      }),
+    /**
+     * Start the run again. Without `payload` the stored payload is reused as
+     * recorded. With it, the value replaces the payload and the task's schema
+     * validates it, so a mismatch answers 400 with an issue list.
+     */
+    replay: (runId: string, opts: { payload?: unknown } = {}) =>
+      call<{ runId: string }>(`/api/runs/${encodeURIComponent(runId)}/replay`, {
+        method: "POST",
+        body: "payload" in opts ? JSON.stringify({ payload: opts.payload }) : undefined,
+      }),
+  },
+  queues: {
+    list: () => call<{ queues: QueueInfo[] }>(`/api/queues`).then((r) => r.queues),
+    pause: (name: string) =>
+      call<{ queue: QueueInfo }>(`/api/queues/${encodeURIComponent(name)}/pause`, {
+        method: "POST",
+      }).then((r) => r.queue),
+    resume: (name: string) =>
+      call<{ queue: QueueInfo }>(`/api/queues/${encodeURIComponent(name)}/resume`, {
+        method: "POST",
+      }).then((r) => r.queue),
+  },
+  metrics: {
+    /**
+     * Runs by status over the range, in 24 zero-filled grid-aligned buckets,
+     * plus per-task duration percentiles. Both are aggregated inside the index
+     * objects, so the payload stays small whatever the run volume.
+     */
+    runs: (range: MetricsRange) =>
+      call<{ metrics: RunsMetrics }>(`/api/metrics/runs?range=${range}`).then((r) => r.metrics),
+    /**
+     * Depth samples per queue, shards summed. Shards sample when they
+     * dispatch, so a quiet queue reports few points or none at all.
+     */
+    queues: (range: MetricsRange) =>
+      call<{ metrics: QueuesMetrics }>(`/api/metrics/queues?range=${range}`).then(
+        (r) => r.metrics
+      ),
+  },
+  batches: {
+    /**
+     * Batches in this environment, newest first, read from the directory hub.
+     * The directory is written when a batch seals, is canceled, and settles, so
+     * a row's counters are as of its last status change; open a batch for live
+     * numbers. It is capped at the newest 2,000 batches, and a batch from
+     * before engine storage v15 registered nothing and never appears.
+     */
+    list: (limit = 100) =>
+      call<{ batches: BatchDirectoryRow[] }>(`/api/batches?limit=${limit}`).then(
+        (r) => r.batches
+      ),
+    /**
+     * One batch's headline, its member runs, and, while its object is still
+     * there, live progress. `source` says which of the three the headline came
+     * from, and a batch retention has pruned answers `directory` with final
+     * counters and no member outcomes left.
+     */
+    get: (batchId: string, limit = 100) =>
+      call<BatchDetail>(`/api/batches/${encodeURIComponent(batchId)}?limit=${limit}`),
+  },
+
+  bulk: {
+    /**
+     * Bulk actions in this environment, newest first, from the directory hub.
+     * Like the batch directory it is written on status changes and capped at
+     * the newest 2,000 actions.
+     */
+    list: (limit = 100) =>
+      call<{ actions: BulkDirectoryRow[] }>(`/api/bulk?limit=${limit}`).then((r) => r.actions),
+    /**
+     * One action's live record and a page of its targets. Counters come from
+     * the action's own object, so they are live rather than as fresh as the
+     * last directory write.
+     */
+    get: (bulkId: string, opts: { cursor?: number; limit?: number } = {}) => {
+      const params = new URLSearchParams();
+      if (opts.cursor !== undefined) params.set("cursor", String(opts.cursor));
+      if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+      const qs = params.size > 0 ? `?${params}` : "";
+      return call<BulkDetail>(`/api/bulk/${encodeURIComponent(bulkId)}${qs}`);
+    },
+    /**
+     * Start an action over a selection of run ids. It skips the confirmation
+     * gate, because the caller already chose the runs, and begins acting at
+     * once.
+     */
+    start: (kind: BulkKind, runIds: string[], name?: string) =>
+      call<{ bulkId: string }>(`/api/bulk`, {
+        method: "POST",
+        body: JSON.stringify({ kind, name, runIds }),
+      }),
+    /**
+     * Start an action over everything a filter matches. The action resolves its
+     * targets from the index and then waits at `awaiting-confirmation` holding
+     * the true matched count, so nothing is touched until `confirm`.
+     */
+    startFilter: (kind: BulkKind, filter: BulkFilter, name?: string) =>
+      call<{ bulkId: string }>(`/api/bulk`, {
+        method: "POST",
+        body: JSON.stringify({ kind, name, filter }),
+      }),
+    /** Let a filter action act on what it resolved. */
+    confirm: (bulkId: string) =>
+      call<{ bulk: BulkRecord }>(`/api/bulk/${encodeURIComponent(bulkId)}/confirm`, {
+        method: "POST",
+      }).then((r) => r.bulk),
+    /**
+     * Stop an action. Before it acts this discards it; while it is acting it
+     * stops issuing new operations and records the rest as skipped. Operations
+     * already issued are not undone.
+     */
+    abort: (bulkId: string) =>
+      call<{ bulk: BulkRecord }>(`/api/bulk/${encodeURIComponent(bulkId)}/abort`, {
+        method: "POST",
+      }).then((r) => r.bulk),
+  },
+  tasks: {
+    list: () => call<{ tasks: TaskInfo[] }>(`/api/tasks`).then((r) => r.tasks),
+    /**
+     * Start a run. The options mirror the fields the trigger route reads off
+     * the body, so an unset one is simply left out and the engine's own
+     * default applies. A task with a schema answers 400 with its issue list.
+     */
+    trigger: (taskId: string, payload: unknown, opts: TriggerOptions = {}) =>
+      call<{ runId: string; deduplicated: boolean }>(
+        `/api/tasks/${encodeURIComponent(taskId)}/trigger`,
+        { method: "POST", body: JSON.stringify({ payload, ...opts }) }
+      ),
+  },
+  schedules: {
+    list: () => call<{ schedules: ScheduleInfo[] }>(`/api/schedules`).then((r) => r.schedules),
+    /**
+     * Run the schedule's tick now and re-arm its alarm, the recovery the alert
+     * hub's watchdog performs. A schedule whose next tick is still ahead
+     * re-arms without producing a run.
+     */
+    kick: (id: string) =>
+      call<{ schedule: ScheduleInfo }>(`/api/schedules/${encodeURIComponent(id)}/kick`, {
+        method: "POST",
+      }).then((r) => r.schedule),
+  },
+  environment: {
+    /** The one environment this deployment serves. */
+    get: () => call<EnvironmentInfo>(`/api/environment`),
+  },
+  waitpoints: {
+    /**
+     * Open waitpoint tokens, newest first. The directory behind this is
+     * written best effort and capped, so the list is a view of what is
+     * outstanding rather than a ledger of every token that ever existed.
+     */
+    list: (limit = 200) =>
+      call<{ waitpoints: WaitpointRow[] }>(`/api/waitpoints?limit=${limit}`).then(
+        (r) => r.waitpoints
+      ),
+    /** One token's row, plus whether a completion is waiting for a run. */
+    get: (tokenId: string) =>
+      call<{ waitpoint: WaitpointRow; buffered: boolean }>(
+        `/api/waitpoints/${encodeURIComponent(tokenId)}`
+      ),
+    complete: (tokenId: string, payload: unknown) =>
+      call(`/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }),
+  },
+  alerts: {
+    channels: () => call<{ channels: AlertChannelInfo[] }>(`/api/alerts/channels`).then((r) => r.channels),
+    activity: (limit = 100) =>
+      call<{ activity: AlertActivityRow[] }>(`/api/alerts/activity?limit=${limit}`).then(
+        (r) => r.activity
+      ),
+    groups: () => call<{ groups: AlertGroupRow[] }>(`/api/alerts/groups`).then((r) => r.groups),
+    ack: (key: string) =>
+      call<{ group: AlertGroupRow }>(`/api/alerts/groups/${encodeURIComponent(key)}/ack`, {
+        method: "POST",
+      }).then((r) => r.group),
+    snooze: (key: string, duration: string) =>
+      call<{ group: AlertGroupRow }>(`/api/alerts/groups/${encodeURIComponent(key)}/snooze`, {
+        method: "POST",
+        body: JSON.stringify({ for: duration }),
+      }).then((r) => r.group),
+    test: (channel: string) =>
+      call<{ ok: boolean; error?: string }>(`/api/alerts/test`, {
+        method: "POST",
+        body: JSON.stringify({ channel }),
+      }).catch((err: unknown) => {
+        // Return a channel delivery failure as a test result.
+        if (err instanceof ApiError && err.status === 502) {
+          return { ok: false, error: err.message };
+        }
+        throw err;
+      }),
+  },
+};

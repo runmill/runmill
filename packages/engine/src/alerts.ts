@@ -1,0 +1,150 @@
+import type { RunId } from "./id";
+import type { DurationInput } from "./duration";
+import { EngineError } from "./errors";
+
+/**
+ * The engine emits alert events, groups or throttles them, and records each
+ * delivery attempt. Alert channels are `{ send }` objects created by the SDK.
+ * The alert Durable Object calls those channels directly.
+ */
+export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+
+export type AlertEvent =
+  | {
+      type: "run.failed";
+      taskId: string;
+      runId: RunId;
+      queue?: string;
+      /** The final error after the run exhausts its retries. */
+      error: { name: string; message: string };
+      at: number;
+    }
+  | {
+      type: "schedule.missed";
+      scheduleId: string;
+      taskId?: string;
+      /** Schedule ticks that expired before the engine ran them. */
+      missedTicks: number;
+      /** The most recent tick that was missed. */
+      lastMissedAt: number;
+      /** Time past the tick, set when the alert hub's watchdog found it. */
+      overdueMs?: number;
+      at: number;
+    }
+  | {
+      type: "queue.depth";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** Pending items in the shard that crossed the threshold. */
+      depth: number;
+      /** Depth this shard had to reach. Shards divide the rule's threshold. */
+      threshold: number;
+      at: number;
+    }
+  | { type: "test"; at: number };
+
+export interface AlertDelivery {
+  /**
+   * `"alert"` is the first occurrence in a throttle window, or any occurrence
+   * for a rule without throttling. `"digest"` combines suppressed occurrences
+   * when the window closes. `"test"` is a dashboard test delivery.
+   */
+  kind: "alert" | "digest" | "test";
+  env: string;
+  /** The triggering event. Digests contain the latest suppressed occurrence. */
+  event: AlertEvent;
+  /** Number of suppressed occurrences in a digest. */
+  count?: number;
+  /** Duration covered by a digest. */
+  windowMs?: number;
+}
+
+export interface AlertChannel {
+  /** Channel type recorded in the activity log, such as `"slack"` or `"email"`. */
+  type: string;
+  send(delivery: AlertDelivery, ctx: { vars: Record<string, unknown> }): Promise<void>;
+}
+
+export interface AlertRule {
+  on: AlertEventType;
+  /** Keys in `AlertsConfig.channels`. */
+  channels: string[];
+  /**
+   * Grouping window for a task id and error fingerprint. The first occurrence
+   * sends an alert immediately. Later occurrences are combined into one digest
+   * when the window closes. Omit this field to send every occurrence.
+   *
+   * `queue.depth` ignores this field: it fires on the crossing itself and
+   * stays quiet until the depth falls back below the threshold.
+   */
+  throttle?: DurationInput;
+  /** `queue.depth` only. Queue to watch. Omit to watch every queue. */
+  queue?: string;
+  /**
+   * `queue.depth` only, and required there. Pending items that fire the rule.
+   * A queue with `shards: N` applies `ceil(threshold / N)` to each shard and
+   * alerts per shard, because a shard only sees its own items.
+   */
+  threshold?: number;
+}
+
+export interface AlertsConfig {
+  channels: Record<string, AlertChannel>;
+  rules: AlertRule[];
+}
+
+/** The outcome of one delivery attempt, stored in the alert activity log. */
+export interface AlertActivityRow {
+  seq: number;
+  at: number;
+  kind: AlertDelivery["kind"];
+  eventType: AlertEvent["type"];
+  channel: string;
+  /** `"gave-up"` marks the last attempt of a delivery that never succeeded. */
+  status: "sent" | "failed" | "gave-up";
+  detail?: string;
+}
+
+/** One alert group as the hub stores it, for dashboards and control routes. */
+export interface AlertGroupRow {
+  /** `<rule index>:<event group key>`. Contains colons, so encode it in URLs. */
+  key: string;
+  /** Rule that owns the group, absent when the deployment dropped that rule. */
+  rule?: { on: AlertEventType; channels: string[] };
+  windowStart: number;
+  /** When the window closes and a digest may go out. */
+  digestAt: number;
+  /** Occurrences held back since the window opened. */
+  suppressed: number;
+  acked: boolean;
+  snoozedUntil?: number;
+  /** Latest occurrence. Absent on a group created by an ack or snooze alone. */
+  lastEvent?: AlertEvent;
+}
+
+/** Return the stable grouping key used to throttle an alert event. */
+export function alertGroupKey(event: AlertEvent): string {
+  switch (event.type) {
+    case "run.failed":
+      return `${event.taskId}:${event.error.name}`;
+    case "schedule.missed":
+      return event.scheduleId;
+    case "queue.depth":
+      return `queue.depth:${event.queue}`;
+    case "test":
+      return "test";
+  }
+}
+
+/** Reject rule shapes the engine cannot act on. Runs when the engine is built. */
+export function validateAlertRules(rules: AlertRule[]): void {
+  for (const rule of rules) {
+    if (rule.on !== "queue.depth") continue;
+    const threshold = rule.threshold;
+    if (threshold === undefined || !Number.isInteger(threshold) || threshold < 1) {
+      throw new EngineError(
+        `queue.depth alert rule needs a whole threshold of at least 1 (got ${threshold})`
+      );
+    }
+  }
+}

@@ -1,0 +1,254 @@
+---
+title: Tasks
+description: Define typed background tasks, validate payloads, and trigger them from Worker code or HTTP clients.
+---
+
+A task is code that runs in the background. A run is one execution of that
+task. Define a task with `task()` and register its handle in `createRunmill`.
+Only registered tasks can run in that deployment.
+
+```ts
+import { task } from "runmill";
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "emails", // optional; defaults to a queue named after the task
+  retry: { maxAttempts: 5, minDelay: "10s" }, // optional per-step retry budget
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    await step.do("send", () => sendEmail(payload.to, payload.orderId));
+    return { sent: true };
+  },
+});
+```
+
+The full definition shape:
+
+| Field | Type | What it does |
+| --- | --- | --- |
+| `id` | `string` | Stable identifier used by the dashboard, API, and CLI. |
+| `queue` | `QueueInput?` | Queue used for dispatch. Pass a `queue()` handle, a name, or an inline `{ concurrency }`. The default queue is named after the task. See [Queues](/docs/concepts/queues). |
+| `retry` | `RetryOptions?` | Retry budget for each step and the task body. See [Steps and waits](/docs/concepts/steps-and-waits). |
+| `schema` | `StandardSchemaV1?` | Validates each trigger and supplies the payload type. See [Payload schemas](#payload-schemas). |
+| `enabled` | `(env: EnvInfo) => boolean` | Decides whether the task accepts triggers in an environment. See [Environment gating](#environment-gating-with-enabled). |
+| `run` | `(payload, ctx) => output` | The task body. `ctx` exposes `step`, `wait`, `run`, `environment`, `logger`, `metadata`, `stream`, and `env`. |
+
+Payload and output types flow from the definition. The payload type you
+annotate on `run`, or the schema you pass, is enforced at every trigger site.
+The return type is what `run.result()` and `triggerAndWait` produce. This does
+not require code generation.
+
+## Payload schemas
+
+Instead of annotating the payload type, pass a `schema` from any [Standard
+Schema](https://standardschema.dev) library. Supported examples include Zod
+3.24 and 4, Valibot, and ArkType. Use the same `task()` function for schema
+payloads.
+
+```ts
+import { z } from "zod";
+import { task } from "runmill";
+
+export const signup = task({
+  id: "signup",
+  schema: z.object({
+    email: z.string().email(),
+    plan: z.enum(["free", "pro"]).default("free"),
+  }),
+  run: async (payload) => {
+    // payload is the parsed value: { email: string; plan: "free" | "pro" }
+    // The schema has applied its defaults and transforms.
+  },
+});
+```
+
+Runmill validates the payload before enqueueing it, regardless of whether the
+caller uses `trigger`, `triggerAndWait`, the HTTP API, or the dashboard. SDK
+calls throw `PayloadValidationError` with the schema's `issues`. The HTTP API
+returns `400` and includes those issues. The task body receives the schema's
+parsed output rather than the raw input.
+
+Tasks whose payload is `void` are callable with no arguments:
+
+```ts
+export const cleanup = task({
+  id: "cleanup",
+  run: async () => { /* ... */ },
+});
+
+await cleanup.trigger(); // no `undefined` argument is required
+```
+
+## Triggering
+
+```ts
+const run = await sendReceipt.trigger({ orderId: "o_123", to: "a@b.c" });
+```
+
+`trigger` enqueues a run and returns a `RunHandle`. Inside
+`withRunmill(env, ctx, ...)`, it reads the Worker environment from context.
+The second parameter accepts trigger options:
+
+```ts
+await sendReceipt.trigger(payload, {
+  delay: "10m",                  // don't start before this much time passes
+  idempotencyKey: `order:o_123`, // return the existing run for this key
+  tags: ["org:acme"],            // subscribe/filter labels
+  concurrencyKey: "org_acme",    // fairness lane on the queue
+  queue: "priority",             // route through a different configured queue
+  publicTokenExpiresIn: "1h",    // lifetime of the auto-minted browser token
+  force: true,                   // trigger even if the task is disabled here
+  env,                           // explicit Worker env when no context is active
+});
+```
+
+- `delay` accepts `"30s"`, `"10m"`, `"2 days"`, or milliseconds as a number.
+- `tags` accepts up to 10 values per run. Each tag must contain 1 to 128
+  characters. Tags support
+  filtered run lists (`runs.list({ tag })`) and live tag subscriptions.
+- `concurrencyKey` gives this run a lane on its queue. Runs sharing a key share
+  one concurrency budget, and every distinct key gets the queue's full limit.
+  See [Concurrency keys](/docs/concepts/queues#concurrency-keys).
+- `queue` accepts a name or `queue()` handle. It must reference a queue the
+  deploy configured, or the trigger throws. See
+  [Queues](/docs/concepts/queues).
+- `env` supplies the Worker environment when the call is outside
+  `withRunmill`, such as in a queue consumer or another Durable Object. The
+  trigger throws if neither the context nor this option provides an
+  environment.
+
+Inside `withRunmill`, `trigger` registers its enqueue operation with
+`ctx.waitUntil`. The Worker can therefore finish enqueueing after the request
+handler returns, even if the caller does not await `trigger`.
+
+## RunHandle
+
+```ts
+const run = await sendReceipt.trigger(payload);
+
+run.runId;             // run id, like "run_01h455vb4pex5vsknk084sn02q"
+run.taskId;            // "send-receipt"
+run.deduplicated;      // true if an idempotency key matched an existing run
+run.publicAccessToken; // read-only, this-run-only browser JWT (auto-minted)
+
+const snapshot = await run.state();   // status, steps, metadata, tags, output
+const output = await run.result();    // poll until settled; typed output
+const token = await run.publicToken({ expiresIn: "15m" }); // mint another JWT
+```
+
+- `state()` returns the current `RunSnapshot`. It includes status, memoized
+  steps, metadata, tags, persisted stream chunks, and completed output. Status
+  is `running`, `waiting`, `completed`, `failed`, `canceled`, or
+  `pending-version`.
+- `result({ timeoutMs? })` polls until the run settles. The default timeout is
+  30 seconds. It throws `RunFailedError` if the run fails or is canceled. The
+  error carries `runId`, `errorName`, and the message. Use this in tests and CLIs.
+  Frontends should use realtime subscriptions instead.
+- `publicAccessToken` is a read-only JWT limited to this run. Every trigger
+  mints one with `RUNMILL_SIGNING_KEY` or the `RUNMILL_API_KEY` fallback.
+  Return it from your backend route alongside `runId`,
+  and the browser can use it against the runs API and the live-tail
+  WebSocket. `publicTokenExpiresIn` controls its lifetime and defaults to 15
+  minutes. In keyless open-mode deployments the token is
+  not required for access, but Runmill still returns it so clients can use the
+  same response shape in development.
+- `publicToken()` mints another JWT later, optionally with a different expiry.
+
+## Idempotency
+
+```ts
+// The same key returns the same run for 30 days.
+const a = await sendReceipt.trigger(payload, { idempotencyKey: "order:o_123" });
+const b = await sendReceipt.trigger(payload, { idempotencyKey: "order:o_123" });
+
+a.runId === b.runId; // true
+b.deduplicated;      // true
+```
+
+While a key is fresh, triggering with the same key returns the original run's
+handle with `deduplicated: true`. Runmill does not create a new run. Keys are
+scoped per environment and expire after 30 days.
+
+A failed run clears its idempotency key, so re-triggering after a
+failure starts a fresh run. Completed runs keep their key for the full TTL.
+
+## Environment gating with `enabled`
+
+```ts
+export const syncCrm = task({
+  id: "sync-crm",
+  enabled: (env) => env.isProduction, // don't touch the real CRM from previews
+  run: async () => { /* ... */ },
+});
+```
+
+The environment name resolves from `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`,
+then falls back to `"production"`. Workers Builds injects
+`WORKERS_CI_BRANCH`, so each branch can use a separate environment. `EnvInfo`
+gives your predicate `name`, `isProduction`, and the raw `vars`.
+
+A disabled task stays in the registry and appears in the dashboard. Existing
+runs can replay, but new triggers throw `TaskDisabledError`:
+
+```ts
+import { TaskDisabledError } from "runmill";
+
+try {
+  await syncCrm.trigger();
+} catch (err) {
+  if (err instanceof TaskDisabledError) {
+    // disabled in this environment
+  }
+}
+
+// Explicitly override the predicate for this trigger.
+await syncCrm.trigger(undefined, { force: true });
+```
+
+## Run context with `ctx.run` and `ctx.environment`
+
+Inside the task body, `ctx` tells the run about itself:
+
+```ts
+run: async (payload, ctx) => {
+  ctx.run.id;             // the run id (what the dashboard and APIs address)
+  ctx.run.taskId;         // "send-receipt"
+  ctx.run.queue;          // queue the run dispatched through
+  ctx.run.attempt;        // 1-indexed body attempt (run-level retries)
+  ctx.run.createdAt;      // trigger time as a Date, identical on every pass
+  ctx.run.tags;           // tags from the trigger
+  ctx.run.idempotencyKey; // if one was set
+  ctx.run.concurrencyKey; // queue lane, if the trigger set one
+
+  ctx.environment.name;         // "production", a branch name, ...
+  ctx.environment.isProduction;
+};
+```
+
+Everything on `ctx.run` remains stable across replay passes except `attempt`.
+That value counts body attempts and changes when Runmill retries the task body.
+Step retries use a separate counter passed to the step callback as
+`{ attempt }`. See [Steps and waits](/docs/concepts/steps-and-waits).
+
+## Ambient context with `withRunmill`
+
+Wrap your Worker's fetch handler once:
+
+```ts
+import { withRunmill } from "runmill";
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext) {
+    return withRunmill(env, ctx, async () => {
+      // These APIs read env from withRunmill:
+      // trigger(), runs.list(), wait.complete(), and schedules.*
+      await sendReceipt.trigger({ orderId: "o_1", to: "a@b.c" });
+      return new Response("ok");
+    });
+  },
+};
+```
+
+`withRunmill` stores `env` and `ctx.waitUntil` in `AsyncLocalStorage`, which
+requires the `nodejs_compat` compatibility flag. Runmill APIs read the Durable
+Object binding from that context. APIs that may run outside the wrapper also
+accept `{ env }`.

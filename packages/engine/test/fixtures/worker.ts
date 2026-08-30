@@ -1,0 +1,717 @@
+/** Test worker that exports a task registry and engine class for Miniflare. */
+import superjson from "superjson";
+import {
+  AbortRunError,
+  defineRunmill,
+  queueDOName,
+  type AlertChannel,
+  type AlertDelivery,
+  type BatchRunResult,
+  type RunId,
+  type TaskRegistry,
+  type TaskContext,
+} from "../../src/index";
+
+/**
+ * Walk every page of a settled batch's outcomes and report them the way the
+ * old array return did, so fixtures can assert on member order. Real callers
+ * page as far as they need; a fixture wants the lot.
+ */
+export async function batchOutputs(result: BatchRunResult): Promise<unknown[]> {
+  const outputs: unknown[] = [];
+  let cursor: number | undefined;
+  for (;;) {
+    const page = await result.outcomes({ cursor, limit: 50 });
+    for (const outcome of page.outcomes) {
+      outputs.push(outcome.ok ? outcome.output : `err:${outcome.error.name}`);
+    }
+    if (page.cursor === undefined) return outputs;
+    cursor = page.cursor;
+  }
+}
+
+// Module state lets fixtures simulate flaky externals and observe execution
+// across replay passes (singleWorker keeps one isolate per test run).
+export const counters: Record<string, number> = {};
+export const events: Array<{ tag: string; at: number; kind: "start" | "end" }> = [];
+export const laneEvents: Array<{ tag: string; at: number; kind: "start" | "end" }> = [];
+export const shardEvents: Array<{ tag: string; at: number; kind: "start" | "end" }> = [];
+const bump = (k: string) => (counters[k] = (counters[k] ?? 0) + 1);
+
+export const registry: TaskRegistry = {
+  simple: {
+    id: "simple",
+    run: async (payload: { n: number }) => payload.n * 2,
+  },
+
+  drip: {
+    id: "drip",
+    run: async (_p: null, { step, wait }: TaskContext) => {
+      const a = await step.do("a", () => {
+        bump("drip.a");
+        return "A";
+      });
+      await wait.for("2 days");
+      const b = await step.do("b", () => {
+        bump("drip.b");
+        return a + "B";
+      });
+      return b;
+    },
+  },
+
+  approval: {
+    id: "approval",
+    run: async (_p: null, { wait }: TaskContext) => {
+      const decision = await wait.forToken<{ ok: boolean; by: string }>({ id: "tok-1" });
+      return decision.ok ? `approved by ${decision.by}` : "rejected";
+    },
+  },
+
+  flaky: {
+    id: "flaky",
+    retry: { maxAttempts: 5, minDelay: "1s" },
+    run: async (_p: null, { step }: TaskContext) =>
+      step.do("unreliable", () => {
+        if (bump("flaky.attempts") < 3) throw new Error("transient outage");
+        return "recovered";
+      }),
+  },
+
+  "catch-sleep": {
+    id: "catch-sleep",
+    run: async (_p: null, { wait }: TaskContext) => {
+      try {
+        await wait.for("1 day");
+      } catch {
+        bump("catch-sleep.caught"); // must never happen
+      }
+      return "woke";
+    },
+  },
+
+  // Queue fixtures
+
+  /** Hold a queue slot for a fixed amount of wall time. */
+  slow: {
+    id: "slow",
+    run: async (payload: { tag: string }) => {
+      events.push({ tag: payload.tag, at: Date.now(), kind: "start" });
+      await new Promise((r) => setTimeout(r, 50));
+      events.push({ tag: payload.tag, at: Date.now(), kind: "end" });
+      return payload.tag;
+    },
+  },
+
+  /**
+   * Hold a slot for a configurable amount of wall time and record its window
+   * in a log of its own, so concurrency key tests never race the `events` log.
+   */
+  lane: {
+    id: "lane",
+    run: async (payload: { tag: string; ms?: number }) => {
+      laneEvents.push({ tag: payload.tag, at: Date.now(), kind: "start" });
+      await new Promise((r) => setTimeout(r, payload.ms ?? 50));
+      laneEvents.push({ tag: payload.tag, at: Date.now(), kind: "end" });
+      return payload.tag;
+    },
+  },
+
+  /** Hold a slot and record its window in a log of its own, for shard tests. */
+  "shard-work": {
+    id: "shard-work",
+    run: async (payload: { tag: string; ms?: number }) => {
+      shardEvents.push({ tag: payload.tag, at: Date.now(), kind: "start" });
+      await new Promise((r) => setTimeout(r, payload.ms ?? 50));
+      shardEvents.push({ tag: payload.tag, at: Date.now(), kind: "end" });
+      return payload.tag;
+    },
+  },
+
+  /** Child of `shard-parent`, dispatched through a sharded queue. */
+  "shard-child": {
+    id: "shard-child",
+    queue: "sharded-kids",
+    run: async (payload: { row: number }) => payload.row * 2,
+  },
+
+  /** Spawn a batch of children onto a sharded queue and collect their output. */
+  "shard-parent": {
+    id: "shard-parent",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.rows.map((row) => ({ taskId: "shard-child", payload: { row } }))
+      );
+      return batchOutputs(result);
+    },
+  },
+
+  /** Report the concurrency key the run dispatched under. */
+  "lane-info": {
+    id: "lane-info",
+    run: async (_p: null, ctx: TaskContext) => ctx.run.concurrencyKey ?? "none",
+  },
+
+  /** Park on a token derived from the run id. */
+  gate: {
+    id: "gate",
+    run: async (payload: { token: string }, { wait }: TaskContext) => {
+      await wait.forToken({ id: payload.token });
+      return `gated:${payload.token}`;
+    },
+  },
+
+  /** Park on a token from the payload and return the value it completed with. */
+  "gate-echo": {
+    id: "gate-echo",
+    run: async (payload: { token: string }, { wait }: TaskContext) => {
+      const decision = await wait.forToken<{ note: string }>({ id: payload.token });
+      return { token: payload.token, decision };
+    },
+  },
+
+  /** Park on a token that gives up after a timeout instead of waiting forever. */
+  "gate-timeout": {
+    id: "gate-timeout",
+    run: async (payload: { token: string; timeout: string }, { wait }: TaskContext) => {
+      try {
+        await wait.forToken({ id: payload.token, timeout: payload.timeout });
+        return "completed";
+      } catch {
+        return "timed-out";
+      }
+    },
+  },
+
+  /** Write logs and metadata for snapshot tests. */
+  observant: {
+    id: "observant",
+    run: async (_p: null, { step, logger, metadata }: TaskContext) => {
+      logger.info("starting", { n: 1 });
+      metadata.set("progress", 0.5);
+      await step.do("work", () => 1);
+      metadata.append("events", "worked");
+      metadata.append("events", "again");
+      logger.warn("done");
+      return "ok";
+    },
+  },
+
+  /** Log lines and stream chunks past the capped test class's limits. */
+  chatty: {
+    id: "chatty",
+    run: async (payload: { lines: number; chunks: number }, ctx: TaskContext) => {
+      for (let i = 0; i < payload.lines; i++) ctx.logger.info(`line ${i}`);
+      await ctx.stream(
+        "out",
+        Array.from({ length: payload.chunks }, (_, i) => `c${i}`)
+      );
+      return "ok";
+    },
+  },
+
+  /** Run one step per index, past the capped test class's span limit. */
+  "many-steps": {
+    id: "many-steps",
+    run: async (payload: { steps: number }, { step }: TaskContext) => {
+      for (let i = 0; i < payload.steps; i++) await step.do(`s${i}`, () => i);
+      return payload.steps;
+    },
+  },
+
+  /**
+   * Fail the body on this run's first attempt only. The counter is keyed by
+   * payload, so each run retries once however many runs came before it.
+   */
+  "retry-once": {
+    id: "retry-once",
+    retry: { maxAttempts: 3, minDelay: "50ms" },
+    run: async (payload: { key: string }) => {
+      if (bump(`retry-once.${payload.key}`) < 2) throw new Error("first attempt fails");
+      return `ok:${payload.key}`;
+    },
+  },
+
+  /** Append metadata after resuming so a live tail sees the append delta. */
+  appender: {
+    id: "appender",
+    run: async (payload: { token: string }, { wait, metadata }: TaskContext) => {
+      await wait.forToken({ id: payload.token });
+      metadata.append("events", "resumed");
+      return "ok";
+    },
+  },
+
+  /** Stream byte chunks, then return the chunk count. */
+  streamer: {
+    id: "streamer",
+    run: async (payload: { chunks: string[] }, ctx: TaskContext) => {
+      const encoder = new TextEncoder();
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const c of payload.chunks) controller.enqueue(encoder.encode(c));
+          controller.close();
+        },
+      });
+      const count = await ctx.stream("out", source);
+      return { count };
+    },
+  },
+
+  /** Wait on a token before streaming so tests can subscribe first. */
+  "stream-after-gate": {
+    id: "stream-after-gate",
+    run: async (payload: { token: string }, ctx: TaskContext) => {
+      await ctx.wait.forToken({ id: payload.token });
+      await ctx.stream("live", ["hel", "lo"]);
+      return "streamed";
+    },
+  },
+
+  /**
+   * Stream before a flaky step. Replay consumes a new source and overwrites
+   * stored chunks at the same indices. A shorter second pass must also trim
+   * the first pass's remaining chunks.
+   */
+  "stream-then-flaky": {
+    id: "stream-then-flaky",
+    retry: { minDelay: "50ms" },
+    run: async (_p: null, ctx: TaskContext) => {
+      const pass = bump("stream-then-flaky.pass");
+      await ctx.stream("gen", pass === 1 ? ["a", "b", "c"] : ["x", "y"]);
+      await ctx.step.do("save", () => {
+        if (bump("stream-then-flaky.save") < 2) throw new Error("flaky save");
+        return "saved";
+      });
+      return "done";
+    },
+  },
+
+  /** Child task used by trigger tests. */
+  "import-row": {
+    id: "import-row",
+    queue: "solo", // Share the parent's single-slot queue.
+    run: async (payload: { row: number }) => {
+      if (payload.row === 13) throw new AbortRunError("unlucky row");
+      bump("import-row.runs");
+      return payload.row * 100;
+    },
+  },
+
+  /** Spawn all gate children before awaiting their results. */
+  gather: {
+    id: "gather",
+    queue: "solo",
+    run: async (payload: { tokens: string[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.tokens.map((token) => ({ taskId: "gate", payload: { token } }))
+      );
+      return batchOutputs(result);
+    },
+  },
+
+  /** One member of a batch. A negative row fails without retrying. */
+  "batch-leaf": {
+    id: "batch-leaf",
+    queue: "batch-kids",
+    run: async (payload: { row: number }) => {
+      if (payload.row < 0) throw new AbortRunError("negative row");
+      return payload.row * 2;
+    },
+  },
+
+  /**
+   * Batch children and report the id the batch call minted alongside the
+   * totals and the member outputs, so a test can follow the id from the parent
+   * to the members and check the summary the parent woke with.
+   */
+  "batch-echo": {
+    id: "batch-echo",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.rows.map((row) => ({ taskId: "batch-leaf", payload: { row } }))
+      );
+      return {
+        batchId: result.batchId,
+        total: result.total,
+        succeeded: result.succeeded,
+        failed: result.failed,
+        canceled: result.canceled,
+        outputs: await batchOutputs(result),
+      };
+    },
+  },
+
+  /**
+   * Batch children and report only the summary, plus how many replay passes
+   * the parent took. The pass count is what the wake-once test reads: it must
+   * not grow with the member count.
+   */
+  "batch-wake": {
+    id: "batch-wake",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      ctx.logger.info("pass");
+      const result = await ctx.batchTriggerAndWait(
+        payload.rows.map((row) => ({ taskId: "batch-leaf", payload: { row } }))
+      );
+      return {
+        batchId: result.batchId,
+        total: result.total,
+        succeeded: result.succeeded,
+        failed: result.failed,
+        canceled: result.canceled,
+      };
+    },
+  },
+
+  /** A batch with one member naming a task the registry does not hold. */
+  "batch-unknown": {
+    id: "batch-unknown",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait([
+        ...payload.rows.map((row) => ({ taskId: "batch-leaf", payload: { row } })),
+        { taskId: "no-such-task", payload: {} },
+      ]);
+      const page = await result.outcomes({ limit: 50 });
+      return {
+        total: result.total,
+        succeeded: result.succeeded,
+        failed: result.failed,
+        errors: page.outcomes.filter((o) => !o.ok).map((o) => (o.ok ? "" : o.error.name)),
+      };
+    },
+  },
+
+  /** Start a batch without waiting for it and report the id straight away. */
+  "batch-fire": {
+    id: "batch-fire",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      const started = await ctx.batchTrigger(
+        payload.rows.map((row) => ({ taskId: "batch-leaf", payload: { row } }))
+      );
+      return started;
+    },
+  },
+
+  /** Batch members that park on a token, so a test can cancel the parent. */
+  "batch-gate": {
+    id: "batch-gate",
+    run: async (payload: { tokens: string[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.tokens.map((token) => ({ taskId: "gate", payload: { token } }))
+      );
+      return { total: result.total, canceled: result.canceled };
+    },
+  },
+
+  /** Await children on the same single-slot queue as their parent. */
+  "import-csv": {
+    id: "import-csv",
+    queue: "solo",
+    run: async (payload: { rows: number[] }, ctx: TaskContext) => {
+      const results = [];
+      for (const row of payload.rows) {
+        results.push(await ctx.triggerAndWait("import-row", { row }));
+      }
+      const ok = results.filter((r) => r.ok).map((r) => (r as { output: number }).output);
+      const failed = results.filter((r) => !r.ok).length;
+      return { ok, failed };
+    },
+  },
+
+  /** Bottom of the three-level chain used by parentage tests. */
+  "chain-leaf": {
+    id: "chain-leaf",
+    run: async () => "leaf",
+  },
+
+  /** Middle of the chain: a child that awaits a child of its own. */
+  "chain-mid": {
+    id: "chain-mid",
+    run: async (_p: null, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("chain-leaf", null);
+      return result.ok ? `mid:${String(result.output)}` : "mid:failed";
+    },
+  },
+
+  /** Top of the chain, and the root every run under it should report. */
+  "chain-top": {
+    id: "chain-top",
+    run: async (_p: null, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("chain-mid", null);
+      return result.ok ? `top:${String(result.output)}` : "top:failed";
+    },
+  },
+
+  /** Call a Date method on the schedule tick payload. */
+  "tick-log": {
+    id: "tick-log",
+    run: async (payload: { scheduledAt: Date }) => payload.scheduledAt.toISOString(),
+  },
+
+  /** Fail immediately to add a row to failed-run listings. */
+  boom: {
+    id: "boom",
+    run: async () => {
+      throw new AbortRunError("kaboom");
+    },
+  },
+
+  /** Report the size of the payload the body actually received. */
+  "payload-size": {
+    id: "payload-size",
+    run: async (payload: { blob: string }) => payload.blob.length,
+  },
+
+  /** Return a value of the requested size. */
+  "big-output": {
+    id: "big-output",
+    run: async (payload: { size: number }) => "y".repeat(payload.size),
+  },
+
+  /**
+   * Memoize a large step result, sleep, and report the result read back on the
+   * next pass.
+   */
+  "big-step": {
+    id: "big-step",
+    run: async (payload: { size: number }, { step, wait }: TaskContext) => {
+      const blob = await step.do("blob", () => "z".repeat(payload.size));
+      await wait.for("1h");
+      return { length: blob.length, head: blob.slice(0, 4) };
+    },
+  },
+
+  /** Record when the queue dispatches this task. */
+  record: {
+    id: "record",
+    run: async (payload: { tag: string }) => {
+      events.push({ tag: payload.tag, at: Date.now(), kind: "start" });
+      return payload.tag;
+    },
+  },
+
+  /** Retry one step once, so a trace holds two executions of the same step. */
+  "trace-steps": {
+    id: "trace-steps",
+    retry: { maxAttempts: 3, minDelay: "50ms" },
+    run: async (_p: null, { step }: TaskContext) =>
+      step.do("unreliable", () => {
+        if (bump("trace-steps.attempts") < 2) throw new Error("transient outage");
+        return "recovered";
+      }),
+  },
+
+  /** Park between two steps, so a trace holds one wait span. */
+  "trace-wait": {
+    id: "trace-wait",
+    run: async (_p: null, { step, wait }: TaskContext) => {
+      await step.do("prep", () => "ready");
+      await wait.for("2 days");
+      return step.do("after", () => "done");
+    },
+  },
+
+  /** Fail the task body twice, outside any step, then succeed. */
+  "body-flaky": {
+    id: "body-flaky",
+    retry: { maxAttempts: 3, minDelay: "50ms" },
+    run: async () => {
+      const attempt = bump("body-flaky.attempts");
+      if (attempt < 3) throw new Error(`body outage ${attempt}`);
+      return `recovered on ${attempt}`;
+    },
+  },
+
+  /** Await one child, for the smallest parent-child trace. */
+  "parent-one": {
+    id: "parent-one",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("simple", { n: payload.n });
+      return result.ok ? result.output : `err:${result.error.name}`;
+    },
+  },
+
+  /**
+   * Trigger a child without awaiting it, the way the SDK does from inside a
+   * task body: straight to the queue, naming this run as the parent.
+   */
+  "fire-and-forget": {
+    id: "fire-and-forget",
+    run: async (payload: { n: number }, ctx: TaskContext<{ RUNMILL: DurableObjectNamespace }>) => {
+      const envName = ctx.environment.name;
+      const ns = ctx.env.RUNMILL;
+      const stub = ns.get(ns.idFromName(queueDOName(envName, "ff-kids"))) as unknown as {
+        enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
+      };
+      const { runId } = await stub.enqueue({
+        env: envName,
+        queue: "ff-kids",
+        taskId: "simple",
+        payload: superjson.stringify({ n: payload.n }),
+        parentRunId: ctx.run.id,
+      });
+      return runId;
+    },
+  },
+
+  /** Exhaust retries so alert tests can count final-failure events. */
+  "always-broken": {
+    id: "always-broken",
+    retry: { maxAttempts: 2, minDelay: "50ms" },
+    run: async (_p: null, { step }: TaskContext) =>
+      step.do("call", () => {
+        bump("always-broken.attempts");
+        throw new Error("permanent outage");
+      }),
+  },
+};
+
+export const TestRunmill = defineRunmill(registry, {
+  binding: "RUNMILL",
+  queues: {
+    solo: { concurrency: 1 },
+    duo: { concurrency: 2 },
+    throttled: { rateLimit: { max: 2, per: 10_000 } },
+    "throttled-solo": { concurrency: 1, rateLimit: { max: 10, per: 10_000 } },
+    "throttled-one": { rateLimit: { max: 1, per: 10_000 } },
+    // Two shards with a total concurrency of 2, so each shard runs one at a time.
+    sharded: { concurrency: 2, shards: 2 },
+    "sharded-kids": { concurrency: 4, shards: 2 },
+    "batch-kids": { concurrency: 4 },
+  },
+  leaseTimeoutMs: 1_000, // fast zombie recovery under test reloads
+});
+
+/**
+ * Batch pacing turned down to nothing: three members per append RPC and two
+ * per drain tick. A batch of a handful of members then exercises several
+ * appends and several alarm ticks, which is what the chunking path needs
+ * proving and what thousands of real runs would otherwise cost.
+ */
+export const TestRunmillBatch = defineRunmill(registry, {
+  binding: "RUNMILL_BATCH",
+  leaseTimeoutMs: 1_000,
+  queues: { "batch-kids": { concurrency: 4 } },
+  batch: { appendChunk: 3, createChunk: 2 },
+});
+
+/**
+ * Short batch retention in a namespace of its own, so the prune that removes a
+ * settled batch's storage can be watched without waiting fourteen days and
+ * without deleting the batches every other test is asserting on. Three seconds
+ * is long enough to read the live object first and short enough to wait out.
+ */
+export const TestRunmillBatchPrune = defineRunmill(registry, {
+  binding: "RUNMILL_BATCH_PRUNE",
+  leaseTimeoutMs: 1_000,
+  queues: { "batch-kids": { concurrency: 4 } },
+  retention: { completedRuns: "3s", failedRuns: "60d" },
+});
+
+/**
+ * Bulk action pacing turned down to nothing: one index target scanned per
+ * resolve tick and two targets acted on per drain tick. A handful of runs then
+ * exercises several resolve ticks and several drain ticks, which is what the
+ * paging and the resume cursor need proving.
+ */
+export const TestRunmillBulk = defineRunmill(registry, {
+  binding: "RUNMILL_BULK",
+  leaseTimeoutMs: 1_000,
+  bulk: { resolveSlice: 1, actChunk: 2 },
+});
+
+/**
+ * A second engine class has short retention periods and R2 archival in its own
+ * namespace. This keeps retention from deleting runs created by other tests.
+ */
+export const TestRunmillPrune = defineRunmill(registry, {
+  binding: "RUNMILL_PRUNE",
+  leaseTimeoutMs: 1_000,
+  retention: { completedRuns: "300ms", failedRuns: "600ms", archiveTo: "R2_ARCHIVE" },
+});
+
+/**
+ * Spill tests use a low threshold so ordinary test payloads stay inline and
+ * only the values a test makes large reach R2.
+ */
+export const TestRunmillSpill = defineRunmill(registry, {
+  binding: "RUNMILL_SPILL",
+  leaseTimeoutMs: 1_000,
+  payloads: { spillTo: "R2_PAYLOADS", threshold: 256 },
+});
+
+/** Small log, stream, and span caps, so tests can watch rows drop. */
+export const TestRunmillCaps = defineRunmill(registry, {
+  binding: "RUNMILL_CAPS",
+  leaseTimeoutMs: 1_000,
+  logs: { keep: 3 },
+  streams: { keep: 2 },
+  trace: { keep: 3 },
+});
+
+/** Spilling plus short retention, to watch the vacuum remove R2 objects. */
+export const TestRunmillSpillPrune = defineRunmill(registry, {
+  binding: "RUNMILL_SPILL_PRUNE",
+  leaseTimeoutMs: 1_000,
+  payloads: { spillTo: "R2_PAYLOADS", threshold: 256 },
+  retention: { completedRuns: "300ms", failedRuns: "600ms", archiveTo: "R2_ARCHIVE" },
+});
+
+/**
+ * A third engine class uses capture channels and a short throttle window for
+ * alert tests. Tests and Durable Objects share one isolate under `singleWorker`.
+ */
+export const alertDeliveries: Array<{ channel: string; delivery: AlertDelivery }> = [];
+const capture = (name: string): AlertChannel => ({
+  type: "capture",
+  send: async (delivery) => {
+    alertDeliveries.push({ channel: name, delivery });
+  },
+});
+
+/** Failures the `flaky` alert channel raises before it starts capturing. */
+export const flakyAlertFailures = { remaining: 0 };
+
+export const TestRunmillAlert = defineRunmill(registry, {
+  binding: "RUNMILL_ALERT",
+  leaseTimeoutMs: 1_000,
+  queues: {
+    // Two shards with a depth rule of 4, so each shard alerts at 2.
+    "depth-shards": { shards: 2 },
+  },
+  alerts: {
+    channels: {
+      ops: capture("ops"),
+      team: capture("team"),
+      broken: {
+        type: "broken",
+        send: async () => {
+          throw new Error("webhook down");
+        },
+      },
+      flaky: {
+        type: "flaky",
+        send: async (delivery) => {
+          if (flakyAlertFailures.remaining > 0) {
+            flakyAlertFailures.remaining--;
+            throw new Error("flaky webhook down");
+          }
+          alertDeliveries.push({ channel: "flaky", delivery });
+        },
+      },
+    },
+    rules: [
+      { on: "run.failed", channels: ["ops"], throttle: "400ms" },
+      { on: "schedule.missed", channels: ["ops", "team"] },
+      { on: "queue.depth", channels: ["ops"], queue: "depthq", threshold: 3 },
+      { on: "queue.depth", channels: ["ops"], queue: "depth-shards", threshold: 4 },
+      { on: "queue.depth", channels: ["flaky"], queue: "outboxq", threshold: 1 },
+      { on: "queue.depth", channels: ["broken"], queue: "deadq", threshold: 1 },
+    ],
+  },
+});
+
+export default {
+  fetch: () => new Response("runmill test worker"),
+};

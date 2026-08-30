@@ -1,0 +1,126 @@
+---
+title: Realtime
+description: Subscribe to run and tag updates over WebSocket with scoped browser tokens.
+---
+
+The handler serves WebSocket feeds for runs and tags. The dashboard, React
+hooks, and `runmill/client` use these two routes:
+
+- `GET {basePath}/api/runs/:id/stream` sends one run's status, metadata, and
+  stream chunks.
+- `GET {basePath}/api/tags/:tag/stream` sends a live list of runs with one tag.
+
+Both routes send a snapshot first and then deltas. A client that connects
+after a run starts receives the persisted state before live changes.
+
+## Run subscription events
+
+| Event | Meaning |
+|---|---|
+| `snapshot` | The current status, steps, metadata, tags, output, and stored stream chunks |
+| `status` | A status change. Completion includes decoded output, and failure includes the error |
+| `metadata` | One key and its new full value after `metadata.set` |
+| `metadata-append` | One key and the single element added by `metadata.append` |
+| `stream` | One indexed chunk of a named stream |
+| `stream-end` | A closed stream and its final chunk count |
+
+A tag subscription first sends a `snapshot` of its current rows. It then sends
+`run` events as runs appear or change status, and a `remove` event when
+retention deletes a run.
+
+The client decodes SuperJSON values, including `Date`, `Map`, and `BigInt`, in
+outputs and metadata. It appends a `metadata-append` element to the value it
+already holds, so a long list never travels again on every append.
+
+## `RunSubscription` and `TagSubscription`
+
+The React hooks use these classes from `runmill/client`. Applications outside
+React can use them directly:
+
+```ts
+import { RunSubscription, TagSubscription } from "runmill/client";
+
+const sub = new RunSubscription<{ reportId: string }>(runId, {
+  baseUrl: "/admin/runmill", // relative URLs resolve against the page
+  accessToken: token,        // scoped public token
+  // Override connect in tests or runtimes without the browser WebSocket constructor.
+});
+
+const unsubscribe = sub.subscribe(() => {
+  const { run, streams, error } = sub.getSnapshot();
+  // status, metadata, typed output, and stream chunks are available here
+});
+
+// later
+unsubscribe();
+sub.close();
+```
+
+`subscribe` accepts a listener and returns an unsubscribe function.
+`getSnapshot` returns the current immutable state, so both classes work with
+`useSyncExternalStore`. `RunSubscription` returns `{ run?, streams, error? }`.
+`TagSubscription` returns `{ runs, error? }` with runs ordered by newest update.
+
+## Public tokens
+
+`RUNMILL_API_KEY` grants admin access and must stay on the backend. Give the
+browser a short-lived HS256 token limited to one resource:
+
+```ts
+import { publicToken } from "runmill";
+
+await publicToken({ run: runId }, { expiresIn: "15m" });  // read one run
+await publicToken({ tag: `org:${orgId}` });               // read one tag's live list
+await publicToken({ trigger: "generate-report" });        // trigger one task
+```
+
+`expiresIn` defaults to `"15m"`. Every `trigger()` also returns a token for
+reading that run as `run.publicAccessToken`, so a backend route can return it
+without calling `publicToken`:
+
+```ts
+const run = await generateReport.trigger({ prompt });
+return Response.json({ runId: run.runId, token: run.publicAccessToken });
+```
+
+The trigger option `publicTokenExpiresIn` controls that token's lifetime and
+defaults to `"15m"`. Use `run.publicToken({ expiresIn })` to mint another run
+token, or `publicToken(...)` for a tag, trigger, or waitpoint scope.
+
+Runmill signs tokens with `RUNMILL_SIGNING_KEY` and falls back to
+`RUNMILL_API_KEY`. `publicToken` throws if neither value is set. It reads the
+Worker environment from `withRunmill`. Pass `{ env }` when there is no ambient
+context.
+
+Tokens include the environment name and work only in that environment. The
+scope must also match the requested resource. A mismatched run or tag returns
+`401`.
+
+### WebSocket authentication
+
+The handler accepts a token in `Authorization: Bearer <token>` or the
+`?token=<token>` query parameter. Browser WebSocket constructors cannot set
+upgrade headers, so the subscription classes append the query parameter.
+
+The query parameter carries scoped tokens only. `RUNMILL_API_KEY` presented
+there returns `401`, because URLs reach logs, referrers, and copied links.
+A backend that holds the key can exchange it for a scoped token through
+`POST {basePath}/api/tokens`, which is what the dashboard does before opening
+a WebSocket.
+
+### Tokens returned after browser triggers
+
+A trigger token can start only its named task and cannot read runs. A
+successful trigger response includes a run token with the same expiry:
+
+```jsonc
+// POST {basePath}/api/tasks/generate-report/trigger  (Bearer: trigger token)
+{ "runId": "...", "deduplicated": false, "token": "...run-read JWT..." }
+```
+
+`useTaskTrigger` uses the trigger token for the POST and the returned run token
+for the subscription. Using the trigger token with another task returns `401`.
+
+`verifyPublicToken(token, secret)` returns the claims `scope`, `env`, `iat`,
+and `exp`, or `undefined` if verification fails. It does not throw. `iat` and
+`exp` use RFC 7519 NumericDate values in epoch seconds.

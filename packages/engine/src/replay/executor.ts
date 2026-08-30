@@ -1,0 +1,817 @@
+import superjson from "superjson";
+import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "../errors";
+import { parseDuration, type DurationInput } from "../duration";
+import { hashStepId } from "../hash";
+import { newBatchId, newRunId, type BatchId, type RunId } from "../id";
+import { deserializeError, serializeError } from "../serialize";
+import { byteLength } from "../storage/spill";
+import {
+  decodeBatchOutcome,
+  type BatchMemberOptions,
+  type BatchMemberSpec,
+  type BatchOutcomePage,
+  type BatchOutcomeQuery,
+  type BatchRunResult,
+  type BatchTriggerResult,
+} from "../batch";
+import type {
+  ChildResult,
+  MemoEntry,
+  ReplayOptions,
+  ReplayOutcome,
+  ResolvedRetry,
+  RetryOptions,
+  SpanEvent,
+  StepOptions,
+  TaskContext,
+  TokenOptions,
+} from "./types";
+
+export const DEFAULT_RETRY: ResolvedRetry = {
+  maxAttempts: 3,
+  backoff: "exponential",
+  minDelayMs: 5_000,
+  maxDelayMs: 600_000,
+};
+
+export function resolveRetry(base: ResolvedRetry, override?: RetryOptions): ResolvedRetry {
+  if (!override) return base;
+  return {
+    maxAttempts: override.maxAttempts ?? base.maxAttempts,
+    backoff: override.backoff ?? base.backoff,
+    minDelayMs: override.minDelay !== undefined ? parseDuration(override.minDelay) : base.minDelayMs,
+    maxDelayMs: override.maxDelay !== undefined ? parseDuration(override.maxDelay) : base.maxDelayMs,
+  };
+}
+
+/** Delay before the (attempt+1)th try, after `attempt` failures. */
+export function backoffDelay(retry: ResolvedRetry, attempt: number): number {
+  if (retry.backoff === "fixed") return retry.minDelayMs;
+  return Math.min(retry.minDelayMs * 2 ** (attempt - 1), retry.maxDelayMs);
+}
+
+/**
+ * Run one replay pass by invoking the task function against its memo.
+ * Completed steps return cached results. The first unfinished sleep, retry
+ * delay, or token wait suspends the pass.
+ *
+ * Parking leaves its promise unsettled, so user error handling cannot catch
+ * suspension as an exception. The executor returns the suspension outcome
+ * through a second promise raced against the task body. Engine calls made by
+ * code that continues after suspension are skipped and produce a warning.
+ */
+export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promise<ReplayOutcome> {
+  const { store, now } = opts;
+  const warn = opts.warn ?? (() => {});
+  const taskRetry = resolveRetry(DEFAULT_RETRY, opts.retry);
+  const runAttempts = opts.runAttempts ?? 0;
+
+  const entries = new Map<string, MemoEntry>();
+  for (const e of store.all()) entries.set(e.key, e);
+
+  const counters = new Map<string, number>();
+  const encountered = new Set<string>();
+  let seq = 0;
+  let closed = false; // a suspension won this pass
+  let done = false; // the pass returned (any outcome)
+  let driftWarned = false;
+  let executing: string | null = null;
+
+  let onSuspend!: (o: ReplayOutcome) => void;
+  const suspensionP = new Promise<ReplayOutcome>((r) => (onSuspend = r));
+
+  const never = () => new Promise<never>(() => {});
+
+  function suspend(outcome: ReplayOutcome): Promise<never> {
+    if (!closed && !done) {
+      closed = true;
+      onSuspend(outcome);
+    }
+    return never();
+  }
+
+  function nextKey(id: string): { key: string; mySeq: number } {
+    const n = counters.get(id) ?? 0;
+    counters.set(id, n + 1);
+    return { key: `${hashStepId(id)}#${n}`, mySeq: seq++ };
+  }
+
+  function persist(entry: MemoEntry): void {
+    entries.set(entry.key, entry);
+    store.put(entry);
+  }
+
+  const emitSpan = opts.emitSpan ?? (() => {});
+
+  /**
+   * Span of a parked operation. A child-completion token reports the child it
+   * waits for, so the trace can link the two runs. `startedAt` is the memo
+   * entry's creation time, which is the moment the run parked, even when the
+   * span closes on a later pass.
+   */
+  function waitSpan(entry: MemoEntry, patch: Partial<SpanEvent>): SpanEvent {
+    const childRunId = entry.tokenId?.startsWith("$child:")
+      ? (entry.tokenId.slice("$child:".length) as RunId)
+      : undefined;
+    return {
+      key: entry.key,
+      kind: childRunId !== undefined ? "child" : "wait",
+      name: entry.id,
+      execution: 1,
+      startedAt: entry.createdAt,
+      status: "waiting",
+      childRunId,
+      resumeAt: entry.resumeAt,
+      tokenId: entry.tokenId,
+      ...patch,
+    };
+  }
+
+  function checkDrift(entry: MemoEntry, mySeq: number): void {
+    encountered.add(entry.key);
+    if (entry.seq < 0) {
+      // Pre-created entry (batch child token) meeting its await for the
+      // first time. Assign its real position without reporting order drift.
+      entry.seq = mySeq;
+      persist(entry);
+      return;
+    }
+    if (!driftWarned && entry.seq !== mySeq) {
+      driftWarned = true;
+      warn(
+        `step order drift: "${entry.id}" was recorded at position ${entry.seq}, ` +
+          `now encountered at ${mySeq}. Memoized results are matched by id, not ` +
+          `position, so the cached result is still valid. Review the deploy if the reorder was unexpected.`
+      );
+    }
+  }
+
+  function closedGuard(what: string): boolean {
+    if (!closed && !done) return false;
+    warn(
+      `${what} called after the run suspended. This code continued past a wait, ` +
+        `for example through Promise.race. The engine skipped the call.`
+    );
+    return true;
+  }
+
+  /**
+   * Hand an oversized result to the host, which returns the reference stored
+   * in its place. Results that fit report no work, so persisting a normal step
+   * stays in the same turn as its callback.
+   */
+  function hostSpill(result: string): Promise<string> | undefined {
+    const threshold = opts.spillThreshold;
+    if (!opts.spillValue || threshold === undefined) return undefined;
+    if (byteLength(result) <= threshold) return undefined;
+    return opts.spillValue("step", result);
+  }
+
+  async function attemptStep(
+    entry: MemoEntry,
+    stepOpts: StepOptions,
+    fn: (step: { attempt: number }) => unknown
+  ): Promise<unknown> {
+    if (executing !== null) {
+      throw new EngineError(
+        `parallel steps are not supported: step "${entry.id}" started while ` +
+          `"${executing}" was still executing. Await each step sequentially.`
+      );
+    }
+    executing = entry.id;
+    entry.attempts += 1;
+    const execution = entry.attempts;
+    const startedAt = now();
+    const stepSpan = (patch: Partial<SpanEvent>): SpanEvent => ({
+      key: entry.key,
+      kind: "step",
+      name: entry.id,
+      execution,
+      startedAt,
+      status: "running",
+      ...patch,
+    });
+    emitSpan(stepSpan({}));
+    try {
+      const injected = opts.injectStepFailure?.(entry.id, entry.attempts);
+      if (injected) throw injected;
+      const value = await fn({ attempt: entry.attempts });
+      if (closed || done) {
+        emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
+        warn(`step "${entry.id}" finished after the run suspended; its result was discarded for this pass`);
+        return never();
+      }
+      const result = superjson.stringify(value);
+      const spilled = hostSpill(result);
+      entry.status = "completed";
+      entry.result = spilled === undefined ? result : await spilled;
+      entry.error = undefined;
+      entry.resumeAt = undefined;
+      persist(entry);
+      emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
+      return value;
+    } catch (err) {
+      if (closed || done) {
+        emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
+        return never();
+      }
+      if (err instanceof AbortRunError) {
+        entry.status = "failed";
+        entry.aborted = true;
+        entry.error = serializeError(err);
+        persist(entry);
+        emitSpan(stepSpan({ endedAt: now(), status: "failed", error: entry.error }));
+        throw err;
+      }
+      if (err instanceof EngineError) {
+        emitSpan(stepSpan({ endedAt: now(), status: "failed", error: serializeError(err) }));
+        throw err;
+      }
+      const retry = resolveRetry(taskRetry, stepOpts.retry);
+      if (entry.attempts >= retry.maxAttempts) {
+        entry.status = "failed";
+        entry.error = serializeError(err);
+        persist(entry);
+        emitSpan(stepSpan({ endedAt: now(), status: "failed", error: entry.error }));
+        throw new StepError(entry.id, err, entry.attempts);
+      }
+      const resumeAt = now() + backoffDelay(retry, entry.attempts);
+      entry.status = "pending";
+      entry.resumeAt = resumeAt;
+      entry.error = serializeError(err);
+      persist(entry);
+      emitSpan(stepSpan({ endedAt: now(), status: "failed", error: entry.error, resumeAt }));
+      return suspend({ type: "suspended", reason: "retry", key: entry.key, resumeAt, runAttempts });
+    } finally {
+      executing = null;
+    }
+  }
+
+  function stepDo(id: string, optsOrFn: unknown, maybeFn?: unknown): Promise<unknown> {
+    const stepOpts: StepOptions = typeof optsOrFn === "function" ? {} : ((optsOrFn as StepOptions) ?? {});
+    const fn = (typeof optsOrFn === "function" ? optsOrFn : maybeFn) as
+      | ((step: { attempt: number }) => unknown)
+      | undefined;
+    if (typeof fn !== "function") {
+      return Promise.reject(new EngineError(`step.do("${id}") requires a function`));
+    }
+    if (closedGuard(`step.do("${id}")`)) return never();
+
+    const { key, mySeq } = nextKey(id);
+    const existing = entries.get(key);
+    if (existing) {
+      checkDrift(existing, mySeq);
+      if (existing.status === "completed") {
+        return Promise.resolve(superjson.parse(existing.result!));
+      }
+      if (existing.status === "failed") {
+        if (existing.aborted) {
+          return Promise.reject(new AbortRunError(existing.error?.message ?? "aborted"));
+        }
+        return Promise.reject(new StepError(id, deserializeError(existing.error), existing.attempts));
+      }
+      // This retry was scheduled by an earlier pass.
+      if (existing.resumeAt !== undefined && existing.resumeAt > now()) {
+        return suspend({
+          type: "suspended",
+          reason: "retry",
+          key,
+          resumeAt: existing.resumeAt,
+          runAttempts,
+        });
+      }
+      return attemptStep(existing, stepOpts, fn);
+    }
+
+    const entry: MemoEntry = {
+      key,
+      id,
+      kind: "step",
+      seq: mySeq,
+      status: "pending",
+      attempts: 0,
+      createdAt: now(),
+    };
+    encountered.add(key);
+    entries.set(key, entry);
+    return attemptStep(entry, stepOpts, fn);
+  }
+
+  function parkSleep(id: string, resumeAtOf: () => number): Promise<void> {
+    if (closedGuard(`wait ("${id}")`)) return never();
+    const { key, mySeq } = nextKey(id);
+    const existing = entries.get(key);
+    if (existing) {
+      checkDrift(existing, mySeq);
+      if (existing.status === "completed") return Promise.resolve();
+      if (existing.resumeAt !== undefined && existing.resumeAt <= now()) {
+        existing.status = "completed";
+        persist(existing);
+        emitSpan(waitSpan(existing, { endedAt: now(), status: "completed" }));
+        return Promise.resolve();
+      }
+      return suspend({
+        type: "suspended",
+        reason: "sleep",
+        key,
+        resumeAt: existing.resumeAt,
+        runAttempts,
+      });
+    }
+    const resumeAt = resumeAtOf();
+    const entry: MemoEntry = {
+      key,
+      id,
+      kind: "sleep",
+      seq: mySeq,
+      status: "pending",
+      attempts: 0,
+      resumeAt,
+      createdAt: now(),
+    };
+    encountered.add(key);
+    if (resumeAt <= now()) {
+      entry.status = "completed";
+      persist(entry);
+      emitSpan(waitSpan(entry, { endedAt: now(), status: "completed" }));
+      return Promise.resolve();
+    }
+    persist(entry);
+    emitSpan(waitSpan(entry, {}));
+    return suspend({ type: "suspended", reason: "sleep", key, resumeAt, runAttempts });
+  }
+
+  function forToken(tokenOpts: TokenOptions = {}): Promise<unknown> {
+    const stepId = tokenOpts.id !== undefined ? `$token:${tokenOpts.id}` : "$token";
+    if (closedGuard(`wait.forToken ("${stepId}")`)) return never();
+    const { key, mySeq } = nextKey(stepId);
+    const existing = entries.get(key);
+    if (existing) {
+      checkDrift(existing, mySeq);
+      if (existing.status === "completed") {
+        emitSpan(waitSpan(existing, { endedAt: now(), status: "completed" }));
+        return Promise.resolve(superjson.parse(existing.result!));
+      }
+      if (existing.status === "failed") {
+        emitSpan(waitSpan(existing, { endedAt: now(), status: "failed", error: existing.error }));
+        return Promise.reject(new WaitpointTimeoutError(existing.tokenId));
+      }
+      if (existing.resumeAt !== undefined && existing.resumeAt <= now()) {
+        const err = new WaitpointTimeoutError(existing.tokenId);
+        existing.status = "failed";
+        existing.error = serializeError(err);
+        persist(existing);
+        emitSpan(waitSpan(existing, { endedAt: now(), status: "failed", error: existing.error }));
+        return Promise.reject(err);
+      }
+      return suspend({
+        type: "suspended",
+        reason: "token",
+        key,
+        resumeAt: existing.resumeAt,
+        runAttempts,
+      });
+    }
+    const entry: MemoEntry = {
+      key,
+      id: stepId,
+      kind: "token",
+      seq: mySeq,
+      status: "pending",
+      attempts: 0,
+      tokenId: tokenOpts.id ?? key,
+      resumeAt: tokenOpts.timeout !== undefined ? now() + parseDuration(tokenOpts.timeout) : undefined,
+      createdAt: now(),
+    };
+    encountered.add(key);
+    persist(entry);
+    emitSpan(waitSpan(entry, {}));
+    return suspend({ type: "suspended", reason: "token", key, resumeAt: entry.resumeAt, runAttempts });
+  }
+
+  /**
+   * Create every child-completion token before the parent awaits a child. A
+   * later child can then settle while the parent waits for an earlier sibling.
+   * A sequence of -1 marks a token the task body has not awaited yet.
+   */
+  function preCreateChildToken(childRunId: RunId): void {
+    const stepId = `$token:$child:${childRunId}`;
+    const key = `${hashStepId(stepId)}#0`;
+    if (entries.has(key)) return;
+    const entry: MemoEntry = {
+      key,
+      id: stepId,
+      kind: "token",
+      seq: -1,
+      status: "pending",
+      attempts: 0,
+      tokenId: `$child:${childRunId}`,
+      createdAt: now(),
+    };
+    encountered.add(key);
+    persist(entry);
+    // The child span opens where the child was triggered, not where the parent
+    // awaits it, so a batch shows every child starting together.
+    emitSpan(waitSpan(entry, {}));
+  }
+
+  /**
+   * Create the waitpoint a batch parks on, ahead of awaiting it. This is the
+   * same pre-created-entry pattern single children use, and it is what makes a
+   * batch that settles before its parent parks safe: the entry the batch
+   * object completes already exists by the time the batch can finish.
+   */
+  function preCreateBatchToken(batchId: BatchId): void {
+    const stepId = `$token:$batch:${batchId}`;
+    const key = `${hashStepId(stepId)}#0`;
+    if (entries.has(key)) return;
+    const entry: MemoEntry = {
+      key,
+      id: stepId,
+      kind: "token",
+      seq: -1,
+      status: "pending",
+      attempts: 0,
+      tokenId: `$batch:${batchId}`,
+      createdAt: now(),
+    };
+    encountered.add(key);
+    persist(entry);
+    emitSpan(waitSpan(entry, {}));
+  }
+
+  /**
+   * Create the children of one `triggerAndWait`. A single child is not a batch
+   * and mints no batch id: it keeps the memoized spawn that hands the run ids
+   * back and settles against its parent directly.
+   */
+  async function spawnMany(
+    items: Array<{ taskId: string; payload: unknown }>
+  ): Promise<RunId[]> {
+    if (!opts.spawnChildren) {
+      throw new EngineError(
+        "triggerAndWait is unavailable because this execution host cannot enqueue child runs"
+      );
+    }
+    const spawn = opts.spawnChildren;
+    // Memoizing the spawn creates each child once across replay passes.
+    const memoized = await stepDo("$spawn", async () => {
+      const generated = items.map(() => newRunId());
+      await spawn(
+        items.map((item, i) => ({
+          childRunId: generated[i]!,
+          taskId: item.taskId,
+          payload: superjson.stringify(item.payload),
+        }))
+      );
+      return { runIds: generated };
+    });
+    const runIds = legacySpawn(memoized)?.runIds ?? [];
+    for (const id of runIds) preCreateChildToken(id);
+    return runIds;
+  }
+
+  async function triggerAndWait(taskId: string, payload: unknown): Promise<unknown> {
+    const [childRunId] = await spawnMany([{ taskId, payload }]);
+    // The child's terminal state completes this token (see run DO).
+    return forToken({ id: `$child:${childRunId}` });
+  }
+
+  type BatchItem = { taskId: string; payload: unknown; options?: BatchMemberOptions };
+
+  const encodeMembers = (items: BatchItem[]): BatchMemberSpec[] =>
+    items.map((item) => ({
+      taskId: item.taskId,
+      payload: superjson.stringify(item.payload),
+      options: item.options,
+    }));
+
+  /**
+   * Read back a spawn memo an engine before storage v15 wrote: either the bare
+   * array of run ids, or `{ batchId, runIds }`. A run holding one of those
+   * keeps the child-per-waitpoint path it started on, because its children
+   * were enqueued to settle against it and no batch object exists for them.
+   */
+  function legacySpawn(memoized: unknown): { batchId?: BatchId; runIds: RunId[] } | undefined {
+    if (Array.isArray(memoized)) return { runIds: memoized as RunId[] };
+    const record = memoized as { batchId?: BatchId; runIds?: unknown } | null;
+    if (record && Array.isArray(record.runIds)) {
+      return { batchId: record.batchId, runIds: record.runIds as RunId[] };
+    }
+    return undefined;
+  }
+
+  /** Stream one batch's members into its object and seal it, exactly once. */
+  async function sealBatch(items: BatchItem[], waited: boolean): Promise<unknown> {
+    // The appends and the seal are the side effect the memo guards, so the
+    // whole streaming sequence happens inside the step. The memo that survives
+    // is a few dozen bytes at any batch size. The host hook is required only
+    // when the step actually runs, so a run replaying a batch an older engine
+    // already created never needs it.
+    return stepDo("$spawn", async () => {
+      const create = opts.createBatch;
+      if (!create) {
+        throw new EngineError(
+          "batch triggers are unavailable because this execution host cannot create batches"
+        );
+      }
+      const batchId = newBatchId();
+      await create({
+        batchId,
+        members: encodeMembers(items),
+        waitToken: waited ? `$batch:${batchId}` : undefined,
+      });
+      return { batchId, total: items.length };
+    });
+  }
+
+  async function readOutcomes(
+    batchId: BatchId,
+    query: BatchOutcomeQuery
+  ): Promise<BatchOutcomePage<unknown>> {
+    if (!opts.readBatchOutcomes) {
+      throw new EngineError(
+        "batch outcomes are unavailable because this execution host cannot read batches"
+      );
+    }
+    const page = await opts.readBatchOutcomes(batchId, query);
+    return {
+      outcomes: page.outcomes.map((row) => decodeBatchOutcome(row, (json) => superjson.parse(json))),
+      cursor: page.cursor,
+    };
+  }
+
+  /**
+   * Await the children of a batch an older engine spawned, one waitpoint each,
+   * and report them in the shape a batch reports today. Nothing here reaches a
+   * batch object, because that batch never had one.
+   */
+  async function legacyBatchWait(
+    items: BatchItem[],
+    spawned: { batchId?: BatchId; runIds: RunId[] }
+  ): Promise<BatchRunResult<unknown>> {
+    for (const id of spawned.runIds) preCreateChildToken(id);
+    const results: ChildResult[] = [];
+    for (const id of spawned.runIds) {
+      results.push((await forToken({ id: `$child:${id}` })) as ChildResult);
+    }
+    const rows = results.map((result, ordinal) => ({
+      ordinal,
+      taskId: items[ordinal]?.taskId ?? "unknown",
+      runId: spawned.runIds[ordinal],
+      ...(result.ok
+        ? { ok: true as const, output: result.output }
+        : { ok: false as const, error: result.error }),
+    }));
+    const canceled = rows.filter((r) => !r.ok && r.error.name === "RunCanceled").length;
+    const succeeded = rows.filter((r) => r.ok).length;
+    return {
+      batchId: spawned.batchId,
+      total: rows.length,
+      succeeded,
+      failed: rows.length - succeeded - canceled,
+      canceled,
+      outcomes: async (query = {}) => {
+        const from = query.cursor ?? 0;
+        const limit = Math.min(Math.max(1, Math.floor(query.limit ?? 100)), 1_000);
+        const page = rows.slice(from, from + limit);
+        const next = from + page.length;
+        return { outcomes: page, cursor: next < rows.length ? next : undefined };
+      },
+    };
+  }
+
+  async function batchTriggerAndWait(items: BatchItem[]): Promise<BatchRunResult<unknown>> {
+    const memoized = await sealBatch(items, true);
+    const legacy = legacySpawn(memoized);
+    if (legacy) return legacyBatchWait(items, legacy);
+    const { batchId, total } = memoized as { batchId: BatchId; total: number };
+    // Park on the batch, never on its members: one waitpoint, one wake.
+    preCreateBatchToken(batchId);
+    const totals = (await forToken({ id: `$batch:${batchId}` })) as {
+      total?: number;
+      succeeded?: number;
+      failed?: number;
+      canceled?: number;
+    };
+    return {
+      batchId,
+      total: totals.total ?? total,
+      succeeded: totals.succeeded ?? 0,
+      failed: totals.failed ?? 0,
+      canceled: totals.canceled ?? 0,
+      outcomes: (query = {}) => readOutcomes(batchId, query),
+    };
+  }
+
+  async function batchTrigger(items: BatchItem[]): Promise<BatchTriggerResult> {
+    const memoized = await sealBatch(items, false);
+    const legacy = legacySpawn(memoized);
+    // A fire-and-forget batch is newer than every legacy memo shape, so this
+    // only fires if a task body swapped one batch call for the other between
+    // deploys. The already created children are reported rather than repeated.
+    if (legacy) {
+      return { batchId: legacy.batchId ?? newBatchId(), total: legacy.runIds.length };
+    }
+    return memoized as BatchTriggerResult;
+  }
+
+  async function* iterateSource(name: string, source: unknown): AsyncGenerator<unknown> {
+    const s = source as
+      | (AsyncIterable<unknown> & Iterable<unknown> & { getReader?: () => ReadableStreamDefaultReader })
+      | null;
+    if (s && typeof s[Symbol.asyncIterator] === "function") {
+      yield* s;
+      return;
+    }
+    if (s && typeof s.getReader === "function") {
+      const reader = s.getReader();
+      try {
+        for (;;) {
+          const { done: d, value } = await reader.read();
+          if (d) return;
+          yield value;
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      return;
+    }
+    if (s && typeof s[Symbol.iterator] === "function") {
+      yield* s;
+      return;
+    }
+    throw new EngineError(`stream("${name}") requires a ReadableStream, AsyncIterable, or Iterable`);
+  }
+
+  async function streamTo(name: string, source: unknown): Promise<number> {
+    if (closedGuard(`stream("${name}")`)) return never();
+    // Decode bytes incrementally because a character may span chunks. Keep
+    // strings unchanged and encode other values as JSON.
+    const decoder = new TextDecoder();
+    let index = 0;
+    const emit = (text: string): void => {
+      if (text.length === 0) return;
+      opts.emitStreamChunk?.(name, index, text);
+      index += 1;
+    };
+    for await (const chunk of iterateSource(name, source)) {
+      // Another branch may have suspended the pass during consumption. Stop
+      // emitting. Replay will produce the complete chunk sequence.
+      if (closed || done) return never();
+      if (typeof chunk === "string") emit(chunk);
+      else if (chunk instanceof Uint8Array) emit(decoder.decode(chunk, { stream: true }));
+      else if (chunk instanceof ArrayBuffer) emit(decoder.decode(chunk, { stream: true }));
+      else emit(JSON.stringify(chunk));
+    }
+    if (closed || done) return never();
+    emit(decoder.decode()); // flush a trailing partial sequence, if any
+    opts.emitStreamEnd?.(name, index);
+    return index;
+  }
+
+  const logAt =
+    (level: "debug" | "info" | "warn" | "error") =>
+    (message: string, data?: Record<string, unknown>): void => {
+      // Mirror each captured line to Workers Logs and `wrangler tail`.
+      // eslint-disable-next-line no-console
+      console[level === "debug" ? "log" : level](`[runmill] ${message}`, data ?? "");
+      opts.emitLog?.(level, message, data !== undefined ? superjson.stringify(data) : undefined);
+    };
+
+  // Overlay this pass's writes on persisted metadata so `get` and `current`
+  // match the state exposed after the pass.
+  const metadataMirror = new Map<string, unknown>();
+  for (const [key, valueJson] of Object.entries(opts.initialMetadata ?? {})) {
+    try {
+      metadataMirror.set(key, superjson.parse(valueJson));
+    } catch {
+      // Ignore an unreadable value so other metadata remains available.
+    }
+  }
+  const metadataApi: TaskContext["metadata"] = {
+    set: (key, value) => {
+      metadataMirror.set(key, value);
+      opts.metadataOp?.("set", key, superjson.stringify(value));
+    },
+    append: (key, value) => {
+      // Append creates a list for a missing key, extends a list, or converts
+      // an existing scalar into a two-item list.
+      const existing = metadataMirror.get(key);
+      const list = existing === undefined ? [] : Array.isArray(existing) ? [...existing] : [existing];
+      list.push(value);
+      metadataMirror.set(key, list);
+      opts.metadataOp?.("append", key, superjson.stringify(value));
+    },
+    get: <T>(key: string) => metadataMirror.get(key) as T | undefined,
+    current: () => Object.fromEntries(metadataMirror),
+  };
+
+  const info = opts.runInfo;
+  const ctx: TaskContext<Env> = {
+    step: { do: stepDo as TaskContext["step"]["do"] },
+    wait: {
+      for: (duration: DurationInput) => parkSleep("$sleep", () => now() + parseDuration(duration)),
+      until: (date: Date) => parkSleep("$sleep", () => date.getTime()),
+      forToken: forToken as TaskContext["wait"]["forToken"],
+    },
+    env: opts.env as Env,
+    run: {
+      id: info?.id ?? "local",
+      taskId: info?.taskId ?? "unknown",
+      queue: info?.queue ?? "unknown",
+      attempt: runAttempts + 1,
+      createdAt: new Date(info?.createdAt ?? now()),
+      tags: info?.tags ?? [],
+      idempotencyKey: info?.idempotencyKey,
+      concurrencyKey: info?.concurrencyKey,
+      rootId: info?.rootId,
+    },
+    environment: {
+      name: info?.env ?? "local",
+      isProduction: (info?.env ?? "local") === "production",
+    },
+    logger: { debug: logAt("debug"), info: logAt("info"), warn: logAt("warn"), error: logAt("error") },
+    metadata: metadataApi,
+    stream: streamTo as TaskContext["stream"],
+    triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],
+    batchTriggerAndWait: batchTriggerAndWait as TaskContext["batchTriggerAndWait"],
+    batchTrigger: batchTrigger as TaskContext["batchTrigger"],
+  };
+
+  const bodyP: Promise<ReplayOutcome> = (async () => {
+    let payloadValue: P;
+    try {
+      payloadValue = superjson.parse(opts.payload) as P;
+    } catch (err) {
+      return {
+        type: "failed" as const,
+        error: serializeError(
+          new EngineError(`payload failed to deserialize: ${err instanceof Error ? err.message : String(err)}`)
+        ),
+        aborted: false,
+        runAttempts,
+      };
+    }
+    try {
+      const output = await opts.run(payloadValue, ctx);
+      return { type: "completed" as const, output: superjson.stringify(output), runAttempts };
+    } catch (err) {
+      if (err instanceof AbortRunError) {
+        return { type: "failed" as const, error: serializeError(err), aborted: true, runAttempts };
+      }
+      // Retrying these errors would produce the same result. Step and timeout
+      // failures are memoized, and EngineError reports invalid engine usage.
+      if (err instanceof StepError || err instanceof WaitpointTimeoutError || err instanceof EngineError) {
+        return { type: "failed" as const, error: serializeError(err), aborted: false, runAttempts };
+      }
+      // A task body failure outside a step uses the task retry budget. The
+      // caller persists runAttempts between passes.
+      const attempts = runAttempts + 1;
+      if (attempts >= taskRetry.maxAttempts) {
+        return { type: "failed" as const, error: serializeError(err), aborted: false, runAttempts: attempts };
+      }
+      return {
+        type: "suspended" as const,
+        reason: "run-retry" as const,
+        resumeAt: now() + backoffDelay(taskRetry, attempts),
+        runAttempts: attempts,
+        error: serializeError(err),
+      };
+    }
+  })();
+
+  const outcome = await Promise.race([bodyP, suspensionP]);
+  done = true;
+
+  if (outcome.type === "suspended" && outcome.reason !== "run-retry") {
+    // If Promise.race lets the task body continue past a wait, give it a few
+    // microtasks to settle before checking for a late result.
+    for (let i = 0; i < 10; i++) await null;
+    void bodyP.then(
+      (late) => {
+        if (late.type !== "suspended") {
+          warn(
+            `task body settled (${late.type}) after the run suspended. The result was ` +
+              `discarded; this usually means a Promise.race outran a wait or step`
+          );
+        }
+      },
+      () => {}
+    );
+    for (let i = 0; i < 10; i++) await null;
+  }
+
+  if (outcome.type === "completed" || outcome.type === "failed") {
+    for (const e of entries.values()) {
+      if (e.status === "pending" && !encountered.has(e.key)) {
+        warn(
+          `run finished with unconsumed pending step "${e.id}" (${e.key}). ` +
+            `A deploy may have removed the step, so the engine ignored its stored state.`
+        );
+      }
+    }
+  }
+
+  return outcome;
+}

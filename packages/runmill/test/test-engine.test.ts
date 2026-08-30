@@ -1,0 +1,79 @@
+/**
+ * Virtual time, step failure injection, waitpoint completion, task gating,
+ * and schedule ticks in `createTestEngine`.
+ */
+import { describe, expect, it } from "vitest";
+import { createTestEngine } from "../src/test";
+import { TaskDisabledError } from "../src/index";
+import { expense, heartbeat, onboardingDrip, prodOnly, ticks } from "./fixtures/worker";
+
+describe("createTestEngine", () => {
+  it("settles work before and after a timed wait", async () => {
+    const engine = await createTestEngine();
+
+    const run = await engine.trigger(onboardingDrip, { userId: "u1" });
+    await engine.settle();
+    expect(run.step("welcome-email").status).toBe("completed");
+    expect(run.step("welcome-email").output).toBe("welcome:u1");
+    expect(run.status).toBe("waiting"); // parked on wait.for("2 days")
+
+    await engine.advance("2 days");
+    await engine.settle();
+    expect(run.step("nudge-email").status).toBe("completed");
+    expect(run.status).toBe("completed");
+    expect(await run.result()).toEqual({ done: true });
+  });
+
+  it("failStep injects failures; settle spans the retry backoffs", async () => {
+    const engine = await createTestEngine();
+    engine.failStep("welcome-email", { times: 2, error: new Error("smtp down") });
+
+    const run = await engine.trigger(onboardingDrip, { userId: "u2" });
+    await engine.settle(); // includes two exponential backoffs, virtually
+
+    expect(run.step("welcome-email").attempts).toBe(3);
+    expect(run.step("welcome-email").status).toBe("completed");
+  });
+
+  it("completes waitpoints by stable id", async () => {
+    const engine = await createTestEngine();
+
+    const run = await engine.trigger(expense, { key: "expense-e1", amount: 500 });
+    await engine.settle();
+    expect(run.status).toBe("waiting");
+
+    await engine.completeWaitpoint("expense-e1", { approved: false, by: "boss" });
+    await engine.settle();
+    expect(run.status).toBe("completed");
+    expect(await run.result()).toBe("rejected");
+  });
+
+  it("honors enabled predicates under env name \"test\"", async () => {
+    const engine = await createTestEngine();
+    await expect(engine.trigger(prodOnly, undefined as void)).rejects.toBeInstanceOf(
+      TaskDisabledError
+    );
+  });
+
+  it("tick() fires a schedule once, explicitly", async () => {
+    const engine = await createTestEngine();
+    const before = ticks.length;
+
+    const run = await engine.tick(heartbeat);
+    await engine.settle();
+
+    expect(run.status).toBe("completed");
+    expect(ticks.length).toBe(before + 1);
+  });
+
+  it("advance() drives reconciled schedule recurrences", async () => {
+    const engine = await createTestEngine();
+    await engine.reconcileSchedules(); // heartbeat arms by default (no predicate)
+    const before = ticks.length;
+
+    await engine.advance("16m"); // heartbeat is every 15m
+    await engine.settle();
+
+    expect(ticks.length).toBe(before + 1);
+  });
+});

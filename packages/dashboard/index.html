@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Runmill</title>
+    <!-- Prevent flash of wrong theme by setting dark class immediately -->
+    <script>
+      (() => {
+        var stored = localStorage.getItem('runmill:theme');
+        var isDark = stored ? stored === 'dark' : window.matchMedia('(prefers-color-scheme: dark)').matches;
+        if (isDark) document.documentElement.classList.add('dark');
+      })();
+    </script>
+    <style>
+      /* Match the page background before the stylesheet loads. */
+      html { background-color: hsl(0 0% 98%); }
+      html.dark { background-color: hsl(0 0% 4%); }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./src/main.tsx"></script>
+  </body>
+</html>

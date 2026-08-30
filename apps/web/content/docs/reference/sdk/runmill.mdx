@@ -1,0 +1,2168 @@
+---
+title: runmill
+description: Reference for tasks, schedules, engine setup, run queries, waitpoints, public tokens, errors, and types from runmill.
+---
+
+The `"runmill"` entry point exports these APIs:
+
+```ts
+import {
+  task, queue, schedule, createRunmill, createRunmillHandler, withRunmill,
+  logger, metadata, wait, stream, batch,
+  runs, queues, schedules, reconcileSchedules, destroyEnvironment,
+  publicToken, verifyPublicToken,
+  isRunId, isWaitpointId, isBatchId,
+  AbortRunError, EngineError, StepError, WaitpointTimeoutError,
+  TaskDisabledError, RunFailedError, PayloadValidationError, EngineQueueUnknownError,
+} from "runmill";
+```
+
+Several options accept `DurationInput`. It can be a duration string
+such as `"5s"`, `"10m"`, `"2 days"`, `"1h"`, or `"1w"`, or a number of
+milliseconds.
+
+## Defining work
+
+### task
+
+```ts
+// With a payload schema, TypeScript infers payload types from the schema.
+function task<S extends StandardSchemaV1<any, any>, O = unknown, const Id extends string = string>(
+  def: Omit<TaskDef<StandardSchemaV1.InferOutput<S>, O, Id>, "schema"> & { schema: S }
+): TaskHandle<StandardSchemaV1.InferInput<S>, O, Id>
+
+// Without a schema, the run signature supplies the payload type.
+function task<P = void, O = unknown, const Id extends string = string>(
+  def: TaskDef<P, O, Id>
+): TaskHandle<P, O, Id>
+```
+
+Defines a task and returns its handle. The `const Id` type parameter retains the
+literal task id. `runmill/client` uses that id to check calls such as
+`client.trigger("send-receipt", ...)` from a type-only import of the job module.
+
+```ts
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "emails",
+  retry: { maxAttempts: 3 },
+  run: async (payload: { orderId: string; to: string }, ctx) => {
+    // ...
+    return { sent: true };
+  },
+});
+```
+
+With `schema`, TypeScript infers the payload from any [Standard Schema
+v1](https://standardschema.dev) implementation, including Zod, Valibot, and
+ArkType. Triggers accept the schema's input type. The task body receives its
+parsed output after defaults and transforms. `trigger()` and `triggerAndWait()`
+throw `PayloadValidationError` for invalid input. The HTTP trigger route
+returns `400` with an `issues` array. Validation happens before enqueueing.
+
+```ts
+import { z } from "zod";
+
+export const signup = task({
+  id: "signup",
+  schema: z.object({
+    email: z.string().email(),
+    plan: z.enum(["free", "pro"]).default("free"),
+  }),
+  run: async (payload) => {
+    // payload is { email: string; plan: "free" | "pro" }, with defaults applied
+  },
+});
+
+await signup.trigger({ email: "a@b.c" }); // plan optional at the trigger
+```
+
+### TaskDef
+
+`TaskDef` contains the options passed to `task()`.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `Id extends string` | required | Unique task id. `createRunmill` throws `EngineError` on duplicates. |
+| `queue` | `QueueInput` | the task id | Queue used to dispatch the task. Pass a `queue()` handle, a name, or an inline `{ concurrency }` object for the task's own queue. |
+| `retry` | `RetryOptions` | engine default | Task-level retry settings. Each step and the task body receive separate retry budgets. |
+| `schema` | `StandardSchemaV1<any, P>` | none | Standard Schema v1 payload schema. Runmill validates every trigger and passes the parsed value to the task body. |
+| `enabled` | `(env: EnvInfo) => boolean` | always enabled | Function that decides whether the task accepts triggers in an environment. A disabled task remains registered. Triggering it throws `TaskDisabledError` unless the caller passes `{ force: true }`. |
+| `run` | `(payload: P, ctx: TaskContext) => O \| Promise<O>` | required | The task body. |
+
+### queue
+
+```ts
+function queue(def: QueueDef): QueueHandle
+
+interface QueueDef extends QueueSettings {
+  name: string;
+}
+
+interface QueueSettings {
+  /** Maximum number of runs executing concurrently. Waiting runs release their slots. */
+  concurrency?: number;
+  /** At most `max` runs started per sliding window of `per`. */
+  rateLimit?: { max: number; per: DurationInput };
+  /** Durable Objects to spread the queue across. Default 1, maximum 64. */
+  shards?: number;
+}
+
+class QueueHandle {
+  constructor(readonly def: QueueDef);
+  get name(): string;
+}
+```
+
+Defines a named queue. Attach its handle through `TaskDef.queue` or override a
+task's queue through `TriggerOptions.queue`. `createRunmill` registers queues
+from task handles, inline task config, and its `queues` option. An empty name
+throws `EngineError`.
+
+```ts
+const emails = queue({ name: "emails", concurrency: 5, rateLimit: { max: 100, per: "1m" } });
+
+export const sendReceipt = task({ id: "send-receipt", queue: emails, /* ... */ });
+export const sendDigest = task({ id: "send-digest", queue: emails, /* ... */ });
+```
+
+`rateLimit` counts starts across the whole queue, including every concurrency
+lane. A run needs both a free concurrency slot and a start left in the window.
+Resuming a parked run and recovering a stale lease do not count against it.
+`createRunmill` throws `EngineError` when `max` is not a whole number of at
+least 1, or when `per` is not a positive duration.
+
+`shards` spreads the queue over several Durable Objects. Each shard enforces
+`ceil(concurrency / shards)` and `ceil(rateLimit.max / shards)`, so the totals
+above are queue-wide and rounding up may exceed them by up to `shards - 1`. A
+trigger picks its shard from `concurrencyKey`, `idempotencyKey`, or the run id,
+in that order, so a lane and a deduplication key each stay on one shard.
+`createRunmill` throws `EngineError` when `shards` is not a whole number from 1
+to 64. See [Queues](/docs/concepts/queues#sharding).
+
+### QueueInput
+
+```ts
+type QueueInput =
+  | string // a configured queue or an ad hoc queue name
+  | QueueHandle // a queue declared with queue()
+  | ({ name?: string } & QueueSettings); // task queue settings. Name defaults to the task id.
+```
+
+`TaskDef.queue` accepts any `QueueInput`. An inline object without `name`
+configures the task's own queue. For example, `queue: { concurrency: 1 }`
+allows one run of that task to execute at a time.
+
+### TaskHandle
+
+```ts
+class TaskHandle<P, O, Id extends string = string> {
+  constructor(readonly def: TaskDef<P, O, Id>);
+  get id(): Id;
+  trigger(payload: P, opts?: TriggerOptions): Promise<RunHandle<O>>;
+  triggerAndWait(payload: P): Promise<ChildOutcome<O>>;
+  with(payload: P): BoundInvocation<P, O>;
+}
+```
+
+When the payload type is `void`, omit the payload argument. For example, call
+`cleanup.trigger()` instead of `cleanup.trigger(undefined)`.
+
+- `trigger(payload, opts?)` enqueues a run. It reads the Worker environment
+  from `withRunmill` or `opts.env` and throws if neither exists or if the
+  Durable Object binding is missing. A disabled task throws
+  `TaskDisabledError` unless `opts.force` is true. A schema rejection throws
+  `PayloadValidationError` before enqueueing. Inside `withRunmill`, Runmill
+  registers the enqueue with `waitUntil` even if the caller does not await it.
+- `triggerAndWait(payload)` starts this task as a child from inside another
+  task and waits for it. It returns `{ ok: false, error }` for a failed child
+  rather than throwing that child error. The parent releases its queue slot
+  while waiting. Calling this method outside a running task throws.
+- `with(payload, options?)` binds a payload, and optionally per-member trigger
+  options, for [`batch.triggerAndWait`](#batch) and [`batch.trigger`](#batch).
+
+### TriggerOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+| `delay` | `DurationInput` | none | Delay before the run is eligible to dispatch. |
+| `idempotencyKey` | `string` | none | Environment-scoped deduplication key. A fresh matching key returns the original run with `handle.deduplicated` set to `true`. Failed runs clear their key. |
+| `tags` | `string[]` | none | Labels used for filtered lists and subscriptions. Maximum 10. |
+| `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
+| `queue` | `string \| QueueHandle` | the task's queue | Another configured queue for this run. An unknown queue throws `EngineQueueUnknownError`. |
+| `publicTokenExpiresIn` | `DurationInput` | `"15m"` | Lifetime of the auto-minted `handle.publicAccessToken`. |
+| `force` | `boolean` | `false` | Trigger a task even when its `enabled` function returns `false`. |
+
+### RunHandle
+
+`TaskHandle.trigger()` returns a `RunHandle`.
+
+```ts
+class RunHandle<O = unknown> {
+  readonly runId: RunId;
+  readonly taskId: string;
+  readonly deduplicated: boolean; // true when idempotencyKey matched an existing run
+  readonly publicAccessToken: string;
+  publicToken(opts?: { expiresIn?: DurationInput }): Promise<string>;
+  state(): Promise<RunSnapshot>;
+  result(opts?: { timeoutMs?: number }): Promise<O>;
+}
+```
+
+- `publicAccessToken` is a JWT limited to reading this run. Runmill signs it
+  with `RUNMILL_SIGNING_KEY` or falls back to `RUNMILL_API_KEY`. Its default
+  lifetime is 15 minutes. In keyless development mode, Runmill still returns
+  the token even though the server does not require it.
+- `publicToken(opts?)` mints another token for reading this run with an
+  optional custom expiry.
+- `state()` returns the current `RunSnapshot`. It throws before the queue
+  dispatches the run.
+- `result(opts?)` polls until completion. The default timeout is 30
+  seconds. It throws `RunFailedError` if the run fails or is canceled (a
+  canceled run reports the error name `RunCanceled`) and `Error` if it does not
+  settle before the deadline. Frontends should subscribe instead of polling.
+
+### ChildOutcome
+
+```ts
+type ChildOutcome<O> =
+  | { ok: true; output: O }
+  | { ok: false; error: { name: string; message: string } };
+```
+
+The result of `triggerAndWait`, and the row shape a batch's paged outcomes
+carry. Child failures appear as `{ ok: false, error }`. A canceled child reports
+`{ ok: false, error: { name: "RunCanceled", message: "run canceled" } }`.
+
+### PayloadOf and OutputOf
+
+```ts
+type PayloadOf<T>  // payload a task handle accepts
+type OutputOf<T>   // value a task handle returns
+```
+
+Both take `typeof someTask` and resolve `unknown` for any other type. For a task
+defined with `schema`, `PayloadOf` is the schema's input type, the same value
+`trigger` accepts. `runmill/react` exports both as well, so browser code can use
+them with a type-only task import.
+
+### BoundInvocation
+
+```ts
+interface BoundInvocation<P, O> {
+  taskId: string;
+  payload: P;
+  /** Per-member trigger options, when the binding set any. */
+  options?: BatchMemberOptions;
+  /** Type-only field used to infer batch outputs. */
+  __output?: O;
+}
+```
+
+`task.with(payload, options?)` returns a `BoundInvocation` for
+[`batch.triggerAndWait`](#batch) and [`batch.trigger`](#batch). The optional
+second argument gives that member its own trigger options; without it the member
+takes the task's defaults.
+
+```ts
+interface BatchMemberOptions {
+  tags?: string[];
+  /** Milliseconds before the member may start. */
+  delay?: number;
+  /** Virtual time shift. Higher values dispatch sooner. */
+  priority?: number;
+  /** Fairness lane on the member's queue. */
+  concurrencyKey?: string;
+}
+```
+
+```ts
+await batch.trigger([
+  resizeImage.with({ id: "a" }),
+  resizeImage.with({ id: "b" }, { tags: ["reprocess"], concurrencyKey: "tenant-7" }),
+]);
+```
+
+### TaskDisabledError
+
+```ts
+class TaskDisabledError extends Error {
+  readonly name = "TaskDisabledError";
+}
+```
+
+`trigger()` throws this error when the task's `enabled` function returns
+`false` for the current environment and the caller did not pass `force`.
+
+### RunFailedError
+
+```ts
+class RunFailedError extends Error {
+  readonly name = "RunFailedError";
+  readonly runId: RunId;
+  readonly errorName: string;
+  constructor(runId: RunId, errorName: string, message: string);
+}
+```
+
+`RunHandle.result()` and `TestRun.result()` throw this error when the awaited
+run fails.
+
+### PayloadValidationError
+
+```ts
+class PayloadValidationError extends Error {
+  readonly name = "PayloadValidationError";
+  readonly issues: ReadonlyArray<StandardSchemaV1.Issue>; // { message, path? }
+}
+```
+
+`trigger()` throws this error before enqueueing when the task schema rejects
+the payload. The message includes each issue and its dotted path. The `issues`
+property contains the structured list. The HTTP API returns the same failure
+as `400` with an `issues` array.
+
+### EngineQueueUnknownError
+
+```ts
+class EngineQueueUnknownError extends Error {
+  readonly name = "EngineQueueUnknownError";
+}
+```
+
+`trigger()` throws this error when `TriggerOptions.queue` names an unconfigured
+queue. Attach the queue to a task with `queue({ name })` or list it in
+`createRunmill({ queues })`. The HTTP API returns `400` for the same error.
+
+### StandardSchemaV1
+
+```ts
+interface StandardSchemaV1<Input = unknown, Output = Input> { /* the "~standard" spec interface */ }
+```
+
+The [Standard Schema v1](https://standardschema.dev) type accepted by
+`task({ schema })`. Runmill does not require a specific validation library. It
+also exports `StandardSchemaV1.InferInput`, `InferOutput`, and `Issue`.
+
+### schedule
+
+```ts
+function schedule<O = unknown>(def: ScheduleDef<O>): ScheduleHandle<O>
+```
+
+Defines a recurring task. A schedule is also manually triggerable and appears
+in the task registry. It throws immediately if `def` has neither `cron` nor
+`every`.
+
+```ts
+export const nightlyReport = schedule({
+  id: "nightly-report",
+  cron: "0 3 * * *",
+  timezone: "America/New_York",
+  run: async ({ scheduledAt }) => buildReport(scheduledAt),
+});
+
+export const heartbeat = schedule({
+  id: "heartbeat",
+  every: "15m",
+  enabled: (env) => env.isProduction, // default is every environment
+  run: async () => ping(),
+});
+```
+
+### ScheduleDef
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | required | Id shared by the schedule and its task. |
+| `cron` | `string` | none | Cron expression. Required when `every` is omitted. |
+| `every` | `DurationInput` | none | Interval. Required when `cron` is omitted. |
+| `timezone` | `string` | UTC | Timezone for cron evaluation. |
+| `queue` | `string` | the id | Queue for the scheduled runs. |
+| `retry` | `RetryOptions` | engine default | Retry config for scheduled runs. |
+| `enabled` | `(env: EnvInfo) => boolean` | `() => true` | Controls recurrence during reconciliation. It does not block manual triggers. Use `(env) => env.isProduction` to restrict a schedule to production. |
+| `run` | `(payload: SchedulePayload, ctx: TaskContext) => O \| Promise<O>` | required | Task body. Each tick receives `{ scheduledAt }`. |
+
+### SchedulePayload
+
+```ts
+interface SchedulePayload {
+  scheduledAt: Date;
+}
+```
+
+A scheduled run receives this payload.
+
+### ScheduleHandle
+
+```ts
+class ScheduleHandle<O> extends TaskHandle<SchedulePayload, O> {
+  readonly scheduleDef: ScheduleDef<O>;
+  isEnabledIn(env: EnvInfo): boolean;
+  reconcile(vars: Record<string, unknown>, infoOverride?: EnvInfo): Promise<ScheduleState>;
+}
+```
+
+`ScheduleHandle` extends `TaskHandle`, so manual triggers work regardless of
+the recurrence's `enabled` predicate. `isEnabledIn` evaluates that predicate.
+`reconcile` configures this schedule in one environment. Pass `infoOverride`
+to use an explicit environment name, such as in a test. Call
+`reconcileSchedules()` to configure every registered schedule.
+
+### reconcileSchedules
+
+```ts
+function reconcileSchedules(env?: unknown): Promise<ScheduleState[]>
+```
+
+Reconciles every registered schedule in the current environment. Enabled
+schedules arm their next recurrence and disabled schedules deactivate. The
+operation is idempotent. It reads the environment from `withRunmill` or the
+explicit `env` argument and throws if neither exists. Registered schedules do
+not recur in an environment until this function runs there.
+
+## Engine setup
+
+### createRunmill
+
+```ts
+function createRunmill<Env = unknown>(config: RunmillConfig): /* Durable Object class */
+```
+
+Creates the Durable Object class for the registered tasks and schedules. Export
+the returned class under the name used by the Wrangler binding. The same
+configuration registers queues and alert channels. Duplicate task ids throw
+`EngineError`.
+
+```ts
+export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyReport] });
+```
+
+### RunmillConfig
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
+| `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
+| `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. |
+| `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. |
+| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string }` | completed `"14d"`, failed `"60d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. |
+| `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, and `queue.depth` events. A throttled rule combines repeat events into a digest. |
+| `payloads` | `{ spillTo: string; threshold?: number }` | none | R2 binding that stores trigger payloads, run outputs, and step results larger than `threshold` serialized bytes, which defaults to `131_072` (128 KiB). `createRunmill` throws `EngineError` for an empty `spillTo` or a `threshold` that is not a whole number of at least 1. |
+| `logs` | `{ keep?: number }` | `{ keep: 2_000 }` | Newest log lines each run keeps; older lines drop as new ones arrive. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
+| `streams` | `{ keep?: number }` | `{ keep: 10_000 }` | Chunks each stream keeps, counted from the first. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
+| `trace` | `{ keep?: number }` | `{ keep: 20_000 }` | Newest span rows each run keeps; older rows drop as new ones arrive and the trace reports `truncated: true`. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
+| `batch` | `{ appendChunk?: number; createChunk?: number }` | `{ appendChunk: 1_000, createChunk: 100 }` | Batch pacing. Neither number caps how many members a batch may hold; both decide how the work is spread out. `appendChunk` is the members one append RPC carries, and the SDK splits a larger list itself. `createChunk` is the members one alarm tick enqueues. A value that is not a whole number of at least 1 throws `EngineError`. |
+| `bulk` | `{ resolveSlice?: number; actChunk?: number }` | `{ resolveSlice: 8, actChunk: 100 }` | Bulk action pacing. Neither number caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. A value that is not a whole number of at least 1 throws `EngineError`. |
+
+Alert rules take one of these shapes:
+
+```ts
+{ on: "run.failed",      channels: ["ops"], throttle?: "1h" }
+{ on: "schedule.missed", channels: ["ops"], throttle?: "1h" }
+{ on: "queue.depth",     channels: ["ops"], queue?: "emails", threshold: 500 }
+```
+
+A `queue.depth` rule needs a whole `threshold` of at least 1, or
+`createRunmill` throws `EngineError`. Omitting `queue` watches every queue. The
+rule fires on the crossing and re-arms once the depth falls back below the
+threshold, so it takes no `throttle`. See [Alerting](/docs/guides/alerting).
+
+Without `payloads`, a value larger than 1 MiB throws `EngineError` naming the
+option: the trigger fails for a payload, and the run fails for an output or
+step result. With it, reads resolve the stored value, so nothing outside the
+engine sees a reference. Retention deletes a run's spilled objects with the
+run. See [Large payloads](/docs/guides/large-payloads).
+
+### createRunmillHandler
+
+```ts
+function createRunmillHandler(
+  opts?: HandlerOptions
+): (req: Request, env: unknown) => Promise<Response | undefined>
+```
+
+Creates the handler for external triggers, run queries, waitpoint completion,
+WebSocket subscriptions, alerts, and the dashboard. Mount it inside your
+Worker's `fetch` handler. It returns `undefined` for requests outside its mount
+path so your application router can continue.
+
+```ts
+const handleRunmill = createRunmillHandler();
+
+export default {
+  async fetch(req, env, ctx) {
+    return withRunmill(env, ctx, async () => {
+      const handled = await handleRunmill(req, env);
+      if (handled) return handled;
+      // ... your app routes
+    });
+  },
+};
+```
+
+When `RUNMILL_API_KEY` is set, admin API routes require it as a Bearer token.
+Without the key, the API opens only outside production. In production, if
+neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is set, every API route
+returns `403`. A signing-key-only deployment accepts matching scoped tokens.
+Admin-only routes and requests with nonmatching tokens return `401`.
+
+A public token grants access only to its named run, tag, task trigger, or
+waitpoint. WebSocket clients may pass a scoped token through `?token=` because
+browsers cannot set headers during the upgrade. The admin key is never read
+from the query string, so a browser exchanges it for a scoped token through
+`POST /api/tokens` first. A trigger token receives a run token in the response
+so it can follow the run it started. Protect the dashboard HTML with
+application middleware or Cloudflare Access. The API still applies its own
+credential checks.
+
+The handler serves these routes relative to its mount path:
+
+| Method and path | Auth scope | Description |
+| --- | --- | --- |
+| `POST /api/tasks/:id/trigger` | key or `trigger:<taskId>` | Accepts `{ payload?, payloadSuperjson?, idempotencyKey?, delay?, tags?, concurrencyKey?, queue?, publicTokenExpiresIn?, force? }` and returns `{ runId, deduplicated, token? }`. Disabled tasks return `403`. Invalid payloads, unknown queue overrides, and malformed JSON return `400`. Schema failures include `issues`. |
+| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `tag`, `root=1`, `ckey`, `schedule`, and `limit` query parameters. `since` defaults to `24h` and `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
+| `GET /api/runs/:id` | key or `run:<id>` | Returns `{ run: RunSnapshot, logs? }`. Set `logs=1` to include log lines. An unknown run returns `404`. |
+| `GET /api/runs/:id/trace` | key or `run:<id>` | Returns `{ trace: RunTrace }`: lifecycle stamps, a flat span list, log lines, and child runs. `logs` caps the log lines and defaults to 500. An unknown run returns `404` and a malformed run id returns `400`. |
+| `POST /api/runs/:id/cancel` | key only | Stops a queued, running, or waiting run and returns `{ canceled }`. A run that already settled returns `{ canceled: false }`. |
+| `POST /api/runs/:id/replay` | key only | Starts the same task again and returns `{ runId }` for the new run. An empty body reuses the stored payload; `{ payload }` or `{ payloadSuperjson }` replaces it and takes the trigger route's validation, so a schema rejection returns `400` with `issues`. An unknown source run returns `404`. |
+| `GET /api/runs/:id/stream` | key or `run:<id>` | Sends a WebSocket snapshot followed by delta frames. |
+| `GET /api/tags/:tag/stream` | key or `tag:<tag>` | Sends a live WebSocket list for a tag. Clients can subscribe before any run has the tag. |
+| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run has parked on the id yet and the token directory stores it, and `404` when the id already produced a result. |
+| `POST /api/tokens` | key only | Mints a scoped public token from `{ scope, expiresIn? }` and returns `{ token }`. An unknown scope prefix, an invalid duration, or malformed JSON returns `400`. |
+| `POST /api/alerts/test` | key only | Send a test delivery through the channel named in `{ channel }`. |
+| `GET /api/alerts/activity` | key only | Returns recent deliveries, newest first. The optional `limit` query parameter controls the count. |
+| `GET /api/alerts/groups` | key only | Returns open alert groups with their window, suppressed count, and control state. |
+| `POST /api/alerts/groups/:key/ack` | key only | Silences a group for its current window. Group keys contain colons, so encode the path segment. |
+| `POST /api/alerts/groups/:key/snooze` | key only | Silences a group until `{ until }` epoch ms or for `{ for: "2h" }`. An invalid body returns `400`. |
+| `GET /api/alerts/channels` | key only | Returns configured channel names and types. It never returns secrets. |
+| `GET /api/tasks` | key only | Returns the deployment registry as `{ id, queue, kind: "task" \| "schedule" }`. |
+| `GET /api/environment` | key only | Returns `{ name, isProduction }` for the environment this deployment serves. |
+| `GET /api/queues` | key only | Returns every known queue with its depth, lanes, paused flag, and configured limits. |
+| `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with fresh stats. An unknown queue returns `404`. |
+| `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |
+| `GET /api/metrics/queues` | key only | Returns `{ metrics }`: a depth series per known queue, shards summed. Same `range` handling. |
+| `GET /api/schedules` | key only | Returns registered schedules with their `active` and `nextTick` Durable Object state. |
+| `POST /api/schedules/:id/kick` | key only | Runs the schedule's tick now and re-arms its alarm, returning `{ schedule }`. Dynamic schedule keys work too. A schedule this environment never configured returns `404`. |
+| `POST /api/environments/:name/destroy` | key only | Wipes the named environment's stored state. The body must echo the name back as `confirm`, and this deployment's own production environment also needs `iKnowThisIsProduction`. |
+| all other GET requests | none | Serves the dashboard SPA unless `dashboard: false`. |
+
+### HandlerOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `basePath` | `string` | `"/admin/runmill"` | Path where the handler mounts its API and dashboard. |
+| `dashboard` | `boolean` | `true` | Serve the embedded dashboard SPA at the mount path. |
+
+### withRunmill
+
+```ts
+function withRunmill<T>(
+  env: unknown,
+  executionCtx: { waitUntil(promise: Promise<unknown>): void } | undefined,
+  fn: () => T
+): T
+```
+
+Makes the Worker environment available to Runmill APIs while `fn` runs.
+Runmill stores this context with `AsyncLocalStorage`, so the Worker must enable
+the `nodejs_compat` compatibility flag. `trigger()`, `runs`, `schedules`,
+`publicToken`, `wait.complete`, and `reconcileSchedules` read the environment
+from this context. Wrap the Worker entry handler with this function. Passing
+`executionCtx` lets Runmill register unawaited trigger operations with
+`waitUntil`.
+
+### ambientContext
+
+```ts
+function ambientContext(): AmbientContext | undefined
+
+interface AmbientContext {
+  env: Record<string, unknown>;
+  waitUntil?: (promise: Promise<unknown>) => void;
+}
+```
+
+Returns the `{ env, waitUntil }` context established by `withRunmill`.
+It returns `undefined` outside that callback. Request-framework adapters can
+use it to read the current context.
+
+## Ambient APIs
+
+These APIs use the current task's `TaskContext`. Outside a running task they
+throw `"<name> can only be used inside a running task"`.
+`logger` is an exception and writes to `console` outside a run. `wait.complete`
+also works in application code when `withRunmill` or `{ env }` supplies the
+Worker environment. Calling `stream` outside a run returns a rejected promise.
+
+### logger
+
+```ts
+const logger: LoggerApi;
+
+interface LoggerApi {
+  debug(message: string, data?: Record<string, unknown>): void;
+  info(message: string, data?: Record<string, unknown>): void;
+  warn(message: string, data?: Record<string, unknown>): void;
+  error(message: string, data?: Record<string, unknown>): void;
+}
+```
+
+Inside a run, Runmill stores log lines with the run and sends them to dashboard
+and WebSocket subscribers. It also writes them to the console for `wrangler
+tail`. Outside a run, `logger` writes only to the console.
+
+### metadata
+
+```ts
+const metadata: MetadataApi;
+
+interface MetadataApi {
+  set(key: string, value: unknown): void;
+  append(key: string, value: unknown): void;
+  /** Current value of one key, including writes from this pass. */
+  get<T = unknown>(key: string): T | undefined;
+  /** Snapshot of all current metadata. */
+  current(): Record<string, unknown>;
+}
+```
+
+Stores small key-value state on the run and sends updates to the dashboard and
+WebSocket subscribers. Runmill uses SuperJSON for values. `get` and `current`
+combine the state loaded at the start of the pass with writes made during the
+current pass. These methods throw outside a run.
+
+### wait
+
+```ts
+const wait: AmbientWait;
+
+interface AmbientWait extends WaitApi {
+  createToken(opts?: CreateTokenOptions): Promise<WaitToken>;
+  complete(tokenId: string, payload: unknown, opts?: { env?: unknown }): Promise<boolean>;
+}
+
+interface WaitApi {
+  for(duration: DurationInput): Promise<void>;
+  until(date: Date): Promise<void>;
+  forToken<T = unknown>(opts?: TokenOptions): Promise<T>;
+}
+
+interface TokenOptions {
+  /** Stable external id used to complete this waitpoint. */
+  id?: string;
+  timeout?: DurationInput;
+  /** "fail" makes a timeout throw a catchable WaitpointTimeoutError. */
+  onTimeout?: "fail";
+}
+```
+
+- `wait.for`, `wait.until`, and `wait.forToken` pause a running task.
+  Calling these methods outside a task throws. `forToken` returns the
+  completion payload or throws `WaitpointTimeoutError` after its timeout. It
+  also accepts the object returned by `wait.createToken`.
+- `wait.createToken(opts?)` creates a waitpoint for a frontend or third
+  party and returns `{ id, publicAccessToken, url }`. Pass that object to
+  `wait.forToken` to park. Inside a task it stores the id across replay passes
+  and mints a fresh JWT on each pass. Outside a task it takes the environment
+  from `withRunmill` or `opts.env` and generates a fresh `wpt_` id; the returned
+  object is JSON a trigger payload can carry to the task that waits on it.
+  Without a task context, `withRunmill`, and `opts.env`, it throws.
+- `wait.complete(tokenId, payload, opts?)` completes a named waitpoint from
+  application code. A completion that arrives before any run parks on the id is
+  stored for the first run that does, so it returns `false` only when that id
+  already produced a result. The method needs the environment from
+  `withRunmill` or `opts.env`.
+
+```ts
+// in a task
+const approval = await wait.forToken<{ approved: boolean }>({ id: `expense-${id}`, timeout: "3d" });
+
+// in an HTTP route
+await wait.complete(`expense-${id}`, { approved: true });
+
+// For an external completion, send the URL and then wait on the token.
+const token = await wait.createToken({ timeout: "3d" });
+await notifySlack(token.url); // POSTing the URL completes the waitpoint
+const outcome = await wait.forToken<{ approved: boolean }>(token);
+```
+
+### CreateTokenOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | a memoized random `wpt_` id | Stable external id. |
+| `timeout` | `DurationInput` | none | Maximum wait after a run parks on this token. Without a timeout, the run waits until completion. On timeout `wait.forToken` throws `WaitpointTimeoutError`. |
+| `expiresIn` | `DurationInput` | the `timeout`, else `"24h"` | Lifetime of `publicAccessToken` and the URL credential. |
+| `env` | `unknown` | the `withRunmill` context | Worker bindings, for a call outside a task and outside `withRunmill`. |
+
+### WaitToken
+
+```ts
+interface WaitToken {
+  id: string;
+  publicAccessToken: string;
+  url: string;
+  timeout?: DurationInput;
+}
+```
+
+`wait.createToken` returns an object with these fields:
+
+- `publicAccessToken` is a JWT with scope `waitpoint:<id>`. A browser can use
+  it to complete this waitpoint. Runmill also returns it in keyless development
+  mode, where the server does not require it.
+- `url` is the completion endpoint. It is absolute when
+  `RUNMILL_PUBLIC_URL` is set and otherwise uses a path under `basePath`. Post a
+  JSON body to complete the waitpoint. An empty body resolves it with `{}`. The
+  query string contains the credential, so treat the full URL as a secret. In
+  keyless development mode, the URL has no token and is unauthenticated.
+
+The object is plain JSON, so a trigger payload can carry it from the code that
+created the token to the task that waits on it. Carrying the whole token stores
+its JWT in the run payload, which is private; `{ id, timeout }` is all
+`wait.forToken` reads.
+
+### stream
+
+```ts
+const stream: (name: string, source: StreamSource) => Promise<number>
+```
+
+Sends chunks to live subscribers and stores them for later subscribers. The
+source may be a `ReadableStream`, `AsyncIterable`, or `Iterable`. The promise
+resolves with the chunk count. Streams are not memoized. If replay reaches the
+call again, Runmill consumes the new source and overwrites chunks by index. The
+function rejects outside a run.
+
+### batch
+
+```ts
+const batch: {
+  triggerAndWait<O>(items: Array<BoundInvocation<any, O>>): Promise<BatchResult<O>>;
+  trigger(
+    items: Array<BoundInvocation<any, any>>,
+    opts?: BatchTriggerOptions
+  ): Promise<BatchTriggerResult>;
+};
+```
+
+A batch is the set of runs one call creates together. Each one gets a Durable
+Object of its own, which takes the member specs in chunks, enqueues the child
+runs from its own alarm loop, collects their outcomes, and completes a single
+waitpoint on the waiting parent when the last member settles. That is what makes
+a batch of any size cost the parent one wake, and it is why neither method takes
+a member limit.
+
+#### batch.triggerAndWait
+
+Starts every bound invocation as one batch and waits for all of it. The run
+parks on the batch rather than on its members, so it wakes exactly once however
+many members there are. Calling it outside a run throws.
+
+The result is a summary plus a paged accessor, not an array. A batch has no size
+limit, so the outcomes are never all in memory at once; a settled batch is
+immutable, so paging it is replay-safe without memoizing anything.
+
+```ts
+const result = await batch.triggerAndWait([
+  resizeImage.with({ id: "a" }),
+  resizeImage.with({ id: "b" }),
+]);
+
+result.batchId;   // "batch_01k9...", the id both children carry
+result.total;     // 2
+result.succeeded; // 2
+result.failed;    // 0
+result.canceled;  // 0
+
+// Walk the members a page at a time, in the order they were given.
+let cursor: number | undefined;
+do {
+  const page = await result.outcomes({ cursor, limit: 100 });
+  for (const outcome of page.outcomes) {
+    if (outcome.ok) console.log(outcome.ordinal, outcome.output);
+    else console.log(outcome.ordinal, outcome.error.name);
+  }
+  cursor = page.cursor;
+} while (cursor !== undefined);
+```
+
+#### batch.trigger
+
+Starts every bound invocation as one batch and returns as soon as the batch is
+sealed, without waiting for any of it. The batch object creates the child runs
+in the background, so this returns at the same speed for ten members and ten
+million.
+
+Inside a run the call is memoized, so replay reports the same batch and creates
+nothing twice. Outside one, the environment comes from `withRunmill` or
+`opts.env`, exactly like `wait.createToken`, so request code and cron code can
+start a batch too.
+
+```ts
+const started = await batch.trigger([
+  resizeImage.with({ id: "a" }),
+  resizeImage.with({ id: "b" }),
+]);
+
+started.batchId; // "batch_01k9..."
+started.total;   // 2
+```
+
+Nothing waits on a fire-and-forget batch, so it finishes the moment its last
+member settles. Follow it with [`batches.get`](#batchesget) or the dashboard's
+Batches page.
+
+### BatchResult
+
+```ts
+interface BatchResult<O> {
+  /** Batch the members belong to. */
+  batchId?: BatchId;
+  total: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  outcomes(query?: BatchOutcomeQuery): Promise<BatchOutcomePage<O>>;
+}
+
+interface BatchOutcomeQuery {
+  /** Ordinal to resume from. Omit for the first page. */
+  cursor?: number;
+  /** Rows to return. Defaults to 100 and is capped at 1,000. */
+  limit?: number;
+}
+
+interface BatchOutcomePage<O> {
+  outcomes: Array<BatchMemberOutcome<O>>;
+  /** Pass as the next `cursor`. Absent on the last page. */
+  cursor?: number;
+}
+
+type BatchMemberOutcome<O> = {
+  /** Position in the batch from zero, matching the order the members were given in. */
+  ordinal: number;
+  taskId: string;
+  /** Child run. Absent for a member whose run could not be created. */
+  runId?: RunId;
+} & ({ ok: true; output: O } | { ok: false; error: { name: string; message: string } });
+```
+
+What `batch.triggerAndWait` resolves with. `succeeded + failed + canceled`
+always equals `total`: a member whose run could not be created at all counts as
+failed and carries an `EngineError` naming its position, so one unstartable
+member never stalls its siblings.
+
+`batchId` is optional for one reason. A batch whose spawn step an engine older
+than storage format v14 memoized never minted an id, so a run parked mid-batch
+across that upgrade reports none. Everything a current engine starts has one.
+
+### BatchTriggerResult
+
+```ts
+interface BatchTriggerResult {
+  batchId: BatchId;
+  total: number;
+}
+```
+
+What `batch.trigger` resolves with, as soon as the batch is sealed and before
+any child run exists.
+
+### BatchTriggerOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `env` | `unknown` | none | Worker bindings, when called outside a task and outside `withRunmill`. |
+| `chunk` | `number` | `1000` | Members per append call to the batch object. This is the only enforced number on the batch path and it is normally invisible: pass the whole list and the SDK splits it. |
+
+## Runs API
+
+Every method reads the Worker environment from `withRunmill` or an `env` option
+and throws if neither exists.
+
+### runs.list
+
+```ts
+runs.list(opts?: RunsListOptions): Promise<IndexRow[]>
+```
+
+For a tag filter, Runmill ignores `since` and returns the retained rows for that
+tag. A tag with no runs returns an empty list.
+
+### RunsListOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `task` | `string` | none | Filter by task id. |
+| `status` | `RunStatus` | none | Filter by status. |
+| `since` | `DurationInput` | `"24h"` | Window over last activity. Ignored for tag queries. |
+| `tag` | `string` | none | List runs with this tag. |
+| `rootOnly` | `boolean` | none | Keep only runs that no other run triggered. |
+| `concurrencyKey` | `string` | none | Exact fairness lane the run dispatched through. |
+| `scheduleKey` | `string` | none | Exact id of the schedule that produced the run. |
+| `batchKey` | `BatchId` | none | Members of one batch: the runs a single `batch.triggerAndWait` call started. |
+| `limit` | `number` | `100` | Max rows. |
+| `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+
+`rootOnly`, `concurrencyKey`, and `scheduleKey` read index columns that arrived
+with storage format v11, so a run recorded before that format matches none of
+the three. `batchKey` reads a column that arrived with v14 and behaves the same
+way. All four narrow a tag query as well as an index query.
+
+### RunId
+
+```ts
+type RunId = `run_${string}`;
+function isRunId(value: string): value is RunId;
+```
+
+Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. The `RunId` type
+keeps a waitpoint id or an arbitrary string from compiling where a run id
+belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
+no cast. Narrow an untrusted string, such as a URL segment or a value from
+your own database, with `isRunId`. Both are exported from `runmill` and
+`runmill/client`.
+
+### runs.get
+
+```ts
+runs.get(runId: RunId, opts?: { env?: unknown }): Promise<RunSnapshot | undefined>
+```
+
+Returns the run's status, steps, metadata, tags, and streams. It returns
+`undefined` when the run was never dispatched or retention has deleted it.
+
+### runs.trace
+
+```ts
+runs.trace(runId: RunId, opts?: { env?: unknown; logs?: number }): Promise<RunTrace | undefined>
+```
+
+Returns the waterfall view of one run: lifecycle stamps, a flat span list, log
+lines, and the runs this run started. It returns `undefined` when the run was
+never dispatched or retention has deleted it. `logs` caps the returned log
+lines and defaults to 500.
+
+Spans are flat and ordered by start time. Tree structure lives in `parentId`,
+so a client builds the waterfall in one pass. `RunTrace`, `RunTraceHeader`,
+`TraceSpan`, and `RunChildRef` are exported from `runmill` and
+`runmill/client`. See [HTTP API](/docs/reference/http-api) for the full field
+list of every span kind.
+
+```ts
+const trace = await runs.trace(runId);
+for (const span of trace?.spans ?? []) {
+  console.log(span.kind, span.name, span.status);
+}
+```
+
+### runs.cancel
+
+```ts
+runs.cancel(runId: RunId, opts?: { env?: unknown }): Promise<{ canceled: boolean }>
+```
+
+Stops a run that has not finished. `canceled` is `false` when the run already
+completed, failed, or was canceled, so repeating the call is safe.
+
+The run object is marked first, so a dispatch racing the call finds a canceled
+run and refuses to execute it. A queued run is then removed from its queue. A
+running or waiting run releases its queue slot, stores the error
+`{ name: "RunCanceled", message: "run canceled" }`, broadcasts the status
+change on its live tail, and reports `{ ok: false }` to a parent waiting on it.
+
+Cancellation cannot preempt a step already executing. That pass finishes and
+its result is discarded on the next engine touch point. Canceled runs expire on
+the completed-run retention period.
+
+```ts
+const { canceled } = await runs.cancel(runId);
+```
+
+### runs.replay
+
+```ts
+runs.replay(runId: RunId, opts?: ReplayOptions): Promise<{ runId: RunId } | undefined>
+```
+
+Starts a new run of the same task with the same tags, and returns the new run
+id. It returns `undefined` when the source run is unknown or retention has
+deleted it.
+
+The new run dispatches through the task's current queue and records the source
+in `RunSnapshot.replayOf`.
+
+Without a `payload` option, Runmill enqueues the stored payload as it was
+recorded, so a task with a `schema` does not validate it a second time and a
+spilled payload is reused rather than copied. With one, the value takes the
+trigger path: it is validated against the task's schema exactly as a trigger
+is, so an invalid value throws `PayloadValidationError`, and it spills on its
+own if it is oversized.
+
+### ReplayOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `payload` | `unknown` | the source run's stored payload | Payload for the new run. Passing the key at all counts as an override, including with an explicit `undefined`. |
+| `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+
+```ts
+const replay = await runs.replay(runId);
+if (replay) console.log(`replaying as ${replay.runId}`);
+
+// Replay the same task against a corrected payload.
+await runs.replay(runId, { payload: { orderId, to: "fixed@example.com" } });
+```
+
+## Queues API
+
+The `queues` namespace inspects and controls queues from application code. Each
+method reads the Worker environment from `withRunmill` or an `env` option and
+throws if neither exists.
+
+A queue is "known" when a registered task dispatches through it or
+`createRunmill({ queues })` lists it. Runmill never creates a queue from an
+arbitrary name.
+
+### queues.list
+
+```ts
+queues.list(opts?: { env?: unknown }): Promise<QueueInfo[]>
+```
+
+Returns every known queue in name order. A queue that has never received work
+reports zero depth.
+
+### QueueInfo
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Queue name. |
+| `pending` | `number` | Items admitted to the queue but not started, including delayed ones. |
+| `executing` | `number` | Runs holding a concurrency slot. |
+| `parked` | `number` | Runs waiting on a sleep, waitpoint, retry delay, or child runs. |
+| `lanes` | `number` | Distinct lanes holding items. Runs without a key form one lane. |
+| `paused` | `boolean` | Whether the queue is admitting work. |
+| `concurrency` | `number` | Configured concurrency limit, or `100` by default. |
+| `rateLimit` | `{ max: number; per: number } \| undefined` | Configured rate limit, with `per` in milliseconds. |
+
+### queues.pause
+
+```ts
+queues.pause(name: string, opts?: { env?: unknown }): Promise<QueueInfo | undefined>
+```
+
+Stops admissions on the queue and returns its fresh stats, or `undefined` for a
+queue this deployment does not know. Triggers still enqueue and deduplicate,
+executing runs finish, and parked runs may still resume. The flag persists in
+the queue's storage until something resumes it.
+
+### queues.resume
+
+```ts
+queues.resume(name: string, opts?: { env?: unknown }): Promise<QueueInfo | undefined>
+```
+
+Clears the paused flag, dispatches everything already due in the usual order,
+and returns the fresh stats.
+
+```ts
+await queues.pause("emails"); // during a provider incident
+await queues.resume("emails"); // backlog drains in order
+```
+
+## Waitpoints API
+
+The `waitpoints` namespace reads the environment's waitpoint token directory,
+which lists the tokens that are still open. Both methods read the Worker
+environment from `withRunmill` or an `env` option and throw if neither exists.
+
+Completing a token is `wait.complete(id, payload)`, which does not consult the
+directory and works for an id the directory never listed.
+
+```ts
+import { waitpoints } from "runmill";
+```
+
+### waitpoints.list
+
+```ts
+waitpoints.list(opts?: { limit?: number; env?: unknown }): Promise<WaitpointRow[]>
+```
+
+Returns open tokens newest first. `limit` defaults to 100 and is capped at
+2,000. An environment whose directory has never been written returns an empty
+list.
+
+### waitpoints.get
+
+```ts
+waitpoints.get(tokenId: string, opts?: { env?: unknown }): Promise<WaitpointRow | undefined>
+```
+
+Returns one token's row, or `undefined` when the directory does not list it.
+Absence is not proof that the id is unknown: a token that was completed, timed
+out, or dropped past the row cap is simply no longer listed.
+
+### WaitpointRow
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `tokenId` | `string` | The waitpoint id. |
+| `runId` | `RunId \| undefined` | Run that owns the token: the one that minted it inside a task, or the one parked on it. Absent for a token minted outside a run that nothing has parked on yet. |
+| `taskId` | `string \| undefined` | Task of that run, carried so a listing needs no run read. |
+| `state` | `"outstanding" \| "buffered"` | `outstanding` while something still owes a completion; `buffered` once a completion arrived with no run waiting. |
+| `createdAt` | `number` | When the token entered the directory. |
+| `timeoutAt` | `number \| undefined` | When the parked run's wait times out. Absent for a wait with no timeout. |
+| `updatedAt` | `number` | Last registration or state change. |
+
+A token is registered when `wait.createToken` mints it and when a run parks on
+it, and removed when its completion is delivered. A timed out wait and an
+expired buffered completion are swept on the next read.
+
+Every write to the directory is best effort and off the path that runs a task,
+and the directory keeps the newest 2,000 rows per environment. Treat a listing
+as a view of what is outstanding, never as a ledger: waiting, completing, and
+timing out do not depend on it.
+
+```ts
+const open = await waitpoints.list({ limit: 50, env });
+for (const row of open) {
+  if (row.timeoutAt !== undefined && row.timeoutAt - Date.now() < 3_600_000) {
+    await nudgeApprover(row.tokenId);
+  }
+}
+```
+
+## Metrics API
+
+The `metrics` namespace backs the dashboard's metrics page. Both methods read
+the Worker environment from `withRunmill` or an `env` option and throw if
+neither exists. Both return bucketed payloads of a fixed size: nothing on this
+path scans runs into the Worker.
+
+For recent alert deliveries, use the alert hub's existing
+`GET /api/alerts/activity` route rather than a metrics call.
+
+### metrics.runs
+
+```ts
+metrics.runs(opts?: MetricsOptions): Promise<RunsMetrics>
+```
+
+Runs by status over the range, plus per-task duration percentiles. The window
+ends now and is aligned to the bucket grid, so every range produces 24 buckets
+that keep the same starts across requests seconds apart.
+
+Counts are exact. Percentiles come from the newest finished runs per task, up
+to `sampleCap`, and `truncated` reports when a cap applied.
+
+```ts
+const m = await metrics.runs({ range: "6h" });
+for (const point of m.series) console.log(point.at, point.counts.failed);
+for (const task of m.tasks) console.log(task.taskId, task.p50, task.p95);
+```
+
+### MetricsOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `range` | `"6h" \| "12h" \| "24h"` | `"24h"` | Window ending now. |
+| `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+
+### RunsMetrics
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `range` | `MetricsRange` | Range that was served. |
+| `since` | `number` | Epoch ms of the first bucket's start. |
+| `until` | `number` | Epoch ms the window ends at. |
+| `bucketMs` | `number` | Bucket width: `range / 24`, never below 15 minutes. |
+| `series` | `RunsSeriesPoint[]` | 24 buckets, oldest first, zero-filled. |
+| `totals` | `Record<RunStatus, number>` | Status counts over the whole window. |
+| `tasks` | `TaskDurationStats[]` | Per-task counts and percentiles, busiest first. |
+| `sampleCap` | `number` | Newest finished runs per task that percentiles may use. |
+| `truncated` | `boolean` | `true` when a cap dropped duration samples, so percentiles cover a subset. Counts stay exact. |
+
+### RunsSeriesPoint
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `at` | `number` | Bucket start in epoch ms. The bucket covers `[at, at + bucketMs)`. |
+| `counts` | `Record<RunStatus, number>` | Runs whose last status change landed in the bucket. |
+| `total` | `number` | Sum of `counts`. |
+
+A run is counted once, in the bucket holding its most recent status change and
+under that status.
+
+### TaskDurationStats
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `taskId` | `string` | Task id. |
+| `runs` | `number` | Rows for this task in the window, whatever their status. |
+| `sampled` | `number` | Rows that carried both stamps and fed the percentiles. |
+| `p50` | `number \| undefined` | Median execution duration in ms. |
+| `p95` | `number \| undefined` | 95th percentile execution duration in ms. |
+
+Durations measure execution: the first replay pass to the first terminal
+status, with queue time excluded. Runs that finished before the deployment
+reached storage format v10 have no stamps, so they count in `runs` and stay out
+of `sampled`.
+
+### metrics.queues
+
+```ts
+metrics.queues(opts?: MetricsOptions): Promise<QueuesMetrics>
+```
+
+A depth series per known queue, in name order, with each queue's shards summed
+by sample bucket.
+
+```ts
+const m = await metrics.queues({ range: "6h" });
+const emails = m.queues.find((q) => q.name === "emails");
+```
+
+### QueuesMetrics
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `range` | `MetricsRange` | Range that was served. |
+| `since` | `number` | Epoch ms the window starts at. |
+| `until` | `number` | Epoch ms the window ends at. |
+| `bucketMs` | `number` | Sample bucket width, always `60000`. |
+| `queues` | `QueueDepthSeries[]` | One series per known queue. |
+
+### QueueDepthSeries
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Queue name. |
+| `shards` | `number` | Durable Objects the queue spreads across. |
+| `points` | `QueueDepthPoint[]` | Samples in the window, oldest first. |
+
+### QueueDepthPoint
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `at` | `number` | Sample bucket start in epoch ms, on a 60 second grid. |
+| `pending` | `number` | Peak pending depth in the bucket, summed over shards. |
+| `executing` | `number` | Peak count of runs holding a slot in the bucket, summed over shards. |
+
+Each shard samples on the dispatch pass it already runs: on every enqueue,
+admission, release, and finish, and on the alarm it already sets for delayed
+work and lease recovery. Runmill adds no alarm to poll an idle queue, so a
+bucket with no activity has no point and an idle queue returns an empty
+`points` array. Read a gap as "nothing happened", not as zero depth.
+
+Readings inside one bucket collapse onto their peak, so a burst that arrives
+and drains inside a minute still shows its height. Each shard keeps its newest
+288 samples, which is about five hours for a busy shard and much longer for a
+quiet one.
+
+## Batches API
+
+```ts
+import { batches } from "runmill";
+```
+
+Reads about batches that already exist. Starting one is
+[`batch.trigger`](#batch) or [`batch.triggerAndWait`](#batch).
+
+Since storage format v17 the environment keeps a directory of its batches at
+`${env}:batchdir:hub`, and `batches.list` reads it. A batch registers itself
+there when it is sealed, and updates its row when it is canceled and again when
+its last member settles. Three things follow.
+
+- The listing takes no time range: the newest batches are the newest batches
+  whenever they ran.
+- A row's counters are as of the batch's last status change, not its last
+  member. A batch still creating children reads behind itself; `batches.get`
+  is live.
+- The directory keeps the newest 2,000 rows and is written best effort, so treat
+  it as a view rather than a ledger.
+
+A settled batch object is pruned on the `retention.completedRuns` period, the
+way a terminal run is. Its directory row is not, so the batch keeps listing and
+keeps opening; what is gone after the prune is the per-member outcomes.
+
+### batches.list
+
+```ts
+batches.list(opts?: BatchesListOptions): Promise<BatchDirectoryRow[]>
+```
+
+Batches in this environment, newest first.
+
+```ts
+for (const batch of await batches.list({ limit: 50 })) {
+  console.log(batch.batchId, batch.status, `${batch.settled}/${batch.total}`);
+}
+```
+
+### BatchesListOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `limit` | `number` | `100` | Batches to return, capped at 500. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### BatchDirectoryRow
+
+```ts
+interface BatchDirectoryRow {
+  batchId: BatchId;
+  /** Run that made the batch call. Absent for a batch started outside a run. */
+  parentRunId?: RunId;
+  status: "creating" | "running" | "settled" | "canceled";
+  /** Members the batch holds. Final once the batch is sealed. */
+  total: number;
+  /** Members whose child run has been enqueued. */
+  created: number;
+  /** Members that reached an outcome: succeeded + failed + canceled. */
+  settled: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  /** Distinct member task ids, alphabetical, at most 5. */
+  tasks: string[];
+  moreTasks: boolean;
+  createdAt: number;
+  updatedAt: number;
+  /** First time every member had settled. */
+  settledAt?: number;
+}
+```
+
+`creating` covers both halves of getting started, streaming members in and
+enqueueing their child runs. `running` is every member created with some still
+live. `canceled` is a batch whose parent was canceled: it settled like any other
+but did not run to completion.
+
+### batches.get
+
+```ts
+batches.get(batchId: BatchId, opts?: BatchGetOptions): Promise<BatchDetail | undefined>
+```
+
+One batch's headline, its member runs, and its live progress, or `undefined`
+when no object, no directory row, and no member run carries the id.
+
+```ts
+const detail = await batches.get(batchId);
+if (detail?.source === "object") {
+  console.log(detail.progress!.created, "of", detail.progress!.total, "created");
+}
+```
+
+### BatchGetOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `runs` | `number` | `100` | Member index rows to return with the headline. |
+| `since` | `DurationInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### BatchDetail
+
+```ts
+interface BatchDetail {
+  batch: BatchDirectoryRow;
+  /** Member index rows in the window, newest activity first. */
+  runs: IndexRow[];
+  /** Live state from the batch object. Absent unless `source` is `object`. */
+  progress?: BatchProgress;
+  source: "object" | "directory" | "index";
+}
+```
+
+`source` says where the headline came from, which decides what else is
+available:
+
+| Value | Meaning |
+| --- | --- |
+| `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
+| `directory` | Retention has pruned the object. The directory row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. The member runs still list while their own retention keeps them. |
+| `index` | A batch from before storage format v15, which registered nothing. The headline is counted from the member index rows inside `since`. |
+
+### BatchProgress
+
+```ts
+interface BatchProgress {
+  batchId: BatchId;
+  parentRunId?: RunId;
+  /** True once the caller finished streaming members. */
+  sealed: boolean;
+  /** Members appended so far. Equal to `total` once sealed. */
+  appended: number;
+  /** Final member count. Absent until the batch is sealed. */
+  total?: number;
+  created: number;
+  settled: number;
+  succeeded: number;
+  failed: number;
+  canceled: number;
+  /** True once the batch is sealed and every member has settled. */
+  done: boolean;
+  /** True once the waiting parent took the completion, or there is nobody to wake. */
+  notified: boolean;
+  notifyAttempts: number;
+  /** True while a parent cancellation is unwinding the batch. */
+  canceling: boolean;
+  createdAt: number;
+  updatedAt: number;
+  settledAt?: number;
+  tasks: string[];
+  moreTasks: boolean;
+}
+```
+
+Live state read straight from the batch object. A batch that is `done` but not
+`notified` has finished its members and is still retrying the parent's
+waitpoint.
+
+### batches.outcomes
+
+```ts
+batches.outcomes(batchId: BatchId, opts?: BatchOutcomesOptions): Promise<BatchOutcomePage>
+```
+
+One page of member outcomes in ordinal order, with the outputs decoded. It is
+the same page [`BatchResult.outcomes`](#batchresult) returns, reachable from
+outside the run that started the batch.
+
+### BatchOutcomesOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cursor` | `number` | none | Ordinal to resume from. Omit for the first page. |
+| `limit` | `number` | `100` | Rows to return, capped at 1,000. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### BatchId
+
+```ts
+type BatchId = `batch_${string}`;
+```
+
+A TypeID: the prefix `batch_` and a base32-encoded UUIDv7, so ids sort by
+creation time. `isBatchId(value)` narrows an untrusted string.
+
+## Bulk actions API
+
+```ts
+import { bulk } from "runmill";
+```
+
+A bulk action is an operator operation over runs that already exist: replay
+everything that failed in the last hour, cancel the twelve runs selected in the
+dashboard. Each action gets a Durable Object of its own, which resolves its
+targets, drains them on its own alarm, and records one outcome per target.
+
+A bulk action is not a batch. A batch is runs created together by code and has a
+waiting parent; a bulk replay mints ordinary runs that record what they were
+replayed from, stamps no batch id, and wakes nobody.
+
+Every starter returns as soon as the record exists, so a caller never holds a
+request open for the work. A filter action then pauses at
+`awaiting-confirmation` holding the true matched count until `bulk.confirm`
+proceeds or `bulk.abort` discards it. A selection action skips that pause,
+because its caller already chose the runs.
+
+### bulk.replay
+
+```ts
+bulk.replay(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResult>
+```
+
+Replays every target: each one starts a new run of the same task with the same
+payload and tags, recording the source in `RunSnapshot.replayOf`. The created
+run id is recorded on the member, so `bulk.get` links source to replay.
+
+```ts
+// A filter: unbounded, and gated on confirmation.
+const { bulkId } = await bulk.replay(
+  { filter: { status: "failed", taskId: "resize-image" } },
+  { name: "Retry image failures" }
+);
+
+// A selection: at most 10,000 ids per call, and acts at once.
+await bulk.replay([runIdA, runIdB]);
+```
+
+### bulk.cancel
+
+```ts
+bulk.cancel(target: BulkTarget, opts?: BulkStartOptions): Promise<BulkStartResult>
+```
+
+Cancels every target. A run that had already reached a terminal state is skipped
+with the reason `already-terminal`, which is not a failure: the run is stopped,
+which is what was asked. A run id with no object behind it is skipped as
+`run-not-found`, and a run that is still queued and has never been dispatched
+looks the same, because `runs.cancel` reaches those by sweeping every queue
+shard and that costs too much to repeat per target. Every run a filter resolves
+has started, so this only affects a hand-built selection.
+
+### BulkTarget
+
+```ts
+type BulkTarget = RunId[] | { filter: BulkFilter };
+
+interface BulkFilter {
+  /** Inclusive updatedAt bounds in epoch ms. Defaults to the last 24 hours. */
+  since?: number;
+  until?: number;
+  status?: RunStatus;
+  taskId?: string;
+  rootOnly?: boolean;
+  concurrencyKey?: string;
+  scheduleKey?: string;
+  batchKey?: BatchId;
+}
+```
+
+There is no cap on either shape's size. A selection is bounded at 10,000 ids per
+call to keep request parsing sane, and a caller with more posts several actions;
+a filter has no bound at all, because the resolver walks index buckets
+sequentially a slice per alarm tick instead of fanning out once.
+
+A filter is the serializable half of `RunsQuery`. The environment comes from the
+action's own object and there is no limit, because a filter action takes every
+run that matches. Whatever bounds it settled on are recorded on the record, so
+it always says what it actually swept.
+
+### BulkStartOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | generated | Label for listings. Without one, a name is generated from the kind and the count, such as `Replay 3,241 runs`. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### bulk.get
+
+```ts
+bulk.get(bulkId: BulkId, opts?: BulkGetOptions): Promise<BulkDetail | undefined>
+```
+
+One action's live record with a page of its targets, or `undefined` when no
+action holds the id. Pass the returned `cursor` for the next page.
+
+```ts
+const detail = await bulk.get(bulkId, { limit: 200 });
+for (const member of detail!.members) {
+  console.log(member.runId, member.outcome, member.reason ?? member.createdRunId ?? "");
+}
+```
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `cursor` | `number` | none | Ordinal to resume from. Omit for the first page. |
+| `limit` | `number` | `100` | Rows to return, capped at 1,000. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### BulkRecord
+
+```ts
+interface BulkRecord {
+  bulkId: BulkId;
+  kind: "replay" | "cancel";
+  name?: string;
+  /** `name`, or a generated label such as `Replay 3,241 runs`. */
+  displayName: string;
+  source: "selection" | "filter";
+  /** The filter a filter action resolved from. Absent for a selection. */
+  filter?: BulkFilter;
+  status: "resolving" | "awaiting-confirmation" | "acting" | "completed" | "aborted";
+  /** Targets resolved so far. Final once the action leaves `resolving`. */
+  matched: number;
+  done: number;
+  skipped: number;
+  failed: number;
+  /** matched - done - skipped - failed. */
+  pending: number;
+  /** Inclusive updatedAt bounds this action swept. Absent for a selection. */
+  resolvedSince?: number;
+  resolvedUntil?: number;
+  createdAt: number;
+  updatedAt: number;
+  /** First time the action reached `completed` or `aborted`. */
+  finishedAt?: number;
+}
+```
+
+`displayName` shows a count only once it is final, so an action still resolving
+reads as `Replay runs` rather than claiming a total it has not finished
+counting.
+
+### BulkMemberRow
+
+```ts
+interface BulkMemberRow {
+  /** Position in the action from zero, in the order the targets were resolved. */
+  ordinal: number;
+  runId: RunId;
+  taskId?: string;
+  state: "pending" | "done" | "skipped" | "failed";
+  outcome?: "done" | "skipped" | "failed";
+  reason?: "already-terminal" | "run-not-found" | "aborted";
+  error?: { name: string; message: string };
+  /** Run a replay created for this target. */
+  createdRunId?: RunId;
+  updatedAt: number;
+}
+```
+
+### bulk.list
+
+```ts
+bulk.list(opts?: BulkListOptions): Promise<BulkDirectoryRow[]>
+```
+
+Actions in this environment, newest first, from `${env}:bulkdir:hub`. The
+directory is written on status changes rather than on every tick, is capped at
+the newest 2,000 rows, and is written best effort, so treat the list as a view
+rather than a ledger; `bulk.get` is the authority on one action.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `limit` | `number` | `100` | Actions to return, capped at 500. |
+| `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
+
+### bulk.confirm
+
+```ts
+bulk.confirm(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | undefined>
+```
+
+Lets a filter action act on what it resolved. Confirming an action that is not
+awaiting confirmation returns its record unchanged, so a double call costs
+nothing.
+
+### bulk.abort
+
+```ts
+bulk.abort(bulkId: BulkId, opts?: { env?: unknown }): Promise<BulkRecord | undefined>
+```
+
+Stops an action.
+
+Before it acts, this discards it outright: nothing has been touched, so every
+target it resolved is recorded as skipped for the reason `aborted`.
+
+While acting, abort stops the action from issuing new cancels or replays at the
+next target boundary. Operations already issued are not undone: a run that was
+canceled stays canceled and a replay that was enqueued keeps running, because a
+bulk action drives ordinary runs and there is nothing to roll back. Whatever was
+never reached is recorded as skipped, so `done + skipped + failed` still equals
+`matched` however the action ended.
+
+### BulkId
+
+```ts
+type BulkId = `bulk_${string}`;
+```
+
+A TypeID: the prefix `bulk_` and a base32-encoded UUIDv7, so ids sort by
+creation time. `isBulkId(value)` narrows an untrusted string.
+
+## Dynamic schedules
+
+Dynamic schedules attach a recurrence and payload to an existing task at
+runtime. `externalId` is unique within an environment. Creating the same id
+again updates the schedule. Each tick enqueues the stored payload. These
+methods read the Worker environment from `withRunmill` or `opts.env` and throw
+if neither exists.
+
+### schedules.create
+
+```ts
+schedules.create<P>(
+  handle: TaskHandle<P, unknown>,
+  opts: DynamicScheduleOptions<P>
+): Promise<DynamicSchedule>
+```
+
+Creates a schedule or updates the schedule with the same `externalId`, then
+activates it. The call throws unless you pass exactly one of `cron` or `every`.
+
+```ts
+await schedules.create(sendDigest, {
+  externalId: `digest-${userId}`,
+  every: "1d",
+  payload: { userId },
+});
+```
+
+### DynamicScheduleOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `externalId` | `string` | required | Environment-scoped key. Creating the same key updates the schedule. |
+| `cron` | `string` | none | Cron expression. Pass exactly one of `cron` or `every`. |
+| `every` | `DurationInput` | none | Interval. Pass exactly one of `cron` or `every`. |
+| `timezone` | `string` | UTC | Timezone for cron evaluation. |
+| `payload` | `P` | required | Value the task receives on every tick. SuperJSON preserves its data types. |
+| `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
+
+### schedules.get
+
+```ts
+schedules.get(
+  handle: TaskHandle<never, unknown> | TaskHandle<any, any>,
+  opts: { externalId: string; env?: unknown }
+): Promise<DynamicSchedule | undefined>
+```
+
+`schedules.get` returns `undefined` when the schedule was deleted or never
+created.
+
+### schedules.delete
+
+```ts
+schedules.delete(
+  handle: TaskHandle<never, unknown> | TaskHandle<any, any>,
+  opts: { externalId: string; env?: unknown }
+): Promise<boolean>
+```
+
+Returns whether a schedule existed to delete.
+
+### DynamicSchedule
+
+```ts
+interface DynamicSchedule {
+  externalId: string;
+  taskId: string;
+  active: boolean;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  nextRunAt?: Date;
+}
+```
+
+## Public tokens
+
+Public tokens are short-lived HS256 JWTs for browser access to one resource.
+Runmill signs them with `RUNMILL_SIGNING_KEY` or falls back to
+`RUNMILL_API_KEY`. Keep the admin API key on the backend and give the browser a
+scoped token. Tokens include the environment name and do not work across
+environments. `iat` and `exp` are RFC 7519 NumericDate values in epoch seconds.
+
+### publicToken
+
+```ts
+function publicToken(scope: PublicScope, opts?: PublicTokenOptions): Promise<string>
+```
+
+Mints a token using the secret and environment from `withRunmill` or
+`opts.env`. It throws when no environment or signing secret is available.
+
+```ts
+const token = await publicToken({ tag: `org:${orgId}` }, { expiresIn: "1h" });
+```
+
+### PublicScope
+
+```ts
+type PublicScope =
+  | { run: string }       // read one run, including state and streams
+  | { tag: string }       // read one tag's live list
+  | { trigger: string }   // trigger one task
+  | { waitpoint: string }; // complete one waitpoint
+```
+
+### PublicTokenOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `expiresIn` | `DurationInput` | `"15m"` | Token lifetime. |
+| `env` | `unknown` | ambient context | Worker environment. Defaults to the current Runmill context. |
+
+### verifyPublicToken
+
+```ts
+function verifyPublicToken(token: string, secret: string): Promise<PublicClaims | undefined>
+```
+
+Verifies the signature and expiry. It returns `undefined` for any failure and
+does not throw. `createRunmillHandler` performs this check automatically. Use
+this function only when another handler needs to verify Runmill tokens.
+
+### PublicClaims
+
+```ts
+interface PublicClaims {
+  /** "run:<id>" | "tag:<tag>" | "trigger:<taskId>" | "waitpoint:<id>" */
+  scope: string;
+  /** Environment in which the token is valid. */
+  env: string;
+  /** Standard JWT NumericDate: epoch SECONDS (RFC 7519). */
+  iat: number;
+  exp: number;
+}
+```
+
+## Environment
+
+### resolveEnvInfo
+
+```ts
+function resolveEnvInfo<Vars extends Record<string, unknown>>(vars: Vars): EnvInfo<Vars>
+```
+
+Runmill first reads `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, and finally uses
+`"production"`. Workers Builds supplies `WORKERS_CI_BRANCH` for branch
+deployments. Plain `wrangler dev` also falls back to `"production"`, so set
+`RUNMILL_ENV=development` in `.dev.vars` when local code should receive
+`isProduction: false`.
+
+### EnvInfo
+
+```ts
+interface EnvInfo<Vars = Record<string, unknown>> {
+  name: string;
+  isProduction: boolean; // name === "production"
+  vars: Vars;
+}
+```
+
+Task and schedule `enabled` functions receive this object.
+
+### destroyEnvironment
+
+```ts
+function destroyEnvironment(
+  envName: string,
+  opts: DestroyEnvironmentOptions
+): Promise<DestroyEnvironmentSummary>
+```
+
+Wipes the stored state of one environment: its runs, tags, waitpoint token
+directories, schedules, queue shards, run index, and alert hub. Queues pause
+first so nothing new dispatches, runs go before their queues, and the alert hub
+goes last because it holds the only enumeration of the environment's dynamic
+schedules. Every step is idempotent, so an interrupted call can be repeated.
+
+`envName` is the environment that gets destroyed. The bindings only supply the
+Durable Object namespace, so any deployment can retire any environment that
+shares its namespace.
+
+```ts
+const summary = await destroyEnvironment("feature-checkout", {
+  confirm: "feature-checkout",
+  env,
+  since: "30d",
+});
+```
+
+Two limits are worth stating plainly. Runs whose last status change falls
+outside `since`, and the token directories of runs that retention already
+removed, are not found; they age out on their own retention periods. And
+"destroy" means emptying stored state: Cloudflare has no API for deleting an
+object identity, so the objects survive as empty ones that never bill until
+something addresses them again.
+
+See [Environments](/docs/guides/environments) for the full ordering and the
+guarded HTTP route.
+
+### DestroyEnvironmentOptions
+
+```ts
+interface DestroyEnvironmentOptions {
+  confirm: string;
+  env?: unknown;
+  since?: DurationInput;
+}
+```
+
+| Field | Description |
+|---|---|
+| `confirm` | Must equal `envName` exactly. Anything else throws `EngineError` before the first object is touched |
+| `env` | Worker bindings, when the call runs outside `withRunmill` |
+| `since` | How far back to walk the run index, `"90d"` by default |
+
+### DestroyEnvironmentSummary
+
+```ts
+interface DestroyEnvironmentSummary {
+  runs: number;
+  queues: number;
+  schedules: number;
+  tags: number;
+  tokens: number;
+  indexBuckets: number;
+}
+```
+
+Each count is the number of Durable Objects that held state and were wiped,
+except `indexBuckets`, which counts every index object in the walked window
+whether or not it held rows.
+
+## Errors and types re-exported from @runmill/engine
+
+### AbortRunError
+
+```ts
+class AbortRunError extends Error {
+  readonly name = "AbortRunError";
+}
+```
+
+Throw this error to fail the run without a step or task-body retry. User code
+may still catch it.
+
+### StepError
+
+```ts
+class StepError extends Error {
+  readonly name = "StepError";
+  readonly stepId: string;
+  readonly attempts: number;
+  constructor(stepId: string, cause: unknown, attempts: number);
+}
+```
+
+Runmill throws this error into the task body after a step exhausts its retries.
+Catch it to run compensation code. If it remains uncaught, the run fails. The
+original error is available as `cause`.
+
+### WaitpointTimeoutError
+
+```ts
+class WaitpointTimeoutError extends Error {
+  readonly name = "WaitpointTimeoutError";
+  readonly tokenId?: string;
+  constructor(tokenId?: string);
+}
+```
+
+`wait.forToken` throws this error when its timeout elapses. The only supported
+`onTimeout` value is `"fail"`, and it is the default. Task code can catch the
+error. If it does not, the run fails.
+
+### EngineError
+
+```ts
+class EngineError extends Error {
+  readonly name = "EngineError";
+}
+```
+
+`EngineError` reports invalid engine configuration, such as duplicate task ids,
+conflicting queue concurrency values, or a `queue()` without a name. Runmill
+does not retry these errors.
+
+### queryRuns
+
+```ts
+function queryRuns(
+  ns: DurableObjectNamespace,
+  query: RunsQuery,
+  config?: IndexConfig
+): Promise<IndexRow[]>
+```
+
+Queries the sharded run index. It reads each time bucket and shard in
+the requested window, removes duplicate rows, sorts by `updatedAt` descending,
+and applies `limit`, which defaults to 100. It throws `EngineError` if the
+window spans more than 1,024 bucket and shard combinations. `runs.list`
+provides the same rows without requiring a namespace and index configuration.
+
+### RunsQuery
+
+```ts
+interface RunsQuery {
+  env: string;
+  /** Window over updated_at, epoch ms (virtual time). */
+  since: number;
+  until: number;
+  status?: RunStatus;
+  taskId?: string;
+  limit?: number;
+}
+```
+
+### IndexRow
+
+`runs.list`, `queryRuns`, and tag subscriptions return these index-row fields:
+
+```ts
+interface IndexRow {
+  runId: RunId;
+  taskId: string;
+  status: RunStatus;
+  queue?: string;
+  errorName?: string;
+  createdAt: number;
+  updatedAt: number;
+  /** First replay pass. Absent for a run that never executed. */
+  startedAt?: number;
+  /** First terminal status. Absent while the run is live. */
+  finishedAt?: number;
+  /** Batch that started the run. Absent for a run no batch trigger started. */
+  batchKey?: BatchId;
+}
+```
+
+`startedAt` and `finishedAt` arrived with storage format v10 and feed the
+duration percentiles in `metrics.runs`. Rows an older engine wrote leave both
+unset. `batchKey` arrived with v14 and backs `runs.list({ batchKey })` and the
+`batches` namespace, so a row an older engine wrote belongs to no batch.
+
+### RunStatus
+
+```ts
+type RunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "pending-version";
+```
+
+`completed`, `failed`, and `canceled` are terminal. A `canceled` run carries the
+error `{ name: "RunCanceled", message: "run canceled" }` and expires on the
+completed-run retention period.
+
+### RunSnapshot
+
+The full run detail returned by `RunHandle.state()` and `runs.get`:
+
+```ts
+interface RunSnapshot {
+  id: string;
+  taskId: string;
+  status: RunStatus;
+  /** SuperJSON-encoded output (completed only). */
+  output?: string;
+  error?: SerializedError; // { name, message, stack? }
+  runAttempts: number;
+  steps: MemoEntry[];
+  /** SuperJSON-encoded values by key (metadata.set/append). */
+  metadata: Record<string, string>;
+  /** Trigger-time tags. */
+  tags: string[];
+  /** Persisted stream chunks by name, in order. */
+  streams: Record<string, string[]>;
+  /** Source run, set when `runs.replay` started this run. */
+  replayOf?: string;
+  /** Batch that started this run, set by a `batch.triggerAndWait` call. */
+  batchId?: BatchId;
+}
+```
+
+At this level, `output` and `metadata` values are SuperJSON strings.
+`RunHandle.result()`, `decodeRun` from `runmill/client`, and the React hooks
+return decoded values.
+
+### RetryOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `maxAttempts` | `number` | engine default | Total attempts, including the first. A value of `3` allows the initial attempt and two retries. |
+| `backoff` | `"exponential" \| "fixed"` | `"exponential"` | Backoff shape. |
+| `minDelay` | `DurationInput` | engine default | Minimum delay between attempts. |
+| `maxDelay` | `DurationInput` | engine default | Backoff cap. |
+
+### TaskContext
+
+Every task body receives a `TaskContext` as its second argument. The ambient
+APIs call the corresponding methods on this object.
+
+```ts
+interface TaskContext<Env = unknown> {
+  step: StepApi;              // memoized step.do calls
+  wait: WaitApi;              // sleep and waitpoint methods
+  env: Env;                   // Worker environment
+  run: RunInfo;               // current run details
+  environment: EnvironmentInfo; // current Runmill environment
+  logger: LoggerApi;
+  metadata: MetadataApi;
+  stream(name: string, source: StreamSource): Promise<number>;
+  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  batchTriggerAndWait(
+    items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
+  ): Promise<BatchResult<unknown>>;
+  batchTrigger(
+    items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
+  ): Promise<BatchTriggerResult>;
+}
+```
+
+These string-based methods do not infer task payloads or outputs. Prefer the
+typed methods on `TaskHandle` and [`batch`](#batch), which return the same
+[`BatchResult`](#batchresult) and [`BatchTriggerResult`](#batchtriggerresult)
+with the member output type filled in.
+
+### StepApi and StepContext
+
+```ts
+interface StepApi {
+  do<T>(id: string, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
+  do<T>(id: string, opts: StepOptions, fn: (step: StepContext) => T | Promise<T>): Promise<T>;
+}
+
+interface StepContext {
+  /** 1-indexed attempt number for the current step execution. */
+  attempt: number;
+}
+```
+
+Step callbacks receive a `StepContext` with the current step attempt:
+
+```ts
+await step.do("charge", ({ attempt }) => charge(orderId, { attempt }));
+```
+
+### RunInfo
+
+```ts
+interface RunInfo {
+  /** Run id used by the dashboard and APIs. */
+  id: string;
+  taskId: string;
+  /** Queue the run dispatched through. */
+  queue: string;
+  /** 1-indexed task-body attempt. Step retries have separate counters. */
+  attempt: number;
+  /** Trigger time, fixed at creation and identical on every pass. */
+  createdAt: Date;
+  tags: string[];
+  idempotencyKey?: string;
+  /** Fairness lane on the queue, when the trigger set one. */
+  concurrencyKey?: string;
+}
+```
+
+`ctx.run` describes the current run. Its fields stay stable across replay
+passes except `attempt`, which counts task-body attempts.
+
+### EnvironmentInfo
+
+```ts
+interface EnvironmentInfo {
+  name: string;
+  isProduction: boolean;
+}
+```
+
+`ctx.environment` identifies the environment in which the run executes.
+
+### StreamSource
+
+```ts
+type StreamSource =
+  | ReadableStream<unknown>
+  | AsyncIterable<unknown>
+  | Iterable<unknown>;
+```
+
+`stream()` and `ctx.stream` accept any `StreamSource`.

@@ -1,0 +1,123 @@
+# Runmill
+
+Runmill runs background jobs, schedules, and durable workflows inside your
+Cloudflare account. Your Worker contains the SDK, execution engine, HTTP API,
+and dashboard. Run state stays in Durable Object storage.
+
+> Runmill is pre-release software. The package and its APIs may change before
+> 1.0, and it is not ready for production workloads yet.
+
+## Quickstart
+
+Install the package and initialize a Worker project:
+
+```bash
+npm install runmill
+npx runmill init
+```
+
+The initializer adds the `RUNMILL` Durable Object binding, its SQLite
+migration, and the `nodejs_compat` compatibility flag to your Wrangler config.
+It also creates a starter task and the Runmill entry module. If a JSONC config
+contains comments, the command writes its proposed config to
+`wrangler.runmill.jsonc` so it does not overwrite those comments.
+
+The generated task looks like this:
+
+```ts
+import { task, wait } from "runmill";
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "emails",
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    const pdf = await step.do("render", () => renderPdf(payload.orderId));
+    await step.do("send", () => sendEmail(payload.to, pdf));
+    await wait.for("30 days"); // the run parks until its Durable Object alarm fires
+    await step.do("follow-up", () => sendFollowUp(payload.to));
+    return { sent: true };
+  },
+});
+```
+
+Export the generated `Runmill` class from your Worker entry, mount the Runmill
+handler, then start local development:
+
+```bash
+npx wrangler dev
+```
+
+The dashboard is available at
+[`http://localhost:8787/admin/runmill`](http://localhost:8787/admin/runmill).
+Read the [quickstart](https://runmill.dev/docs/quickstart) for the Worker entry
+code and deployment setup.
+
+## Execution model
+
+Runmill replays a task after a wait, retry, process restart, or deployment.
+`step.do` stores a completed step's result in the run's Durable Object. On the
+next pass, that step returns the stored result instead of calling its callback
+again. Put email sends, charges, database writes, and other side effects inside
+steps. Code outside a step may run more than once.
+
+`wait.for` and external waitpoints park the run. No JavaScript process remains
+active while it waits. A Durable Object alarm wakes the run when it can
+continue.
+
+## Included APIs
+
+- Tasks accept TypeScript payload types or any Standard Schema compatible
+  validator. Triggers can set an idempotency key, delay, tags, or queue.
+- Named queues limit concurrency. A waiting parent releases its queue slot, so
+  child runs can use the same queue.
+- Schedules accept cron expressions or intervals such as `every: "15m"`.
+  Applications can also create schedules at runtime.
+- The HTTP API can trigger tasks, inspect runs, complete waitpoints, and stream
+  updates over WebSockets.
+- `runmill/client` provides a typed server-side client. `runmill/react`
+  provides browser hooks that use scoped tokens instead of an API key.
+- `runmill/test` runs the engine under Vitest and can advance time, inject step
+  failures, and complete waitpoints.
+- Completed runs remain for 14 days and failed runs for 60 days by default.
+  Retention can archive summaries to R2 before deletion.
+
+The full guides and API reference are at
+[`runmill.dev/docs`](https://runmill.dev/docs).
+
+## Production setup
+
+Set `RUNMILL_API_KEY` as a Wrangler secret before deploying. The API rejects
+production requests when neither an API key nor a signing key is configured.
+The embedded dashboard does not add its own login page, so protect its route
+with your Worker middleware or Cloudflare Access.
+
+Set `RUNMILL_PUBLIC_URL` when waitpoint URLs must be absolute. Use
+`RUNMILL_ENV` to give preview or development deployments a separate Runmill
+environment.
+
+## Repository
+
+| Path | Contents |
+| --- | --- |
+| `packages/runmill` | SDK, handler, CLI, clients, and embedded dashboard assets |
+| `packages/engine` | Replay engine and Durable Object implementation |
+| `packages/dashboard` | Dashboard application source |
+| `apps/web` | Documentation site |
+| `examples/basic` | Runnable Worker with tasks, a schedule, alerts, streams, and a waitpoint |
+
+```bash
+bun install
+bun run build
+bun run test
+bun run typecheck
+```
+
+## Credits
+
+The dashboard includes code adapted from
+[workbench](https://github.com/pontusab/workbench) by Pontus Abrahamsson under
+the MIT License.
+
+## License
+
+[MIT](LICENSE)

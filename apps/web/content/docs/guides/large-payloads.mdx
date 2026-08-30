@@ -1,0 +1,82 @@
+---
+title: Large payloads
+description: Store oversized trigger payloads, run outputs, and step results in R2 instead of on the run.
+---
+
+A run keeps its payload, output, and step results in its Durable Object. Those
+values must fit in a storage row, so a large value has to live somewhere else.
+Point `payloads.spillTo` at an R2 bucket and Runmill moves anything above the
+threshold into it, leaving a small reference on the run.
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [/* ... */],
+  payloads: {
+    spillTo: "R2_PAYLOADS", // R2 binding name
+    threshold: 131_072,     // default: 128 KiB of serialized bytes
+  },
+});
+```
+
+Add the binding to your Wrangler configuration:
+
+```jsonc
+{
+  "r2_buckets": [{ "binding": "R2_PAYLOADS", "bucket_name": "my-runmill-payloads" }]
+}
+```
+
+## What spills
+
+Runmill measures the serialized size of each value and spills the ones above
+the threshold:
+
+- trigger payloads, measured in the queue before the run is created,
+- run outputs, and
+- step results from `step.do`.
+
+Logs, metadata, and stream chunks never spill. They have their own limits: logs
+keep the newest 2,000 lines per run, streams keep the first 10,000 chunks per
+stream, and metadata is meant for small progress values. The `logs` and
+`streams` options on `createRunmill` change those two limits.
+
+## Without the option
+
+A deployment without `payloads` stores every value inline. A value larger than
+1 MiB then fails loudly rather than corrupting the run:
+
+- an oversized trigger payload rejects the trigger, and
+- an oversized output or step result fails the run.
+
+Both errors are `EngineError` and name the `payloads` option. Smaller values
+behave exactly as before, so adding the option changes nothing for a deployment
+whose values already fit.
+
+## Reads resolve references
+
+Nothing outside the engine sees a reference. `runs.get`, `RunHandle.state()`,
+`RunHandle.result()`, the HTTP API, live subscriptions, and the dashboard all
+receive the value itself, and a task body receives its real payload and its
+memoized step results on every replay pass. The run object fetches a spilled
+value once and reuses it for the rest of its lifetime.
+
+## Lifecycle in R2
+
+Spilled objects are keyed `runmill/spill/{env}/{runId}/{kind}-{suffix}`, where
+`suffix` is a base32 UUIDv7 that keeps objects listed in write order and
+`kind` is `payload`, `output`, or `step`. Retention deletes every object under a
+run's prefix when it deletes the run, so the bucket follows the same schedule as
+the runs themselves. See [Retention](/docs/guides/retention). If you also
+configure `retention.archiveTo`, the archived summary contains resolved values,
+not references.
+
+`runs.replay` reuses the source run's payload object instead of copying it, so
+replaying costs no extra storage. Replay a run before retention deletes it: once
+the source run expires, its payload object is gone.
+
+## The trigger path
+
+Spilling happens inside the queue Durable Object, after the payload arrives.
+A browser or external client still uploads the whole payload through your
+Worker request, so keep the usual Workers request-size limits in mind for very
+large triggers.

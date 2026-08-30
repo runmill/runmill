@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["vite/client"],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["src/*"],
+      "@runmill/engine": ["src/types/runmill-engine.d.ts"],
+      "@runmill/engine/id": ["../engine/src/id.ts"]
+    }
+  },
+  "include": ["src"]
+}

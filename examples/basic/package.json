@@ -1,0 +1,22 @@
+{
+  "name": "@runmill/example-basic",
+  "version": "0.0.0",
+  "description": "A Runmill Worker with tasks, a schedule, alerting, and the embedded dashboard.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "typecheck": "tsc --noEmit",
+    "runmill": "bun ../../packages/runmill/bin/runmill.mjs"
+  },
+  "dependencies": {
+    "runmill": "workspace:*",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250801.0",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.0.0"
+  }
+}

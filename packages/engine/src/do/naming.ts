@@ -1,0 +1,144 @@
+import type { BatchId, BulkId, RunId } from "../id";
+import { EngineError } from "../errors";
+
+/**
+ * Every engine Durable Object uses the same class and namespace. Its
+ * environment-prefixed name identifies the object's role and key.
+ */
+export type DORole =
+  | "run"
+  | "queue"
+  | "index"
+  | "schedule"
+  | "token"
+  | "tokendir"
+  | "tag"
+  | "alert"
+  | "batch"
+  | "batchdir"
+  | "bulk"
+  | "bulkdir";
+
+export interface ParsedDOName {
+  env: string;
+  role: DORole;
+  /**
+   * runId for runs, queue key for queues, `${bucket}:${shard}` for index
+   * shards, schedule id for schedules, batch id for batches, bulk action id
+   * for bulk actions, and the literal `hub` for the directories.
+   */
+  key: string;
+}
+
+export const runDOName = (env: string, runId: RunId) => `${env}:run:${runId}`;
+export const queueDOName = (env: string, queue: string) => `${env}:queue:${queue}`;
+
+/**
+ * Queue key of one shard. Shard 0 keeps the plain queue name so a queue that
+ * later gains shards keeps dispatching through the object it already has.
+ * A queue name must therefore not end in `#` followed by digits.
+ */
+export const queueShardKey = (queue: string, shard: number) =>
+  shard === 0 ? queue : `${queue}#${shard}`;
+
+/** Name the Durable Object holding one shard of a queue. */
+export const queueShardDOName = (env: string, queue: string, shard: number) =>
+  queueDOName(env, queueShardKey(queue, shard));
+
+/** Queue name behind a shard key such as `emails#2`. */
+export function baseQueueName(key: string): string {
+  const m = /^(.+)#\d+$/.exec(key);
+  return m ? m[1]! : key;
+}
+export const indexDOName = (env: string, bucket: number, shard: number) =>
+  `${env}:index:${bucket}:${shard}`;
+export const scheduleDOName = (env: string, scheduleId: string) =>
+  `${env}:schedule:${scheduleId}`;
+/**
+ * Name the object that owns one waitpoint token id: the run parked on it, and
+ * any completion buffered for it before a run got there.
+ */
+export const tokenDOName = (env: string, tokenId: string) => `${env}:token:${tokenId}`;
+/**
+ * Name the environment's waitpoint token directory, which lists the tokens
+ * that are outstanding or holding a buffered completion.
+ *
+ * The directory has a role of its own rather than living at a reserved key
+ * inside the `token` role, because a token id is whatever the caller chose: a
+ * user token literally named "directory" or "hub" is legitimate and must keep
+ * its own object. `${env}:tokendir:` cannot collide with `${env}:token:`.
+ *
+ * One object per environment holds the whole listing. That assumes waitpoint
+ * churn is human scale, which is what a waitpoint is: something a person, a
+ * webhook, or another system completes. The row cap keeps a runaway producer
+ * from growing the object without bound, and nothing on the correctness path
+ * reads the directory, so a busy environment loses listing completeness rather
+ * than work.
+ */
+export const tokenDirDOName = (env: string) => `${env}:tokendir:hub`;
+/** Name the object that stores a tag's run statuses and subscriber sockets. */
+export const tagDOName = (env: string, tag: string) => `${env}:tag:${tag}`;
+/** Name the environment's alert hub. */
+export const alertDOName = (env: string) => `${env}:alert:hub`;
+/**
+ * Name the object that owns one batch: its member specs, the child runs it
+ * created, their outcomes, and the counters that decide when the batch is
+ * done. One object per batch is what makes a batch of any size cost the
+ * waiting parent a single wake.
+ *
+ * The key is always a `batch_` TypeID, so this name is unambiguous: nothing
+ * else in the grammar produces a `${env}:batch:` prefix, and a batch id cannot
+ * be a caller-chosen string the way a waitpoint token id can.
+ */
+export const batchDOName = (env: string, batchId: BatchId) => `${env}:batch:${batchId}`;
+/**
+ * Name the environment's batch directory, which lists the batches that have
+ * been started, newest first.
+ *
+ * The directory has a role of its own for the same reason the waitpoint and
+ * bulk directories do, and its name carries the same trap: `batchdir` starts
+ * with `batch`, so the parse must try the longer role first. A batch key is
+ * always a TypeID and could never be the string "hub", but keeping the roles
+ * apart keeps the two objects' schemas and lifetimes apart too, which matters
+ * here more than anywhere: a settled batch object is pruned on the retention
+ * period and its directory row is what outlives it.
+ */
+export const batchDirDOName = (env: string) => `${env}:batchdir:hub`;
+/**
+ * Name the object that owns one bulk action: the runs it resolved, the outcome
+ * of each one, and the counters a progress view reads. One object per action is
+ * what lets an action of any size drain on its own alarm without a caller
+ * holding a request open.
+ *
+ * The key is always a `bulk_` TypeID, so nothing else in the grammar produces a
+ * `${env}:bulk:` prefix.
+ */
+export const bulkDOName = (env: string, bulkId: BulkId) => `${env}:bulk:${bulkId}`;
+/**
+ * Name the environment's bulk action directory, which lists the actions that
+ * have been started, newest first.
+ *
+ * The directory has a role of its own for the same reason the waitpoint
+ * directory does, and its name has the same trap: `bulkdir` starts with `bulk`,
+ * so the parse must try the longer role first. Unlike a token id, a bulk action
+ * key is always a TypeID and could never be the string "hub", but keeping the
+ * roles separate keeps the two objects' schemas and lifetimes apart.
+ */
+export const bulkDirDOName = (env: string) => `${env}:bulkdir:hub`;
+
+export function parseDOName(name: string): ParsedDOName {
+  // The role segment marks the end of the environment name. The key runs to
+  // the end of the string, so a sharded queue key such as `emails#2` parses
+  // whole and rebuilds the same name.
+  // `tokendir` precedes `token`, `batchdir` precedes `batch`, and `bulkdir`
+  // precedes `bulk` in the alternation, so in each pair the longer role wins
+  // without relying on backtracking. Those are the only three pairs where one
+  // role is a prefix of another, so the rest of the alternation may stay in any
+  // order.
+  const m =
+    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk):(.+)$/.exec(
+      name
+    );
+  if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);
+  return { env: m[1]!, role: m[2] as DORole, key: m[3]! };
+}

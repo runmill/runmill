@@ -1,0 +1,538 @@
+import type { RunId } from "@runmill/engine";
+/**
+ * Test helpers for Vitest running in `@cloudflare/vitest-pool-workers`.
+ * Tests use the production Durable Object engine with a controllable clock
+ * and optional step failure injection.
+ *
+ * Each engine gets a unique environment prefix because the Workers pool may
+ * retain Durable Object storage between tests. Task `enabled` predicates see
+ * `"test"` unless `envName` overrides it.
+ */
+import superjson from "superjson";
+import {
+  DEFAULT_INDEX_BUCKET_MS,
+  parseDuration,
+  queryRuns,
+  queueShardDOName,
+  retryDOCall,
+  runDOName,
+  scheduleDOName,
+  setStepFailureInjector,
+  setTestEnvName,
+  setTestEnvOverride,
+  tokenDOName,
+  type DurationInput,
+  type QueueStats,
+  type RunSnapshot,
+  type RunStatus,
+} from "@runmill/engine";
+import { sdkConfig } from "../config";
+import { allRegisteredTasks } from "../registry";
+import { allRegisteredSchedules, type ScheduleHandle, type SchedulePayload } from "../schedule";
+import {
+  TaskDisabledError,
+  type PayloadArgs,
+  type RunHandle,
+  type TaskHandle,
+  type TriggerOptions,
+} from "../task";
+import type { EnvInfo } from "../env";
+import { queueNameOf, queueShardsOf, type QueueInput } from "../queue";
+
+interface ClockStub {
+  advanceClockTo(offsetMs: number): Promise<void>;
+}
+interface QueueStub extends ClockStub {
+  stats(): Promise<QueueStats>;
+}
+interface RunStub extends ClockStub {
+  getState(): Promise<RunSnapshot>;
+}
+interface TokenDirStub {
+  completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+}
+
+interface InjectedFailure {
+  times: number;
+  error: Error;
+}
+
+// Route injected failures by environment so test engines stay isolated.
+const failuresByEnv = new Map<string, Map<string, InjectedFailure>>();
+setStepFailureInjector(({ env, stepId, attempt }) => {
+  const injected = failuresByEnv.get(env)?.get(stepId);
+  return injected && attempt <= injected.times ? injected.error : undefined;
+});
+
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * How long a settle may poll before it kicks every queue shard into a dispatch
+ * pass. Queues drive themselves from their own alarms, so this is a rescue for
+ * a queue that lost one, not part of a healthy settle.
+ */
+const KICK_INTERVAL_MS = 5_000;
+
+/** Return true when a Durable Object has no state because no call reached it. */
+function isUninitialized(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("not initialized");
+}
+
+export interface StepView {
+  status: "completed" | "failed" | "pending";
+  attempts: number;
+  output?: unknown;
+  error?: { name: string; message: string };
+}
+
+export class TestRun<O = unknown> {
+  #snapshot: RunSnapshot | undefined;
+
+  constructor(private readonly handle: RunHandle<O>) {}
+
+  get runId(): string {
+    return this.handle.runId;
+  }
+
+  get taskId(): string {
+    return this.handle.taskId;
+  }
+
+  /** Status at the last refresh. Returns `"queued"` before dispatch. */
+  get status(): RunStatus | "queued" {
+    return this.#snapshot?.status ?? "queued";
+  }
+
+  /** Decoded metadata at the last refresh. */
+  get metadata(): Record<string, unknown> {
+    const out: Record<string, unknown> = {};
+    for (const [key, json] of Object.entries(this.#snapshot?.metadata ?? {})) {
+      out[key] = superjson.parse(json);
+    }
+    return out;
+  }
+
+  /** Return a step's attempts, status, decoded output, and error. */
+  step(id: string): StepView {
+    const matches = (this.#snapshot?.steps ?? [])
+      .filter((e) => e.id === id && e.seq >= 0)
+      .sort((a, b) => a.seq - b.seq);
+    const entry = matches[0];
+    if (!entry) {
+      throw new Error(`no step "${id}" recorded on run ${this.runId} yet (status: ${this.status})`);
+    }
+    return {
+      status: entry.status,
+      attempts: entry.attempts,
+      output: entry.result !== undefined ? superjson.parse(entry.result) : undefined,
+      error: entry.error ? { name: entry.error.name, message: entry.error.message } : undefined,
+    };
+  }
+
+  /**
+   * Wait for the run to finish. The wait is bounded (30 seconds by default),
+   * and a run that never finishes reports what it was doing instead of hanging
+   * until the test framework's own timeout.
+   */
+  async result(opts: { timeoutMs?: number } = {}): Promise<O> {
+    try {
+      const value = await this.handle.result(opts);
+      await this.refresh();
+      return value;
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("did not settle in time")) {
+        await this.refresh();
+        throw new Error(`${err.message}; ${this.#describe()}`, { cause: err });
+      }
+      throw err;
+    }
+  }
+
+  /** Steps and their states, for the message of a run that never finished. */
+  #describe(): string {
+    const steps = (this.#snapshot?.steps ?? [])
+      .filter((e) => e.seq >= 0)
+      .map((e) => {
+        const at = e.resumeAt === undefined ? "" : ` resumeAt=${e.resumeAt}`;
+        return `${e.id}: ${e.status} after ${e.attempts} attempt(s)${at}`;
+      });
+    return steps.length === 0
+      ? `run ${this.runId} recorded no steps`
+      : `run ${this.runId} steps: ${steps.join("; ")}`;
+  }
+
+  async refresh(): Promise<RunSnapshot | undefined> {
+    try {
+      this.#snapshot = await this.handle.state();
+    } catch {
+      // Keep the previous snapshot while the run is still queued.
+    }
+    return this.#snapshot;
+  }
+}
+
+export interface TestEngineOptions {
+  /** Bindings added to the Workers test-pool bindings visible to task code. */
+  env?: Record<string, unknown>;
+  /** Environment name passed to `enabled` predicates. Defaults to `"test"`. */
+  envName?: string;
+  /** Durable Object namespace binding name. Defaults to the SDK setting. */
+  binding?: string;
+}
+
+export class TestEngine {
+  #offsetMs = 0;
+  readonly #realStart = Date.now();
+  readonly #tracked = new Map<RunId, TestRun<unknown>>();
+  /** Run ids last read from the run index, and whether that read happened. */
+  #indexed = new Set<RunId>();
+  #indexedAt = 0;
+  /**
+   * Every virtual clock offset this engine has run at. A run is indexed under
+   * the clock that created it, so these are the only places its row can be.
+   */
+  readonly #offsets = new Set<number>([0]);
+  /** Queue shard object names seen holding work for this engine. */
+  readonly #used = new Set<string>();
+
+  constructor(
+    readonly envName: string,
+    private readonly doEnv: string,
+    private readonly ns: DurableObjectNamespace,
+    private readonly vars: Record<string, unknown>
+  ) {}
+
+  /** Current virtual time in Unix epoch milliseconds. */
+  now(): number {
+    return Date.now() + this.#offsetMs;
+  }
+
+  #envInfo(): EnvInfo {
+    return { name: this.envName, isProduction: this.envName === "production", vars: this.vars };
+  }
+
+  #stub<T>(name: string): T {
+    return this.ns.get(this.ns.idFromName(name)) as unknown as T;
+  }
+
+  /**
+   * Durable Object names of every queue shard this engine can dispatch
+   * through. A queue known only from a task definition takes its shard count
+   * from that task's own queue handle.
+   */
+  #queueDONames(): string[] {
+    const names: string[] = [];
+    for (const t of allRegisteredTasks()) {
+      const queue = queueNameOf(t.def.queue, t.id);
+      const shards = queueShardsOf(queue, t.def.queue);
+      for (let shard = 0; shard < shards; shard++) {
+        const name = queueShardDOName(this.doEnv, queue, shard);
+        if (!names.includes(name)) names.push(name);
+      }
+    }
+    return names;
+  }
+
+  /**
+   * Trigger a task in this test engine. Runmill evaluates `enabled` against
+   * the public environment name, then uses the engine's internal environment
+   * prefix for storage isolation.
+   */
+  async trigger<P, O>(
+    handle: TaskHandle<P, O>,
+    ...args: PayloadArgs<P, [opts?: Omit<TriggerOptions, "env" | "force">]>
+  ): Promise<TestRun<O>> {
+    const [payload, opts = {}] = args as [P, Omit<TriggerOptions, "env" | "force">?];
+    if (handle.def.enabled && !handle.def.enabled(this.#envInfo())) {
+      throw new TaskDisabledError(
+        `task "${handle.id}" is disabled in environment "${this.envName}"`
+      );
+    }
+    const run = await handle.trigger(
+      ...([payload, { ...opts, env: this.vars, force: true }] as unknown as PayloadArgs<
+        P,
+        [opts?: TriggerOptions]
+      >)
+    );
+    const testRun = new TestRun<O>(run);
+    this.#tracked.set(run.runId, testRun as TestRun<unknown>);
+    this.#markUsed(opts.queue ?? handle.def.queue, handle.id);
+    await testRun.refresh();
+    return testRun;
+  }
+
+  /** Remember where a trigger put its work, so `settle` can poll it directly. */
+  #markUsed(queue: QueueInput | undefined, taskId: string): void {
+    const name = queueNameOf(queue, taskId);
+    for (let shard = 0; shard < queueShardsOf(name, queue); shard++) {
+      this.#used.add(queueShardDOName(this.doEnv, name, shard));
+    }
+  }
+
+  /** Trigger a schedule once at the current virtual time, ignoring recurrence gating. */
+  async tick<O>(handle: ScheduleHandle<O>): Promise<TestRun<O>> {
+    const payload: SchedulePayload = { scheduledAt: new Date(this.now()) };
+    const run = await handle.trigger(payload, { env: this.vars, force: true });
+    const testRun = new TestRun<O>(run);
+    this.#tracked.set(run.runId, testRun as TestRun<unknown>);
+    return testRun;
+  }
+
+  /**
+   * Reconcile registered schedules. `enabled` predicates receive the public
+   * environment name.
+   */
+  async reconcileSchedules(): Promise<void> {
+    for (const s of allRegisteredSchedules()) {
+      await s.reconcile(this.vars, this.#envInfo());
+    }
+  }
+
+  /**
+   * Advance waits, retry backoffs, delayed triggers, and reconciled
+   * schedules by the given duration. Call `settle` to run due work.
+   */
+  async advance(duration: DurationInput): Promise<void> {
+    this.#offsetMs += parseDuration(duration);
+    this.#offsets.add(this.#offsetMs);
+    await this.#syncClocks();
+  }
+
+  /**
+   * Run work due at the current virtual time. The method advances through
+   * step retry backoffs. Timed waits and waitpoints remain parked until
+   * `advance` or `completeWaitpoint` moves them.
+   */
+  async settle(opts: { timeoutMs?: number } = {}): Promise<void> {
+    // Generous default: on a loaded machine (a large suite sharing one
+    // workerd) a run's passes can take far longer than they do alone, and a
+    // premature settle error reads as a test failure.
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    const deadline = Date.now() + timeoutMs;
+    let busiest = "nothing";
+    let lastKick = Date.now();
+    let quiet = 0;
+    let sweptQuiet = false;
+    while (quiet < 2 || !sweptQuiet) {
+      if (Date.now() > deadline) {
+        throw new Error(
+          `engine.settle(): activity did not quiesce within ${timeoutMs}ms (last saw ${busiest})`
+        );
+      }
+      // A sweep asks every shard of every registered task, which is a round
+      // trip apiece; a poll asks only the shards this engine has been seen
+      // using. On a loaded runtime a round trip costs enough that sweeping on
+      // every poll turns the wait itself into the slowest thing running, so
+      // sweeps happen when the poll is about to conclude that nothing is left
+      // and cheap polls carry the waiting in between.
+      const sweep = quiet >= 1 || this.#used.size === 0;
+      // A queue that owes work holds an alarm for it, so a dispatch kick is a
+      // rescue for a queue that somehow lost one, not part of every poll.
+      const kick = Date.now() - lastKick >= KICK_INTERVAL_MS;
+      if (kick) lastKick = Date.now();
+      const names = sweep ? this.#queueDONames() : [...this.#used];
+      const stats = await Promise.all(names.map((doName) => this.#queueStats(doName, kick)));
+      let busy = false;
+      for (const [at, s] of stats.entries()) {
+        if (!s) continue;
+        // A shard holding anything at all stays on the polled list: it is the
+        // one place this engine's later work can appear without a sweep.
+        if (s.pending + s.executing + s.parked > 0) this.#used.add(names[at]!);
+        // A paused queue never drains, so waiting on its depth would hang.
+        if (!s.paused && (s.executing > 0 || s.duePending > 0)) {
+          busy = true;
+          busiest = `${names[at]} executing=${s.executing} duePending=${s.duePending}`;
+        }
+      }
+      if (busy) {
+        quiet = 0;
+        sweptQuiet = false;
+        await sleepMs(15);
+        continue;
+      }
+      if (sweep) sweptQuiet = true;
+      const retryAt = await this.#nextStepRetryAt(sweep);
+      if (retryAt !== undefined) {
+        busiest = `a step retry due at ${retryAt}`;
+        this.#offsetMs = Math.max(this.#offsetMs, retryAt - Date.now() + 1);
+        this.#offsets.add(this.#offsetMs);
+        await this.#syncClocks();
+        quiet = 0;
+        sweptQuiet = false;
+        // A run whose retry is already due keeps this branch alive until it
+        // resumes, so yield rather than spin on it.
+        await sleepMs(15);
+        continue;
+      }
+      quiet += 1;
+      await sleepMs(15);
+    }
+    await Promise.all([...this.#tracked.values()].map((run) => run.refresh()));
+  }
+
+  /**
+   * Complete a user-keyed waitpoint (`wait.forToken({ id })`) by stable id.
+   * Completing before a run parks on the id is allowed: the token directory
+   * holds the result for the first run that gets there.
+   */
+  async completeWaitpoint(tokenId: string, payload: unknown): Promise<void> {
+    const ok = await retryDOCall(() =>
+      this.#stub<TokenDirStub>(tokenDOName(this.doEnv, tokenId)).completeTokenById({
+        env: this.doEnv,
+        key: tokenId,
+        resultJson: superjson.stringify(payload),
+      })
+    );
+    if (!ok) {
+      throw new Error(
+        `waitpoint "${tokenId}" already has a result in test environment "${this.envName}"`
+      );
+    }
+  }
+
+  /**
+   * Fail the first `times` attempts of a step before running its real body.
+   */
+  failStep(stepId: string, opts: { times?: number; error?: Error } = {}): void {
+    let map = failuresByEnv.get(this.doEnv);
+    if (!map) failuresByEnv.set(this.doEnv, (map = new Map()));
+    map.set(stepId, {
+      times: opts.times ?? 1,
+      error: opts.error ?? new Error(`injected failure: step "${stepId}"`),
+    });
+  }
+
+  // Internals
+
+  /**
+   * Read one queue shard's stats, optionally kicking a dispatch pass first.
+   * Returns `undefined` for a shard that has no state.
+   */
+  async #queueStats(doName: string, kick: boolean): Promise<QueueStats | undefined> {
+    try {
+      return await retryDOCall(async () => {
+        const stub = this.#stub<QueueStub>(doName);
+        if (kick) await stub.advanceClockTo(this.#offsetMs); // kicks dispatch inline
+        return stub.stats();
+      });
+    } catch (err) {
+      if (isUninitialized(err)) return undefined;
+      throw err;
+    }
+  }
+
+  /**
+   * Advance each Durable Object to the engine time. Queues go first so newly
+   * created runs start at the same virtual time.
+   */
+  async #syncClocks(): Promise<void> {
+    // Each group runs in parallel and the groups run in order: the objects
+    // within a group never call each other, so the only ordering that matters
+    // is the one between groups.
+    await Promise.all(this.#queueDONames().map((doName) => this.#nudge(doName)));
+    await Promise.all(
+      allRegisteredSchedules().map((s) => this.#nudge(scheduleDOName(this.doEnv, s.id)))
+    );
+    const runIds = await this.#allRunIds(true);
+    await Promise.all([...runIds].map((runId) => this.#nudge(runDOName(this.doEnv, runId))));
+  }
+
+  async #nudge(doName: string): Promise<void> {
+    try {
+      await retryDOCall(() => this.#stub<ClockStub>(doName).advanceClockTo(this.#offsetMs));
+    } catch (err) {
+      if (!isUninitialized(err)) throw err;
+    }
+  }
+
+  /**
+   * Find run IDs from tracked handles and the run index. Runs this engine
+   * triggered are always known; the index is how runs started by other runs
+   * turn up. Reading it costs a round trip per index bucket, and a virtual
+   * clock days ahead of real time spans many buckets, so the caller says when
+   * a fresh read is worth it: on a clock change and when a poll is about to
+   * conclude that nothing is left.
+   */
+  async #allRunIds(refresh = false): Promise<Set<RunId>> {
+    if (refresh || this.#indexedAt === 0) {
+      // A run lands in the bucket its creating clock named, so the only
+      // buckets that can hold rows are this engine's real lifetime shifted by
+      // each offset it has run at. Asking for the whole span from real time to
+      // a clock days ahead would instead visit every hour in between, all of
+      // them empty, at a round trip apiece.
+      const windows: Array<{ since: number; until: number }> = [];
+      for (const offset of [...this.#offsets].sort((a, b) => a - b)) {
+        const since = this.#realStart + offset - DEFAULT_INDEX_BUCKET_MS;
+        const until = Date.now() + offset + DEFAULT_INDEX_BUCKET_MS;
+        const last = windows[windows.length - 1];
+        // Offsets close together describe overlapping windows, and a test that
+        // advances in many small steps would otherwise ask for the same
+        // buckets once per step.
+        if (last && since <= last.until) last.until = Math.max(last.until, until);
+        else windows.push({ since, until });
+      }
+      const pages = await Promise.all(
+        windows.map((w) =>
+          queryRuns(this.ns, { env: this.doEnv, since: w.since, until: w.until, limit: 10_000 })
+        )
+      );
+      const found = new Set<RunId>();
+      for (const rows of pages) for (const row of rows) found.add(row.runId);
+      this.#indexed = found;
+      this.#indexedAt = Date.now();
+    }
+    return new Set([...this.#tracked.keys(), ...this.#indexed]);
+  }
+
+  /**
+   * Find the earliest pending step retry. Timed waits and waitpoints use the
+   * `"waiting"` run status and do not match this scan.
+   */
+  async #nextStepRetryAt(refresh: boolean): Promise<number | undefined> {
+    const runIds = await this.#allRunIds(refresh);
+    const snaps = await Promise.all(
+      [...runIds].map(async (runId) => {
+        try {
+          return await this.#stub<RunStub>(runDOName(this.doEnv, runId)).getState();
+        } catch {
+          return undefined;
+        }
+      })
+    );
+    let min: number | undefined;
+    for (const snap of snaps) {
+      if (snap?.status !== "running") continue;
+      for (const e of snap.steps) {
+        if (e.kind === "step" && e.status === "pending" && e.resumeAt !== undefined) {
+          min = min === undefined ? e.resumeAt : Math.min(min, e.resumeAt);
+        }
+      }
+    }
+    return min;
+  }
+}
+
+export async function createTestEngine(opts: TestEngineOptions = {}): Promise<TestEngine> {
+  const binding = opts.binding ?? sdkConfig().binding;
+  let poolEnv: Record<string, unknown> = {};
+  try {
+    const mod = (await import(/* @vite-ignore */ "cloudflare:test")) as unknown as {
+      env: Record<string, unknown>;
+    };
+    poolEnv = mod.env;
+  } catch {
+    // Outside the Workers test pool, bindings must come from `opts.env`.
+  }
+  const doEnv = `test-${crypto.randomUUID().slice(0, 8)}`;
+  const vars: Record<string, unknown> = { ...poolEnv, ...opts.env, RUNMILL_ENV: doEnv };
+  const ns = vars[binding] as DurableObjectNamespace | undefined;
+  if (!ns) {
+    throw new Error(
+      `createTestEngine: no DO namespace binding "${binding}" found. Run under ` +
+        `@cloudflare/vitest-pool-workers, or pass it explicitly via { env: { ${binding} } }`
+    );
+  }
+  setTestEnvOverride(doEnv, vars);
+  setTestEnvName(doEnv, opts.envName ?? "test");
+  return new TestEngine(opts.envName ?? "test", doEnv, ns, vars);
+}

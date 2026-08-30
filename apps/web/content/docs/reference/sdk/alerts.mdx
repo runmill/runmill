@@ -1,0 +1,261 @@
+---
+title: runmill/alerts
+description: Configure built-in alert channels, format alert text, or implement a custom channel.
+---
+
+This entry point exports channel factories for the `alerts` field of
+`createRunmill`. Runmill emits events, applies throttle rules, and records
+delivery activity. A custom channel implements `{ type, send }`.
+
+```ts
+import { slack, email } from "runmill/alerts";
+
+export const Runmill = createRunmill({
+  tasks: [...],
+  alerts: {
+    channels: {
+      ops:  slack({ webhookUrl: { secret: "SLACK_ALERTS_URL" } }),
+      team: email({ to: ["oncall@example.com"] }),
+    },
+    rules: [
+      { on: "run.failed",      channels: ["ops"], throttle: "1h" },
+      { on: "schedule.missed", channels: ["ops", "team"] },
+      { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+    ],
+  },
+});
+```
+
+## SecretRef
+
+```ts
+type SecretRef = string | { secret: string };
+```
+
+Pass a literal value or a reference to a Worker variable or secret. Runmill
+resolves `{ secret: "NAME" }` as `env.NAME` at delivery time and throws if it
+is missing or empty. Webhook URLs are credentials, so keep them out of source.
+
+## slack
+
+```ts
+function slack(opts: { webhookUrl: SecretRef }): AlertChannel
+```
+
+Posts `{ text: formatAlertText(delivery) }` to a Slack incoming webhook. A
+non-2xx response marks the delivery as failed in the activity log.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `webhookUrl` | `SecretRef` | required | Slack incoming-webhook URL. Prefer `{ secret: "..." }` so the URL stays out of source. |
+
+## discord
+
+```ts
+function discord(opts: { webhookUrl: SecretRef }): AlertChannel
+```
+
+Posts `{ content: formatAlertText(delivery) }` to a Discord webhook.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `webhookUrl` | `SecretRef` | required | Discord webhook URL. |
+
+## webhook
+
+```ts
+function webhook(opts: { url: SecretRef; headers?: Record<string, string> }): AlertChannel
+```
+
+Posts the raw `AlertDelivery` as JSON to a custom endpoint.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | `SecretRef` | required | Endpoint URL. |
+| `headers` | `Record<string, string>` | none | Extra request headers. They override headers with the same name. |
+
+## email
+
+```ts
+function email(opts: {
+  to: string[];
+  from?: string;
+  binding?: string;
+  subjectPrefix?: string;
+}): AlertChannel
+```
+
+Sends email through a Cloudflare Email Service `send_email` binding. Runmill
+sends one plain-text message to each recipient. The body comes from
+`formatAlertText(delivery)`. The subject is `<subjectPrefix> <event type>` and
+adds ` digest` for a digest. Delivery throws if the binding or sender address
+is missing.
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `to` | `string[]` | required | Recipient addresses. |
+| `from` | `string` | `RUNMILL_ALERT_FROM` var | Sender address. The email binding must allow its domain. |
+| `binding` | `string` | `"ALERT_EMAIL"` | `send_email` binding name. |
+| `subjectPrefix` | `string` | `"[runmill]"` | Subject line prefix. |
+
+## formatAlertText
+
+```ts
+function formatAlertText(delivery: AlertDelivery): string
+```
+
+Returns the plain-text message used by the built-in channels. A custom channel
+can use it to produce the same text.
+
+- `run.failed`: `[runmill:production] run failed: send-receipt. TypeError: boom (run <id>)`
+- `run.failed` digest: `[runmill:production] 4 more "send-receipt" failure(s) in the last 1h (latest: ...)`
+- `schedule.missed`: `[runmill:production] schedule "nightly-report" missed 2 tick(s). Last missed <ISO time>`
+- `schedule.missed` from the watchdog adds ` and is 45m overdue` after the tick count.
+- `queue.depth`: `[runmill:production] queue "emails" has 512 pending run(s), at or above 500`
+- `test`: `[runmill:production] test alert. This channel is configured correctly.`
+
+## Writing a custom channel
+
+Implement `AlertChannel` and place it in `alerts.channels`. Runmill calls
+`send` inside the alert Durable Object with Worker variables in `ctx.vars`. A
+rejected promise records a failed attempt in the activity log and queues the
+delivery for retry.
+
+```ts
+import { formatAlertText, type AlertChannel } from "runmill/alerts";
+
+function pagerduty(opts: { routingKey: { secret: string } }): AlertChannel {
+  return {
+    type: "pagerduty",
+    async send(delivery, { vars }) {
+      await fetch("https://events.pagerduty.com/v2/enqueue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          routing_key: vars[opts.routingKey.secret],
+          event_action: "trigger",
+          payload: { summary: formatAlertText(delivery), source: "runmill", severity: "error" },
+        }),
+      });
+    },
+  };
+}
+```
+
+## Types
+
+Runmill re-exports these types from `@runmill/engine`.
+
+### AlertsConfig
+
+```ts
+interface AlertsConfig {
+  channels: Record<string, AlertChannel>;
+  rules: AlertRule[];
+}
+```
+
+Pass `AlertsConfig` to the `alerts` field of `createRunmill`. It contains named
+channels and the rules that route events to them.
+
+### AlertRule
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, or `"queue.depth"`. |
+| `channels` | `string[]` | required | Names into `AlertsConfig.channels`. |
+| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name into one digest. `queue.depth` ignores it. |
+| `queue` | `string` | every queue | `queue.depth` only. Queue to watch, without a shard suffix. |
+| `threshold` | `number` | required for `queue.depth` | Pending items that fire the rule. A whole number of at least 1, or `createRunmill` throws `EngineError`. A queue with `shards: N` applies `ceil(threshold / N)` per shard. |
+
+### AlertEventType
+
+```ts
+type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+```
+
+### AlertEvent
+
+```ts
+type AlertEvent =
+  | {
+      type: "run.failed";
+      taskId: string;
+      runId: string;
+      queue?: string;
+      /** The final error. run.failed fires after retries are exhausted. */
+      error: { name: string; message: string };
+      at: number;
+    }
+  | {
+      type: "schedule.missed";
+      scheduleId: string;
+      taskId?: string;
+      /** Ticks dropped after exceeding the backlog TTL. */
+      missedTicks: number;
+      /** The most recent tick that was missed. */
+      lastMissedAt: number;
+      /** Time past the tick, set when the watchdog found the schedule. */
+      overdueMs?: number;
+      at: number;
+    }
+  | {
+      type: "queue.depth";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** Pending items in the shard that crossed the threshold. */
+      depth: number;
+      /** Depth this shard had to reach. Shards divide the rule's threshold. */
+      threshold: number;
+      at: number;
+    }
+  | { type: "test"; at: number };
+```
+
+### AlertDelivery
+
+The channel's `send` method receives an `AlertDelivery`:
+
+```ts
+interface AlertDelivery {
+  /** First event, grouped digest, or manual test delivery. */
+  kind: "alert" | "digest" | "test";
+  env: string;
+  /** The triggering event. For a digest, this is the most recent event. */
+  event: AlertEvent;
+  /** Number of events suppressed during a digest window. */
+  count?: number;
+  /** Length of the digest window in milliseconds. */
+  windowMs?: number;
+}
+```
+
+### AlertGroupRow
+
+One open group as `GET /api/alerts/groups` returns it.
+
+```ts
+interface AlertGroupRow {
+  /** `<rule index>:<event group key>`. Contains colons, so encode it in URLs. */
+  key: string;
+  rule?: { on: AlertEventType; channels: string[] };
+  windowStart: number;
+  digestAt: number;
+  /** Occurrences held back since the window opened. */
+  suppressed: number;
+  acked: boolean;
+  snoozedUntil?: number;
+  /** Absent on a group created by an ack or snooze alone. */
+  lastEvent?: AlertEvent;
+}
+```
+
+### AlertChannel
+
+```ts
+interface AlertChannel {
+  /** Channel family stored in the activity log, such as "slack" or "email". */
+  type: string;
+  send(delivery: AlertDelivery, ctx: { vars: Record<string, unknown> }): Promise<void>;
+}
+```

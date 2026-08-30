@@ -1,0 +1,136 @@
+---
+title: React hooks
+description: Render live run status, metadata, and stream chunks with typed React hooks.
+---
+
+`runmill/react` wraps the [realtime subscriptions](/docs/guides/realtime) in
+hooks. Pass `typeof task` as the generic argument to type the payload and
+output in your component. Import the task with `import type` so Worker code
+does not enter the browser bundle.
+
+Do not send `RUNMILL_API_KEY` to the browser. Mint a scoped public token on
+your backend and pass that token to the hook.
+
+React is an optional peer dependency of the `runmill` package.
+
+## Setup
+
+```tsx
+// app/providers.tsx
+import { RunmillProvider } from "runmill/react";
+
+<RunmillProvider baseUrl="/admin/runmill">{children}</RunmillProvider>
+```
+
+`baseUrl` defaults to `/admin/runmill`, and relative URLs resolve against the
+page origin. `RunmillProvider` also accepts a custom `(url) => WebSocket` as
+`connect`. Use it in tests or runtimes without the browser WebSocket
+constructor. Each hook can override `baseUrl`, so the provider is optional.
+
+## `useRun`
+
+A basic status and progress component:
+
+```tsx
+import { useRun } from "runmill/react";
+import type { importCsv } from "@/worker/jobs/import-csv";
+
+const { run, error } = useRun<typeof importCsv>(runId, { accessToken });
+  // run?.status is "running", "waiting", "completed", "failed", "canceled", or "pending-version"
+// run?.metadata contains decoded values written with metadata.set()
+// run?.output has the task's return type and appears after completion
+```
+
+Pass `undefined` as the run id before a run exists. The hook returns an empty
+state and connects after it receives an id.
+
+## `useRunWithStreams`
+
+This hook adds stream chunks to the result from `useRun`. It loads persisted
+chunks on connect, then applies new chunks as they arrive.
+
+```tsx
+"use client";
+import { useState } from "react";
+import { useRunWithStreams } from "runmill/react";
+import type { generateReport } from "@/worker/jobs/generate-report";
+
+export function ReportGenerator() {
+  const [sub, setSub] = useState<{ runId: string; token: string } | null>(null);
+
+  async function start(prompt: string) {
+    const res = await fetch("/api/reports", { method: "POST", body: JSON.stringify({ prompt }) });
+    setSub(await res.json());
+  }
+
+  const { run, streams, error } = useRunWithStreams<typeof generateReport>(
+    sub?.runId, { accessToken: sub?.token }
+  );
+
+  return (
+    <div>
+      {run?.status === "running" && <p>{String(run.metadata.phase ?? "")}</p>}
+      <article>{streams.report?.join("")}</article>
+      {run?.status === "completed" && <a href={`/reports/${run.output.reportId}`}>Open</a>}
+        {(error || run?.status === "failed") && <p>Report generation failed.</p>}
+    </div>
+  );
+}
+```
+
+`streams` is `Record<string, string[]>`, grouped by stream name and ordered by
+chunk index. After a refresh, the initial snapshot contains all persisted
+chunks and the WebSocket continues with new chunks.
+
+The backend route triggers the task and returns its read token:
+
+```ts
+// POST /api/reports. Return the auto-minted read token.
+const run = await generateReport.trigger({ prompt }, { publicTokenExpiresIn: "1h" });
+return Response.json({ runId: run.runId, token: run.publicAccessToken });
+```
+
+Every trigger mints `run.publicAccessToken` for reading that run. Its lifetime
+defaults to `"15m"`. Set `publicTokenExpiresIn` on the trigger to change it.
+Call `run.publicToken()` when you need a new token later.
+
+## `useRunsWithTag`
+
+Use a tag subscription for a live list of related runs:
+
+```tsx
+const { runs, error } = useRunsWithTag(`org:${orgId}`, { accessToken: orgToken });
+// runs is IndexRow[] with the newest update first
+```
+
+Mint the tag token on the backend with `publicToken({ tag })`. Runs enter the
+list when triggered with that tag, update when their status changes, and leave
+after retention deletes them.
+
+## `useTaskTrigger`
+
+Trigger from the browser with a single-task write token and receive a live view
+of the new run:
+
+```tsx
+const { trigger, run, error } = useTaskTrigger<typeof requestExport>({ accessToken: triggerToken });
+
+<button onClick={() => trigger({ format: "csv" })}>Export</button>
+{run?.status === "completed" && <a href={run.output.url}>Download</a>}
+```
+
+`useTaskTrigger` reads the task id from the token scope, so you do not pass an
+id separately. `taskIdFromToken` exposes the same client-side decoding if the
+UI needs the id. After a successful trigger, the response includes a token for
+reading the new run and the hook opens its subscription.
+
+```ts
+// backend: mint the write token
+import { publicToken } from "runmill";
+const triggerToken = await publicToken({ trigger: "request-export" }, { expiresIn: "15m" });
+```
+
+`trigger(payload)` resolves to `{ runId }` on success. On failure it resolves
+to `undefined` and sets `error`. This browser endpoint sends plain JSON. Trigger
+from your backend with `runmill/client` when the payload contains values such
+as `Date` or `Map` that need SuperJSON encoding.

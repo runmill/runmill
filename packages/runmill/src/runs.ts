@@ -1,0 +1,284 @@
+/**
+ * Query run summaries and details from application code. Tag queries read
+ * the tag Durable Object. Other list queries read the sharded run index.
+ */
+import { type BatchId,
+  type RunId,
+  parseDuration,
+  queryRuns,
+  queueDOName,
+  queueShardDOName,
+  queueShardKey,
+  retryDOCall,
+  runDOName,
+  shardIndexFor,
+  newRunId,
+  tagDOName,
+  type DurationInput,
+  type IndexRow,
+  type ReplaySource,
+  type RunSnapshot,
+  type RunStatus,
+  type RunTrace,
+} from "@runmill/engine";
+import superjson from "superjson";
+import { resolveTarget } from "./env";
+import { queueNameOf, queueShardsOf } from "./queue";
+import { knownQueues } from "./queues";
+import { getRegisteredTask } from "./registry";
+import { parseTaskPayload } from "./task";
+
+export interface RunsListOptions {
+  task?: string;
+  status?: RunStatus;
+  /** Activity window. Defaults to `"24h"` and does not apply to tag queries. */
+  since?: DurationInput;
+  tag?: string;
+  /**
+   * Keep only runs that no other run triggered. Runs recorded before storage
+   * v11 carry no parentage on their index row and never match.
+   */
+  rootOnly?: boolean;
+  /** Exact fairness lane the run dispatched through. */
+  concurrencyKey?: string;
+  /** Exact id of the schedule that produced the run. */
+  scheduleKey?: string;
+  /**
+   * Exact batch the run was started as part of. Runs recorded before storage
+   * v14 carry no batch on their index row and never match.
+   */
+  batchKey?: BatchId;
+  limit?: number;
+  /** Worker bindings to use when called outside `withRunmill`. */
+  env?: unknown;
+}
+
+interface TagQueryStub {
+  tagQuery(args: {
+    env: string;
+    key: string;
+    status?: RunStatus;
+    taskId?: string;
+    rootOnly?: boolean;
+    concurrencyKey?: string;
+    scheduleKey?: string;
+    batchKey?: BatchId;
+    limit?: number;
+  }): Promise<IndexRow[]>;
+}
+
+interface RunStateStub {
+  getState(): Promise<RunSnapshot>;
+  /** Named `getTrace` because Workers reserves `trace` on an entrypoint. */
+  getTrace(opts?: { logs?: number }): Promise<RunTrace>;
+  cancel(): Promise<{ canceled: boolean }>;
+  replaySource(): Promise<ReplaySource>;
+}
+
+interface QueueCancelStub {
+  cancelPending(runId: RunId): Promise<boolean>;
+}
+
+interface QueueEnqueueStub {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+    runId?: RunId;
+    tags?: string[];
+    replayOf?: RunId;
+  }): Promise<{ runId: RunId; deduplicated: boolean }>;
+}
+
+export interface ReplayOptions {
+  /** Worker bindings to use when called outside `withRunmill`. */
+  env?: unknown;
+  /**
+   * Payload for the new run, in place of the one the source run stored. It is
+   * validated against the task's schema exactly as a trigger is, so an invalid
+   * value throws `PayloadValidationError`. Passing the key at all counts as an
+   * override, including with an explicit `undefined`.
+   */
+  payload?: unknown;
+}
+
+export const runs = {
+  async list(opts: RunsListOptions = {}): Promise<IndexRow[]> {
+    const { envName, ns } = resolveTarget(opts.env, "runs");
+    const limit = opts.limit ?? 100;
+    if (opts.tag !== undefined) {
+      const tag = opts.tag;
+      try {
+        return await retryDOCall(() => {
+          const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
+          return stub.tagQuery({
+            env: envName,
+            key: tag,
+            status: opts.status,
+            taskId: opts.task,
+            rootOnly: opts.rootOnly,
+            concurrencyKey: opts.concurrencyKey,
+            scheduleKey: opts.scheduleKey,
+            batchKey: opts.batchKey,
+            limit,
+          });
+        });
+      } catch (err) {
+        // An unused tag has no Durable Object state and represents an empty list.
+        if (err instanceof Error && err.message.includes("not initialized")) return [];
+        throw err;
+      }
+    }
+    const until = Date.now() + 3_600_000; // Include test runs using a virtual clock.
+    const since = Date.now() - parseDuration(opts.since ?? "24h");
+    return queryRuns(ns, {
+      env: envName,
+      since,
+      until,
+      status: opts.status,
+      taskId: opts.task,
+      rootOnly: opts.rootOnly,
+      concurrencyKey: opts.concurrencyKey,
+      scheduleKey: opts.scheduleKey,
+      batchKey: opts.batchKey,
+      limit,
+    });
+  },
+
+  /** Return run status, steps, metadata, and tags, or `undefined` if unknown. */
+  async get(runId: RunId, opts: { env?: unknown } = {}): Promise<RunSnapshot | undefined> {
+    const { envName, ns } = resolveTarget(opts.env, "runs");
+    try {
+      return await retryDOCall(() => {
+        const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
+        return stub.getState();
+      });
+    } catch (err) {
+      if (isUnknownRun(err)) return undefined;
+      throw err;
+    }
+  },
+
+  /**
+   * Everything a waterfall needs for one run: lifecycle stamps, a flat span
+   * list linked through `parentId`, log lines, and the runs this one started.
+   * Returns `undefined` for an unknown run, like `runs.get`.
+   *
+   * `logs` caps the returned log lines and defaults to the engine's own cap.
+   */
+  async trace(
+    runId: RunId,
+    opts: { env?: unknown; logs?: number } = {}
+  ): Promise<RunTrace | undefined> {
+    const { envName, ns } = resolveTarget(opts.env, "runs");
+    try {
+      return await retryDOCall(() => {
+        const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
+        return stub.getTrace({ logs: opts.logs });
+      });
+    } catch (err) {
+      if (isUnknownRun(err)) return undefined;
+      throw err;
+    }
+  },
+
+  /**
+   * Stop a run before it finishes. Returns `false` when the run already
+   * reached a terminal state, so repeated calls are safe.
+   *
+   * The run object is marked first, which makes a dispatch that races this
+   * call find a canceled run and refuse to execute it. A run that was still
+   * queued has no object state, so its queue item is swept afterwards.
+   */
+  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<{ canceled: boolean }> {
+    const { envName, ns } = resolveTarget(opts.env, "runs");
+    const started = (await runs.get(runId, opts)) !== undefined;
+    const result = await retryDOCall(() => {
+      const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
+      return stub.cancel();
+    });
+    if (!started) {
+      // A queued run never told its object which queue holds it, so every
+      // shard of every known queue is swept until one reports the removal.
+      for (const name of knownQueues()) {
+        let removed = false;
+        for (let shard = 0; shard < queueShardsOf(name) && !removed; shard++) {
+          const stub = ns.get(
+            ns.idFromName(queueShardDOName(envName, name, shard))
+          ) as unknown as QueueCancelStub;
+          removed = await retryDOCall(() => stub.cancelPending(runId));
+        }
+        if (removed) break;
+      }
+    }
+    return result;
+  },
+
+  /**
+   * Start a new run of the same task with the same tags. The new run records
+   * the source in `RunSnapshot.replayOf`. Returns `undefined` when the source
+   * run is unknown or expired.
+   *
+   * Without a `payload` option the stored payload is enqueued as it was
+   * recorded, so a task with a schema does not validate it a second time, and
+   * a spilled payload is reused rather than copied. With one, the new value
+   * takes the trigger path: it is validated against the task's schema and
+   * spills on its own if it is oversized.
+   */
+  async replay(runId: RunId, opts: ReplayOptions = {}): Promise<{ runId: RunId } | undefined> {
+    const { envName, ns } = resolveTarget(opts.env, "runs");
+    let source: ReplaySource;
+    try {
+      source = await retryDOCall(() => {
+        const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
+        return stub.replaySource();
+      });
+    } catch (err) {
+      if (isUnknownRun(err)) return undefined;
+      throw err;
+    }
+    // Prefer the task's current queue so a replay follows today's routing.
+    const handle = getRegisteredTask(source.taskId);
+    const queue = handle
+      ? queueNameOf(handle.def.queue, handle.id)
+      : (source.queue ?? source.taskId);
+    // An override goes through the same validation a trigger uses, so a schema
+    // task rejects a bad value here instead of failing the new run later.
+    const payload =
+      "payload" in opts
+        ? superjson.stringify(
+            handle?.def.schema
+              ? await parseTaskPayload(handle.def.schema, opts.payload, source.taskId)
+              : opts.payload
+          )
+        : source.payload;
+    const replayRunId = newRunId();
+    // A replay carries no concurrency or idempotency key, so its new run id
+    // picks the shard.
+    const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, queueShardsOf(queue)));
+    const enqueued = await retryDOCall(() => {
+      const stub = ns.get(
+        ns.idFromName(queueDOName(envName, shardKey))
+      ) as unknown as QueueEnqueueStub;
+      return stub.enqueue({
+        env: envName,
+        queue: shardKey,
+        taskId: source.taskId,
+        payload,
+        runId: replayRunId,
+        tags: source.tags,
+        replayOf: runId,
+      });
+    });
+    return { runId: enqueued.runId };
+  },
+};
+
+/** True when a run object holds no state, which reads as an unknown run. */
+function isUnknownRun(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.message.includes("not initialized") || err.message.includes("run not started"))
+  );
+}

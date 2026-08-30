@@ -1,0 +1,118 @@
+# Runmill
+
+Runmill runs background tasks, schedules, and durable workflows on Cloudflare
+Workers. Workflow state stays in Durable Objects in your Cloudflare account.
+
+Runmill is a preview. Its APIs may change before 1.0.
+
+## Requirements
+
+- A Cloudflare Workers project with Durable Objects
+- The `nodejs_compat` compatibility flag
+- Node.js 18 or newer when running the CLI
+
+## Install
+
+```sh
+npm install runmill
+npx runmill init
+```
+
+`runmill init` adds the `RUNMILL` Durable Object binding, a SQLite migration,
+and `nodejs_compat` to a JSON Wrangler config. It also creates a starter task
+under `src/jobs`, or `jobs` when the project has no `src` directory. The
+command leaves existing files alone. If `wrangler.jsonc` contains comments,
+it writes the proposed config to `wrangler.runmill.jsonc` for you to review.
+
+## Define a task
+
+```ts
+import { task, wait } from "runmill";
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "email",
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    await step.do("send", () => sendEmail(payload.to, payload.orderId));
+    await wait.for("30 days");
+    return { sent: true };
+  },
+});
+```
+
+`step.do` stores its result and reuses it when a run resumes. `wait.for`
+persists the wake time, so the Worker invocation does not stay open while the
+run waits.
+
+Register every task and export the returned Durable Object class:
+
+```ts
+import { createRunmill, createRunmillHandler, withRunmill } from "runmill";
+import { sendReceipt } from "./send-receipt";
+
+export const Runmill = createRunmill({ tasks: [sendReceipt] });
+const runmillHandler = createRunmillHandler();
+
+export default {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    return withRunmill(env, ctx, async () => {
+      const response = await runmillHandler(request, env);
+      if (response) return response;
+      return new Response("Not found", { status: 404 });
+    });
+  },
+};
+```
+
+The default handler path is `/admin/runmill`. It returns `undefined` for
+requests outside that path, which lets the rest of your Worker handle them.
+
+## Trigger and inspect runs
+
+```ts
+const run = await sendReceipt.trigger({
+  orderId: "order_123",
+  to: "customer@example.com",
+});
+
+console.log(run.runId);
+const output = await run.result();
+```
+
+`trigger` needs the ambient context created by `withRunmill`. Code outside a
+request or task can pass `{ env }` in the trigger options. `run.result()`
+polls until the run completes, fails, or reaches its 30-second default
+timeout. Browser clients should use the realtime APIs instead.
+
+Trigger options include `delay`, `idempotencyKey`, `tags`, `queue`, and
+`force`. Tasks can declare a Standard Schema-compatible `schema` to validate
+and transform every payload before the run starts.
+
+## Authentication and environments
+
+Set `RUNMILL_API_KEY` for deployed Workers. Production API routes return 403
+when neither `RUNMILL_API_KEY` nor `RUNMILL_SIGNING_KEY` is configured.
+Non-production environments without an API key run in open mode.
+
+Use `publicToken` or `RunHandle.publicToken()` to give a browser access to one
+run, tag, task trigger, or waitpoint. Public tokens use
+`RUNMILL_SIGNING_KEY`, falling back to `RUNMILL_API_KEY`.
+
+Runmill selects the environment name from `RUNMILL_ENV`, then
+`WORKERS_CI_BRANCH`, then `"production"`.
+
+## Package entry points
+
+| Import | Purpose |
+| --- | --- |
+| `runmill` | Tasks, schedules, queues, handlers, tokens, and run queries |
+| `runmill/alerts` | Slack, Discord, webhook, and email alert channels |
+| `runmill/client` | Typed HTTP client and realtime subscriptions |
+| `runmill/react` | React hooks for run and tag subscriptions |
+| `runmill/test` | Test engine with virtual time and failure injection |
+
+[Documentation](https://runmill.dev)
+
+## License
+
+MIT

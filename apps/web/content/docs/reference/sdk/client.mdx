@@ -1,0 +1,648 @@
+---
+title: runmill/client
+description: Trigger tasks, inspect runs, and open WebSocket subscriptions from code outside the Worker.
+---
+
+`runmill/client` sends requests to `createRunmillHandler` from Node, Bun,
+another Worker, or another server runtime. A type-only import of the job module
+lets TypeScript check task ids and payloads. The client uses SuperJSON so
+values such as `Date`, `Map`, and `BigInt` retain their types.
+
+```ts
+import { createClient } from "runmill/client";
+import type * as jobs from "../../worker/src/jobs";
+
+const client = createClient<typeof jobs>({
+  url: "https://myapp.com/admin/runmill",
+  apiKey: process.env.RUNMILL_API_KEY!,
+});
+
+await client.trigger("send-receipt", { orderId, to }); // payload type-checked
+```
+
+## createClient
+
+```ts
+function createClient<M = Record<string, unknown>>(opts: ClientOptions): RunmillClient<M>
+```
+
+`M` is the type of your jobs module, usually `typeof jobs`. `runs.get` handles
+a `404` by returning `undefined`. `waitpoints.complete` handles one by
+returning `false`. Other non-success responses throw `RunmillClientError`. A
+`401` uses the message `"unauthorized. Check the apiKey"`.
+
+### ClientOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | `string` | required | Absolute handler mount, such as `"https://myapp.com/admin/runmill"`. The client strips trailing slashes. |
+| `apiKey` | `string` | required | Value sent as `Authorization: Bearer <apiKey>`. Use the `RUNMILL_API_KEY` secret. |
+| `fetch` | `(input: string, init?: RequestInit) => Promise<Response>` | global `fetch` | Custom request function for tests or runtimes without global `fetch`. |
+
+## client.trigger
+
+```ts
+trigger<I extends TaskIds<M> & string>(
+  taskId: I,
+  payload: PayloadFor<M, I>,
+  triggerOpts?: ClientTriggerOptions
+): Promise<TriggeredRun>
+```
+
+Starts a run with `POST /api/tasks/:id/trigger`. The request sends the payload
+as SuperJSON in `payloadSuperjson`.
+
+### ClientTriggerOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `idempotencyKey` | `string` | none | Task and environment-scoped deduplication key. A match returns the original run with `deduplicated: true`. |
+| `delay` | `string` | none | Delay before dispatch, e.g. `"5m"`. |
+| `tags` | `string[]` | none | Labels used for subscriptions and filters. Maximum 10. |
+| `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
+| `queue` | `string` | the task's queue | Route through a different configured queue for this trigger. An unknown queue returns `400`. |
+| `publicTokenExpiresIn` | `string` | `"15m"` | Lifetime of the returned `token`. |
+| `force` | `boolean` | `false` | Trigger a disabled task anyway. |
+
+### TriggeredRun
+
+```ts
+interface TriggeredRun {
+  runId: string;
+  deduplicated: boolean;
+  /** Token for reading this run. Not required in keyless development mode. */
+  token: string;
+}
+```
+
+## client.runs.get
+
+```ts
+runs.get<I extends TaskIds<M> & string = TaskIds<M> & string>(
+  runId: string
+): Promise<PublicRun<OutputFor<M, I>> | undefined>
+```
+
+Returns decoded output, metadata, and steps, or `undefined` when the run is
+unknown or retention has deleted it. Pass the task id as the type argument to
+type the output:
+
+```ts
+const run = await client.runs.get<"send-receipt">(runId);
+run?.output; // { sent: boolean } | undefined
+```
+
+## client.runs.trace
+
+```ts
+runs.trace(runId: string, traceOpts?: { logs?: number }): Promise<RunTrace | undefined>
+```
+
+Returns the run's lifecycle stamps, a flat span list linked through `parentId`,
+log lines, and child runs, or `undefined` when the run is unknown or retention
+has deleted it. `logs` caps the returned log lines; the server default is 500.
+An admin key or a `run:<id>` token for the same run authorizes the call.
+
+```ts
+const trace = await client.runs.trace(runId);
+trace?.spans.filter((span) => span.kind === "step");
+```
+
+## client.runs.list
+
+```ts
+runs.list(listOpts?: ClientRunsListOptions): Promise<IndexRow[]>
+```
+
+Returns `IndexRow` objects ordered by newest activity. Each row contains
+`runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `updatedAt`,
+and `batchKey?` for a run a batch trigger started.
+
+### ClientRunsListOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `task` | `string` | none | Filter by task id. |
+| `status` | `RunStatus` | none | Filter by status. |
+| `since` | `string` | server default `"24h"` | Window over last activity, e.g. `"7d"`. Ignored for tag queries. |
+| `tag` | `string` | none | List one tag's runs. |
+| `batch` | `BatchId` | none | List the runs one batch trigger started. A malformed id throws with status `400`. |
+| `limit` | `number` | server default `100` | Max rows. |
+
+## client.runs.cancel
+
+```ts
+runs.cancel(runId: string): Promise<boolean>
+```
+
+Stops a queued, running, or waiting run. It returns `false` when the run
+already reached a terminal state, so repeating the call is safe. The route
+requires the admin API key.
+
+## client.runs.replay
+
+```ts
+runs.replay(runId: string, replayOpts?: { payload?: unknown }): Promise<string>
+```
+
+Starts a new run of the same task with the same tags, and returns the new run
+id. The new run exposes the source id as `replayOf`. The route requires the
+admin API key and throws `RunmillClientError` with status `404` when the source
+run is unknown.
+
+Without `payload`, the source run's stored payload is reused as it was
+recorded, so a task with a `schema` does not validate it a second time. With
+it, the client sends the value as SuperJSON in `payloadSuperjson` and it
+replaces the payload, taking the same validation a trigger takes. A schema
+rejection throws `RunmillClientError` with status `400`.
+
+```ts
+const replayId = await client.runs.replay(runId);
+const replayed = await client.runs.get(replayId);
+replayed?.replayOf; // the source run id
+
+// Replay against a corrected payload.
+await client.runs.replay(runId, { payload: { orderId, to: "fixed@example.com" } });
+```
+
+## client.queues.list
+
+```ts
+queues.list(): Promise<ClientQueue[]>
+```
+
+Returns every known queue in name order. The route requires the admin API key.
+
+### ClientQueue
+
+| Name | Type | Description |
+| --- | --- | --- |
+| `name` | `string` | Queue name. |
+| `pending` | `number` | Items admitted to the queue but not started, including delayed ones. |
+| `executing` | `number` | Runs holding a concurrency slot. |
+| `parked` | `number` | Runs waiting on a sleep, waitpoint, retry delay, or child runs. |
+| `lanes` | `number` | Distinct lanes holding items. |
+| `paused` | `boolean` | Whether the queue admits work. |
+| `concurrency` | `number` | Configured concurrency limit, `100` by default. |
+| `rateLimit` | `{ max: number; per: number } \| undefined` | Configured rate limit, with `per` in milliseconds. |
+
+## client.queues.pause
+
+```ts
+queues.pause(name: string): Promise<ClientQueue>
+```
+
+Stops admissions on the queue and returns its fresh stats. Triggers still
+enqueue while a queue is paused. The route requires the admin API key and
+throws `RunmillClientError` with status `404` for an unknown queue.
+
+## client.queues.resume
+
+```ts
+queues.resume(name: string): Promise<ClientQueue>
+```
+
+Admits work again, starting with everything already due.
+
+```ts
+await client.queues.pause("emails");
+await client.queues.resume("emails");
+```
+
+## client.metrics.runs
+
+```ts
+metrics.runs(opts?: { range?: MetricsRange }): Promise<RunsMetrics>
+```
+
+Runs by status over the range, bucketed, plus per-task duration percentiles.
+`range` is `"6h"`, `"12h"`, or `"24h"` and defaults to `"24h"`. The route
+requires the admin API key, and an unaccepted range throws
+`RunmillClientError` with status `400`.
+
+```ts
+const m = await client.metrics.runs({ range: "6h" });
+console.log(m.totals.failed, m.tasks[0]?.p95);
+```
+
+## client.metrics.queues
+
+```ts
+metrics.queues(opts?: { range?: MetricsRange }): Promise<QueuesMetrics>
+```
+
+A depth series per known queue, with each queue's shards summed by sample
+bucket. Requires the admin API key.
+
+`MetricsRange`, `RunsMetrics`, `RunsSeriesPoint`, `TaskDurationStats`,
+`QueuesMetrics`, `QueueDepthSeries`, and `QueueDepthPoint` are exported from
+`runmill/client`. See [HTTP API](/docs/reference/http-api) for the full field
+lists.
+
+## client.batchTrigger
+
+```ts
+batchTrigger<I>(taskId: I, payloads: Array<PayloadFor<M, I>>): Promise<BatchTriggerResult>
+```
+
+Starts one batch of a single task with many payloads, and returns as soon as the
+batch is sealed. Creating the child runs happens on the batch object's own
+alarm, so this returns at the same speed for ten payloads and ten thousand.
+
+Payloads are SuperJSON-encoded, so `Date`, `Map`, and `BigInt` survive. Every
+one is validated against the task's schema server side, and a single bad payload
+rejects the whole call: the thrown `RunmillClientError` carries status `400` and
+a message naming the positions that failed. Requires the API key or a
+`trigger:<taskId>` token.
+
+```ts
+const { batchId, total } = await client.batchTrigger("resize-image", [
+  { id: "a" },
+  { id: "b" },
+]);
+```
+
+`BatchTriggerResult` is `{ batchId: BatchId; total: number }`.
+
+## client.batches.list
+
+```ts
+batches.list(listOpts?: { limit?: number }): Promise<BatchDirectoryRow[]>
+```
+
+The environment's batches, newest first, from its batch directory. A batch is
+the set of runs one `batch.triggerAndWait` or `batch.trigger` call created
+together. `limit` defaults to 100 and is capped at 500. Requires the admin API
+key.
+
+The listing takes no time range: the newest batches are the newest batches
+whenever they ran. Rows are written when a batch seals, is canceled, and
+settles, not on every tick, so a batch still creating children shows the totals
+it was sealed with. The directory keeps the newest 2,000 rows and is written
+best effort, so treat the list as a view rather than a ledger, and a batch from
+before storage format v15 registered nothing and never appears.
+
+```ts
+for (const b of await client.batches.list({ limit: 50 })) {
+  console.log(b.batchId, b.status, `${b.settled}/${b.total}`, b.failed);
+}
+```
+
+## client.batches.get
+
+```ts
+batches.get(
+  batchId: BatchId,
+  getOpts?: { limit?: number; since?: string }
+): Promise<ClientBatchDetail | undefined>
+```
+
+One batch's headline with its member runs, as `{ batch, runs, progress?, source }`.
+`limit` caps the member rows and defaults to 100. It returns `undefined` on a
+`404`, which is what an id no object, directory row, or member run carries looks
+like, and throws with status `400` for a malformed id. Requires the admin API
+key.
+
+`source` says where the headline came from:
+
+| Value | Meaning |
+| --- | --- |
+| `object` | The batch object is still there. `progress` is live and `batches.outcomes` pages the members. |
+| `directory` | Retention pruned the object on the `retention.completedRuns` period. The row holds the final counters, `progress` is absent, and `batches.outcomes` returns an empty page. |
+| `index` | A batch from before storage format v15. Its headline is counted from the member index rows inside `since`, which defaults to `"24h"` and is read only in this case. |
+
+```ts
+const detail = await client.batches.get(batchId);
+if (detail?.source === "object") console.log(detail.progress!.created, "created so far");
+detail?.runs.filter((run) => run.status === "failed");
+```
+
+## client.batches.outcomes
+
+```ts
+batches.outcomes(
+  batchId: BatchId,
+  pageOpts?: { cursor?: number; limit?: number }
+): Promise<BatchOutcomePage>
+```
+
+One page of member outcomes in ordinal order, with the outputs decoded from
+SuperJSON on arrival. Pass the returned `cursor` for the next page; its absence
+means the last page. `limit` defaults to 100 and is capped at 1,000. Requires
+the admin API key.
+
+```ts
+let cursor: number | undefined;
+do {
+  const page = await client.batches.outcomes(batchId, { cursor });
+  for (const o of page.outcomes) console.log(o.ordinal, o.ok ? o.output : o.error.name);
+  cursor = page.cursor;
+} while (cursor !== undefined);
+```
+
+`BatchId`, `isBatchId`, `BatchDirectoryRow`, `BatchDirectoryStatus`,
+`BatchProgress`, `BatchMemberOutcome`, `BatchOutcomePage`, and
+`BatchTriggerResult` are exported from `runmill/client`, so a batch id out of a
+URL or your own database narrows with `isBatchId` before any of these take it.
+
+## client.bulk.replay
+
+```ts
+bulk.replay(
+  target: RunId[] | { filter: BulkFilter },
+  startOpts?: { name?: string }
+): Promise<BulkStartResult>
+```
+
+Replays runs that already exist: either a list of run ids, or every run a filter
+matches. Each target starts a new run of the same task with the same payload and
+tags, and the created run id is recorded on the member so `bulk.get` links
+source to replay. Requires the admin API key.
+
+The call returns `{ bulkId }` as soon as the action is recorded; the work
+happens on the action's own alarm. A selection acts straight away, because the
+caller already chose the runs. A filter action pauses at
+`awaiting-confirmation` holding the true matched count, so
+[`bulk.confirm`](#clientbulkconfirm) is what starts it acting.
+
+```ts
+const { bulkId } = await client.bulk.replay(
+  { filter: { status: "failed", taskId: "resize-image" } },
+  { name: "Retry image failures" }
+);
+```
+
+A selection takes at most 10,000 ids per call, and a caller with more posts
+several actions. A filter has no bound at all.
+
+## client.bulk.cancel
+
+```ts
+bulk.cancel(
+  target: RunId[] | { filter: BulkFilter },
+  startOpts?: { name?: string }
+): Promise<BulkStartResult>
+```
+
+Cancels runs that already exist, in the same two shapes as `replay`. A target
+that had already reached a terminal state is skipped with the reason
+`already-terminal` rather than failed: the run is stopped, which is what was
+asked. Requires the admin API key.
+
+## client.bulk.get
+
+```ts
+bulk.get(
+  bulkId: BulkId,
+  pageOpts?: { cursor?: number; limit?: number }
+): Promise<BulkDetail | undefined>
+```
+
+One action's live record and a page of its targets, as `{ bulk, members, cursor? }`.
+Counters come from the action's own object, so they are live rather than as
+fresh as the last directory write. Returns `undefined` on a `404`. `limit`
+defaults to 100 and is capped at 1,000. Requires the admin API key.
+
+```ts
+const detail = await client.bulk.get(bulkId);
+console.log(detail!.bulk.status, detail!.bulk.done, "of", detail!.bulk.matched);
+for (const m of detail!.members) {
+  console.log(m.runId, m.outcome, m.reason ?? m.createdRunId ?? "");
+}
+```
+
+## client.bulk.list
+
+```ts
+bulk.list(listOpts?: { limit?: number }): Promise<BulkDirectoryRow[]>
+```
+
+The environment's bulk actions, newest first, from its action directory. `limit`
+defaults to 100 and is capped at 500. The directory is written on status changes
+and capped at the newest 2,000 rows, so treat the list as a view rather than a
+ledger; `bulk.get` is the authority on one action. Requires the admin API key.
+
+## client.bulk.confirm
+
+```ts
+bulk.confirm(bulkId: BulkId): Promise<BulkRecord>
+```
+
+Lets a filter action act on what it resolved, and returns its fresh record.
+Confirming an action that is not awaiting confirmation returns its record
+unchanged, so a double call costs nothing. Requires the admin API key.
+
+## client.bulk.abort
+
+```ts
+bulk.abort(bulkId: BulkId): Promise<BulkRecord>
+```
+
+Stops an action, and returns its fresh record. Before it acts this discards it;
+while it is acting it stops issuing new operations at the next target and
+records the rest as skipped. Operations already issued are not undone: a run
+that was canceled stays canceled and a replay that was enqueued keeps running.
+Requires the admin API key.
+
+`BulkId`, `isBulkId`, `BulkDetail`, `BulkDirectoryRow`, `BulkFilter`,
+`BulkKind`, `BulkMemberRow`, `BulkMemberState`, `BulkOutcome`, `BulkRecord`,
+`BulkSkipReason`, `BulkSource`, `BulkStartResult`, and `BulkStatus` are exported
+from `runmill/client`. See [HTTP API](/docs/reference/http-api#post-apibulk) for
+the full field lists.
+
+## client.waitpoints.list
+
+```ts
+waitpoints.list(listOpts?: { limit?: number }): Promise<WaitpointRow[]>
+```
+
+The environment's open waitpoint tokens, newest first: minted by
+`wait.createToken`, parked on by a run, or holding a completion that arrived
+before any run waited. `limit` defaults to 100 and is capped at 2,000. Requires
+the admin API key.
+
+The directory behind this is written best effort and capped, so treat the list
+as a view of what is outstanding rather than a ledger. `WaitpointRow` and
+`WaitpointState` are exported from `runmill/client`; see
+[HTTP API](/docs/reference/http-api) for the field list.
+
+## client.waitpoints.get
+
+```ts
+waitpoints.get(tokenId: string): Promise<{ waitpoint: WaitpointRow; buffered: boolean } | undefined>
+```
+
+One token's directory row plus whether a completion is being held for the first
+run that parks on the id. Returns `undefined` on a `404`, which is what a
+completed, timed out, or never registered token looks like. Requires the admin
+API key.
+
+## client.waitpoints.complete
+
+```ts
+waitpoints.complete(tokenId: string, payload: unknown): Promise<boolean>
+```
+
+Completes a waitpoint by its stable id over HTTP. Completing before a run parks
+on the id is accepted: the server holds the result for the first run that gets
+there. It returns `false` when the server responds with `404` because that id
+already produced a result.
+
+## RunmillClientError
+
+```ts
+class RunmillClientError extends Error {
+  readonly name = "RunmillClientError";
+  readonly status: number;
+  constructor(status: number, message: string);
+}
+```
+
+Client methods throw this error on non-OK responses except for the handled
+`404` cases in `runs.get`, `waitpoints.get`, and `waitpoints.complete`.
+`message` carries the server's `error` field when present.
+
+## RunmillClient
+
+```ts
+type RunmillClient<M = Record<string, unknown>> = ReturnType<typeof createClient<M>>;
+```
+
+`RunmillClient<M>` names the client type for variables and function parameters.
+
+## Module typing
+
+### TaskIds
+
+```ts
+type TaskIds<M> = /* union of the literal task ids exported by module M */;
+```
+
+`TaskIds<M>` contains the literal ids of exported task handles. Each task's
+`run` signature supplies the payload and output types used by `trigger` and
+`runs.get`. Handles with a non-literal `string` id cannot contribute useful id
+checking, so the client omits them. Schedules are also omitted because their
+payload comes from the scheduler.
+
+Use `import type * as jobs from "..."`. A type-only import does not add the job
+module to the client bundle. Other exports in that module do not affect the
+task union.
+
+## Realtime subscriptions
+
+The subscription classes provide the WebSocket behavior used by
+`runmill/react`. They send a scoped public token in the query string because
+browser WebSocket constructors cannot set request headers. Each connection
+applies an initial snapshot and then deltas. The `subscribe` and `getSnapshot`
+methods work with `useSyncExternalStore` and other state stores.
+
+Both subscription classes have these methods:
+
+```ts
+subscribe(listener: () => void): () => void; // returns the unsubscriber
+getSnapshot(): State;                        // current immutable state
+close(): void;                               // close the socket, drop listeners
+```
+
+The constructor opens the connection. The subscription ignores malformed
+frames and deltas received before its initial snapshot. Socket errors appear
+as `state.error`.
+
+### RunSubscription
+
+```ts
+class RunSubscription<O = unknown> {
+  constructor(runId: string, opts: SubscriptionOptions);
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): RunSubscriptionState<O>;
+  close(): void;
+}
+```
+
+Connects to `<baseUrl>/api/runs/<id>/stream`. It applies `snapshot`, `status`,
+`metadata`, `metadata-append`, `stream`, and `stream-end` events. A
+`metadata-append` frame carries one element, which the subscription appends to
+the value it holds for that key. Stream chunks use their supplied indexes, and
+`stream-end` removes chunks beyond the final count.
+
+### RunSubscriptionState
+
+```ts
+interface RunSubscriptionState<O = unknown> {
+  run?: PublicRun<O>;
+  /** Chunks by stream name and index, including stored and live chunks. */
+  streams: Record<string, string[]>;
+  error?: Error;
+}
+```
+
+### TagSubscription
+
+```ts
+class TagSubscription {
+  constructor(tag: string, opts: SubscriptionOptions);
+  subscribe(listener: () => void): () => void;
+  getSnapshot(): TagSubscriptionState;
+  close(): void;
+}
+```
+
+Connects to `<baseUrl>/api/tags/<tag>/stream`. The initial `snapshot` contains
+the tag's runs. Later events update one run or remove a run deleted by
+retention. Rows remain sorted by `updatedAt` descending.
+
+### TagSubscriptionState
+
+```ts
+interface TagSubscriptionState {
+  runs: IndexRow[];
+  error?: Error;
+}
+```
+
+### SubscriptionOptions
+
+| Name | Type | Default | Description |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | required | Handler mount. Relative URLs such as `"/admin/runmill"` resolve against the page. |
+| `accessToken` | `string` | none | Scoped public token, appended as `?token=`. |
+| `connect` | `ConnectFn` | browser `new WebSocket` | Opens the socket. The default maps HTTP URLs to WebSocket URLs. |
+
+### ConnectFn
+
+```ts
+type ConnectFn = (url: string) => Promise<WebSocket> | WebSocket;
+```
+
+The connector receives `url` in HTTP or HTTPS form. Override it in tests or
+non-browser runtimes. Workerd connects through a fetch upgrade.
+
+### PublicRun
+
+```ts
+interface PublicRun<O = unknown> {
+  id: string;
+  taskId: string;
+  status: RunStatus;
+  /** Decoded output (completed only). */
+  output?: O;
+  error?: SerializedError; // { name, message, stack? }
+  metadata: Record<string, unknown>; // SuperJSON-decoded
+  tags: string[];
+  steps: MemoEntry[];
+  /** Source run, set when a replay started this run. */
+  replayOf?: string;
+}
+```
+
+`PublicRun` contains decoded output and metadata. The lower-level
+`RunSnapshot` stores those values as SuperJSON strings.
+
+### decodeRun
+
+```ts
+function decodeRun<O>(raw: unknown): PublicRun<O>
+```
+
+Decodes SuperJSON output and metadata from a `RunSnapshot` into a `PublicRun`.
+Use it when a custom transport returns the raw HTTP representation.

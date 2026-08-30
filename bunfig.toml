@@ -1,0 +1,6 @@
+# Hoisted linker: bun's isolated workspace layout duplicates peer-hashed
+# packages (two fumadocs-core copies → nominal type identity breaks between
+# fumadocs-mdx's declarations and the app's imports). Hoisting restores the
+# single-copy layout the fumadocs template expects.
+[install]
+linker = "hoisted"

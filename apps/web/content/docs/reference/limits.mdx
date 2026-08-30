@@ -1,0 +1,202 @@
+---
+title: Limits and scale
+description: Fixed limits, platform ceilings, and honest throughput expectations for a Runmill deployment.
+---
+
+Runmill is built from many small single-threaded Durable Objects: one per run,
+one per queue shard, one per schedule, one per tag, one per waitpoint token, one
+per batch, one per bulk action, a small set of index shards, and one alert hub
+plus three directories per environment (waitpoints, batches, and bulk actions).
+Scale comes from adding objects, never from making one object bigger. That shape
+decides every number on this page.
+
+Numbers fall into three groups: limits Runmill enforces itself, ceilings
+inherited from the Cloudflare platform, and throughput expectations that follow
+from the architecture. The throughput figures are estimates, not measured
+benchmarks; treat them as planning guidance.
+
+## Limits Runmill enforces
+
+| Limit | Value | What happens at the limit |
+| --- | --- | --- |
+| Inline payload, output, or step result (no `payloads.spillTo`) | 1 MiB serialized | Trigger rejected, or the run fails with an `EngineError` naming the option |
+| Spill threshold (with `payloads.spillTo`) | 128 KiB default, configurable | Larger values move to R2; see [Large payloads](/docs/guides/large-payloads) |
+| Queue shards | 1 to 64 | `createRunmill` rejects the config |
+| Queue concurrency | default 100, no upper cap | Applies per `concurrencyKey` lane, so it is a per-tenant limit, not a global one |
+| `concurrencyKey` length | 1 to 128 characters | Trigger rejected |
+| Log lines per run | newest 2,000 kept, configurable via `logs.keep` | Older lines drop silently |
+| Stream chunks per stream | first 10,000 kept, configurable via `streams.keep` | Later chunks drop silently |
+| Retention | 14 days completed, 60 days failed, configurable | Run data deleted, optionally archived first; see [Retention](/docs/guides/retention) |
+| Batch retention | the completed-run period, 14 days by default | A settled or canceled batch object deletes its own storage, taking the member outcomes with it. Its directory row is not deleted, so the batch keeps listing and keeps opening with its final counters |
+| Buffered waitpoint completion | 30 days | A completion posted before anyone waits is discarded after 30 days |
+| Waitpoint directory rows per environment | newest 2,000 kept | Older rows drop, so `GET /api/waitpoints` lists the newest tokens rather than all of them. Registration is best effort, and completing a token by id never depends on the directory |
+| Alert delivery attempts | 1 inline plus 8 outbox retries | Backoff starts at 30 seconds, doubles, caps at 1 hour, then the delivery is recorded as given up |
+| Alert activity rows per environment | newest 500 kept on the hub | Older delivery rows drop. `GET /api/alerts/activity` returns 100 by default and never more than 500, whatever `limit` asks for |
+| Queue depth samples per queue shard | newest 288 kept in a ring buffer | Oldest samples drop. Samples land on a 60 second grid and only on passes the shard already runs, so a busy shard holds about five hours and a quiet one holds far more |
+| Duration samples per task in `metrics.runs` | 1,000 merged, 40 per task per index shard, 200 per index shard | Percentiles come from the newest samples and `truncated` reports `true`. Status counts stay exact |
+| Members per batch | none | A batch has no size limit. The practical ceiling is the batch object's own storage, below |
+| Targets per bulk action | none | An action has no size limit either. A filter action is unbounded; only the request body that carries a selection is capped, below |
+| Members per batch append RPC | 1,000, configurable via `batch.appendChunk` | The SDK splits a longer list into several appends, so a caller passes the whole list and never sees this number |
+| Run ids per `POST /api/bulk` body | 10,000 | The request is rejected with a message telling you to post several actions or send a filter. This bounds request parsing, not the action: a filter action has no bound at all |
+| Batch and bulk directory rows per environment | newest 2,000 each | Older rows drop, so `GET /api/batches` and `GET /api/bulk` list the newest batches and actions rather than all of them. Registration is best effort, and nothing on the creation, settlement, or acting path reads a directory |
+| Batches or actions per listing | newest 100 returned, 500 maximum | `GET /api/batches`, `GET /api/bulk`, `batches.list`, and `bulk.list` read one directory table, so a listing costs one read whatever the batches and actions hold. A batch row names at most 5 distinct task ids and sets `moreTasks` when the batch runs more |
+| Batch outcomes or bulk targets per page | 100 by default, 1,000 maximum | `GET /api/batches/:id/outcomes` and `GET /api/bulk/:id` page by ordinal; the response carries a `cursor` until the last page |
+| Span rows per run | newest 20,000 kept, configurable via `trace.keep` | Older rows drop silently and the trace reports `truncated: true` |
+| Trace log lines per request | 500 by default | `GET /api/runs/:id/trace` and `runs.trace` take a `logs` option to ask for fewer or more, bounded by the run's own retained lines |
+| Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume |
+
+A run keeps one span row per step execution, wait, and child run, up to
+`trace.keep`, which defaults to 20,000. Past that the oldest rows drop and the
+trace comes back with `truncated: true`, so the waterfall is complete only at
+its right edge. Even a full 20,000 rows makes for a large trace, which is
+another reason to keep steps per run in the low thousands.
+
+## Storage ceilings per object
+
+Cloudflare gives each SQLite-backed Durable Object up to 10 GB of storage. In
+Runmill terms that is the ceiling for:
+
+- **One run**: its steps, logs, streams, and metadata combined. With the caps
+  above, a run in practice stays in the megabytes.
+- **One queue shard**: its pending backlog. Pending items store the trigger
+  payload inline, so backlog depth depends on payload size. With 1 KiB payloads
+  a single shard can hold millions of pending runs; with `payloads.spillTo`,
+  oversized payloads shrink to a small reference before they are stored.
+- **One batch**: its member specs and their outcomes. This is the real ceiling
+  on batch size, since nothing else caps it. A member row holds the task id and
+  the trigger payload, so with 1 KiB payloads a single batch object comfortably
+  holds millions of members.
+- **One bulk action**: one row per target, holding the run id, the outcome, and
+  either a skip reason, an error, or the run a replay created. Those rows are
+  small and fixed in shape, so an action of several million targets is well
+  inside the ceiling.
+- **One index shard bucket, one tag, one schedule**: all far below the ceiling
+  in normal use.
+
+The number of objects is unbounded, so total runs, queues, schedules, tags,
+tokens, batches, and bulk actions have no aggregate storage limit.
+
+## Time limits
+
+- **Wall clock: unlimited.** A run that waits parks its object and costs
+  nothing until its alarm fires. Waits of days or months are normal.
+- **Each wake is one Workers invocation.** CPU time per invocation follows your
+  Workers plan (30 seconds by default, configurable higher). Time spent
+  awaiting I/O does not count, so a wake that mostly calls external APIs can
+  run much longer than its CPU budget.
+- **Replay cost grows with completed steps.** Every wake re-executes the task
+  body and serves completed steps from storage. A run with thousands of steps
+  pays for all of them on every wake, so keep steps per run in the low
+  thousands and split bigger jobs into child runs.
+- **Alarms have second-level granularity.** Schedules and retries fire within a
+  few seconds of their target time, not at millisecond precision.
+
+## Throughput expectations
+
+These are architectural estimates. Cloudflare's guidance is that a single
+Durable Object sustains on the order of hundreds of requests per second, up to
+roughly a thousand in bursts, and every Runmill throughput figure is that
+number multiplied by how many objects share the work.
+
+- **Triggers and run starts scale per queue shard.** One shard both accepts
+  enqueues and admits runs, so plan for low hundreds of run starts per second
+  per shard, sustained. A queue with 64 shards reaches tens of thousands per
+  second, and separate queues scale independently on top of that.
+- **Executing runs are unbounded by the engine.** Each run is its own object,
+  so ten thousand concurrent runs is not a hot spot anywhere. The real bound is
+  the concurrency you configure on your queues.
+- **The index plane absorbs a handful of writes per run.** At the default 4
+  shards it comfortably tracks hundreds of run completions per second; raise
+  `index.shards` before pushing sustained volume past that.
+- **The alert hub is one object per environment.** Rule throttles keep its load
+  to a trickle in practice, but it is the one intentional singleton: sustained
+  thousands of alert events per second would back up there before anywhere
+  else.
+- **Realtime subscribers hibernate.** Dashboard and API WebSockets attach to
+  the run or tag they watch, and Cloudflare allows tens of thousands of
+  hibernated sockets per object, so subscriber count is rarely the limit.
+
+## Fan-out on a single request
+
+A Workers request may make at most 1,000 subrequests, and every Durable Object
+call counts. Two places can feel this:
+
+- **Run queries**: `runs.list` scans index shards across time buckets, so very
+  wide time windows at high shard counts consume subrequests. Narrow the window
+  or paginate.
+- **Individual triggers in a loop**: each `trigger` is one subrequest, so a
+  request that starts a thousand runs one at a time is at the ceiling. Use
+  `batch.trigger` instead, which costs one append RPC per 1,000 members and one
+  seal, whatever the total.
+
+Batches and bulk actions are deliberately not on this list. Both stream their
+work into an object and drain it from that object's own alarm, so neither one's
+size is bounded by the request that started it.
+
+## Batches and bulk actions
+
+Neither has a member cap, so the numbers that matter are pacing rather than
+limits: how much work each alarm tick does, and therefore how long a large set
+takes in wall clock time. These are architectural estimates, like the throughput
+figures above.
+
+**Creating a batch's children.** The batch object enqueues about 100 members per
+alarm tick (`batch.createChunk`), re-arming immediately while members remain. An
+alarm round trip is a few hundred milliseconds in practice, so plan on a few
+hundred child runs a second. A batch of 10,000 finishes creating in well under a
+minute; one of a million takes on the order of an hour of background creation.
+The call that started it returned as soon as the batch was sealed, so nothing is
+waiting on that hour except the batch itself.
+
+**Draining a bulk action.** The acting phase works through about 100 targets per
+tick (`bulk.actChunk`), and each target is one or two Durable Object calls, so
+the arithmetic is the same: a few hundred operations a second, an action of
+10,000 in well under a minute, an action of a million on the order of an hour.
+
+**Resolving a filter.** The resolve phase scans about 8 index bucket-shard
+targets per tick (`bulk.resolveSlice`), reading 500 rows per target per pass.
+This is the one number worth doing arithmetic on before you use it, because the
+cost is set by the time range rather than by how many runs match.
+
+At the default index layout, 4 shards and 1 hour buckets, a range covers
+`hours x 4` targets:
+
+| Filter range | Bucket-shard targets | Roughly |
+| --- | --- | --- |
+| 1 hour | 4 | one tick |
+| 24 hours (the default when the filter names no bounds) | 96 | 12 ticks, seconds |
+| 30 days | 2,880 | 360 ticks, a minute or two |
+| 1 year | 35,040 | 4,380 ticks, tens of minutes |
+| `since: 0` (the epoch) | about 2,000,000 | 245,000 ticks, many hours |
+
+`since: 0` is legal and it does what it says: it sweeps every bucket from 1970
+to now, one target at a time, almost all of them empty. Nothing breaks, the
+action resolves correctly, and it costs a great deal of pointless work before it
+ever reaches the runs you meant. Bound a filter to the window you actually want.
+A filter that names no bounds already defaults to the last 24 hours for exactly
+this reason, and whatever bounds the action settled on are recorded on its
+record as `resolvedSince` and `resolvedUntil`, so it always says what it swept.
+
+An action pauses at `awaiting-confirmation` after the sweep, holding the true
+matched count, so the cost of a badly bounded filter is time and nothing else:
+no run is touched until somebody confirms it.
+
+**Batch retention.** A batch object arms a prune alarm when it settles and
+deletes its own storage on the completed-run retention period, 14 days by
+default. Its row in the environment's batch directory survives, so the batch
+keeps listing and keeps opening with its final counters; the per-member outcomes
+are what the prune removes. The directory itself is bounded at the newest 2,000
+rows, which is why it can be kept indefinitely.
+
+## Which knob to reach for
+
+| Symptom | Knob |
+| --- | --- |
+| One queue enqueues or starts runs too slowly | `shards` on that queue, up front and with headroom |
+| One tenant starves the others | `concurrencyKey` on the trigger |
+| Downstream API needs pacing | `rateLimit` on the queue |
+| Triggers rejected or runs failing on value size | `payloads.spillTo` |
+| Run listings slow at high volume | `index.shards` |
+| Runs replaying slowly late in life | fewer, coarser steps, or child runs |
+| A batch takes too long to create its children | `batch.createChunk`, weighed against the load each tick puts on the target queues |
+| A bulk filter takes too long to resolve | a narrower time range first, then `bulk.resolveSlice` |

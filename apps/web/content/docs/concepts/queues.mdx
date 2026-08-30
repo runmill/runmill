@@ -1,0 +1,284 @@
+---
+title: Queues
+description: Limit concurrent task execution, delay runs, and share capacity across tasks with named queues.
+---
+
+Every run dispatches through a queue. A task without a `queue` uses a queue
+named after its task id. Define a shared queue with `queue()`, refer to an
+existing queue by name, or configure a task's queue inline.
+
+```ts
+import { createRunmill, queue, task } from "runmill";
+
+export const emails = queue({ name: "emails", concurrency: 10 });
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: emails, // attach by handle
+  run: async (p: { to: string }) => sendEmail(p.to),
+});
+
+export const sendDigest = task({
+  id: "send-digest",
+  queue: "emails", // the same queue and concurrency limit
+  run: async (p: { userId: string }) => sendDigestEmail(p.userId),
+});
+
+export const importCsv = task({
+  id: "import-csv",
+  queue: { concurrency: 2 }, // limit this task's default queue
+  run: async (p: { url: string }) => importFrom(p.url),
+});
+
+export const Runmill = createRunmill({
+  tasks: [sendReceipt, sendDigest, importCsv],
+});
+```
+
+`createRunmill` collects every queue its tasks reference. Use its `queues`
+option for queues referenced only by trigger-time overrides. The option accepts
+an array of `queue()` handles or a map from queue name to config:
+
+```ts
+export const priority = queue({ name: "priority", concurrency: 50 });
+
+export const Runmill = createRunmill({
+  tasks: [sendReceipt, sendDigest],
+  queues: [priority], // or: { priority: { concurrency: 50 } }
+});
+```
+
+`createRunmill` throws if the same queue name has conflicting concurrency
+values. A queue without an explicit value allows 100 concurrent runs.
+
+Each environment has one Durable Object per queue. It admits runs, tracks
+slots, and dispatches eligible work in order.
+
+## Trigger-time override
+
+The `queue` trigger option can route one run through another queue:
+
+```ts
+await sendReceipt.trigger(payload, { queue: "priority" }); // or { queue: priority }
+```
+
+The override accepts a name or `queue()` handle. The queue must be attached to
+a registered task or listed in `createRunmill({ queues })`. An unknown name
+throws `EngineQueueUnknownError`. Runmill does not create queues from trigger
+input.
+
+## When a run holds a slot
+
+A run holds a concurrency slot only while it executes task code. It releases
+the slot during `wait.for`, a retry delay, a waitpoint, or
+`triggerAndWait`. The run must acquire another slot before it resumes.
+
+Parked runs do not count toward the concurrency limit. A queue with
+`concurrency: 10` may therefore have more than ten runs waiting on alarms or
+tokens. A parent also releases its slot while it waits for child runs, so
+children on the same queue can execute.
+
+If the queue is full when a parked run wakes, the run waits at its original
+queue position until a slot becomes available.
+
+## Dispatch order
+
+Each admitted run receives a dispatch time equal to its enqueue time plus any
+delay. The queue starts eligible runs in ascending dispatch-time order. A
+delayed run becomes eligible when that time arrives.
+
+## Concurrency keys
+
+A concurrency key splits one queue into independent lanes:
+
+```ts
+await importCsv.trigger({ url }, { concurrencyKey: orgId });
+```
+
+Runs that share a queue and a concurrency key share one lane. Every distinct
+key gets the queue's full concurrency limit as its own budget, so
+`concurrency: 2` with keys `org_1` and `org_2` allows two runs per organization
+at the same time. Runs triggered without a key share one default lane with the
+same budget.
+
+This keeps one heavy tenant from consuming the whole queue. When several lanes
+have eligible work, the queue admits one run per lane per round, taking the
+lane with the oldest eligible run first and the lowest dispatch time inside
+each lane. A queue whose runs carry no concurrency key keeps plain
+dispatch-time order.
+
+Slot rules are per lane. A run that waits releases its lane's slot, and it
+re-acquires a slot in the same lane before resuming. The key is fixed at
+trigger time, is at most 128 characters, and is visible to the task body as
+`ctx.run.concurrencyKey`.
+
+A concurrency key effectively creates a copy of the queue for each unique key
+value, each copy carrying the queue's full concurrency limit. It never raises
+or lowers the limit itself, it only chooses which lane the run competes in.
+
+Deduplication is unaffected: an `idempotencyKey` matches across the whole
+queue, whatever concurrency keys the triggers carried.
+
+## Rate limits
+
+A rate limit caps how fast a queue starts new runs:
+
+```ts
+export const emails = queue({
+  name: "emails",
+  concurrency: 10,
+  rateLimit: { max: 100, per: "1m" }, // at most 100 starts per minute
+});
+```
+
+The window is a sliding one: at any moment the queue has started at most `max`
+runs during the last `per`. `per` takes the same values as a delay (`"30s"`,
+`"1m"`, `"2 hours"`, or milliseconds). `max` must be a whole number of at least
+1, and `createRunmill` rejects anything else.
+
+The limit covers the whole queue, not one lane. Concurrency keys still spread the
+concurrency budget fairly, and every lane draws from the same pool of starts.
+Admission needs both: a free lane slot and a start left in the window. When the
+window is full, the queue schedules itself to wake as soon as the oldest start
+ages out, so held-back work resumes without another trigger.
+
+Two things deliberately do not consume the limit:
+
+- **Resuming a parked run.** A run coming back from `wait.for`, a waitpoint, a
+  retry delay, or `triggerAndWait` was already admitted once, and its second
+  half rarely repeats the call the limit is protecting. Metering wakes would
+  also deadlock a queue whose runs are all parked, because none of them could
+  ever finish and free the window.
+- **Recovering a stale lease.** Re-dispatching a run whose Durable Object reset
+  continues work that was already admitted.
+
+Use the limit for a downstream API quota, and use `concurrency` for how much
+work may be in flight at once. They compose: `concurrency: 1` with
+`rateLimit: { max: 10, per: "1s" }` still runs one at a time.
+
+## Sharding
+
+One queue is one Durable Object. It admits, leases, and dispatches every run on
+that queue by itself, so at very high enqueue rates the object itself becomes
+the limit. `shards` spreads the queue over several objects:
+
+```ts
+export const events = queue({
+  name: "events",
+  concurrency: 20,
+  shards: 4, // four queue objects, five concurrent runs each
+});
+```
+
+Reach for sharding when a single queue object cannot keep up with the rate of
+triggers or dispatches, not when you simply want more work in flight. Raising
+`concurrency` is the answer to the second problem. Sharding costs a fan-out
+read on every listing and a broadcast on every pause. The default is one shard,
+and one shard behaves exactly as before.
+
+### Routing
+
+Each trigger picks its shard by hashing the first value it has of
+`concurrencyKey`, `idempotencyKey`, and the new run id. Two invariants follow:
+
+- **A concurrency key always lands on the same shard.** A lane never spans
+  shards, so lane fairness still holds inside the shard that owns the lane.
+- **An idempotency key always lands on the same shard.** Deduplication keeps
+  working because the shard that holds the key is the shard every trigger
+  carrying that key reaches.
+
+Runs with neither key route by run id, which spreads them evenly. Child runs
+from `triggerAndWait` and `batch.triggerAndWait` route by their own internal
+key, and schedule ticks route by the tick's key, so a repeated alarm still
+deduplicates.
+
+### Budgets
+
+`concurrency` and `rateLimit.max` stay the numbers for the whole queue, and
+each shard enforces its share, rounded up:
+
+- `concurrency: 20` with `shards: 4` allows five concurrent runs per shard.
+- `rateLimit: { max: 10, per: "1s" }` with `shards: 3` gives each shard four
+  starts per second, so the queue admits up to 12 per second in the worst
+  case. Runmill deliberately does not coordinate one exact window across
+  shards, which would require a round trip per admission.
+
+Rounding up means a sharded queue may exceed its configured totals by up to
+`shards - 1`. Pick shard counts that divide the limits evenly when the ceiling
+matters.
+
+A lane draws from one shard's budget, not the whole queue's. With
+`concurrency: 20, shards: 4`, one organization's lane runs at most five at a
+time.
+
+### Listing and control
+
+`queues.list()` reports a sharded queue as one row with its shards summed.
+`lanes` counts the default lane once per shard that holds unkeyed work, so it
+can read higher than the number of distinct keys. `paused` is true only when
+every shard is paused, and `queues.pause` and `queues.resume` broadcast to all
+of them.
+
+Shard 0 uses the queue's original object, so adding shards to a live queue does
+not strand the work already in it. Changing the shard count only changes where
+new triggers go: items already enqueued stay on the shard that accepted them
+and still dispatch, but an idempotency key stored before the change may not be
+found by a trigger routed after it.
+
+## Pause and resume
+
+A paused queue accepts work but starts none of it:
+
+```ts
+import { queues } from "runmill";
+
+await queues.pause("emails");
+const list = await queues.list(); // depth, limits, and paused state
+await queues.resume("emails");
+```
+
+The same controls exist over HTTP (`POST /api/queues/:name/pause`) and on the
+CLI (`runmill queues pause emails`).
+
+While a queue is paused:
+
+- Triggers still enqueue and still deduplicate on `idempotencyKey`. Nothing is
+  rejected or lost.
+- No pending run is admitted, whatever its dispatch time.
+- Runs already executing keep running, and their stale-lease recovery still
+  works.
+- A parked run that wakes still gets its slot back. Refusing it would strand
+  the run in the middle of its body, with steps already completed.
+
+`resume` clears the flag and immediately dispatches everything due, in the
+usual dispatch order. The flag lives in the queue's own storage, so it survives
+deploys and Durable Object restarts until something resumes the queue.
+
+## Delayed triggers
+
+```ts
+await sendDigest.trigger({ userId: "u_1" }, { delay: "1h" });
+```
+
+A delayed run enters the queue immediately and reports `pending`. The queue
+does not dispatch it until its delay elapses. Delays take `"30s"`, `"10m"`,
+`"2 days"`, or milliseconds.
+
+## Recovering stale queue leases
+
+If a run's Durable Object resets during execution, its queue lease can remain
+marked as active. A queue treats an active lease older than 60 seconds as
+stale by default and dispatches the run again. Starting a run is idempotent,
+so this either recovers the interrupted start or begins another replay pass.
+
+Tune the window in `createRunmill`:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [/* ... */],
+  leaseTimeoutMs: 120_000, // default 60_000
+});
+```
+
+Set this value higher than the longest expected step execution time. A shorter
+timeout can dispatch a healthy long-running step again.

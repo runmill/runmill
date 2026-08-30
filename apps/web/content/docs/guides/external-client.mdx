@@ -1,0 +1,134 @@
+---
+title: External client
+description: Trigger and inspect runs from another server with runmill/client.
+---
+
+Use `runmill/client` from a Node or Bun server, another Worker, or a script. It
+sends requests to `createRunmillHandler` and checks task ids and payloads
+against your job module. The job module is a type-only import, so its Worker
+code does not enter the client bundle.
+
+```ts
+import { createClient } from "runmill/client";
+import type * as jobs from "../../worker/src/jobs";
+
+const client = createClient<typeof jobs>({
+  url: "https://myapp.com/admin/runmill", // the handler mount, absolute
+  apiKey: process.env.RUNMILL_API_KEY!,
+});
+
+const { runId } = await client.trigger("send-receipt", { orderId: "o1", to: "a@b.c" });
+```
+
+Pass a custom `(input, init) => Promise<Response>` as `fetch` when the caller
+does not use the global implementation or when a test needs to intercept
+requests.
+
+## Triggering
+
+```ts
+const { runId, deduplicated, token } = await client.trigger(
+  "send-receipt",
+  { orderId: "o1", to: "a@b.c", placedAt: new Date() },
+  {
+    idempotencyKey: "order-o1",
+    delay: "10m",
+    tags: ["org:acme"],
+    queue: "priority",           // trigger-time queue override
+    publicTokenExpiresIn: "1h",  // lifetime of the returned token (default "15m")
+    force: false,
+  }
+);
+```
+
+- Task IDs form a literal union from the module's exports. TypeScript rejects
+  an unknown id and checks the payload against that task's `run` signature.
+- The client encodes payloads with SuperJSON. `Date`, `Map`, and `BigInt`
+  values arrive with their original types. Raw HTTP callers must send valid
+  JSON. Malformed JSON returns `400`.
+- `deduplicated: true` means the idempotency key matched an existing run. The
+  response contains that run's id.
+- `queue` routes the run through another configured queue. The server returns
+  `400` for an unknown queue.
+- `token` grants read access to the run. A backend can pass it to the browser
+  for use with the React hooks. It is present when the server can mint one.
+
+Schedules do not appear in the typed `trigger` method because the engine
+supplies their `{ scheduledAt }` payload. You can still trigger a schedule
+through the HTTP API or dashboard.
+
+## Reading runs
+
+```ts
+const run = await client.runs.get(runId);
+// PublicRun | undefined. Unknown and deleted runs return undefined.
+// run.status, run.output (decoded, typed via runs.get<"send-receipt">(id)),
+// run.error, run.metadata, run.tags, run.steps
+
+const rows = await client.runs.list({
+  task: "send-receipt",
+  status: "failed",
+  since: "24h",   // window over last activity; default "24h"
+  tag: "org:acme",
+  limit: 100,
+});
+// IndexRow[] with runId, taskId, status, and timestamps
+```
+
+`runs.get` returns the full run with SuperJSON-decoded output and metadata.
+`runs.list` returns index rows.
+
+## Complete waitpoints
+
+Resolve a `wait.forToken({ id })` by its stable id:
+
+```ts
+const completed = await client.waitpoints.complete("expense-e1", {
+  approved: true,
+  by: "boss",
+});
+// true when the completion was accepted; false when that id already has a result
+```
+
+The client encodes the payload with SuperJSON. Inside the task, it becomes the
+resolved value of `wait.forToken`.
+
+Completing before the run parks is safe. When nothing waits on the id yet, the
+token directory stores the result and hands it to the first run that parks on
+it, so an external caller never has to poll for the run to catch up. A stored
+result is single use and expires after 30 days, and a second completion of the
+same id returns `false`.
+
+Tasks can also create waitpoints with
+`await wait.createToken({ timeout: "7 days" })`. It returns `{ id,
+publicAccessToken, url }` before the task parks with `await
+wait.forToken(token)`. Backend code outside a run can create one the same way
+and pass `{ id }` into the trigger payload. A third party can post a JSON body
+directly to `url` without an API key. The URL contains a scoped token, so treat
+it as a secret. An empty body completes the waitpoint with `{}`.
+`client.waitpoints.complete` can complete either kind by its stable `id`.
+
+## Errors
+
+Except for the two missing-resource cases described after this example, a
+non-OK response throws `RunmillClientError`. The error contains the HTTP
+`status` and the server's message.
+
+```ts
+import { RunmillClientError } from "runmill/client";
+
+try {
+  await client.runs.list();
+} catch (err) {
+  if (err instanceof RunmillClientError && err.status === 401) {
+    // wrong or missing apiKey
+  }
+}
+```
+
+Two missing-resource responses do not throw. `runs.get` returns `undefined` for
+a `404`, and `waitpoints.complete` returns `false` when that id already
+produced a result.
+
+`runmill/client` also exports `RunSubscription` and `TagSubscription` for
+[live subscriptions](/docs/guides/realtime) outside React.

@@ -1,0 +1,490 @@
+/**
+ * Worker fixture with registered tasks, schedules, queues, alerts, and an
+ * HTTP handler wrapped in ambient Runmill context.
+ */
+import { z } from "zod";
+import {
+  task,
+  queue,
+  schedule,
+  batch,
+  createRunmill,
+  createRunmillHandler,
+  withRunmill,
+  logger,
+  metadata,
+  wait,
+  stream,
+  AbortRunError,
+  TaskDisabledError,
+} from "../../src/index";
+import type { AlertChannel, AlertDelivery } from "../../src/alerts";
+
+export const receipts: string[] = [];
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "emails",
+  run: async (payload: { orderId: string; to: string }) => {
+    receipts.push(payload.orderId);
+    return { sent: true, to: payload.to };
+  },
+});
+
+export const doomed = task({
+  id: "doomed",
+  run: async (_payload: { key: string }) => {
+    throw new AbortRunError("always fails");
+  },
+});
+
+export const prodOnly = task({
+  id: "prod-only",
+  enabled: (env) => env.isProduction,
+  run: async () => "should not run in tests",
+});
+
+export const slowGreet = task({
+  id: "slow-greet",
+  run: async (payload: { name: string }, { step, wait }) => {
+    const upper = await step.do("shout", () => payload.name.toUpperCase());
+    await wait.for("1s");
+    return `HELLO ${upper}`;
+  },
+});
+
+export const digests: string[] = [];
+
+export const sendDigest = task({
+  id: "send-digest",
+  run: async (payload: { userId: string }) => {
+    digests.push(payload.userId);
+    return `digest:${payload.userId}`;
+  },
+});
+
+export const onboardingDrip = task({
+  id: "onboarding-drip",
+  run: async (payload: { userId: string }, { step, wait }) => {
+    await step.do("welcome-email", () => `welcome:${payload.userId}`);
+    await wait.for("2 days");
+    await step.do("nudge-email", () => `nudge:${payload.userId}`);
+    return { done: true };
+  },
+});
+
+export const expense = task({
+  id: "expense",
+  run: async (payload: { key: string; amount: number }) => {
+    const decision = await wait.forToken<{ approved: boolean; by: string }>({ id: payload.key });
+    return decision.approved ? `approved by ${decision.by}` : "rejected";
+  },
+});
+
+/** Append metadata after resuming so subscribers receive append deltas. */
+export const auditTrail = task({
+  id: "audit-trail",
+  run: async (payload: { key: string }) => {
+    const decision = await wait.forToken<{ ok: boolean }>({ id: payload.key });
+    metadata.append("events", "resumed");
+    metadata.append("events", decision.ok ? "approved" : "rejected");
+    return "done";
+  },
+});
+
+export const batchImport = task({
+  id: "batch-import",
+  run: async (payload: { orgId: string; values: number[] }) => {
+    // Bind typed payloads, start every child, and wake once for the lot.
+    const result = await batch.triggerAndWait(
+      payload.values.map((value) => upsertRow.with({ orgId: payload.orgId, value }))
+    );
+    const page = await result.outcomes({ limit: 100 });
+    return page.outcomes.map((r) => (r.ok ? r.output.contactId : "failed"));
+  },
+});
+
+export const reporter = task({
+  id: "reporter",
+  run: async (payload: { userId: string }) => {
+    // These module-level APIs read the current task context.
+    logger.info("gathering", { userId: payload.userId });
+    metadata.set("phase", "waiting");
+    await wait.for("1s");
+    metadata.set("phase", "done");
+    logger.info("finished");
+    return `report for ${payload.userId}`;
+  },
+});
+
+export const upsertRow = task({
+  id: "upsert-row",
+  queue: "imports",
+  run: async (payload: { orgId: string; value: number }) => ({
+    contactId: `${payload.orgId}-${payload.value}`,
+  }),
+});
+
+export const importContacts = task({
+  id: "import-contacts",
+  queue: "imports",
+  run: async (payload: { orgId: string; values: number[] }) => {
+    const ids: string[] = [];
+    let failed = 0;
+    for (const value of payload.values) {
+      // The task handle reads the current parent context.
+      const result = await upsertRow.triggerAndWait({ orgId: payload.orgId, value });
+      if (result.ok) ids.push(result.output.contactId);
+      else failed++;
+    }
+    return { ids, failed };
+  },
+});
+
+export const ticks: string[] = [];
+
+export const heartbeat = schedule({
+  id: "heartbeat",
+  every: "15m",
+  // Without `enabled`, recurrence runs in every environment.
+  run: async ({ scheduledAt }) => {
+    ticks.push(scheduledAt.toISOString());
+    return scheduledAt.toISOString();
+  },
+});
+
+export const nightlyCleanup = schedule({
+  id: "nightly-cleanup",
+  cron: "0 3 * * *",
+  timezone: "Asia/Jerusalem",
+  enabled: (env) => env.isProduction,
+  run: async () => "cleaned",
+});
+
+export const echoWhen = task({
+  id: "echo-when",
+  run: async (payload: { when: Date; label: string }) => ({
+    // The client test verifies that SuperJSON preserves this Date over HTTP.
+    isDate: payload.when instanceof Date,
+    iso: payload.when instanceof Date ? payload.when.toISOString() : "not-a-date",
+    label: payload.label,
+  }),
+});
+
+export const generateReport = task({
+  id: "generate-report",
+  run: async (payload: { prompt: string }, { step }) => {
+    // Stream chunks persist on the run and reach live subscribers.
+    const words = await step.do("gather", () => payload.prompt.split(" "));
+    metadata.set("phase", "generating");
+    const encoder = new TextEncoder();
+    const source = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const word of words) controller.enqueue(encoder.encode(`${word} `));
+        controller.close();
+      },
+    });
+    await stream("report", source);
+    const saved = await step.do("save", () => `report-${words.length}`);
+    return { reportId: saved };
+  },
+});
+
+/** Queue shared by tasks that need the same concurrency limit. */
+export const bulk = queue({ name: "bulk", concurrency: 2 });
+
+export const bulkNoop = task({
+  id: "bulk-noop",
+  queue: bulk,
+  run: async () => "ok",
+});
+
+/**
+ * One member of a batch. Both batch fixtures share the `bulk` queue rather
+ * than each bringing a queue of its own, because every queue in this fixture is
+ * swept by the environment listing, the depth metrics, and the destroy tests.
+ */
+export const batchLeaf = task({
+  id: "batch-leaf",
+  queue: bulk,
+  run: async (payload: { row: number }) => ({ doubled: payload.row * 2 }),
+});
+
+/**
+ * Report the id the batch call minted, the totals the parent woke with, and
+ * the member outputs read back a page at a time.
+ */
+export const batchEcho = task({
+  id: "batch-echo",
+  queue: bulk,
+  run: async (payload: { rows: number[] }) => {
+    const result = await batch.triggerAndWait(payload.rows.map((row) => batchLeaf.with({ row })));
+    const outputs: number[] = [];
+    let cursor: number | undefined;
+    for (;;) {
+      // A page size below the member count walks the cursor, which is how a
+      // caller reads a batch too large to hold in memory.
+      const page = await result.outcomes({ cursor, limit: 2 });
+      for (const outcome of page.outcomes) outputs.push(outcome.ok ? outcome.output.doubled : -1);
+      if (page.cursor === undefined) break;
+      cursor = page.cursor;
+    }
+    return {
+      batchId: result.batchId,
+      total: result.total,
+      succeeded: result.succeeded,
+      failed: result.failed,
+      canceled: result.canceled,
+      outputs,
+    };
+  },
+});
+
+/**
+ * Start a batch from inside a run without waiting for it. The call returns as
+ * soon as the batch is sealed; its object creates the children afterwards.
+ */
+export const batchFire = task({
+  id: "batch-fire",
+  queue: bulk,
+  run: async (payload: { rows: number[] }) => {
+    const started = await batch.trigger(payload.rows.map((row) => batchLeaf.with({ row })));
+    return started;
+  },
+});
+
+/**
+ * Target of the bulk action tests. Nothing else triggers it, so a filter on
+ * this task id resolves to exactly the runs those tests started. It shares the
+ * `bulk` queue rather than bringing one of its own, so the queue listings and
+ * depth metrics other files assert on do not change.
+ */
+export const bulkTarget = task({
+  id: "bulk-target",
+  queue: bulk,
+  run: async (payload: { tag: string }) => `bulk:${payload.tag}`,
+});
+
+/** Bulk cancel target: parks on a token, so a cancel has something live to stop. */
+export const bulkGate = task({
+  id: "bulk-gate",
+  queue: bulk,
+  run: async (payload: { key: string }) => {
+    const decision = await wait.forToken<{ ok: boolean }>({ id: payload.key });
+    return decision.ok;
+  },
+});
+
+/** Queue reserved for pause tests so other files keep draining. */
+export const controlled = queue({ name: "controlled", concurrency: 5 });
+
+export const controlledNoop = task({
+  id: "controlled-noop",
+  queue: controlled,
+  run: async (payload: { tag: string }) => `ok:${payload.tag}`,
+});
+
+/** Sharded queue: two Durable Objects share the queue's total budget. */
+export const spread = queue({ name: "spread", concurrency: 4, shards: 2 });
+
+export const spreadNoop = task({
+  id: "spread-noop",
+  queue: spread,
+  run: async (payload: { tag: string }) => `ok:${payload.tag}`,
+});
+
+export const spreadTicks: string[] = [];
+
+/** Recurrence whose runs dispatch through a sharded queue. */
+export const spreadBeat = schedule({
+  id: "spread-beat",
+  every: "15m",
+  queue: "spread",
+  run: async ({ scheduledAt }) => {
+    spreadTicks.push(scheduledAt.toISOString());
+    return scheduledAt.toISOString();
+  },
+});
+
+/** Standard Schema payload with a default applied before the task runs. */
+export const signup = task({
+  id: "signup",
+  schema: z.object({
+    email: z.string().includes("@"),
+    plan: z.enum(["free", "pro"]).default("free"),
+  }),
+  run: async (payload) => ({ email: payload.email, plan: payload.plan }),
+});
+
+/** Return task context values for assertions. */
+export const introspect = task({
+  id: "introspect",
+  run: async (_p: void, ctx) => {
+    ctx.metadata.set("who", ctx.run.taskId);
+    ctx.metadata.append("log", "a");
+    ctx.metadata.append("log", "b");
+    return {
+      runId: ctx.run.id,
+      taskId: ctx.run.taskId,
+      queue: ctx.run.queue,
+      attempt: ctx.run.attempt,
+      tags: ctx.run.tags,
+      idempotencyKey: ctx.run.idempotencyKey,
+      concurrencyKey: ctx.run.concurrencyKey,
+      createdAtIsDate: ctx.run.createdAt instanceof Date,
+      envName: ctx.environment.name,
+      metaWho: ctx.metadata.get("who"),
+      metaLog: ctx.metadata.get("log"),
+      metaKeys: Object.keys(ctx.metadata.current()).sort(),
+    };
+  },
+});
+
+/** Return the attempt on which this step succeeds. */
+export const stubbornStep = task({
+  id: "stubborn-step",
+  run: async (_p: void, { step }) =>
+    step.do("wobble", { retry: { maxAttempts: 3, minDelay: "1s" } }, ({ attempt }) => {
+      if (attempt < 2) throw new Error(`attempt ${attempt} failed`);
+      return attempt;
+    }),
+});
+
+/** Create a waitpoint with a URL that an external caller can complete. */
+export const approvals = task({
+  id: "approvals",
+  run: async (_p: void) => {
+    const token = await wait.createToken({ timeout: "1h" });
+    metadata.set("approvalId", token.id);
+    metadata.set("approvalUrl", token.url);
+    const decision = await wait.forToken<{ ok: boolean }>(token);
+    return { approved: decision.ok, hadJwt: typeof token.publicAccessToken === "string" };
+  },
+});
+
+/** Wait on a token that was created outside the run and sent in the payload. */
+export const awaitToken = task({
+  id: "await-token",
+  run: async (payload: { token: { id: string } }) => {
+    const decision = await wait.forToken<{ ok: boolean; by: string }>(payload.token);
+    return decision.ok ? `approved by ${decision.by}` : "rejected";
+  },
+});
+
+/** Capture alerts in memory because tests and Durable Objects share an isolate. */
+export const alertCaptures: Array<{ channel: string; delivery: AlertDelivery }> = [];
+const captureChannel = (name: string): AlertChannel => ({
+  type: "capture",
+  send: async (delivery) => {
+    alertCaptures.push({ channel: name, delivery });
+  },
+});
+
+export const Runmill = createRunmill({
+  tasks: [
+    sendReceipt,
+    doomed,
+    prodOnly,
+    slowGreet,
+    heartbeat,
+    nightlyCleanup,
+    upsertRow,
+    importContacts,
+    reporter,
+    expense,
+    auditTrail,
+    batchImport,
+    batchLeaf,
+    batchEcho,
+    batchFire,
+    onboardingDrip,
+    sendDigest,
+    generateReport,
+    echoWhen,
+    bulkNoop,
+    bulkTarget,
+    bulkGate,
+    controlledNoop,
+    spreadNoop,
+    spreadBeat,
+    signup,
+    introspect,
+    stubbornStep,
+    approvals,
+    awaitToken,
+  ],
+  queues: {
+    emails: { concurrency: 10 },
+    imports: { concurrency: 1 },
+    // Configured without a task, so listings report it with zero depth.
+    metered: { concurrency: 5, rateLimit: { max: 2, per: "1m" } },
+  },
+  leaseTimeoutMs: 1_000, // Keep lease recovery short during test reloads.
+  // Batch pacing turned right down, so every batch in these tests streams
+  // through several append calls and drains over several alarm ticks without
+  // needing thousands of runs to reach the real chunk sizes.
+  batch: { appendChunk: 2, createChunk: 2 },
+  // Bulk pacing turned down for the same reason: every action in these tests
+  // resolves over several index scans and drains over several alarm ticks
+  // without needing thousands of runs to reach the real slice sizes.
+  bulk: { resolveSlice: 2, actChunk: 2 },
+  alerts: {
+    channels: { ops: captureChannel("ops"), oncall: captureChannel("oncall") },
+    rules: [
+      // Deliver every final failure so tests can match by run ID.
+      { on: "run.failed", channels: ["ops"] },
+      // A throttled rule keeps a group the ack and snooze routes can act on.
+      { on: "run.failed", channels: ["oncall"], throttle: "1h" },
+      { on: "queue.depth", channels: ["ops"], queue: "metered", threshold: 100 },
+    ],
+  },
+});
+
+const runmillApi = createRunmillHandler();
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+    return withRunmill(env, ctx, async () => {
+      const apiResponse = await runmillApi(req, env);
+      if (apiResponse) return apiResponse;
+
+      const url = new URL(req.url);
+
+      if (url.pathname === "/checkout") {
+        // withRunmill supplies Worker bindings to the task handle.
+        const { orderId, to } = (await req.json()) as { orderId: string; to: string };
+        const run = await sendReceipt.trigger({ orderId, to });
+        return Response.json({ runId: run.runId });
+      }
+
+      if (url.pathname === "/checkout-fire-and-forget") {
+        const { orderId, to } = (await req.json()) as { orderId: string; to: string };
+        // The trigger is intentionally unawaited; waitUntil keeps enqueueing alive.
+        void sendReceipt.trigger({ orderId, to });
+        return Response.json({ ok: true });
+      }
+
+      if (url.pathname === "/batch-outside") {
+        // A batch started from request code, with no run around it. The
+        // bindings come from withRunmill, like every other ambient API.
+        const { rows } = (await req.json()) as { rows: number[] };
+        const started = await batch.trigger(rows.map((row) => batchLeaf.with({ row })));
+        return Response.json(started);
+      }
+
+      if (url.pathname === "/prod-only") {
+        try {
+          await prodOnly.trigger(undefined as void);
+          return Response.json({ triggered: true });
+        } catch (err) {
+          if (err instanceof TaskDisabledError) {
+            return Response.json({ disabled: true }, { status: 403 });
+          }
+          throw err;
+        }
+      }
+
+      return new Response("not found", { status: 404 });
+    });
+  },
+};

@@ -1,0 +1,86 @@
+---
+title: Introduction
+description: Run background jobs, schedules, and durable workflows in your Cloudflare account.
+---
+
+Runmill runs background jobs, schedules, and durable workflows inside your
+Cloudflare Worker. It stores run state in Durable Object SQLite. You do not
+need a Runmill server or Redis.
+
+`runmill init` adds one Durable Object binding to your Wrangler config.
+`wrangler deploy` then deploys the engine, dashboard, HTTP API, and WebSocket
+subscriptions with your Worker.
+
+- Cloudflare bills the Durable Object usage. Runmill does not add per-run fees.
+- Payloads, logs, and results stay in Durable Object storage in your account.
+  Runmill keeps completed runs for 14 days and failed runs for 60 days by
+  default. It can archive a summary to R2 before deleting a run.
+- Adding a task is a code change followed by `wrangler deploy`. `wrangler dev`
+  runs the engine and dashboard locally.
+
+## A task
+
+```ts
+// src/jobs/receipts.ts
+import { task, wait } from "runmill";
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: "emails",
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    const pdf = await step.do("render", () => renderPdf(payload.orderId));
+    await step.do("send", () => sendEmail(payload.to, pdf));
+    await wait.for("30 days"); // parks until a Durable Object alarm wakes the run
+    await step.do("follow-up", () => sendFollowUp(payload.to));
+    return { sent: true };
+  },
+});
+```
+
+```ts
+// withRunmill supplies the current Worker environment
+await sendReceipt.trigger({ orderId: "o_123", to: "a@b.c" });
+```
+
+## Capabilities
+
+- **Durable workflows.** `step.do` stores a result so later replay passes do
+  not repeat the side effect. `wait.for("2 days")` parks the run on an alarm.
+  Steps can retry with backoff, and waitpoints can pause for an external
+  response. See [Tasks](/docs/concepts/tasks) and [Steps and
+  waits](/docs/concepts/steps-and-waits).
+- **Queues.** Named queues limit concurrent execution and support delayed runs.
+  Waiting runs release their slot, so a parent and its children can share a
+  constrained queue without deadlocking. See [Queues](/docs/concepts/queues).
+- **Schedules.** Define a cron expression or an interval such as
+  `every: "15m"`. Schedules support timezones and environment predicates. See
+  [Schedules](/docs/concepts/schedules).
+- **Realtime subscriptions.** Follow one run or a tag over WebSocket. Run
+  subscriptions carry status, logs, metadata, and stream chunks. Scoped tokens
+  let a browser subscribe without the admin API key. See
+  [Observability](/docs/concepts/observability).
+- **Dashboard.** The Worker serves the dashboard at `/admin/runmill` by
+  default. It shows runs, steps, logs, schedules, and alert deliveries.
+- **Alerts.** Send final run failures and missed schedule ticks to Slack,
+  Discord, a webhook, or email. Throttled rules combine repeated failures into
+  a digest.
+- **Tests.** `runmill/test` runs tasks under Vitest with a controllable clock.
+  Tests can advance sleeps, inject step failures, and complete waitpoints.
+
+## How it works
+
+Every run gets its own Durable Object. The engine executes your task function
+with memoized replay. Each completed `step.do` stores its result in the run's
+SQLite storage. When the run reaches a sleep, retry delay, or waitpoint, it
+suspends. The Durable Object wakes later and starts the task function again.
+Completed steps return their stored results, so execution reaches the first
+unfinished operation without repeating those steps.
+
+Code outside `step.do` runs again on every replay pass. Put API calls, writes,
+and other side effects inside steps. The engine matches stored results by step
+id, so moving a step does not repeat it. Renaming a step gives it a new id and
+runs it again.
+
+## Status
+
+Runmill uses 0.x versioning. Public APIs may change before 1.0.

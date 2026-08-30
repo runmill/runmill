@@ -1,0 +1,183 @@
+import {
+  defineRunmill,
+  EngineError,
+  validateAlertRules,
+  type IndexConfig,
+  type QueueConfig,
+  type RunmillOptions,
+  type TaskRegistry,
+} from "@runmill/engine";
+import { configureSdk } from "./config";
+import { withTaskContext } from "./context";
+import {
+  QueueHandle,
+  queueNameOf,
+  queueSettingsOf,
+  resolveQueueSettings,
+  sameRateLimit,
+  type QueueSettings,
+} from "./queue";
+import { resolvePayloadSettings, type PayloadSettings } from "./payloads";
+import { registerTasks } from "./registry";
+import { ScheduleHandle, registerSchedules } from "./schedule";
+import type { TaskHandle } from "./task";
+
+export interface RunmillConfig {
+  /**
+   * Every task and schedule available in this Worker. The engine and HTTP
+   * handler resolve task IDs from this list.
+   */
+  tasks: Array<TaskHandle<any, any>>;
+  /** Durable Object namespace binding name. Defaults to `"RUNMILL"`. */
+  binding?: string;
+  /**
+   * Queues not attached to a task. Pass `queue()` handles or a map from queue
+   * name to config. Task queue handles register automatically.
+   */
+  queues?: Record<string, QueueSettings> | QueueHandle[];
+  index?: IndexConfig;
+  /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
+  leaseTimeoutMs?: number;
+  /**
+   * Retention rules. By default, completed runs remain for 14 days and failed
+   * runs for 60 days. `archiveTo` names an R2 binding that receives a summary
+   * before deletion.
+   */
+  retention?: RunmillOptions["retention"];
+  /**
+   * Named channels and rules for `run.failed`, `schedule.missed`, and
+   * `queue.depth` events. Runmill emits `run.failed` only after the final
+   * attempt. A throttled rule combines repeated events into a digest.
+   */
+  alerts?: RunmillOptions["alerts"];
+  /**
+   * R2 storage for payloads, outputs, and step results larger than
+   * `threshold` serialized bytes. Without it, a value above the inline limit
+   * fails at trigger or persist time.
+   */
+  payloads?: PayloadSettings;
+  /**
+   * Number of newest log lines each run keeps. Defaults to 2,000. Older lines
+   * drop as new ones arrive; live delivery is never capped.
+   */
+  logs?: RunmillOptions["logs"];
+  /**
+   * Number of chunks each stream keeps, counted from the first. Defaults to
+   * 10,000. Live delivery is never capped.
+   */
+  streams?: RunmillOptions["streams"];
+  /**
+   * Number of newest span rows each run keeps. Defaults to 20,000. Older rows
+   * drop as new ones arrive and the trace reports `truncated`.
+   */
+  trace?: RunmillOptions["trace"];
+  /**
+   * Batch pacing: members per append call (1,000) and members created per
+   * drain tick (100). Neither caps how large a batch may be; both decide how
+   * the work is spread out.
+   */
+  batch?: RunmillOptions["batch"];
+  /**
+   * Bulk action pacing: index targets scanned per resolve tick (8) and targets
+   * canceled or replayed per drain tick (100). Neither caps how many runs an
+   * action may cover; both decide how the work is spread out.
+   */
+  bulk?: RunmillOptions["bulk"];
+}
+
+/**
+ * Build the Durable Object class registered under the Runmill binding.
+ *
+ *   export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv] });
+ */
+export function createRunmill<Env = unknown>(config: RunmillConfig) {
+  const binding = config.binding ?? "RUNMILL";
+  // Validate before anything registers, so a rejected config leaves no
+  // partially registered deployment behind.
+  const payloads =
+    config.payloads === undefined ? undefined : resolvePayloadSettings(config.payloads);
+  validateAlertRules(config.alerts?.rules ?? []);
+  registerTasks(config.tasks);
+  registerSchedules(config.tasks.filter((t): t is ScheduleHandle<any> => t instanceof ScheduleHandle));
+
+  // Merge queue declarations from tasks with explicit config. Reject two
+  // declarations that assign different limits to the same name.
+  const queues: Record<string, QueueConfig> = Array.isArray(config.queues)
+    ? Object.fromEntries(config.queues.map((h) => [h.name, resolveQueueSettings(h.name, h.def)]))
+    : Object.fromEntries(
+        Object.entries(config.queues ?? {}).map(([name, settings]) => [
+          name,
+          resolveQueueSettings(name, settings),
+        ])
+      );
+  const queueNames = new Set<string>(Object.keys(queues));
+  for (const handle of config.tasks) {
+    const input = handle.def.queue;
+    if (input === undefined) continue;
+    const name = queueNameOf(input, handle.id);
+    queueNames.add(name);
+    const declared = resolveQueueSettings(name, queueSettingsOf(input));
+    const existing = queues[name];
+    if (declared.concurrency !== undefined) {
+      if (existing?.concurrency !== undefined && existing.concurrency !== declared.concurrency) {
+        throw new EngineError(
+          `queue "${name}" configured with conflicting concurrency (${existing.concurrency} vs ${declared.concurrency})`
+        );
+      }
+      queues[name] = { ...queues[name], concurrency: declared.concurrency };
+    }
+    if (declared.shards !== undefined) {
+      if (existing?.shards !== undefined && existing.shards !== declared.shards) {
+        throw new EngineError(
+          `queue "${name}" configured with conflicting shards (${existing.shards} vs ${declared.shards})`
+        );
+      }
+      queues[name] = { ...queues[name], shards: declared.shards };
+    }
+    if (declared.rateLimit !== undefined) {
+      if (existing?.rateLimit !== undefined && !sameRateLimit(existing.rateLimit, declared.rateLimit)) {
+        throw new EngineError(`queue "${name}" configured with conflicting rate limits`);
+      }
+      queues[name] = { ...queues[name], rateLimit: declared.rateLimit };
+    }
+  }
+
+  configureSdk({
+    binding,
+    queues: [...queueNames],
+    queueConfigs: queues,
+    alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
+      name,
+      type: channel.type,
+    })),
+  });
+
+  const registry: TaskRegistry = {};
+  for (const handle of config.tasks) {
+    if (registry[handle.id]) {
+      throw new EngineError(`duplicate task id "${handle.id}"`);
+    }
+    const run = handle.def.run;
+    registry[handle.id] = {
+      id: handle.id,
+      queue: handle.def.queue !== undefined ? queueNameOf(handle.def.queue, handle.id) : undefined,
+      retry: handle.def.retry,
+      // Task handles read this context when `triggerAndWait` omits a context argument.
+      run: (payload, ctx) => withTaskContext(ctx, () => run(payload, ctx)),
+    };
+  }
+  return defineRunmill<Env>(registry, {
+    binding,
+    queues,
+    index: config.index,
+    leaseTimeoutMs: config.leaseTimeoutMs,
+    retention: config.retention,
+    alerts: config.alerts,
+    payloads,
+    logs: config.logs,
+    streams: config.streams,
+    trace: config.trace,
+    batch: config.batch,
+    bulk: config.bulk,
+  });
+}

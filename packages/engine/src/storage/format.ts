@@ -1,0 +1,105 @@
+import { EngineError } from "../errors";
+
+/**
+ * Current Durable Object storage format. Increase it whenever the schema
+ * changes. Each object applies pending migrations on its next wake.
+ */
+export const ENGINE_FORMAT_VERSION = 17;
+
+/**
+ * Run behavior version stored when a run is created. A run keeps that behavior
+ * until it finishes, and the engine dispatches according to this value.
+ */
+export const RUN_FORMAT = 1;
+
+export interface FormatMeta {
+  getFormatVersion(): number | null;
+  setFormatVersion(version: number): void;
+}
+
+export interface Migration<DB = unknown> {
+  /** Version this migration produces. Migrations stay ordered and append-only. */
+  to: number;
+  describe: string;
+  /** Runs synchronously, wrapped in a transaction by `ensureFormat`. */
+  up(db: DB): void;
+}
+
+/**
+ * Runs one migration and its version bump as a unit. The Durable Object passes
+ * `ctx.storage.transactionSync`; a caller with no storage of its own (the
+ * format tests) passes nothing and gets the plain call.
+ */
+export type FormatTransaction = (apply: () => void) => void;
+
+const runDirectly: FormatTransaction = (apply) => apply();
+
+/** Ordered migrations. Never rewrite or delete a released entry. */
+export const MIGRATIONS: Migration[] = [
+  { to: 1, describe: "initial schema", up: () => {} },
+  { to: 2, describe: "tags on runs and queue items", up: () => {} },
+  { to: 3, describe: "persisted run streams", up: () => {} },
+  { to: 4, describe: "alert hub tables", up: () => {} },
+  { to: 5, describe: "replay source on queue items", up: () => {} },
+  { to: 6, describe: "concurrency key on queue items", up: () => {} },
+  { to: 7, describe: "alert acknowledgement, delivery outbox, and schedule registry", up: () => {} },
+  { to: 8, describe: "buffered waitpoint completions on token directories", up: () => {} },
+  { to: 9, describe: "run lifecycle timestamps, attempt records, spans, and children", up: () => {} },
+  { to: 10, describe: "index row duration stamps and queue depth samples", up: () => {} },
+  { to: 11, describe: "index row parentage, lane, and schedule origin", up: () => {} },
+  { to: 12, describe: "index row tags and attempt count", up: () => {} },
+  { to: 13, describe: "waitpoint token directory", up: () => {} },
+  { to: 14, describe: "batch grouping on queue items and index rows", up: () => {} },
+  { to: 15, describe: "batch objects, their members, and batch-settled queue items", up: () => {} },
+  { to: 16, describe: "bulk actions, their members, and the bulk directory", up: () => {} },
+  { to: 17, describe: "the batch directory", up: () => {} },
+];
+
+/**
+ * Migrate a Durable Object's storage to `target` on its first access per wake.
+ * Reject storage written by a newer engine version without changing it.
+ *
+ * Each rung runs with its version bump inside one transaction. A migration is
+ * not reentrant: `ALTER TABLE ... ADD COLUMN` fails on a column that already
+ * exists. So if a rung's statements landed and the version bump then threw, the
+ * next wake would replay that rung and die on a duplicate column, and it would
+ * die that way every wake after: the object would be permanently unreachable,
+ * because every entry point migrates first. Applying the rung and recording it
+ * together means a fault leaves the object exactly one version behind, which is
+ * the state the ladder already knows how to resume from.
+ */
+export function ensureFormat<DB>(
+  meta: FormatMeta,
+  db: DB,
+  migrations: Migration<DB>[] = MIGRATIONS as Migration<DB>[],
+  target: number = ENGINE_FORMAT_VERSION,
+  transaction: FormatTransaction = runDirectly
+): number {
+  const current = meta.getFormatVersion() ?? 0;
+  if (current > target) {
+    throw new EngineError(
+      `storage format is v${current}, but this engine only understands v${target}. ` +
+        `Refusing to touch it. Upgrade the runmill package or redeploy the newer version.`
+    );
+  }
+  let version = current;
+  for (const m of migrations) {
+    if (m.to <= version) continue;
+    if (m.to > target) break;
+    if (m.to !== version + 1) {
+      throw new EngineError(
+        `migration sequence is broken: at v${version}, next migration produces v${m.to}`
+      );
+    }
+    const to = m.to;
+    transaction(() => {
+      m.up(db);
+      meta.setFormatVersion(to);
+    });
+    version = to;
+  }
+  if (version !== target) {
+    throw new EngineError(`migration sequence is incomplete: reached v${version}, need v${target}`);
+  }
+  return version;
+}
