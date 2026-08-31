@@ -1,0 +1,17 @@
+{
+  // Same Worker name and same Durable Object class as wrangler.jsonc, so the
+  // namespace id is identical; only the entry point differs. Campaign C runs
+  // against its own state directory, so sharing the name costs nothing and
+  // keeps object addressing identical across campaigns.
+  "name": "runmill-durability",
+  "main": "worker-retention.ts",
+  "compatibility_date": "2025-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "RUNMILL_ENV": "dev"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+}

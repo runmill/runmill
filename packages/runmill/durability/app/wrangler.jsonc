@@ -1,0 +1,18 @@
+{
+  // The Worker name and the Durable Object class name together decide the
+  // local namespace id, and therefore which directory under
+  // .wrangler/state/v3/do a process opens. The upgrade campaign depends on
+  // two different builds agreeing on both, so neither may be changed without
+  // reading packages/runmill/durability/README.md first.
+  "name": "runmill-durability",
+  "main": "worker.ts",
+  "compatibility_date": "2025-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "vars": {
+    "RUNMILL_ENV": "dev"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+}
