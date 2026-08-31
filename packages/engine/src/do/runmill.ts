@@ -773,6 +773,8 @@ interface BatchStubApi {
     error?: { name: string; message: string };
   }): Promise<void>;
   cancelBatch(args: { env: string; batchId: BatchId }): Promise<void>;
+  batchProgress(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined>;
+  batchWakeTaken(args: { env: string; batchId: BatchId }): Promise<void>;
   batchOutcomes(args: {
     env: string;
     batchId: BatchId;
@@ -1077,10 +1079,17 @@ const BATCH_CANCEL_SWEEP_MS = 1_000;
  */
 const BATCH_CANCEL_SWEEPS = 30;
 /**
- * Attempts the batch object makes to complete its parent's waitpoint. The
- * parent creates that waitpoint entry before it parks, so the first attempt
- * lands; the retries cover a parent whose object reset between memoizing the
- * spawn and creating the entry.
+ * Attempts the batch object makes to complete its parent's waitpoint before it
+ * stops pushing.
+ *
+ * The budget covers a parent that is late to its entry: one whose object reset
+ * between memoizing the spawn and creating it, or whose `$spawn` step is being
+ * retried because a seal landed and its response did not. Spending the budget
+ * is a give-up, and it used to be the only word on the subject, which made a
+ * parent slower than the ladder a parent that never woke. It is not the only
+ * word now: the parent reads the batch itself on the way into the park, so a
+ * completion this budget stopped pushing is still there to be collected. See
+ * `#pullBatchCompletion`.
  */
 const BATCH_NOTIFY_ATTEMPTS = 8;
 const BATCH_NOTIFY_BASE_MS = 200;
@@ -2279,6 +2288,83 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * Ask the batch this run is about to park on whether it already finished.
+     *
+     * The batch pushes its completion to the `$batch:` waitpoint entry the
+     * executor creates just before the park, and that push is what wakes a
+     * parent in every ordinary case. The push alone is not enough, because the
+     * entry is not always there when the batch needs it. A `$spawn` whose seal
+     * landed and whose response did not throws out of its pass before the entry
+     * is written, which leaves a sealed batch marching toward a parent that has
+     * no entry and will not have one until the step is retried. Every push
+     * inside that window is answered "nothing was waiting", the batch spends its
+     * notify budget on those answers and records itself notified, and from then
+     * on nothing is armed that would ever ask again: the reconcile declines a
+     * batch whose members have all settled, and the alarm falls through to the
+     * retention prune. A wake that arrives late became a wake that never
+     * arrives.
+     *
+     * So the parent asks as well, once, at the only moment where asking settles
+     * the question: its entry exists and it is about to stop running. A batch
+     * that has not finished says so and the push keeps the wake; a batch that
+     * finished while this run was elsewhere hands back the totals it would have
+     * pushed. Both sides answering is harmless, because the first completion
+     * consumes the entry and the second reports that nothing was waiting.
+     */
+    async #pullBatchCompletion(
+      tokenId: string
+    ): Promise<{ tokenId: string; result: string } | undefined> {
+      const batchId = tokenId.slice("$batch:".length) as BatchId;
+      const who = this.#who();
+      let progress: BatchProgress | undefined;
+      try {
+        progress = await retryDOCall(() => {
+          const stub = this.#stubFor(batchDOName(who.env, batchId)) as BatchStubApi;
+          return stub.batchProgress({ env: who.env, batchId });
+        });
+      } catch (err) {
+        // Not fatal on its own. The push still owns the wake whenever the batch
+        // has budget left, so a read that fails here costs nothing outside the
+        // narrow window this method exists to close.
+        console.error(`[runmill] batch ${batchId}: parent could not read progress`, err);
+        return undefined;
+      }
+      if (progress === undefined || !progress.done) return undefined;
+      return {
+        tokenId,
+        result: superjson.stringify({
+          batchId,
+          total: progress.total ?? progress.settled,
+          succeeded: progress.succeeded,
+          failed: progress.failed,
+          canceled: progress.canceled,
+        }),
+      };
+    }
+
+    /**
+     * Tell the batch that this run took its completion, so it stops owing one.
+     *
+     * Best effort on purpose. The batch reaches the same conclusion on its own
+     * the moment it reads this run terminal, so a failure here costs a few
+     * seconds of a batch believing it still has a wake to deliver, and never
+     * costs the wake itself. A batch object still running older code has no
+     * such method, and that throw is this same harmless case.
+     */
+    async #ackBatchWake(tokenId: string): Promise<void> {
+      const batchId = tokenId.slice("$batch:".length) as BatchId;
+      const who = this.#who();
+      try {
+        await retryDOCall(() => {
+          const stub = this.#stubFor(batchDOName(who.env, batchId)) as BatchStubApi;
+          return stub.batchWakeTaken({ env: who.env, batchId });
+        });
+      } catch (err) {
+        console.error(`[runmill] batch ${batchId}: could not acknowledge the wake`, err);
+      }
+    }
+
+    /**
      * Tell every batch this run is still waiting on that the wait is over.
      * Cancellation semantics, decided once and applied here and in the batch
      * object's alarm loop:
@@ -3424,6 +3510,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                   timeoutAt: entry.resumeAt,
                 });
               }
+            } else if (entry !== undefined && tokenId?.startsWith("$batch:")) {
+              early = await this.#pullBatchCompletion(tokenId);
             }
           }
           if (outcome.resumeAt !== undefined) {
@@ -3454,7 +3542,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // A completion that arrived before this run parked resumes it here,
           // after the slot release, so it takes the same path as a completion
           // that arrives later.
-          if (early) await this.completeWaitpoint(early.tokenId, early.result);
+          if (early) {
+            const taken = await this.completeWaitpoint(early.tokenId, early.result);
+            // Only a batch completion this run collected for itself leaves the
+            // batch still believing it owes a wake, and only the run that
+            // consumed the entry can say so.
+            if (taken && early.tokenId.startsWith("$batch:")) {
+              await this.#ackBatchWake(early.tokenId);
+            }
+          }
           return;
         }
       }
@@ -6198,6 +6294,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#armBatchAlarm();
       }
       return this.#batchProgress();
+    }
+
+    /**
+     * Record that the parent collected this batch's completion itself.
+     *
+     * `completeWaitpoint` answers false for a token that has no entry yet and
+     * for one whose entry is already consumed, and the batch reads both as
+     * "nothing was waiting". That ambiguity is harmless while the batch is the
+     * only thing delivering, and it stops being harmless once the parent can
+     * collect the completion on its own: the batch would go on pushing into a
+     * token that is already spent, burning its notify budget and waiting to
+     * catch the parent terminal before it believed the wake had landed. The
+     * batch was not wrong for those few seconds so much as uninformed, and this
+     * is the parent informing it. Called only when the parent's own completion
+     * won, so a push that got there first still owns the record.
+     */
+    async batchWakeTaken(args: { env: string; batchId: BatchId }): Promise<void> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return;
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "batchWakeTaken");
+      const meta = this.#batchRow();
+      // Never claim a wake was taken for a batch that has not settled: the only
+      // completion a parent can collect is one this batch already published.
+      if (meta === undefined || meta.notified || meta.settledAt === undefined) return;
+      this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, this.#now());
+      // Nothing is owed now, so the re-arm lands on the retention sweep.
+      await this.#armBatchAlarm();
     }
 
     /**

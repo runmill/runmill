@@ -1,0 +1,234 @@
+/**
+ * A batch that finished before its parent ever parked.
+ *
+ * The batch object pushes its completion to the parent's `$batch:<id>`
+ * waitpoint, and it gives that push a budget: eight attempts, then it records
+ * itself notified and never asks again. The budget rests on an assumption
+ * written next to it, that "the parent creates that waitpoint entry before it
+ * parks, so the first attempt lands", with the retries covering only a parent
+ * whose object reset in between.
+ *
+ * The assumption holds for a parent whose `$spawn` step succeeds on its first
+ * try, because that pass creates the batch and the waitpoint entry without
+ * stopping in between. It does not hold when the seal lands and its response
+ * does not. Then the step throws, the pass unwinds before it reaches
+ * `preCreateBatchToken`, and the batch is sealed, marching, and pointed at a
+ * parent that has no entry and will not have one until the step is retried.
+ * Everything the batch tries in that window answers "nothing was waiting", and
+ * a retried settle report answers it again for free, with no backoff between
+ * one answer and the next.
+ *
+ * Spend the budget in that window and the wake is not delayed, it is discarded:
+ * `notified` is latched, the reconcile declines the batch because every member
+ * has already settled, and the alarm falls through to the retention prune. The
+ * parent then parks on a token that nothing in the system will ever complete.
+ *
+ * This is the chaos finding on seed 4302 reduced to its mechanism: a
+ * `batchTriggerAndWait` parent, `runAttempts` zero, no `finishedAt`, one
+ * memoized `$spawn` completed after several attempts, resting in `waiting`
+ * forever.
+ */
+import { env } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  batchDOName,
+  deriveBatchId,
+  hashStepId,
+  queueDOName,
+  runDOName,
+  setChaosInjector,
+  tokenDOName,
+  type BatchId,
+  type BatchProgress,
+  type RunId,
+  type RunSnapshot,
+} from "../src/index";
+import { passHold } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+  }
+}
+
+interface QueueStub {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+  }): Promise<{ runId: RunId }>;
+}
+
+interface RunStub {
+  getState(): Promise<RunSnapshot>;
+  children(): Promise<Array<{ runId: RunId; taskId: string; waited: boolean }>>;
+}
+
+interface TokenStub {
+  completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+}
+
+interface BatchStub {
+  batchProgress(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined>;
+  settleBatchMember(args: {
+    env: string;
+    batchId: BatchId;
+    runId: RunId;
+    ok: boolean;
+    outputJson?: string;
+  }): Promise<void>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `latch${++uniq}`;
+  passHold.holdPass = 0;
+  passHold.passes = new Map();
+  passHold.release = undefined;
+  passHold.reached = undefined;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
+  passHold.holdPass = 0;
+  passHold.release = undefined;
+  passHold.reached = undefined;
+});
+
+const stub = <T>(name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as T;
+const queue = (name: string) => stub<QueueStub>(queueDOName(testEnv, name));
+const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
+const token = (key: string) => stub<TokenStub>(tokenDOName(testEnv, key));
+const batch = (batchId: BatchId) => stub<BatchStub>(batchDOName(testEnv, batchId));
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  let last: unknown;
+  for (;;) {
+    try {
+      const value = await fn();
+      last = value;
+      if (pred(value)) return value;
+    } catch (err) {
+      last = err instanceof Error ? err.message : String(err);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`waitFor timed out; last: ${JSON.stringify(last)}`);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+describe("a batch whose parent had not parked yet", () => {
+  it("still owes the wake after its notify budget is spent", async () => {
+    const tokens = ["latch-gate-a", "latch-gate-b"];
+
+    // Pass two is held at the top of the task, before the batch call. Pass one
+    // is not held, so it runs the spawn, and the seal below is what stops it.
+    let reached!: () => void;
+    const atHold = new Promise<void>((r) => (reached = r));
+    let open!: () => void;
+    passHold.holdPass = 2;
+    passHold.reached = () => reached();
+    passHold.release = new Promise<void>((r) => (open = r));
+
+    // One dropped response on `sealBatch`, in `after` mode: the call runs, the
+    // batch is sealed with its parent token recorded, and the caller is told it
+    // failed. This is the exact fault the campaign injects, and it is the only
+    // thing this test does to the engine.
+    setChaosInjector(testEnv, {
+      seed: 5,
+      rate: 1,
+      modes: ["after"],
+      methods: ["sealBatch"],
+      maxFaults: 1,
+    });
+
+    const { runId: parentId } = await queue("latch-q").enqueue({
+      env: testEnv,
+      queue: "latch-q",
+      taskId: "batch-gate-hold",
+      payload: superjson.stringify({ tokens }),
+    });
+
+    // The step threw, the run was re-driven, and pass two is now parked at the
+    // hold. The parent is `running` with no `$batch:` entry anywhere in its
+    // memo, which is the window the batch is about to spend its budget in.
+    await atHold;
+    setChaosInjector(testEnv, undefined);
+
+    // The retry derives the same id, so the id pass one sealed is computable
+    // here without reading a memo the failed step never wrote.
+    const batchId = await deriveBatchId(parentId, `${hashStepId("$spawn")}#0`);
+    const progress = () => batch(batchId).batchProgress({ env: testEnv, batchId });
+
+    // Sealed by the call whose response was dropped, and marching on its own
+    // alarm: the members are placed even though the parent believes the spawn
+    // failed.
+    const placed = await waitFor(progress, (p) => p !== undefined && p.created === tokens.length);
+    expect(placed!.sealed).toBe(true);
+    expect(placed!.total).toBe(tokens.length);
+
+    // Let the children finish. They report themselves, so the batch reaches its
+    // total the ordinary way rather than through the reconcile, which is what
+    // leaves the reconcile with nothing to do later.
+    for (const key of tokens) {
+      await token(key).completeTokenById({
+        env: testEnv,
+        key,
+        resultJson: superjson.stringify({ ok: true }),
+      });
+    }
+    const done = await waitFor(progress, (p) => p?.done === true);
+    expect(done!.settled).toBe(tokens.length);
+
+    // Spend the budget the way the campaign's fault log spends it. A settle
+    // report whose response was dropped is retried, the retry finds the member
+    // already settled and writes nothing, and it re-runs the completion check
+    // anyway, which is deliberate. Each of those checks answers "nothing was
+    // waiting" and costs one attempt, with no delay between them.
+    const kids = await run(parentId).children();
+    expect(kids.length).toBe(tokens.length);
+    for (let i = 0; i < 8; i++) {
+      await batch(batchId).settleBatchMember({
+        env: testEnv,
+        batchId,
+        runId: kids[0]!.runId,
+        ok: true,
+      });
+    }
+
+    // The batch has now recorded itself notified, against a parent that is
+    // still running and has never seen a completion.
+    const latched = await progress();
+    expect(latched!.notified).toBe(true);
+    expect(latched!.settled).toBe(tokens.length);
+    expect((await run(parentId).getState()).status).toBe("running");
+
+    // Release the hold. The retried `$spawn` re-seals the same batch, the step
+    // memoizes, and the parent creates its waitpoint and parks on it.
+    open();
+    const parked = await waitFor(
+      () => run(parentId).getState(),
+      (s) => s.status === "waiting" || s.status === "completed"
+    );
+    expect(parked.steps.find((s) => s.id === "$spawn")?.status).toBe("completed");
+
+    // The wake is still owed, so it still has to arrive. Nothing outside the
+    // engine touches the batch or the parent from here.
+    const woken = await waitFor(() => run(parentId).getState(), (s) => s.status === "completed");
+    expect(superjson.parse(woken.output!)).toEqual({
+      total: tokens.length,
+      succeeded: tokens.length,
+    });
+
+    // A parent that collected the completion itself leaves the batch holding a
+    // token it can no longer deliver into, and a batch that cannot tell an
+    // already-taken wake from an undelivered one would go on spending its
+    // budget against it. It was told, so it is finished rather than retrying.
+    const closed = await progress();
+    expect(closed!.notified).toBe(true);
+  });
+});
