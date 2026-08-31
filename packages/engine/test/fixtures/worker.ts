@@ -730,6 +730,22 @@ export const TestRunmillBatchHeal = defineRunmill(registry, {
 });
 
 /**
+ * A fast parent-notify ceiling in a namespace of its own, so the ladder a
+ * settled batch climbs at a parent it cannot reach can be watched end to end.
+ * Production tops out at ten minutes, which is right for a poll that only runs
+ * while a transport is down and impossible to wait out in a suite.
+ *
+ * Its own binding, because a ceiling this short would have every other batch
+ * test's unnotified batches ticking in the background.
+ */
+export const TestRunmillBatchNotify = defineRunmill(registry, {
+  binding: "RUNMILL_BATCH_NOTIFY",
+  leaseTimeoutMs: 1_000,
+  queues: { "batch-kids": { concurrency: 4 } },
+  batch: { notifyCeilMs: 250 },
+});
+
+/**
  * Short batch retention in a namespace of its own, so the prune that removes a
  * settled batch's storage can be watched without waiting fourteen days and
  * without deleting the batches every other test is asserting on. Three seconds

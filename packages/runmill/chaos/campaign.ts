@@ -82,6 +82,22 @@ async function drain(
       // A settle that does not quiesce is information, not a failure. The
       // invariant sweep is what decides whether anything is actually wrong.
     }
+    // Discovery runs inside the loop, ahead of every convergence check, and it
+    // used to run once after the drain had already finished. That ordering made
+    // the drain dishonest: `knownBatches` only holds records that have a batch
+    // id, and the only batches carrying one before discovery are the
+    // `batch-from-outside` ones, whose id the workload chose. Every batch a run
+    // created for itself was invisible to `converged`, so the drain could
+    // declare victory while all of them were still mid-flight, and the sweep
+    // would then judge those same batches on `done` and `notified` a moment
+    // later. Episodes reported it plainly: `batches=13` from the sweep against
+    // ten the drain had ever looked at.
+    //
+    // A pass costs one run read per batch record still missing an id, and
+    // nothing at all for one that has been resolved, so a converged episode
+    // pays for this once. The window is unchanged: the deadline below is still
+    // the only thing that ends the loop.
+    await discoverBatchIds(engine, model);
     if (await converged(engine, model)) return true;
     if (Date.now() >= deadline) return false;
     // Real time, because batch drains, bulk drains, and lease recovery all
@@ -150,6 +166,10 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
   // Past every wait timeout and every retry backoff the workload left behind.
   await engine.advance(opts.drainAdvance ?? "5m").catch(() => undefined);
   await drain(engine, model, opts.drainMs ?? 45_000);
+  // The drain discovers on every pass, so this is a catch-up rather than the
+  // first look: it covers a parent that only became readable after the last
+  // pass, and it is what keeps the sweep's view of the model complete no matter
+  // how the drain ended.
   await discoverBatchIds(engine, model);
 
   const report = await checkInvariants(engine, model);

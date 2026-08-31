@@ -18,15 +18,22 @@
  * a retried settle report answers it again for free, with no backoff between
  * one answer and the next.
  *
- * Spend the budget in that window and the wake is not delayed, it is discarded:
- * `notified` is latched, the reconcile declines the batch because every member
- * has already settled, and the alarm falls through to the retention prune. The
- * parent then parks on a token that nothing in the system will ever complete.
+ * Spending the budget in that window did not delay the wake, it discarded it:
+ * `notified` latched, the reconcile declined the batch because every member had
+ * already settled, and the alarm fell through to the retention prune. The parent
+ * then parked on a token that nothing in the system would ever complete.
  *
  * This is the chaos finding on seed 4302 reduced to its mechanism: a
  * `batchTriggerAndWait` parent, `runAttempts` zero, no `finishedAt`, one
  * memoized `$spawn` completed after several attempts, resting in `waiting`
  * forever.
+ *
+ * Two things stand between that report and this test now. The parent reads the
+ * batch on its way into the park, which is what this test was written for; and
+ * the budget itself is gone, because a count of failed pushes turned out to say
+ * nothing about whether a parent was reachable (see
+ * `batch-notify-transport.test.ts`). So eight attempts no longer latch anything
+ * here: the assertion in the middle of this test is that they do not.
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
@@ -200,11 +207,14 @@ describe("a batch whose parent had not parked yet", () => {
       });
     }
 
-    // The batch has now recorded itself notified, against a parent that is
-    // still running and has never seen a completion.
-    const latched = await progress();
-    expect(latched!.notified).toBe(true);
-    expect(latched!.settled).toBe(tokens.length);
+    // Eight was the number the old budget stopped at, and it is not a number
+    // the engine knows any more. The parent is still running and has never seen
+    // a completion, so nothing has answered the only question that ends the
+    // ladder, and the batch still owes the wake it is about to be asked for.
+    const pushing = await progress();
+    expect(pushing!.notified).toBe(false);
+    expect(pushing!.notifyAttempts).toBeGreaterThanOrEqual(8);
+    expect(pushing!.settled).toBe(tokens.length);
     expect((await run(parentId).getState()).status).toBe("running");
 
     // Release the hold. The retried `$spawn` re-seals the same batch, the step

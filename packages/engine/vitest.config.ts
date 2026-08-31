@@ -25,6 +25,7 @@ export default defineWorkersConfig({
             RUNMILL_CAPS: { className: "TestRunmillCaps", useSQLite: true },
             RUNMILL_BATCH: { className: "TestRunmillBatch", useSQLite: true },
             RUNMILL_BATCH_HEAL: { className: "TestRunmillBatchHeal", useSQLite: true },
+            RUNMILL_BATCH_NOTIFY: { className: "TestRunmillBatchNotify", useSQLite: true },
             RUNMILL_BATCH_PRUNE: { className: "TestRunmillBatchPrune", useSQLite: true },
             RUNMILL_BULK: { className: "TestRunmillBulk", useSQLite: true },
             RUNMILL_CANCEL: { className: "TestRunmillCancel", useSQLite: true },

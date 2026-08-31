@@ -252,6 +252,15 @@ export interface RunmillOptions {
      * test watches a batch heal on its own alarm instead of being nudged.
      */
     reconcileMs?: number;
+    /**
+     * Longest interval, in milliseconds, between the pushes a settled batch
+     * makes at the parent it still owes a wake (ten minutes by default, reached
+     * by doubling from 200ms). The ladder has no attempt limit, so this is the
+     * rate at which a batch polls a parent it cannot reach. Lowering it is how
+     * a test watches a parent wake on the batch's own alarm once a broken
+     * transport heals, rather than waiting out the production ceiling.
+     */
+    notifyCeilMs?: number;
   };
   /**
    * Bulk action pacing. Neither number caps how many runs an action may cover;
@@ -1079,20 +1088,57 @@ const BATCH_CANCEL_SWEEP_MS = 1_000;
  */
 const BATCH_CANCEL_SWEEPS = 30;
 /**
- * Attempts the batch object makes to complete its parent's waitpoint before it
- * stops pushing.
+ * Ladder the batch object climbs while it still owes its parent a wake: 200ms,
+ * doubling, then one push per ceiling for as long as it takes.
  *
- * The budget covers a parent that is late to its entry: one whose object reset
- * between memoizing the spawn and creating it, or whose `$spawn` step is being
- * retried because a seal landed and its response did not. Spending the budget
- * is a give-up, and it used to be the only word on the subject, which made a
- * parent slower than the ladder a parent that never woke. It is not the only
- * word now: the parent reads the batch itself on the way into the park, so a
- * completion this budget stopped pushing is still there to be collected. See
+ * There used to be a budget here of eight attempts, after which the batch
+ * recorded itself notified and never asked again. The budget was written for a
+ * parent that is late to its entry (one whose object reset between memoizing
+ * the spawn and creating it, or whose `$spawn` is being retried because a seal
+ * landed and its response did not), and for that case it has been superseded:
+ * the parent reads the batch itself on the way into the park, so a completion
+ * no push ever delivered is still there to be collected. See
  * `#pullBatchCompletion`.
+ *
+ * What the budget could not survive is a parent that IS parked, with a live
+ * entry, behind a transport that is down. Every push fails, `retryDOCall`
+ * exhausts, the attempts run out against a parent that is perfectly healthy and
+ * simply unreachable, and the batch latches. The pull does not save that
+ * parent, because the pull runs on the way into a park and this parent is
+ * already parked; a batch wait carries no timeout, so nothing re-kicks it
+ * either. The wake is not delayed, it is discarded, and the workflow is
+ * stranded for good.
+ *
+ * So attempts no longer end anything. Only an answer does:
+ *
+ *   - the parent reads terminal, so there is nothing left to wake;
+ *   - the parent's object holds no state at all, so retention took it (or the
+ *     id never started) and the wake is owed to nobody. `getState` throws
+ *     "run not started" or "not initialized" for both, and this batch treats
+ *     that as terminal and latches, because a parent that no longer exists
+ *     cannot be waited on by anything;
+ *   - the parent collected the completion itself and said so, through
+ *     `batchWakeTaken`.
+ *
+ * Anything else is a transport failure, which says nothing about the parent, so
+ * the ladder keeps climbing. The cost of that is one push per ceiling against a
+ * genuinely unreachable parent, forever, which is the trade being made
+ * deliberately: the alternative is a permanently stranded workflow. The outer
+ * bound is retention. The batch's own prune alarm still wins whenever it is due
+ * sooner (see `#armBatchAlarm`), and the parent's retention eventually makes
+ * `getState` read as missing, which latches. Neither one leaves the poll
+ * running against nothing.
  */
-const BATCH_NOTIFY_ATTEMPTS = 8;
 const BATCH_NOTIFY_BASE_MS = 200;
+const BATCH_NOTIFY_CEIL_MS = 600_000;
+/**
+ * Delay before the next push, indexed by attempts already spent. The exponent
+ * is clamped before the doubling rather than after, so an attempt count that
+ * has been climbing for a week cannot turn `2 ** attempts` into `Infinity` on
+ * its way into the `Math.min`.
+ */
+const batchNotifyBackoff = (attempts: number, ceilMs: number): number =>
+  Math.min(BATCH_NOTIFY_BASE_MS * 2 ** Math.min(Math.max(attempts, 0), 20), ceilMs);
 /**
  * Cadence of the reconcile a sealed batch runs against its own members, in real
  * milliseconds: the first pass, then doubling to a ceiling.
@@ -1294,10 +1340,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   const batchAppendChunk = opts.batch?.appendChunk ?? BATCH_APPEND_CHUNK;
   const batchCreateChunk = opts.batch?.createChunk ?? BATCH_CREATE_CHUNK;
   const batchReconcileMs = opts.batch?.reconcileMs ?? BATCH_RECONCILE_BASE_MS;
+  const batchNotifyCeilMs = opts.batch?.notifyCeilMs ?? BATCH_NOTIFY_CEIL_MS;
   for (const [name, value] of [
     ["appendChunk", batchAppendChunk],
     ["createChunk", batchCreateChunk],
     ["reconcileMs", batchReconcileMs],
+    ["notifyCeilMs", batchNotifyCeilMs],
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`batch.${name} must be a whole number of at least 1 (got ${value})`);
@@ -2297,12 +2345,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * landed and whose response did not throws out of its pass before the entry
      * is written, which leaves a sealed batch marching toward a parent that has
      * no entry and will not have one until the step is retried. Every push
-     * inside that window is answered "nothing was waiting", the batch spends its
-     * notify budget on those answers and records itself notified, and from then
-     * on nothing is armed that would ever ask again: the reconcile declines a
-     * batch whose members have all settled, and the alarm falls through to the
-     * retention prune. A wake that arrives late became a wake that never
-     * arrives.
+     * inside that window is answered "nothing was waiting", and those answers
+     * used to be spent against a fixed notify budget: the batch recorded itself
+     * notified and from then on nothing was armed that would ever ask again,
+     * because the reconcile declines a batch whose members have all settled and
+     * the alarm falls through to the retention prune. A wake that arrived late
+     * became a wake that never arrived.
+     *
+     * The budget is gone (see the ladder next to `BATCH_NOTIFY_CEIL_MS`), so a
+     * push in that window is now only slow rather than fatal. This method is
+     * still the fast answer, and it is the only one that does not depend on the
+     * batch's ladder happening to fall after the step's retry.
      *
      * So the parent asks as well, once, at the only moment where asking settles
      * the question: its entry exists and it is about to stop running. A batch
@@ -6304,11 +6357,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * "nothing was waiting". That ambiguity is harmless while the batch is the
      * only thing delivering, and it stops being harmless once the parent can
      * collect the completion on its own: the batch would go on pushing into a
-     * token that is already spent, burning its notify budget and waiting to
-     * catch the parent terminal before it believed the wake had landed. The
-     * batch was not wrong for those few seconds so much as uninformed, and this
-     * is the parent informing it. Called only when the parent's own completion
-     * won, so a push that got there first still owns the record.
+     * token that is already spent, waiting to catch the parent terminal before
+     * it believed the wake had landed. That used to cost a notify budget and a
+     * few seconds. It costs more now that the ladder has no end, because
+     * "waiting to catch the parent terminal" is the whole stopping condition:
+     * this is the third and quickest of the three answers that end it. The batch
+     * was not wrong so much as uninformed, and this is the parent informing it.
+     * Called only when the parent's own completion won, so a push that got there
+     * first still owns the record.
      */
     async batchWakeTaken(args: { env: string; batchId: BatchId }): Promise<void> {
       this.#ensure();
@@ -6610,10 +6666,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       armNext(nextAttempts);
       // Reclaiming a member can be what completes the batch, and the notify that
-      // follows must not inherit a budget that an earlier round already spent.
-      // A parent that answered "no" eight times over twenty five seconds latched
-      // `notified` and was never asked again; if this pass is what finishes the
-      // batch, the wake it owes that parent starts fresh. Guarded on the batch
+      // follows must not inherit the state of an earlier round. That used to
+      // mean a spent budget: a parent that answered "no" eight times latched
+      // `notified` and was never asked again. The ladder has no budget now, so
+      // what is inherited is its position, and a batch resuming at the ten
+      // minute ceiling would make a parent that is finally ready wait out a
+      // delay earned by a round that is over. If this pass is what finishes the
+      // batch, the wake it owes starts from the first rung. Guarded on the batch
       // not having settled yet, so a batch that already delivered its wake is
       // never asked to deliver a second one.
       if (reclaimed > 0 && meta.settledAt === undefined && meta.parentToken !== undefined) {
@@ -7006,26 +7065,35 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
         return;
       }
-      // Nothing was waiting. Either the parent has not created its waitpoint
-      // entry yet, which a retry fixes, or the parent is terminal, in which
-      // case the batch settles without waking anything.
+      // The wake did not land. That covers three different situations and the
+      // attempt count tells them apart in none of them: the parent has not
+      // created its waitpoint entry yet, the parent is terminal and there is
+      // nothing to wake, or the push itself never reached the parent. Only the
+      // parent can say which, so the batch asks it rather than counting.
       const attempts = meta.notifyAttempts + 1;
       this.#sql.exec(
         `UPDATE batch_meta SET notify_attempts = ?, updated_at = ?`,
         attempts,
         now
       );
-      let parentTerminal = false;
+      let parentFinished = false;
       try {
         const snapshot = await retryDOCall(() => {
           const stub = this.#stubFor(runDOName(parentEnv, meta.parentRunId!)) as RunCancelStubApi;
           return stub.getState();
         });
-        parentTerminal = isTerminalStatus(snapshot.status);
-      } catch {
-        // A parent with no state yet is not terminal; the retry covers it.
+        parentFinished = isTerminalStatus(snapshot.status);
+      } catch (err) {
+        // A parent whose object holds no state at all is gone rather than late.
+        // Retention vacuumed it, or the id was never started: either way
+        // nothing will ever park on this token again, so the wake is owed to
+        // nobody and the batch is as finished as it would be against a terminal
+        // parent. Every other throw is a transport failure, which says nothing
+        // about the parent, so the ladder keeps climbing instead of latching on
+        // the strength of a call that never arrived.
+        parentFinished = isMissingRunError(err);
       }
-      if (parentTerminal || attempts >= BATCH_NOTIFY_ATTEMPTS) {
+      if (parentFinished) {
         this.#sql.exec(`UPDATE batch_meta SET notified = 1, updated_at = ?`, now);
       }
     }
@@ -7064,7 +7132,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         at = Date.now() + (attempts > 0 ? batchCreateBackoff(attempts) : 1);
       } else if (outstanding <= 0 && !meta.notified) {
-        at = Date.now() + BATCH_NOTIFY_BASE_MS * 2 ** Math.min(meta.notifyAttempts, 5);
+        // The ladder no longer runs out, so this branch no longer hands the
+        // alarm back after a fixed number of tries. Retention is what bounds it
+        // instead: the prune time wins whenever it is the nearer of the two, so
+        // a batch pushing at a parent it cannot reach still deletes itself on
+        // schedule rather than holding its storage open for a wake that has
+        // nowhere to go.
+        at = Math.max(
+          Date.now() + 1,
+          Math.min(
+            Date.now() + batchNotifyBackoff(meta.notifyAttempts, batchNotifyCeilMs),
+            this.#batchPruneAt() ?? Number.POSITIVE_INFINITY
+          )
+        );
       } else if (outstanding > 0) {
         // Every member is placed and some have not reported back. This used to
         // arm nothing at all: the batch had said everything it had to say and

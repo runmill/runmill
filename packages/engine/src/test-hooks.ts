@@ -154,6 +154,18 @@ export interface ChaosConfig {
   delayMs?: number;
   /** Restrict faults to these target roles. Unset means every role. */
   roles?: readonly string[];
+  /**
+   * Restrict faults to these exact Durable Object names. Unset means every
+   * target.
+   *
+   * Narrower than `roles`, and there for the case `roles` cannot express: one
+   * RPC that several objects make at several targets, where the point is to
+   * break the transport to one of them and leave the rest healthy. A batch
+   * pushing `completeWaitpoint` at its parent and a token object pushing the
+   * same method at a child are the same role and the same method, so a test
+   * that wants only the first one down has to name it.
+   */
+  targets?: readonly string[];
   /** Restrict faults to these RPC method names. Unset means every method. */
   methods?: readonly string[];
   /** Stop injecting after this many faults. Unset means no limit. */
@@ -261,6 +273,7 @@ function decide(
   state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
   if (config.skipCalls !== undefined && ordinal <= config.skipCalls) return undefined;
   if (config.roles && !config.roles.includes(role)) return undefined;
+  if (config.targets && !config.targets.includes(target)) return undefined;
   if (config.methods && !config.methods.includes(method)) return undefined;
   if (config.maxFaults !== undefined && state.faults.length >= config.maxFaults) return undefined;
   // Both draws happen for every eligible call, faulted or not, so the sequence

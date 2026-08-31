@@ -211,8 +211,12 @@ async function main(): Promise<void> {
     if (p.total !== undefined && p.settled !== p.total) {
       fail("batch-total", `${b.batchId}: settled=${p.settled} but total=${p.total}`, p);
     }
-    if (p.parentRunId !== undefined && p.notifyAttempts > 1) {
-      fail("batch-wake-once", `${b.batchId} notified its parent ${p.notifyAttempts} times`, p);
+    if (p.parentRunId !== undefined && !p.notified) {
+      // notifyAttempts counts FAILED pushes, not deliveries, and the notify
+      // ladder is unbounded, so a retried wake is normal. Wake-once evidence
+      // is the notified flag here plus the parent pass count checked on the
+      // run itself, never the attempt counter.
+      fail("batch-wake-missing", `${b.batchId} settled but never woke its parent`, p);
     }
   }
   log(`  ${batches.length} batches, ${settledBatches} settled`);
