@@ -14,6 +14,7 @@ import { Link } from "react-router-dom";
 import { Sparkline } from "@/components/charts/sparkline";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -38,19 +39,12 @@ function formatWindow(ms: number): string {
   return `${ms}ms`;
 }
 
-function QueueRow({
-  queue,
-  depth,
-  since,
-  until,
-  onChanged,
-}: {
-  queue: QueueInfo;
-  depth: QueueDepthSeries | undefined;
-  since: number;
-  until: number;
-  onChanged: () => void;
-}) {
+/**
+ * Pausing a queue, held apart from how the queue is drawn. The table row and
+ * the card both post the same request and both show the same optimistic row,
+ * so the two presentations cannot disagree about what happened.
+ */
+function useQueueToggle(queue: QueueInfo, onChanged: () => void) {
   const [row, setRow] = useState(queue);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
@@ -70,6 +64,86 @@ function QueueRow({
       setBusy(false);
     }
   };
+
+  return { row, busy, error, toggle };
+}
+
+/** Paused and active read the same way in both presentations. */
+function StateBadge({ paused }: { paused: boolean }) {
+  return paused ? (
+    <Badge
+      variant="outline"
+      className="h-5 border-status-warning/30 bg-status-warning/10 px-1.5 text-[10px] uppercase text-status-warning"
+    >
+      paused
+    </Badge>
+  ) : (
+    <Badge
+      variant="outline"
+      className="h-5 border-status-success/30 bg-status-success/10 px-1.5 text-[10px] uppercase text-status-success"
+    >
+      active
+    </Badge>
+  );
+}
+
+function QueueCard({ queue, onChanged }: { queue: QueueInfo; onChanged: () => void }) {
+  const { row, busy, error, toggle } = useQueueToggle(queue, onChanged);
+
+  return (
+    <RecordCard
+      className={row.paused ? "bg-status-warning/5" : undefined}
+      to={`/runs?queue=${encodeURIComponent(row.name)}`}
+      title={<span className="truncate font-mono text-sm">{row.name}</span>}
+      trailing={<StateBadge paused={row.paused} />}
+      fields={[
+        { label: "Pending", value: row.pending.toLocaleString() },
+        { label: "Executing", value: row.executing.toLocaleString() },
+        { label: "Parked", value: row.parked.toLocaleString() },
+        { label: "Concurrency", value: row.concurrency.toLocaleString() },
+        { label: "Shards", value: row.shards.toLocaleString() },
+        {
+          label: "Rate limit",
+          value:
+            row.rateLimit === undefined
+              ? "none"
+              : `${row.rateLimit.max} / ${formatWindow(row.rateLimit.per)}`,
+        },
+      ]}
+      actions={
+        <>
+          <Button
+            variant="outline"
+            size="sm"
+            className="tap h-9 px-3 text-xs"
+            disabled={busy}
+            onClick={() => void toggle()}
+          >
+            {row.paused ? "Resume" : "Pause"}
+          </Button>
+          {error !== undefined && (
+            <span className="text-[11px] text-destructive">{error}</span>
+          )}
+        </>
+      }
+    />
+  );
+}
+
+function QueueRow({
+  queue,
+  depth,
+  since,
+  until,
+  onChanged,
+}: {
+  queue: QueueInfo;
+  depth: QueueDepthSeries | undefined;
+  since: number;
+  until: number;
+  onChanged: () => void;
+}) {
+  const { row, busy, error, toggle } = useQueueToggle(queue, onChanged);
 
   const points = depth?.points ?? [];
   const peak = Math.max(0, ...points.map((p) => p.pending));
@@ -120,21 +194,7 @@ function QueueRow({
         {row.shards.toLocaleString()}
       </td>
       <td className="py-1.5 pr-4">
-        {row.paused ? (
-          <Badge
-            variant="outline"
-            className="h-5 border-status-warning/30 bg-status-warning/10 px-1.5 text-[10px] uppercase text-status-warning"
-          >
-            paused
-          </Badge>
-        ) : (
-          <Badge
-            variant="outline"
-            className="h-5 border-status-success/30 bg-status-success/10 px-1.5 text-[10px] uppercase text-status-success"
-          >
-            active
-          </Badge>
-        )}
+        <StateBadge paused={row.paused} />
       </td>
       <td className="py-1.5 text-right">
         <span className="flex items-center justify-end gap-2">
@@ -206,13 +266,13 @@ export function QueuesPage() {
         </Button>
       </PageHeader>
 
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-6 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-6">
         <Input
           value={search}
           onChange={(e) => void setSearch(e.target.value === "" ? null : e.target.value)}
           placeholder="Filter queues"
           aria-label="Filter queues by name"
-          className="h-7 w-[220px] text-xs"
+          className="h-7 w-full text-xs sm:w-[220px]"
         />
         <span className="text-[11px] text-muted-foreground">
           Counters are live. The trail is 24 hours of depth samples.
@@ -220,12 +280,12 @@ export function QueuesPage() {
       </div>
 
       {queuesState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {queuesState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(5)].map((_, i) => (
@@ -250,7 +310,13 @@ export function QueuesPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            <CardList>
+              {rows.map((queue) => (
+                <QueueCard key={queue.name} queue={queue} onChanged={queuesState.refresh} />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Queue</th>

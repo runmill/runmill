@@ -108,8 +108,21 @@ const LOG_LIMIT = 500;
 const NEIGHBOR_RANGE = "24h";
 const NEIGHBOR_LIMIT = 100;
 
-/** Width of the waterfall's label gutter, shared by rows and the axis. */
-const LABEL_WIDTH = 260;
+/**
+ * Width of the waterfall's label gutter, shared by rows and the axis.
+ *
+ * It is a custom property rather than a number because the gutter has to shrink
+ * on a narrow screen: at 260px it would leave a 360px phone about 20px of bar,
+ * which is no waterfall at all. The section below sets the value per breakpoint
+ * and every row reads it, so the axis and the bars stay in register.
+ */
+const LABEL_WIDTH = "var(--label-w)";
+
+/** The breakpoint ladder for that gutter. Desktop keeps the original 260px. */
+const LABEL_WIDTH_CLASS = "[--label-w:140px] sm:[--label-w:200px] lg:[--label-w:260px]";
+
+/** Width of the duration gutter at the end of each row. */
+const DURATION_CLASS = "w-14 shrink-0 sm:w-20";
 
 const TERMINAL: readonly RunStatus[] = ["completed", "failed", "canceled"];
 
@@ -592,7 +605,7 @@ export function RunPage() {
           </Button>
           <PageTitle title="Run" subtitle={rawRunId} />
         </PageHeader>
-        <div className="flex-1 overflow-auto p-6">
+        <div className="flex-1 overflow-auto p-3 sm:p-6">
           <EmptyState
             icon={AlertCircle}
             title="Run not found"
@@ -623,7 +636,7 @@ export function RunPage() {
           </Button>
           <PageTitle title="Run" subtitle={runId} />
         </PageHeader>
-        <div className="flex-1 overflow-auto p-6">
+        <div className="flex-1 overflow-auto p-3 sm:p-6">
           {loadError !== undefined ? (
             <EmptyState icon={AlertCircle} title="Failed to load run" description={loadError} />
           ) : (
@@ -659,24 +672,29 @@ export function RunPage() {
         <PageTitle title={taskId} subtitle={runId} />
         <div className="flex shrink-0 items-center gap-2">
           <StatusChip status={status} live={!terminal} />
-          {tags.slice(0, 3).map((tag) => (
-            <Badge key={tag} variant="secondary" className="font-mono text-[10px]">
-              {tag}
-            </Badge>
-          ))}
-          {replayOf !== undefined && (
-            <Link
-              to={`/runs/${replayOf}`}
-              className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-              title={replayOf}
-            >
-              replay of <span className="font-mono">{truncate(replayOf, 14)}</span>
-            </Link>
-          )}
+          {/* Provenance is context, not an action. It yields the row to the two
+              buttons when the row is only 360px wide; both facts are still on
+              the Detail tab of the inspector. */}
+          <span className="hidden items-center gap-2 lg:flex">
+            {tags.slice(0, 3).map((tag) => (
+              <Badge key={tag} variant="secondary" className="font-mono text-[10px]">
+                {tag}
+              </Badge>
+            ))}
+            {replayOf !== undefined && (
+              <Link
+                to={`/runs/${replayOf}`}
+                className="text-xs text-muted-foreground hover:text-foreground hover:underline"
+                title={replayOf}
+              >
+                replay of <span className="font-mono">{truncate(replayOf, 14)}</span>
+              </Link>
+            )}
+          </span>
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7"
+            className="hidden h-7 w-7 sm:inline-flex"
             disabled={previous === undefined}
             title="Previous run in the last 24h ( [ )"
             onClick={() => previous !== undefined && goRun(previous.runId)}
@@ -686,7 +704,7 @@ export function RunPage() {
           <Button
             variant="ghost"
             size="icon"
-            className="h-7 w-7"
+            className="hidden h-7 w-7 sm:inline-flex"
             disabled={next === undefined}
             title="Next run in the last 24h ( ] )"
             onClick={() => next !== undefined && goRun(next.runId)}
@@ -722,17 +740,32 @@ export function RunPage() {
       </PageHeader>
 
       {actionError !== undefined && !confirmCancel && !view.replay && (
-        <div className="shrink-0 border-b border-destructive/30 bg-destructive/10 px-6 py-2 text-xs text-destructive">
+        <div className="shrink-0 border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive sm:px-6">
           {actionError}
         </div>
       )}
 
-      <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_420px] overflow-hidden">
+      {/*
+        The same two panes at every width, turned through ninety degrees when
+        there is no room to sit them side by side: the waterfall on top, the
+        inspector under it with its own tabs and its own scroll. Both are always
+        mounted, so a link carrying `?span=` and `?tab=` renders exactly what it
+        renders on a desktop, and selecting a span still only writes the URL.
+      */}
+      <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,1fr)_minmax(0,45%)] overflow-hidden lg:grid-cols-[minmax(0,1fr)_420px] lg:grid-rows-none">
         {/* Trace */}
-        <section className="flex min-h-0 flex-col overflow-hidden border-r border-border">
-          <LifecycleStrip run={trace.run} className="shrink-0 border-b border-border px-4 py-2.5" />
+        <section
+          className={cn(
+            "flex min-h-0 flex-col overflow-hidden border-b border-border lg:border-b-0 lg:border-r",
+            LABEL_WIDTH_CLASS
+          )}
+        >
+          <LifecycleStrip
+            run={trace.run}
+            className="shrink-0 border-b border-border px-3 py-2.5 sm:px-4"
+          />
 
-          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-4 py-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-1.5 sm:px-4">
             <span className="text-[10px] uppercase tracking-wider text-muted-foreground">
               Trace
             </span>
@@ -773,7 +806,10 @@ export function RunPage() {
               ))}
             </span>
 
-            <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1">
+            {/* Six swatches and their captions need a row of their own, which a
+                phone cannot spare above the trace itself. The colours repeat in
+                the span inspector, which is where a narrow screen reads them. */}
+            <div className="ml-auto hidden flex-wrap items-center gap-x-3 gap-y-1 lg:flex">
               {SPAN_LEGEND.map((entry) => (
                 <span
                   key={entry.label}
@@ -821,7 +857,7 @@ export function RunPage() {
         </section>
 
         {/* Inspector */}
-        <aside className="flex min-h-0 flex-col overflow-hidden">
+        <aside className="flex min-h-0 min-w-0 flex-col overflow-hidden">
           <div className="flex shrink-0 items-center gap-0.5 border-b border-border px-2 py-1.5">
             {TABS.map((tab) => (
               <button
@@ -829,7 +865,7 @@ export function RunPage() {
                 type="button"
                 onClick={() => void setView({ tab: tab.id })}
                 className={cn(
-                  "flex items-center gap-1.5 px-2 py-1 text-xs",
+                  "tap flex items-center justify-center gap-1.5 px-3 py-1 text-xs",
                   view.tab === tab.id
                     ? "bg-secondary font-medium text-secondary-foreground"
                     : "text-muted-foreground hover:text-foreground"
@@ -953,7 +989,7 @@ function TimeAxis({ total }: { total: number }) {
           </span>
         ))}
       </div>
-      <div className="w-20 shrink-0" />
+      <div className={DURATION_CLASS} />
     </div>
   );
 }
@@ -1000,7 +1036,7 @@ function RootRow({
           )}
         />
       </span>
-      <span className="w-20 shrink-0 pr-3 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+      <span className={cn(DURATION_CLASS, "pr-3 text-right font-mono text-[10px] tabular-nums text-muted-foreground")}>
         {formatDuration(total)}
       </span>
     </button>
@@ -1125,7 +1161,7 @@ function SpanRow({
           style={{ left: `${left}%`, width: `${width}%`, ...visual.style }}
         />
       </span>
-      <span className="w-20 shrink-0 pr-3 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+      <span className={cn(DURATION_CLASS, "pr-3 text-right font-mono text-[10px] tabular-nums text-muted-foreground")}>
         {formatDuration(end - span.startedAt)}
       </span>
     </button>
@@ -1251,7 +1287,7 @@ function LogRow({
           style={{ left: `${left}%` }}
         />
       </span>
-      <span className="w-20 shrink-0 pr-3 text-right font-mono text-[9px] tabular-nums text-muted-foreground/60">
+      <span className={cn(DURATION_CLASS, "pr-3 text-right font-mono text-[9px] tabular-nums text-muted-foreground/60")}>
         {formatDuration(Math.max(0, log.at - start))}
       </span>
     </div>
@@ -1262,7 +1298,7 @@ function LogRow({
 
 function InfoRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="grid grid-cols-[130px_minmax(0,1fr)] items-center gap-2 border-b border-border/60 px-3 py-1.5 last:border-b-0">
+    <div className="grid grid-cols-[104px_minmax(0,1fr)] items-center gap-2 border-b border-border/60 px-3 py-1.5 last:border-b-0 sm:grid-cols-[130px_minmax(0,1fr)]">
       <span className="text-[11px] text-muted-foreground">{label}</span>
       <span className="min-w-0 break-all">{children}</span>
     </div>

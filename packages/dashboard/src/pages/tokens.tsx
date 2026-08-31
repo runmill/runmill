@@ -15,6 +15,7 @@ import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -62,7 +63,7 @@ export function TokensPage() {
         </Button>
       </PageHeader>
 
-      <div className="min-h-0 flex-1 space-y-8 overflow-auto px-6 py-4">
+      <div className="min-h-0 flex-1 space-y-8 overflow-auto px-3 py-4 sm:px-6">
         <CompleteSection
           tokenId={tokenId}
           onTokenIdChange={(next) => void setTokenId(next === "" ? null : next)}
@@ -104,7 +105,18 @@ export function TokensPage() {
               description="A token shows up here when wait.createToken mints one or a run parks on wait.forToken, and leaves when it is completed or its wait times out."
             />
           ) : (
-            <table className="w-full text-sm">
+            <>
+            <CardList>
+              {rows.map((row) => (
+                <TokenCard
+                  key={row.tokenId}
+                  row={row}
+                  onComplete={() => void setTokenId(row.tokenId)}
+                />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead>
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Token</th>
@@ -122,6 +134,7 @@ export function TokensPage() {
                 ))}
               </tbody>
             </table>
+            </>
           )}
         </section>
       </div>
@@ -130,6 +143,44 @@ export function TokensPage() {
 }
 
 /* -------------------------------------------------------------- one token */
+
+function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
+  return (
+    <RecordCard
+      title={<span className="break-all font-mono text-xs">{row.tokenId}</span>}
+      trailing={<StateChip state={row.state} />}
+      fields={[
+        {
+          label: "Run",
+          value:
+            row.runId === undefined ? (
+              "none yet"
+            ) : (
+              <Link to={`/runs/${row.runId}`} className="font-mono hover:underline">
+                {shortRunId(row.runId)}
+              </Link>
+            ),
+        },
+        { label: "Task", value: row.taskId ?? "-" },
+        { label: "Age", value: formatRelativeTime(row.createdAt) },
+        {
+          label: "Times out",
+          value: row.timeoutAt === undefined ? "never" : formatRelativeTime(row.timeoutAt),
+        },
+      ]}
+      actions={
+        <Button
+          variant="outline"
+          size="sm"
+          className="tap h-9 px-3 text-xs"
+          onClick={onComplete}
+        >
+          Complete
+        </Button>
+      }
+    />
+  );
+}
 
 function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
   return (

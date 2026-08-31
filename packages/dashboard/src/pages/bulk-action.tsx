@@ -286,12 +286,12 @@ export function BulkActionPage() {
       </PageHeader>
 
       {actionError !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {actionError}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6 py-4">
+      <div className="min-h-0 flex-1 overflow-auto px-3 py-4 sm:px-6">
         {record === undefined ? (
           <div className="flex flex-col gap-3">
             <Skeleton className="h-4 w-48" />
@@ -416,7 +416,7 @@ export function BulkActionPage() {
                 }
               />
             ) : (
-              <table className="mt-2 w-full text-sm">
+              <table className="mt-2 w-full min-w-[680px] text-sm">
                 <thead>
                   <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                     <th className="py-2 pr-4 font-medium">#</th>

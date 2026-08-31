@@ -13,6 +13,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { StatusChip } from "@/components/shared/status-chip";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -35,15 +36,11 @@ function cadence(schedule: ScheduleInfo): string {
   return "";
 }
 
-function ScheduleRow({
-  schedule: polled,
-  lastRun,
-  onKicked,
-}: {
-  schedule: ScheduleInfo;
-  lastRun: RunListRow | undefined;
-  onKicked: () => void;
-}) {
+/**
+ * Kicking a schedule, held apart from how the schedule is drawn, so the table
+ * row and the card share one request and one piece of state.
+ */
+function useScheduleKick(polled: ScheduleInfo, onKicked: () => void) {
   const [schedule, setSchedule] = useState(polled);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
@@ -64,6 +61,98 @@ function ScheduleRow({
     }
   };
 
+  return { schedule, busy, error, kick };
+}
+
+function ArmedBadge({ active }: { active: boolean }) {
+  return active ? (
+    <Badge
+      variant="outline"
+      className="h-5 border-status-success/30 bg-status-success/10 px-1.5 text-[10px] uppercase text-status-success"
+    >
+      armed
+    </Badge>
+  ) : (
+    <Badge variant="secondary" className="h-5 px-1.5 text-[10px] uppercase text-muted-foreground">
+      inactive
+    </Badge>
+  );
+}
+
+function ScheduleCard({
+  schedule: polled,
+  lastRun,
+  onKicked,
+}: {
+  schedule: ScheduleInfo;
+  lastRun: RunListRow | undefined;
+  onKicked: () => void;
+}) {
+  const { schedule, busy, error, kick } = useScheduleKick(polled, onKicked);
+  const spec = cadence(schedule);
+
+  return (
+    <RecordCard
+      to={`/runs?schedule=${encodeURIComponent(schedule.id)}`}
+      title={<span className="truncate font-mono text-sm">{schedule.id}</span>}
+      trailing={<ArmedBadge active={schedule.active} />}
+      subtitle={
+        <span className="truncate text-xs text-muted-foreground">
+          {schedule.taskId ?? "task unknown"}
+        </span>
+      }
+      fields={[
+        { label: "Cadence", value: spec === "" ? "not recorded" : spec },
+        { label: "Timezone", value: schedule.timezone ?? "UTC" },
+        {
+          label: "Next tick",
+          value:
+            schedule.active && schedule.nextTick !== undefined
+              ? formatRelativeTime(schedule.nextTick)
+              : "not scheduled",
+        },
+        {
+          label: "Last run",
+          value:
+            lastRun === undefined ? (
+              `none in ${LAST_RUN_WINDOW}`
+            ) : (
+              <span className="flex items-center gap-1.5">
+                <StatusChip status={lastRun.status} />
+                {formatRelativeTime(lastRun.createdAt)}
+              </span>
+            ),
+        },
+      ]}
+      actions={
+        <>
+          <Button
+            variant="outline"
+            size="sm"
+            className="tap h-9 px-3 text-xs"
+            disabled={busy}
+            onClick={() => void kick()}
+          >
+            <Zap className="h-3 w-3" />
+            Kick
+          </Button>
+          {error !== undefined && <span className="text-[11px] text-destructive">{error}</span>}
+        </>
+      }
+    />
+  );
+}
+
+function ScheduleRow({
+  schedule: polled,
+  lastRun,
+  onKicked,
+}: {
+  schedule: ScheduleInfo;
+  lastRun: RunListRow | undefined;
+  onKicked: () => void;
+}) {
+  const { schedule, busy, error, kick } = useScheduleKick(polled, onKicked);
   const spec = cadence(schedule);
 
   return (
@@ -96,18 +185,7 @@ function ScheduleRow({
         {schedule.timezone ?? "UTC"}
       </td>
       <td className="py-1.5 pr-4">
-        {schedule.active ? (
-          <Badge
-            variant="outline"
-            className="h-5 border-status-success/30 bg-status-success/10 px-1.5 text-[10px] uppercase text-status-success"
-          >
-            armed
-          </Badge>
-        ) : (
-          <Badge variant="secondary" className="h-5 px-1.5 text-[10px] uppercase text-muted-foreground">
-            inactive
-          </Badge>
-        )}
+        <ArmedBadge active={schedule.active} />
       </td>
       <td className="py-1.5 pr-4 text-xs text-muted-foreground">
         {schedule.active && schedule.nextTick !== undefined ? (
@@ -231,13 +309,13 @@ export function SchedulesPage() {
         </Button>
       </PageHeader>
 
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-6 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-6">
         <Input
           value={search}
           onChange={(e) => void setSearch(e.target.value === "" ? null : e.target.value)}
           placeholder="Filter schedules"
           aria-label="Filter schedules by id or task"
-          className="h-7 w-[220px] text-xs"
+          className="h-7 w-full text-xs sm:w-[220px]"
         />
         <span className="text-[11px] text-muted-foreground">
           Last run is read from the run index by schedule origin, over {LAST_RUN_WINDOW}.
@@ -245,12 +323,12 @@ export function SchedulesPage() {
       </div>
 
       {schedulesState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {schedulesState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(5)].map((_, i) => (
@@ -275,7 +353,18 @@ export function SchedulesPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            <CardList>
+              {rows.map((schedule) => (
+                <ScheduleCard
+                  key={schedule.id}
+                  schedule={schedule}
+                  lastRun={lastRunsState.data?.get(schedule.id)}
+                  onKicked={refreshAll}
+                />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Schedule</th>

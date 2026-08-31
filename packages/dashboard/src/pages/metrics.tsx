@@ -160,7 +160,7 @@ function StripCell({
   pending?: boolean;
 }) {
   return (
-    <div className="flex min-w-0 flex-col justify-center px-4 first:pl-6" title={title}>
+    <div className="flex min-w-0 shrink-0 flex-col justify-center px-3 first:pl-3 sm:px-4 sm:first:pl-6" title={title}>
       <span className="truncate text-[10px] uppercase tracking-wider text-muted-foreground">
         {label}
       </span>
@@ -199,8 +199,11 @@ function LiveStrip({
   const busiest = metrics?.tasks[0];
   const probeNote = `Runs still in this status among the last 24 hours of index rows, up to ${PROBE_LIMIT}.`;
 
+  // The cells keep their width and the strip scrolls sideways rather than
+  // crushing six numbers into a phone. Nothing changes above the width where
+  // they already fit.
   return (
-    <div className="flex h-14 shrink-0 items-stretch divide-x divide-border border-b border-border bg-muted/30">
+    <div className="flex h-14 shrink-0 items-stretch divide-x divide-border overflow-x-auto border-b border-border bg-muted/30">
       <StripCell
         label="Running now"
         value={live === undefined ? "0" : live.running.toLocaleString()}
@@ -246,7 +249,7 @@ function LiveStrip({
         title="Queues this deployment declares, whether or not they sampled depth in this range."
         pending={queueCount === undefined}
       />
-      <div className="flex flex-1 items-center justify-end gap-4 pl-4 pr-6">
+      <div className="flex flex-1 shrink-0 items-center justify-end gap-4 pl-4 pr-3 sm:pr-6">
         <span className="hidden text-[10px] uppercase tracking-wider text-muted-foreground lg:inline">
           runs per {metrics === undefined ? "bucket" : bucketLabel(metrics.bucketMs)}
         </span>
@@ -387,7 +390,7 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
           No task ran in the last {range}.
         </p>
       ) : (
-        <table className="w-full text-xs">
+        <table className="w-full min-w-[560px] text-xs">
           <thead>
             <tr className="border-b border-dashed border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
               <th className="py-1.5 pr-3 font-medium">Task</th>

@@ -15,6 +15,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { SideSheet } from "@/components/shared/side-sheet";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -39,6 +40,38 @@ function KindIcon({ kind }: { kind: TaskInfo["kind"] }) {
     <CalendarClock className="h-3.5 w-3.5 shrink-0 text-status-warning" />
   ) : (
     <Play className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+  );
+}
+
+function TaskCard({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void }) {
+  return (
+    <RecordCard
+      title={
+        <span className="flex items-center gap-1.5">
+          <KindIcon kind={task.kind} />
+          <span className="truncate text-sm font-medium">{task.id}</span>
+        </span>
+      }
+      trailing={
+        <Badge
+          variant={task.kind === "schedule" ? "outline" : "secondary"}
+          className="h-5 px-1.5 text-[10px] uppercase text-muted-foreground"
+        >
+          {task.kind}
+        </Badge>
+      }
+      fields={[{ label: "Queue", value: task.queue, wide: true }]}
+      actions={
+        <>
+          <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" asChild>
+            <Link to={`/runs?task=${encodeURIComponent(task.id)}`}>View runs</Link>
+          </Button>
+          <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" onClick={onTrigger}>
+            Trigger
+          </Button>
+        </>
+      }
+    />
   );
 }
 
@@ -124,13 +157,13 @@ export function TasksPage() {
         </Button>
       </PageHeader>
 
-      <div className="flex shrink-0 items-center gap-2 border-b border-border px-6 py-2">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-2 sm:px-6">
         <Input
           value={state.q}
           onChange={(e) => void setState({ q: e.target.value === "" ? null : e.target.value })}
           placeholder="Filter tasks"
           aria-label="Filter tasks by id or queue"
-          className="h-7 w-[220px] text-xs"
+          className="h-7 w-full text-xs sm:w-[220px]"
         />
         <span className="text-[11px] text-muted-foreground">
           The registry of this deployment. A task missing here is not deployed.
@@ -138,12 +171,12 @@ export function TasksPage() {
       </div>
 
       {tasksState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {tasksState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(6)].map((_, i) => (
@@ -167,7 +200,17 @@ export function TasksPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            <CardList>
+              {rows.map((task) => (
+                <TaskCard
+                  key={task.id}
+                  task={task}
+                  onTrigger={() => void setState({ trigger: task.id })}
+                />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Task</th>

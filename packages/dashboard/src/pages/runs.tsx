@@ -41,6 +41,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { isBatchId, isRunId } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard, type CardField } from "@/components/shared/record-card";
 import { SideSheet } from "@/components/shared/side-sheet";
 import { StatusChip, StatusDot, statusStyle } from "@/components/shared/status-chip";
 import { Badge } from "@/components/ui/badge";
@@ -411,7 +412,7 @@ export function RunsPage() {
         </Button>
       </PageHeader>
 
-      <div className="shrink-0 border-b border-border px-6 py-2">
+      <div className="shrink-0 border-b border-border px-3 py-2 sm:px-6">
         <div className="flex flex-wrap items-center gap-2">
           <StatusFilter
             value={filters.status}
@@ -425,7 +426,7 @@ export function RunsPage() {
             value={filters.task}
             onValueChange={(task) => void setFilters({ task })}
           >
-            <SelectTrigger className="h-7 w-[190px] text-xs">
+            <SelectTrigger className="h-7 w-[150px] text-xs sm:w-[190px]">
               <SelectValue placeholder="Task" />
             </SelectTrigger>
             <SelectContent>
@@ -444,7 +445,7 @@ export function RunsPage() {
             value={filters.queue}
             onValueChange={(queue) => void setFilters({ queue })}
           >
-            <SelectTrigger className="h-7 w-[140px] text-xs">
+            <SelectTrigger className="h-7 w-[120px] text-xs sm:w-[140px]">
               <SelectValue placeholder="Queue" />
             </SelectTrigger>
             <SelectContent>
@@ -573,8 +574,11 @@ export function RunsPage() {
         )}
       </div>
 
+      {/* On a phone this is the last child of the page column, which parks it on
+          the bottom edge over the home indicator, where a thumb already is. On a
+          wide screen it goes back to sitting under the filters it describes. */}
       {(selectedIds.length > 0 || plan.active) && (
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-border bg-secondary px-6 py-1.5">
+        <div className="safe-bottom order-last flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-secondary px-3 py-1.5 md:order-none md:border-b md:border-t-0 md:px-6">
           {selectedIds.length > 0 && (
             <>
               <span className="text-xs font-medium tabular-nums">
@@ -656,12 +660,12 @@ export function RunsPage() {
       )}
 
       {runsState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive sm:mx-6">
           {runsState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(10)].map((_, i) => (
@@ -686,7 +690,46 @@ export function RunsPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            {/* Select-all lives in the table head on a wide screen. The card
+                list has no head, so it gets the same control as a row of its
+                own rather than losing bulk selection on a phone. */}
+            <div className="flex items-center gap-2 border-b border-border py-2 md:hidden">
+              <input
+                type="checkbox"
+                aria-label="Select every run on this page"
+                className="size-5"
+                checked={allChecked}
+                onChange={() =>
+                  setSelected(
+                    allChecked ? {} : Object.fromEntries(rows.map((r) => [r.runId, true]))
+                  )
+                }
+              />
+              <span className="text-xs text-muted-foreground">
+                {selectedIds.length === 0
+                  ? "Select all on this page"
+                  : `${selectedIds.length} selected`}
+              </span>
+            </div>
+
+            <CardList>
+              {rows.map((run) => (
+                <RunCard
+                  key={run.runId}
+                  run={run}
+                  now={now}
+                  kind={taskKind.get(run.taskId)}
+                  shows={shows}
+                  checked={selected[run.runId] === true}
+                  onToggleSelect={() =>
+                    setSelected((s) => ({ ...s, [run.runId]: s[run.runId] !== true }))
+                  }
+                  onTag={(tag) => void setFilters({ tag })}
+                />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="w-8 py-2">
@@ -903,6 +946,114 @@ export function RunsPage() {
   );
 }
 
+/* ------------------------------------------------------------- narrow rows */
+
+/**
+ * One run as a card, for widths that cannot hold the table.
+ *
+ * It reads the same `shows` predicate the columns do, so hiding Duration in the
+ * column picker hides it here too and the control keeps meaning something on a
+ * phone. The identity line and the status are always present, because those are
+ * the three locked columns.
+ */
+function RunCard({
+  run,
+  now,
+  kind,
+  shows,
+  checked,
+  onToggleSelect,
+  onTag,
+}: {
+  run: RunListRow;
+  now: number;
+  kind: "task" | "schedule" | undefined;
+  shows: (id: string) => boolean;
+  checked: boolean;
+  onToggleSelect: () => void;
+  onTag: (tag: string) => void;
+}) {
+  const queueMs = queueTimeOf(run);
+  const durationMs = durationOf(run, now);
+  const fields: CardField[] = [];
+
+  if (shows("created")) {
+    fields.push({ label: "Created", value: formatRelativeTime(run.createdAt) });
+  }
+  if (shows("duration")) {
+    fields.push({
+      label: "Duration",
+      value: durationMs === undefined ? "" : formatDuration(durationMs),
+    });
+  }
+  if (shows("queueTime")) {
+    fields.push({
+      label: "Queue time",
+      value: queueMs === undefined ? "" : formatDuration(queueMs),
+    });
+  }
+  if (shows("attempts")) fields.push({ label: "Attempts", value: run.attempts ?? "" });
+  if (shows("queue")) fields.push({ label: "Queue", value: run.queue ?? "" });
+  if (shows("concurrencyKey")) fields.push({ label: "Lane", value: run.concurrencyKey ?? "" });
+  if (shows("batch") && run.batchKey !== undefined) {
+    fields.push({ label: "Batch", value: shortBatchId(run.batchKey) });
+  }
+  if (shows("updated")) {
+    fields.push({ label: "Updated", value: formatRelativeTime(run.updatedAt) });
+  }
+  if (shows("error") && run.status === "failed" && run.errorName !== undefined) {
+    fields.push({ label: "Error", value: run.errorName, wide: true });
+  }
+
+  const tags = shows("tags") ? (run.tags ?? []) : [];
+
+  return (
+    <RecordCard
+      to={`/runs/${run.runId}`}
+      leading={
+        <input
+          type="checkbox"
+          aria-label={`Select ${run.runId}`}
+          className="size-5"
+          checked={checked}
+          onChange={onToggleSelect}
+        />
+      }
+      title={
+        <span className="flex items-center gap-1.5">
+          <KindIcon kind={kind} />
+          <span className="truncate text-sm font-medium">{run.taskId}</span>
+        </span>
+      }
+      trailing={<StatusChip status={run.status} live={LIVE_STATUSES.includes(run.status)} />}
+      subtitle={
+        <span className="flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-muted-foreground">
+          {shortRunId(run.runId)}
+          {run.parentRunId !== undefined && <span>child of {shortRunId(run.parentRunId)}</span>}
+        </span>
+      }
+      fields={fields}
+      actions={
+        tags.length === 0 ? undefined : (
+          <>
+            {tags.map((tag) => (
+              <button
+                key={tag}
+                type="button"
+                title={`Filter the list by ${tag}`}
+                onClick={() => onTag(tag)}
+                className="border border-border px-2 py-1 font-mono text-[10px] text-muted-foreground"
+              >
+                {tag}
+              </button>
+            ))}
+          </>
+        )
+      }
+    />
+  );
+}
+
 /* --------------------------------------------------------------- filter bar */
 
 function StatusFilter({
@@ -922,7 +1073,11 @@ function StatusFilter({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <Button variant="outline" size="sm" className="h-7 w-[150px] justify-between px-2 text-xs">
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 w-[130px] justify-between px-2 text-xs sm:w-[150px]"
+        >
           {label}
           <ChevronDown className="h-3 w-3 opacity-60" />
         </Button>
@@ -966,7 +1121,7 @@ function TagFilter({ value, onChange }: { value: string; onChange: (next: string
       onBlur={() => onChange(draft.trim() === "" ? ANY : draft.trim())}
       placeholder="Tag"
       aria-label="Filter by tag"
-      className="h-7 w-[140px] text-xs"
+      className="h-7 w-[104px] text-xs sm:w-[140px]"
     />
   );
 }

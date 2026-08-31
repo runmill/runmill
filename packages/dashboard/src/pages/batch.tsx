@@ -141,7 +141,7 @@ export function BatchPage() {
         </Button>
       </PageHeader>
 
-      <div className="min-h-0 flex-1 overflow-auto px-6 py-4">
+      <div className="min-h-0 flex-1 overflow-auto px-3 py-4 sm:px-6">
         {row === undefined ? (
           <div className="flex flex-col gap-3">
             <Skeleton className="h-4 w-48" />
@@ -255,7 +255,7 @@ export function BatchPage() {
                 description="A member writes its index row as it starts and again as it settles, so a batch whose children have only just been enqueued lists nothing here for a moment. The counters above come from the batch itself and are already right."
               />
             ) : (
-              <table className="mt-2 w-full text-sm">
+              <table className="mt-2 w-full min-w-[640px] text-sm">
                 <thead>
                   <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                     <th className="py-2 pr-4 font-medium">Run</th>

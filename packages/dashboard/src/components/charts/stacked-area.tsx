@@ -240,7 +240,15 @@ export function StackedAreaChart({
 
       <div className="mt-1 flex justify-between font-mono text-[10px] tabular-nums text-muted-foreground">
         {labelIndices.map((index, position) => (
-          <span key={position.toString()}>{formatBucket(points[index]?.at ?? 0)}</span>
+          <span
+            key={position.toString()}
+            /* Five clock stamps collide below about 400px. Every other one
+               drops out there: the start, the middle, and now still say what
+               range the axis covers. */
+            className={position % 2 === 1 ? "hidden sm:inline" : undefined}
+          >
+            {formatBucket(points[index]?.at ?? 0)}
+          </span>
         ))}
         <span>now</span>
       </div>

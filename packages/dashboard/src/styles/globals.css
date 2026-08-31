@@ -6,6 +6,15 @@
 
 @custom-variant dark (&:where(.dark, .dark *));
 
+/*
+ * Pointer capability, separate from width. A narrow window on a desktop still
+ * has a mouse and keeps its keyboard hints; a wide tablet has neither. Width
+ * decides layout, pointer decides affordances, and the two are not the same
+ * question.
+ */
+@custom-variant fine (@media (pointer: fine));
+@custom-variant coarse (@media (pointer: coarse));
+
 @layer base {
   :root {
     /* Light theme */
@@ -109,6 +118,27 @@
     height: 100%;
   }
 
+  /*
+   * A mobile browser's toolbars slide away and take the meaning of 100% with
+   * them, which leaves a fixed bottom bar sitting under the address bar. The
+   * dynamic viewport unit measures what is actually visible. Nothing here
+   * scrolls the document: every scroll region is its own container, so the
+   * page itself is pinned and only panes move.
+   */
+  @supports (height: 100dvh) {
+    #root {
+      height: 100dvh;
+    }
+  }
+
+  html {
+    overscroll-behavior: none;
+  }
+
+  body {
+    overflow: hidden;
+  }
+
   body {
     @apply bg-background text-foreground;
     font-feature-settings:
@@ -134,6 +164,50 @@
   *::-webkit-scrollbar {
     display: none; /* Chrome, Safari, Opera */
   }
+}
+
+/*
+ * Touch affordances.
+ *
+ * `tap` raises a control to the 44px minimum a finger needs. It is opt in
+ * rather than a blanket rule on `button`, because half the buttons in this app
+ * are dense chips and waterfall rows whose whole point is that they are one
+ * line tall; growing those would destroy the trace view it is meant to help.
+ */
+@media (pointer: coarse) {
+  .tap {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+}
+
+/*
+ * A phone browser zooms the page when a field smaller than 16px takes focus,
+ * and never zooms back out. The filter bars here are deliberately 11px and 12px
+ * text, so the floor is applied where that trap exists: a handheld viewport
+ * with a coarse pointer. A touchscreen laptop keeps the dense sizes.
+ */
+@media (pointer: coarse) and (max-width: 1023px) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
+
+  input:not([type="checkbox"]):not([type="radio"]),
+  select {
+    min-height: 2.25rem;
+  }
+
+  input[type="checkbox"] {
+    width: 1.125rem;
+    height: 1.125rem;
+  }
+}
+
+/* Chrome pinned to the bottom edge clears the home indicator. */
+.safe-bottom {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 @theme inline {

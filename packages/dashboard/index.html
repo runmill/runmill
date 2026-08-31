@@ -2,7 +2,15 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!--
+      viewport-fit=cover lets the shell paint under a notch and a home
+      indicator; the chrome that sits on those edges pads itself back out with
+      env(safe-area-inset-*).
+    -->
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <title>Runmill</title>
     <!-- Prevent flash of wrong theme by setting dark class immediately -->
     <script>

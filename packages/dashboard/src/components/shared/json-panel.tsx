@@ -52,7 +52,11 @@ export function JsonPanel({
   const panel = (
     <div
       className={cn(
-        "border border-border bg-card",
+        // `min-w-0` matters more than it looks: a flex or grid child sizes to
+        // its content by default, so one long JSON line would widen the pane it
+        // sits in and take the page's horizontal scrollbar with it. Pinned to
+        // zero, the line scrolls inside the panel instead.
+        "min-w-0 border border-border bg-card",
         grow && !full && "flex min-h-0 flex-1 flex-col",
         full && "flex min-h-0 flex-1 flex-col",
         !full && className
@@ -98,7 +102,7 @@ export function JsonPanel({
     <>
       {/* Keep the layout slot occupied so the column does not collapse. */}
       <div className={cn(grow && "min-h-0 flex-1", className)} />
-      <div className="fixed inset-0 z-50 flex flex-col bg-background/95 p-6">{panel}</div>
+      <div className="fixed inset-0 z-50 flex flex-col bg-background/95 p-3 sm:p-6">{panel}</div>
     </>
   );
 }

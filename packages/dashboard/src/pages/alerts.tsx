@@ -160,7 +160,7 @@ function ChannelsSection() {
           />
         )
       ) : (
-        <table className="w-full text-sm">
+        <table className="w-full min-w-[560px] text-sm">
           <TableHead
             columns={[
               { label: "Channel" },
@@ -321,7 +321,7 @@ function GroupsSection() {
           />
         )
       ) : (
-        <table className="w-full text-sm">
+        <table className="w-full min-w-[720px] text-sm">
           <TableHead
             columns={[
               { label: "Rule" },
@@ -420,7 +420,7 @@ function ActivitySection() {
           />
         )
       ) : (
-        <table className="w-full table-fixed text-sm">
+        <table className="w-full min-w-[760px] table-fixed text-sm">
           <colgroup>
             <col className="w-24" />
             <col className="w-20" />
@@ -470,7 +470,7 @@ export function AlertsPage() {
 
       {/* Remounting on refresh restarts all three polls at once, which is what
           the button means here: every section is a small independent read. */}
-      <div key={nonce} className="min-h-0 flex-1 space-y-8 overflow-auto px-6 py-4">
+      <div key={nonce} className="min-h-0 flex-1 space-y-8 overflow-auto px-3 py-4 sm:px-6">
         <GroupsSection />
         <ChannelsSection />
         <ActivitySection />

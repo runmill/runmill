@@ -20,6 +20,7 @@ import { useMemo } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { Chip, batchStatusStyle } from "@/components/shared/status-chip";
 import { Button } from "@/components/ui/button";
 import {
@@ -77,6 +78,33 @@ export function MemberMix({ row }: { row: BatchDirectoryRow }) {
         {format(row.settled)}/{format(row.total)}
       </span>
     </span>
+  );
+}
+
+function BatchCard({ row }: { row: BatchDirectoryRow }) {
+  return (
+    <RecordCard
+      to={`/batches/${encodeURIComponent(row.batchId)}`}
+      title={<span className="truncate font-mono text-sm">{shortBatchId(row.batchId)}</span>}
+      trailing={
+        <Chip style={batchStatusStyle(row.status)} live={LIVE_STATUSES.includes(row.status)} />
+      }
+      subtitle={
+        <span className="truncate text-xs text-muted-foreground">
+          {row.tasks.join(", ")}
+          {row.moreTasks && " +more"}
+        </span>
+      }
+      fields={[
+        { label: "Members", value: format(row.total) },
+        { label: "Created", value: formatRelativeTime(row.createdAt) },
+        {
+          label: "Settled",
+          value: row.settledAt === undefined ? "not yet" : formatRelativeTime(row.settledAt),
+        },
+        { label: "Outcome mix", value: <MemberMix row={row} />, wide: true },
+      ]}
+    />
   );
 }
 
@@ -188,12 +216,12 @@ export function BatchesPage() {
       </PageHeader>
 
       {listState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           Failed to list batches: {listState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(5)].map((_, i) => (
@@ -218,7 +246,13 @@ export function BatchesPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            <CardList>
+              {rows.map((row) => (
+                <BatchCard key={row.batchId} row={row} />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Batch</th>

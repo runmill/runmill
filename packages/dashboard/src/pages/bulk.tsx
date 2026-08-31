@@ -18,6 +18,7 @@ import { useMemo } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { CardList, RecordCard } from "@/components/shared/record-card";
 import { Chip, bulkStatusStyle } from "@/components/shared/status-chip";
 import { Button } from "@/components/ui/button";
 import {
@@ -82,6 +83,49 @@ function OutcomeMix({ row }: { row: BulkDirectoryRow }) {
   );
 }
 
+/** The kind marker, the one thing that reads as a label rather than a value. */
+function KindTag({ kind }: { kind: BulkDirectoryRow["kind"] }) {
+  return (
+    <span
+      className={cn(
+        "px-1.5 py-0.5 text-[10px] uppercase tracking-wider",
+        kind === "cancel"
+          ? "bg-destructive/10 text-destructive"
+          : "bg-secondary text-muted-foreground"
+      )}
+    >
+      {kind}
+    </span>
+  );
+}
+
+function ActionCard({ row }: { row: BulkDirectoryRow }) {
+  const finished = row.status === "completed" || row.status === "aborted";
+
+  return (
+    <RecordCard
+      to={`/bulk/${encodeURIComponent(row.bulkId)}`}
+      title={<span className="truncate text-sm font-medium">{row.displayName}</span>}
+      trailing={
+        <Chip style={bulkStatusStyle(row.status)} live={LIVE_STATUSES.includes(row.status)} />
+      }
+      subtitle={
+        <span className="flex items-center gap-2">
+          <KindTag kind={row.kind} />
+          <span className="font-mono text-[11px] text-muted-foreground">
+            {shortBulkId(row.bulkId)}
+          </span>
+        </span>
+      }
+      fields={[
+        { label: "Started", value: formatRelativeTime(row.createdAt) },
+        { label: "Finished", value: finished ? formatRelativeTime(row.updatedAt) : "-" },
+        { label: "Outcome mix", value: <OutcomeMix row={row} />, wide: true },
+      ]}
+    />
+  );
+}
+
 function ActionRow({ row }: { row: BulkDirectoryRow }) {
   const navigate = useNavigate();
   const to = `/bulk/${encodeURIComponent(row.bulkId)}`;
@@ -93,16 +137,7 @@ function ActionRow({ row }: { row: BulkDirectoryRow }) {
       className="cursor-pointer border-b border-border/60 hover:bg-muted/50"
     >
       <td className="py-1.5 pr-4">
-        <span
-          className={cn(
-            "px-1.5 py-0.5 text-[10px] uppercase tracking-wider",
-            row.kind === "cancel"
-              ? "bg-destructive/10 text-destructive"
-              : "bg-secondary text-muted-foreground"
-          )}
-        >
-          {row.kind}
-        </span>
+        <KindTag kind={row.kind} />
       </td>
       <td className="py-1.5 pr-4">
         <Link
@@ -212,12 +247,12 @@ export function BulkPage() {
       </PageHeader>
 
       {listState.error !== undefined && (
-        <div className="mx-6 mt-4 border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="mx-3 mt-4 border border-destructive/30 sm:mx-6 bg-destructive/10 px-3 py-2 text-xs text-destructive">
           Failed to list bulk actions: {listState.error}
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-6">
+      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(5)].map((_, i) => (
@@ -242,7 +277,13 @@ export function BulkPage() {
           />
         ) : (
           <>
-            <table className="w-full text-sm">
+            <CardList>
+              {rows.map((row) => (
+                <ActionCard key={row.bulkId} row={row} />
+              ))}
+            </CardList>
+
+            <table className="hidden w-full text-sm md:table">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="py-2 pr-4 font-medium">Kind</th>

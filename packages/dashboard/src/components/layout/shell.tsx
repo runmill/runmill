@@ -5,15 +5,25 @@
  * destinations, the palette trigger, and a footer of keyboard hints, so the
  * chrome answers "where am I, which environment, and what can I press" without
  * opening anything.
+ *
+ * Below `lg` there is no room for a 240px rail beside a dense table, so the
+ * same three things move into a top bar and a drawer: the mark and the
+ * environment stay on screen, the destinations slide in over the page, and the
+ * palette gets a button of its own because a phone has no mod+k to press. The
+ * lists are the same lists. `DESTINATIONS` is still the only place a
+ * destination is written down, and the drawer renders the identical component
+ * the rail does, so the two cannot drift.
  */
-import { Command, Moon, Sun } from "lucide-react";
+import { Command, Menu, Moon, Sun } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useState } from "react";
-import { Link, NavLink, Outlet } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { KeyGate } from "@/components/key-gate";
 import { CommandPalette } from "@/components/layout/command-palette";
 import { DESTINATIONS } from "@/components/layout/destinations";
 import { Kbd, KeyHint } from "@/components/shared/kbd";
+import { Sheet } from "@/components/shared/side-sheet";
+import { DialogTitle } from "@/components/ui/dialog";
 import {
   Select,
   SelectContent,
@@ -43,9 +53,11 @@ const KEY_HINTS = [
 
 export function Shell() {
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [navOpen, setNavOpen] = useState(false);
   const [dark, setDark] = useState(isDark);
   const { current, environments } = useEnvironments();
   const [env, setEnv] = useQueryState("env", envParser);
+  const location = useLocation();
 
   // The palette toggles from anywhere, including from inside itself.
   useKeyboardShortcut(
@@ -57,14 +69,67 @@ export function Shell() {
     { whileOverlayOpen: true, whileTyping: true }
   );
 
+  // Arriving somewhere is the drawer's cue to leave. Keying on the path rather
+  // than on the click covers the palette and every in-page link too.
+  useEffect(() => setNavOpen(false), [location.pathname]);
+
   // A pinned `?env=` only wins while it names an environment this mount knows.
   const selected =
     env !== null && environments.some((e) => e.name === env) ? env : current?.name;
 
+  const envSwitcher = (
+    <EnvSwitcher
+      selected={selected}
+      environments={environments}
+      isProduction={current?.isProduction === true}
+      onChange={(value) => void setEnv(value)}
+    />
+  );
+
+  const themeButton = (
+    <button
+      type="button"
+      title={dark ? "Light mode" : "Dark mode"}
+      aria-label={dark ? "Switch to light mode" : "Switch to dark mode"}
+      onClick={() => setDark(toggleTheme())}
+      className="tap flex h-9 w-9 items-center justify-center border-l border-sidebar-border text-muted-foreground hover:bg-accent hover:text-foreground"
+    >
+      {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+    </button>
+  );
+
   return (
     <TooltipProvider delayDuration={0}>
-      <div className="flex h-full bg-background text-foreground">
-        <aside className="flex w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar">
+      <div className="flex h-full flex-col bg-background text-foreground lg:flex-row">
+        {/* Narrow chrome. The rail's three jobs, folded into one bar. */}
+        <header className="flex h-12 shrink-0 items-center gap-1 border-b border-sidebar-border bg-sidebar pl-1 pr-0 lg:hidden">
+          <button
+            type="button"
+            onClick={() => setNavOpen(true)}
+            aria-label="Open navigation"
+            className="tap flex h-10 w-10 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <Menu className="h-5 w-5" />
+          </button>
+          <Link to="/" className="flex items-center gap-2 px-1">
+            <span className="h-3.5 w-3.5 bg-foreground" />
+            <span className="text-sm font-semibold">Runmill</span>
+          </Link>
+          <div className="ml-auto flex min-w-0 items-center gap-1">
+            <div className="w-[7.5rem] min-w-0 sm:w-40">{envSwitcher}</div>
+            <button
+              type="button"
+              onClick={() => setPaletteOpen(true)}
+              aria-label="Open the command palette"
+              className="tap flex h-10 w-10 items-center justify-center text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              <Command className="h-4 w-4" />
+            </button>
+            {themeButton}
+          </div>
+        </header>
+
+        <aside className="hidden w-60 shrink-0 flex-col border-r border-sidebar-border bg-sidebar lg:flex">
           <Link
             to="/"
             className="flex h-12 items-center gap-2 border-b border-sidebar-border px-3 hover:bg-accent"
@@ -73,58 +138,9 @@ export function Shell() {
             <span className="text-sm font-semibold">Runmill</span>
           </Link>
 
-          <div className="border-b border-sidebar-border p-2">
-            <div className="mb-1 flex items-center gap-1.5 px-1 text-[10px] uppercase tracking-wider text-muted-foreground">
-              Environment
-              {current?.isProduction === true && (
-                <span
-                  className="border border-status-warning/40 px-1 text-status-warning"
-                  title="This deployment serves the production environment."
-                >
-                  prod
-                </span>
-              )}
-            </div>
-            {selected === undefined ? (
-              <div className="flex h-8 items-center border border-input px-3 text-xs text-muted-foreground">
-                resolving
-              </div>
-            ) : (
-              <Select value={selected} onValueChange={(value) => void setEnv(value)}>
-                <SelectTrigger className="h-8 text-xs">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {environments.map((e) => (
-                    <SelectItem key={e.name} value={e.name} className="text-xs">
-                      {e.name}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            )}
-          </div>
+          <div className="border-b border-sidebar-border p-2">{envSwitcher}</div>
 
-          <nav className="flex-1 space-y-0.5 overflow-auto p-2">
-            {DESTINATIONS.map((item) => (
-              <NavLink
-                key={item.to}
-                to={item.to}
-                end={item.end}
-                className={({ isActive }) =>
-                  cn(
-                    "flex h-8 w-full items-center gap-2 px-2 text-sm",
-                    isActive
-                      ? "bg-secondary font-medium text-secondary-foreground"
-                      : "text-muted-foreground hover:bg-accent hover:text-foreground"
-                  )
-                }
-              >
-                <item.icon className="h-4 w-4" />
-                {item.label}
-              </NavLink>
-            ))}
-          </nav>
+          <NavList />
 
           <div className="flex border-t border-sidebar-border">
             <button
@@ -136,37 +152,129 @@ export function Shell() {
               Search
               <Kbd className="ml-auto">{MOD_LABEL}</Kbd>
             </button>
-            <button
-              type="button"
-              title={dark ? "Light mode" : "Dark mode"}
-              onClick={() => setDark(toggleTheme())}
-              className="flex h-9 w-9 items-center justify-center border-l border-sidebar-border text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
-              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-            </button>
+            {themeButton}
           </div>
 
-          <div className="grid grid-cols-2 gap-x-2 gap-y-1 border-t border-sidebar-border px-3 py-2">
+          <div className="hidden grid-cols-2 gap-x-2 gap-y-1 border-t border-sidebar-border px-3 py-2 fine:grid">
             {KEY_HINTS.map((hint) => (
               <KeyHint key={hint.keys} keys={hint.keys} label={hint.label} />
             ))}
           </div>
         </aside>
 
-        <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <main className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           <Outlet />
         </main>
       </div>
+
+      <Sheet open={navOpen} onOpenChange={setNavOpen} side="left" className="bg-sidebar">
+        <div className="flex h-12 shrink-0 items-center gap-2 border-b border-sidebar-border px-3">
+          <span className="h-4 w-4 bg-foreground" />
+          <DialogTitle className="text-sm font-semibold">Runmill</DialogTitle>
+        </div>
+        <div className="border-b border-sidebar-border p-2">{envSwitcher}</div>
+        <NavList size="touch" />
+        <button
+          type="button"
+          onClick={() => {
+            setNavOpen(false);
+            setPaletteOpen(true);
+          }}
+          className="flex h-12 shrink-0 items-center gap-2 border-t border-sidebar-border px-3 text-sm text-muted-foreground hover:bg-accent hover:text-foreground"
+        >
+          <Command className="h-4 w-4" />
+          Search
+        </button>
+      </Sheet>
+
       <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} />
       <KeyGate />
     </TooltipProvider>
   );
 }
 
+/**
+ * The destinations, at rail density or at finger density. One list, one
+ * component, so the drawer and the rail cannot say different things.
+ */
+function NavList({ size = "dense" }: { size?: "dense" | "touch" }) {
+  return (
+    <nav className="min-h-0 flex-1 space-y-0.5 overflow-auto p-2">
+      {DESTINATIONS.map((item) => (
+        <NavLink
+          key={item.to}
+          to={item.to}
+          end={item.end}
+          className={({ isActive }) =>
+            cn(
+              "flex w-full items-center gap-2 px-2 text-sm",
+              size === "touch" ? "h-11" : "h-8",
+              isActive
+                ? "bg-secondary font-medium text-secondary-foreground"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground"
+            )
+          }
+        >
+          <item.icon className="h-4 w-4 shrink-0" />
+          {item.label}
+        </NavLink>
+      ))}
+    </nav>
+  );
+}
+
+function EnvSwitcher({
+  selected,
+  environments,
+  isProduction,
+  onChange,
+}: {
+  selected: string | undefined;
+  environments: { name: string }[];
+  isProduction: boolean;
+  onChange: (value: string) => void;
+}) {
+  return (
+    <>
+      {/* The label is rail furniture. In the top bar the switcher speaks for
+          itself and the row has no height to spare. */}
+      <div className="mb-1 hidden items-center gap-1.5 px-1 text-[10px] uppercase tracking-wider text-muted-foreground lg:flex">
+        Environment
+        {isProduction && (
+          <span
+            className="border border-status-warning/40 px-1 text-status-warning"
+            title="This deployment serves the production environment."
+          >
+            prod
+          </span>
+        )}
+      </div>
+      {selected === undefined ? (
+        <div className="flex h-8 items-center border border-input px-3 text-xs text-muted-foreground">
+          resolving
+        </div>
+      ) : (
+        <Select value={selected} onValueChange={onChange}>
+          <SelectTrigger className="h-8 text-xs" aria-label="Environment">
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            {environments.map((e) => (
+              <SelectItem key={e.name} value={e.name} className="text-xs">
+                {e.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+      )}
+    </>
+  );
+}
+
 /** Shared header and content containers used by dashboard pages. */
 export function PageHeader({ children }: { children: React.ReactNode }) {
   return (
-    <header className="h-14 border-b border-border flex items-center px-6 gap-4 shrink-0">
+    <header className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-2 sm:flex-nowrap sm:gap-4 sm:px-6 sm:py-0">
       {children}
     </header>
   );
@@ -179,15 +287,17 @@ export function PageMain({
   children: React.ReactNode;
   className?: string;
 }) {
-  return <div className={cn("flex-1 overflow-auto p-6", className)}>{children}</div>;
+  return (
+    <div className={cn("flex-1 overflow-auto p-3 sm:p-6", className)}>{children}</div>
+  );
 }
 
 export function PageTitle({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
-    <div className="flex items-center gap-3 flex-1 min-w-0">
+    <div className="flex min-w-0 flex-1 items-center gap-3">
       <div className="min-w-0">
-        <h2 className="font-semibold">{title}</h2>
-        {subtitle && <p className="text-xs text-muted-foreground font-mono truncate">{subtitle}</p>}
+        <h2 className="truncate font-semibold">{title}</h2>
+        {subtitle && <p className="truncate font-mono text-xs text-muted-foreground">{subtitle}</p>}
       </div>
     </div>
   );
