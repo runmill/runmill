@@ -24,20 +24,52 @@ you remove them.
 owns. Use it when a preview branch is merged and its environment will never be
 deployed again.
 
-```ts
-import { destroyEnvironment } from "runmill";
+The call starts the work and returns a handle. The walk itself runs on an
+object of its own and does a bounded slice per alarm tick, so an environment
+holding tens of thousands of runs is a matter of how long you wait rather than
+whether the call survives.
 
-const summary = await destroyEnvironment("feature-checkout", {
+```ts
+import { destroyEnvironment, destroyEnvironmentStatus } from "runmill";
+
+const handle = await destroyEnvironment("feature-checkout", {
   confirm: "feature-checkout",
   env,
 });
-// { runs: 412, queues: 3, schedules: 1, tags: 7, tokens: 2, indexBuckets: 8640 }
+// { environment: "feature-checkout", destroyId: "destroy_01m...", status: "running", started: true }
+
+const progress = await destroyEnvironmentStatus("feature-checkout", { env });
+// { phase: "runs", matched: 3120, destroyed: { runs: 3118, ... }, cursor: "runs:486712:2", ... }
+```
+
+`awaitEnvironmentDestroy` is the same pair in a loop, for a caller that would
+rather wait than poll:
+
+```ts
+import { awaitEnvironmentDestroy } from "runmill";
+
+const final = await awaitEnvironmentDestroy("feature-checkout", {
+  confirm: "feature-checkout",
+  env,
+});
+// final.destroyed => { runs: 412, queues: 3, schedules: 1, tags: 7, tokens: 2, ... }
 ```
 
 The environment named in the first argument is the one that is destroyed. The
 bindings in `env` (or the ambient `withRunmill` context) only supply the
 Durable Object namespace, so a Worker in any environment can retire any other
 environment in the same namespace.
+
+### One walk at a time
+
+A destroy of an environment that is already being destroyed returns the walk in
+flight, with `started: false` on the handle, rather than starting a second one.
+Nothing is locked: one object per environment owns the walk, and two callers
+reaching one object are serialized by it.
+
+Starting a destroy after one finished starts a fresh walk. That is safe, and it
+is the way to resume a walk that failed: every step is idempotent, so a walk
+over an environment that is already mostly empty costs only what is left.
 
 ### The confirm echo
 
@@ -46,23 +78,44 @@ environment in the same namespace.
 between a mistyped variable and a deleted environment, so do not compute it
 from the same expression you pass as the name.
 
-### What the call does, in order
+### What the walk does, in order
 
-1. Pauses every known queue, on every shard, so nothing new dispatches.
-2. Walks the run index over the `since` window and destroys each run: its
-   archive is written when `retention.archiveTo` is configured, its spilled R2
-   objects are deleted, and its index and tag rows are removed. Each run
-   reports the waitpoint tokens it parked on, and those token directories are
-   wiped too.
-3. Wipes the tag objects the destroyed runs named.
-4. Deletes and wipes every schedule: the registered ones from your code and
-   the dynamic ones from the alert hub's schedule registry.
-5. Wipes every queue shard, after the runs, so no queue can re-dispatch a run
-   that is halfway deleted.
-6. Wipes the run index objects in the window, then the alert hub. The hub goes
-   last because step 4 reads its registry.
+`phase` on the progress record names where it is.
 
-Every step is idempotent. If the call is interrupted, run it again.
+1. `pausing` pauses every known queue, on every shard, so nothing new
+   dispatches.
+2. `runs` walks the run index over the `since` window and destroys each run:
+   its archive is written when `retention.archiveTo` is configured, its spilled
+   R2 objects are deleted, and its index and tag rows are removed. Each run
+   reports the waitpoint tokens it parked on and the tags it carried, which
+   only the run itself knows.
+3. `tokens` wipes those waitpoint token objects.
+4. `tags` wipes the tag objects the destroyed runs named.
+5. `schedules` deletes and wipes every schedule: the registered ones from your
+   code and the dynamic ones from the alert hub's schedule registry. They are
+   deactivated before the queues they enqueue into are wiped.
+6. `queues` wipes every queue shard, after the runs, so no queue can
+   re-dispatch a run that is halfway deleted.
+7. `index` wipes the run index objects in the window.
+8. `objects` wipes the alert hub, the waitpoint directory, and the batch and
+   bulk objects with their directories. The hub goes last because step 5 reads
+   its registry, and each directory is read before it is wiped because it is
+   the only enumeration of what it lists.
+
+Every step is idempotent, and every one of them records where it got to before
+the tick ends, so a walk interrupted by a reset resumes rather than restarts.
+
+### Reading progress
+
+`status` is `running`, `completed`, or `failed`. `matched` is how many run ids
+the walk has named, `destroyed` counts the objects it wiped by kind, and
+`cursor` says where it will resume while it is still going.
+
+A tick that fails transiently is retried with backoff and the walk carries on
+from its cursor: a Durable Object reset is not a reason to abandon a job that is
+built to resume. Twenty consecutive failures stop the walk at `failed` with the
+error message and the cursor kept, rather than retrying forever or losing its
+place. Starting another destroy picks up from what is left.
 
 ### The since window
 
@@ -71,11 +124,11 @@ Runs whose last status change falls outside the window are not found; neither
 are the token directories of runs that retention already removed. Both age out
 on their own retention periods.
 
-The window also decides the cost of the call. Runmill buckets the run index by
-hour across four shards, so a 90 day window visits about 8,600 index objects.
-Pass a window close to your longest retention period, and a shorter one when a
-single request cannot make that many subrequests. Repeating the call with a
-different window is safe.
+The window decides how long the walk takes rather than whether it finishes.
+Runmill buckets the run index by hour across four shards, so a 90 day window
+visits about 8,600 index objects, spread over as many ticks as that needs. Pass
+a window close to your longest retention period; a narrower one is simply
+faster. Repeating the destroy with a different window is safe.
 
 ### Emptied, not deleted
 
@@ -93,10 +146,15 @@ reused later starts from scratch. After the call:
 ### Over HTTP
 
 ```bash
+# Starts the walk. 202, with the handle.
 curl -X POST https://app.example.com/admin/runmill/api/environments/feature-checkout/destroy \
   -H "Authorization: Bearer $RUNMILL_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{ "confirm": "feature-checkout", "since": "30d" }'
+
+# Follows it. 404 means nobody ever asked to destroy this environment.
+curl https://app.example.com/admin/runmill/api/environments/feature-checkout/destroy \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
 ```
 
 The route runs in the environment that serves the request and destroys the one

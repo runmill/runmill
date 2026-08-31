@@ -327,6 +327,14 @@ export type BulkOutcome = "done" | "skipped" | "failed";
 /** Why a target was skipped rather than acted on. */
 export type BulkSkipReason = "already-terminal" | "run-not-found" | "aborted";
 
+/**
+ * Colour on a member that succeeded. `canceled-before-start` is a cancel that
+ * reached a run id no object had started yet: the record is planted and the
+ * first dispatch honours it, so the target is done even though the run does not
+ * read as canceled until its queue gets there.
+ */
+export type BulkDoneDetail = "canceled-before-start";
+
 /** The runs a filter action sweeps: the serializable half of a runs query. */
 export interface BulkFilter {
   since?: number;
@@ -370,6 +378,7 @@ export interface BulkMemberRow {
   state: BulkMemberState;
   outcome?: BulkOutcome;
   reason?: BulkSkipReason;
+  detail?: BulkDoneDetail;
   error?: { name: string; message: string };
   /** Run a replay created for this target. */
   createdRunId?: RunId;
@@ -397,6 +406,65 @@ export interface BulkDetail {
   members: BulkMemberRow[];
   /** Pass as the next `cursor`. Absent on the last page. */
   cursor?: number;
+}
+
+/**
+ * Where an environment destroy is. The order is the order the phases run in,
+ * and it is what keeps a queue from re-dispatching a half-deleted run.
+ */
+export type DestroyPhase =
+  | "pausing"
+  | "runs"
+  | "tokens"
+  | "tags"
+  | "schedules"
+  | "queues"
+  | "index"
+  | "objects"
+  | "done";
+
+/** Lifecycle of one destroy. */
+export type DestroyStatus = "running" | "completed" | "failed";
+
+/** Objects wiped so far, by kind. */
+export interface DestroyCounts {
+  runs: number;
+  queues: number;
+  schedules: number;
+  tags: number;
+  tokens: number;
+  indexBuckets: number;
+  batches: number;
+  bulks: number;
+}
+
+/** One destroy as its object reports it. */
+export interface DestroyProgress {
+  environment: string;
+  destroyId: string;
+  status: DestroyStatus;
+  phase: DestroyPhase;
+  /** Run ids the index walk has named so far. */
+  matched: number;
+  destroyed: DestroyCounts;
+  since: number;
+  until: number;
+  /** Where the walk will resume. Absent once it is done. */
+  cursor?: string;
+  ticks: number;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
+
+/** What starting a destroy reports, before any object has been touched. */
+export interface DestroyHandle {
+  environment: string;
+  destroyId: string;
+  status: DestroyStatus;
+  /** False when this call joined a walk already running. */
+  started: boolean;
 }
 
 /** What starting a bulk action reports, before any target has been touched. */

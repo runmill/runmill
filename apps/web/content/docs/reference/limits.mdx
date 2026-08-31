@@ -212,39 +212,52 @@ call counts. Three places can feel this:
   request that starts a thousand runs one at a time is at the ceiling. Use
   `batch.trigger` instead, which costs one append RPC per 1,000 members and one
   seal, whatever the total.
-- **Destroying an environment**: `destroyEnvironment` and
-  `POST /api/environments/:name/destroy` delete every object they find inside
-  the request that called them, so they are bounded by this ceiling like any
-  other request. See below.
-
-Batches and bulk actions are deliberately not on this list. Both stream their
-work into an object and drain it from that object's own alarm, so neither one's
-size is bounded by the request that started it.
+Destroying an environment used to be on this list and no longer is. It streams
+its work into an object and drains it from that object's own alarm, the way
+batches and bulk actions do, so none of the three has a size bounded by the
+request that started it. See [Destroying a large
+environment](#destroying-a-large-environment).
 
 ### Destroying a large environment
 
-`destroyEnvironment` does its work inline, so it clears **roughly 450 runs per
-call** before the request hits the subrequest ceiling and fails. Measured
-against an environment holding about 35,000 runs, three consecutive calls took
-the count from 34,940 to 34,521 to 34,052: about 450 each, at roughly two
-subrequests per run.
+`destroyEnvironment` is asynchronous. It writes down the work and returns a
+handle; the walk runs on an object of its own, `${env}:destroyer:hub`, doing a
+bounded slice per alarm tick and re-arming while anything is left. So an
+environment's size decides how long the destroy takes, not whether it survives.
 
-Two things to know before reaching for it on anything large.
+A tick makes at most **100 Durable Object calls** and runs for at most **five
+seconds**. Both bounds are needed and they guard different things. The call
+budget is the restructure in one line: a tick is a request, a request may make
+1,000 subrequests, and every call is wrapped in the three-attempt retry the rest
+of the engine uses, so 100 leaves the worst case at 300 and keeps the margin the
+inline version had already spent. The time bound is about the object rather than
+the request: an invocation held open for tens of seconds gets reset out from
+under itself, which a measured walk over 31,000 runs ran into. Ten objects are
+destroyed at a time within those bounds, so a tick spends its budget rather than
+its latency.
 
-It **fails rather than reporting partial progress**. A call that hits the
-ceiling returns an error, or with a wide `since` a bare
-`500 {"error":"Network connection lost."}`, rather than a summary of what it
-managed to delete and a cursor to resume from. The work it did is still done,
-so calling it repeatedly does make progress, but nothing in the response tells
-you how much progress or how much is left.
+Progress is readable while it runs, from `destroyEnvironmentStatus` or
+`GET /api/environments/:name/destroy`: the phase, how many run ids the walk has
+named, the objects wiped by kind, and a cursor saying where it will resume.
 
-The default `since` of 90 days is the expensive part of a wide call: at the
-default index layout that is roughly 8,640 bucket-shard targets to walk before
-any deleting starts. Pass a `since` that actually covers your data.
+A tick that fails transiently, a reset included, is retried with backoff and the
+walk carries on from its cursor; twenty consecutive failures stop it at `failed`
+with the error and the cursor kept. Starting another destroy resumes from
+whatever is left, which after a partial walk is a much smaller environment.
 
-For a large environment, prefer letting [retention](/docs/guides/retention)
-expire the data, or call destroy in a loop and watch the run count yourself.
-Pause the queues first, so nothing is creating new work underneath the sweep.
+The default `since` of 90 days is about 8,640 bucket-shard targets at the
+default index layout. That is now a number of ticks rather than a number of
+subrequests in one request, so a wide window is slower and no longer fragile.
+Pass a `since` that covers your data if you would rather it were quick.
+
+A destroy of an environment already being destroyed returns the walk in flight
+rather than forking a second one, so a caller that polls and retries cannot make
+two walks race each other. Pausing the queues first is no longer necessary: the
+walk pauses every known queue shard before it deletes anything.
+
+This section previously recommended letting [retention](/docs/guides/retention)
+expire the data, or calling destroy in a loop and watching the run count
+yourself. Neither is needed now.
 
 ## Batches and bulk actions
 
@@ -264,14 +277,22 @@ HTTP took 1.8 seconds.
 
 **Settling a batch takes considerably longer than creating it.** Creation is
 paced and predictable; settlement waits on the children, and the children are
-subject to the same concurrency ceiling and the same 60 second lease recovery as
-any other run. The 5,000 member batch created in 31 seconds and did not fully
-settle for 255 seconds, with the settle curve stalling for 37, 41, and 54
-seconds at a time before jumping. Size a batch by how long you can wait for the
-last member, not the first.
+subject to the same concurrency ceiling as any other run. The 5,000 member batch
+created in 31 seconds and did not fully settle for 255 seconds, with the settle
+curve stalling for 37, 41, and 54 seconds at a time before jumping. Size a batch
+by how long you can wait for the last member, not the first.
+
+Those stalls are **unmeasured since the fix**. Each one is about the length of a
+lease timeout, which is what a child whose dispatch was lost used to cost: the
+whole batch waited a minute for one member, and a batch deep enough stacked
+several of those. Dispatches that never land are now caught in about five
+seconds instead, so the stalls should be far shorter, and the 255 second figure
+should be read as an upper bound from an engine that no longer exists. Nobody
+has re-run the 5,000 member batch to say what it is now.
 
 **Draining a bulk action.** The acting phase works through about 100 targets per
-tick (`bulk.actChunk`), and each target is one or two Durable Object calls. The
+tick (`bulk.actChunk`). A cancel target is one Durable Object call and a replay
+target is two, a read of the source run and the enqueue that follows it. The
 measured rate is well below what that arithmetic suggests, and it depends
 strongly on what the targets are:
 
@@ -286,22 +307,42 @@ about a day, not the hour the per-tick arithmetic implies. Bound a bulk action
 to what you are willing to wait for, and prefer several narrow actions to one
 enormous one, since each reports progress independently.
 
-The cancel row is five times slower for a reason worth knowing before you rely
-on it. See the note below.
+The cancel row is **unmeasured since the fix** and should be read as a floor
+rather than a rate. It was measured when a cancel target cost two Durable Object
+calls, a read of the run followed by the cancel itself. Dropping the read was
+part of making a cancel take effect on a pending run, so a cancel target now
+costs one call, the same as a replay target. Nobody has re-run the 2,000 target
+cancel against the fixed engine, so the honest thing to say is that the number
+above describes an engine that no longer exists and the new one cannot be slower.
 
-**Cancelling runs that have not started yet.** A bulk cancel reaches each target
-through its run object. A run that has been enqueued but not yet dispatched does
-not have one, so the target is recorded as `skipped` with reason
-`run-not-found`, the action moves on, and the queue starts that run normally
-later. In a measured cancel of 2,000 runs against a deliberately narrow queue,
-28 were cancelled and 1,972 were skipped this way, and every skipped run went on
-to execute.
+The rescue for lost dispatches, described under
+[queues](/docs/concepts/queues), also changes what a bulk action sees while
+runs are moving underneath it, because a lost dispatch no longer holds a
+concurrency slot for a full minute. None of the figures in this section have
+been re-measured since that change.
 
-This matters most in exactly the situation where a bulk cancel is most tempting:
-a large backlog behind a slow queue, where most targets are pending rather than
-running. Check `done` against `matched` on the finished action rather than
-assuming a completed action cancelled everything, and pause the queue first if
-what you need is for the backlog to stop.
+**Cancelling runs that have not started yet.** A bulk cancel takes effect on a
+run that has been enqueued but not yet dispatched. Such a run has no object
+behind it, so the action plants a cancellation record on the run id, exactly as
+the single-run cancel route does, and the first dispatch of that run turns the
+record into a canceled run without executing the task. The target is recorded as
+`done` with `detail: "canceled-before-start"`, which says the cancel is
+committed but the run will not read as canceled until its queue reaches it.
+
+This is the situation where a bulk cancel is most tempting: a large backlog
+behind a slow queue, where most targets are pending rather than running. It is
+also the situation an earlier version got wrong, recording those targets as
+`skipped` with reason `run-not-found` and letting them run about fifty seconds
+later. A measured cancel of 2,000 such runs came back with 28 cancelled and
+1,972 skipped, and every skipped run executed. That is fixed; `run-not-found`
+now belongs to the replay path alone.
+
+A run id nothing ever started, a typo included, gets the same record and the
+same `done`. The record is what a cancel of a pending run is, and the action
+cannot tell the two apart. Those objects hold one row and expire on their own
+after the deduplication window, 30 days by default and configurable through
+`retention.cancelRecords`, so a selection carrying bad ids does not accumulate
+storage.
 
 **Resolving a filter.** The resolve phase scans about 8 index bucket-shard
 targets per tick (`bulk.resolveSlice`), reading 500 rows per target per pass.

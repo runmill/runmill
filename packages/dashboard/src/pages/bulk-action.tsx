@@ -76,6 +76,15 @@ const SKIP_REASON: Record<string, string> = {
   aborted: "never reached",
 };
 
+/**
+ * Colour on a target that succeeded. A cancel that reached a run before its
+ * queue did is done, but the run does not read as canceled until the queue gets
+ * there, and someone looking at the action deserves to be told which they have.
+ */
+const DONE_DETAIL: Record<string, string> = {
+  "canceled-before-start": "cancel recorded, run not yet dispatched",
+};
+
 const OUTCOME_STYLE: Record<BulkOutcome, string> = {
   done: "bg-status-success/10 text-status-success",
   skipped: "bg-muted text-muted-foreground",
@@ -131,6 +140,8 @@ function MemberRow({ member }: { member: BulkMemberRow }) {
       <td className="py-1.5 pr-4 text-[11px] text-muted-foreground">
         {member.reason !== undefined ? (
           <span title={member.reason}>{SKIP_REASON[member.reason] ?? member.reason}</span>
+        ) : member.detail !== undefined ? (
+          <span title={member.detail}>{DONE_DETAIL[member.detail] ?? member.detail}</span>
         ) : member.error !== undefined ? (
           <span className="text-status-error" title={member.error.message}>
             {member.error.name}: {member.error.message}

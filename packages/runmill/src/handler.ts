@@ -36,7 +36,7 @@ import {
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
 import { resolveEnvInfo } from "./env";
-import { destroyEnvironment } from "./environments";
+import { destroyEnvironment, destroyEnvironmentStatus } from "./environments";
 import { allRegisteredTasks, getRegisteredTask } from "./registry";
 import {
   mintPublicToken,
@@ -963,12 +963,29 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           400
         );
       }
-      const summary = await destroyEnvironment(name, {
+      // The walk runs on its own object and its own alarm, so this returns
+      // the handle rather than the result. 202 says exactly that: accepted,
+      // not finished. `GET` on the same path is where the result appears.
+      const handle = await destroyEnvironment(name, {
         confirm: name,
         since: body.since,
         env: vars,
       });
-      return json({ environment: name, summary });
+      return json(handle, 202);
+    }
+
+    // GET /api/environments/:name/destroy reports how far that walk has got:
+    // the phase, the counts by kind, and a cursor while it is still running.
+    // 404 means nobody ever asked to destroy this environment, which is a
+    // different answer from a walk that found nothing.
+    if ((m = /^\/api\/environments\/([^/]+)\/destroy$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const name = decodeURIComponent(m[1]!);
+      const destroy = await destroyEnvironmentStatus(name, { env: vars });
+      if (destroy === undefined) {
+        return json({ error: `"${name}" has never been destroyed` }, 404);
+      }
+      return json({ destroy });
     }
 
     // GET /api/schedules combines registered schedules with their current state.

@@ -10,6 +10,7 @@ import {
   task, queue, schedule, createRunmill, createRunmillHandler, withRunmill,
   logger, metadata, wait, stream, batch,
   runs, queues, schedules, reconcileSchedules, destroyEnvironment,
+  destroyEnvironmentStatus, awaitEnvironmentDestroy,
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
   AbortRunError, EngineError, StepError, WaitpointTimeoutError,
@@ -447,8 +448,9 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
 | `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. |
-| `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. |
-| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string }` | completed `"14d"`, failed `"60d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. |
+| `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
+| `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
+| `destroy` | `{ tickCalls?: number }` | `{ tickCalls: 100 }` | Durable Object calls one environment-destroy tick may make, counting index reads and object wipes alike. Lowering it makes a destroy take more ticks rather than less work. A value that is not a whole number of at least 1 throws `EngineError`. |
 | `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, and `queue.depth` events. A throttled rule combines repeat events into a digest. |
 | `payloads` | `{ spillTo: string; threshold?: number }` | none | R2 binding that stores trigger payloads, run outputs, and step results larger than `threshold` serialized bytes, which defaults to `131_072` (128 KiB). `createRunmill` throws `EngineError` for an empty `spillTo` or a `threshold` that is not a whole number of at least 1. |
 | `logs` | `{ keep?: number }` | `{ keep: 2_000 }` | Newest log lines each run keeps; older lines drop as new ones arrive. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
@@ -1841,36 +1843,85 @@ Task and schedule `enabled` functions receive this object.
 function destroyEnvironment(
   envName: string,
   opts: DestroyEnvironmentOptions
-): Promise<DestroyEnvironmentSummary>
+): Promise<DestroyHandle>
 ```
 
-Wipes the stored state of one environment: its runs, tags, waitpoint token
-directories, schedules, queue shards, run index, and alert hub. Queues pause
-first so nothing new dispatches, runs go before their queues, and the alert hub
-goes last because it holds the only enumeration of the environment's dynamic
-schedules. Every step is idempotent, so an interrupted call can be repeated.
+Starts retiring one environment: its runs, tags, waitpoint token objects,
+schedules, queue shards, run index, alert hub, and its batches and bulk actions
+with their directories. Queues pause first so nothing new dispatches, runs go
+before their queues, and the alert hub goes last because it holds the only
+enumeration of the environment's dynamic schedules.
+
+The call returns a handle as soon as the work is written down. The walk itself
+runs on an object of its own, `${env}:destroyer:hub`, doing a bounded slice per
+alarm tick, which is what lets it retire an environment of any size: a request
+may make only 1,000 subrequests, and a run costs about two.
 
 `envName` is the environment that gets destroyed. The bindings only supply the
 Durable Object namespace, so any deployment can retire any environment that
 shares its namespace.
 
 ```ts
-const summary = await destroyEnvironment("feature-checkout", {
+const handle = await destroyEnvironment("feature-checkout", {
   confirm: "feature-checkout",
   env,
   since: "30d",
 });
+// { environment: "feature-checkout", destroyId: "destroy_01m...", status: "running", started: true }
 ```
 
+A second call while a walk is running returns that walk's handle with
+`started: false` rather than starting a second one. Calling it again after a
+walk finished starts a fresh one, which is safe: every step is idempotent, so a
+walk over an environment that is already mostly empty costs only what is left.
+
 Two limits are worth stating plainly. Runs whose last status change falls
-outside `since`, and the token directories of runs that retention already
-removed, are not found; they age out on their own retention periods. And
-"destroy" means emptying stored state: Cloudflare has no API for deleting an
-object identity, so the objects survive as empty ones that never bill until
-something addresses them again.
+outside `since`, and the token objects of runs that retention already removed,
+are not found; they age out on their own retention periods. And "destroy" means
+emptying stored state: Cloudflare has no API for deleting an object identity, so
+the objects survive as empty ones that never bill until something addresses them
+again. The destroyer is the one object left holding anything, because it is the
+thing doing the destroying, and what it holds is the receipt.
 
 See [Environments](/docs/guides/environments) for the full ordering and the
 guarded HTTP route.
+
+### destroyEnvironmentStatus
+
+```ts
+function destroyEnvironmentStatus(
+  envName: string,
+  opts?: { env?: unknown }
+): Promise<DestroyProgress | undefined>
+```
+
+How far a destroy has got. `undefined` when this environment was never asked to
+destroy itself, which is a different answer from a walk that found nothing.
+Reading does not start one.
+
+### awaitEnvironmentDestroy
+
+```ts
+function awaitEnvironmentDestroy(
+  envName: string,
+  opts: AwaitDestroyOptions
+): Promise<DestroyProgress>
+```
+
+Starts a destroy and waits for it to finish, returning the final progress. This
+is a loop over the two calls above and nothing more: the walk is driven by its
+own alarm either way. Each poll nudges the object as well as reading it, so an
+alarm lost to a platform hiccup costs a poll interval rather than stalling the
+walk. It throws once `timeoutMs` passes, and the walk keeps going.
+
+```ts
+const final = await awaitEnvironmentDestroy("feature-checkout", {
+  confirm: "feature-checkout",
+  env,
+  since: "30d",
+});
+// final.destroyed => { runs: 412, queues: 3, schedules: 1, tags: 7, ... }
+```
 
 ### DestroyEnvironmentOptions
 
@@ -1888,16 +1939,75 @@ interface DestroyEnvironmentOptions {
 | `env` | Worker bindings, when the call runs outside `withRunmill` |
 | `since` | How far back to walk the run index, `"90d"` by default |
 
-### DestroyEnvironmentSummary
+### AwaitDestroyOptions
 
 ```ts
-interface DestroyEnvironmentSummary {
+interface AwaitDestroyOptions extends DestroyEnvironmentOptions {
+  timeoutMs?: number;
+  pollMs?: number;
+}
+```
+
+| Field | Description |
+|---|---|
+| `timeoutMs` | Give up waiting after this long, five minutes by default. The walk continues |
+| `pollMs` | How often to read progress, 250 ms by default |
+
+### DestroyHandle
+
+```ts
+interface DestroyHandle {
+  environment: string;
+  destroyId: string;
+  status: DestroyStatus;
+  started: boolean;
+}
+```
+
+`started` is `false` when the call joined a walk already running.
+
+### DestroyProgress
+
+```ts
+interface DestroyProgress {
+  environment: string;
+  destroyId: string;
+  status: "running" | "completed" | "failed";
+  phase: DestroyPhase;
+  matched: number;
+  destroyed: DestroyCounts;
+  since: number;
+  until: number;
+  cursor?: string;
+  ticks: number;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
+```
+
+`matched` is how many run ids the index walk has named so far. `cursor` is where
+the walk will resume, and is absent once it is done. `ticks` counts the alarm
+ticks the walk has taken.
+
+`phase` runs through `pausing`, `runs`, `tokens`, `tags`, `schedules`, `queues`,
+`index`, `objects`, and `done`, in that order. The order is what keeps a queue
+from re-dispatching a half-deleted run and a due schedule from enqueueing into a
+queue that is about to be wiped.
+
+### DestroyCounts
+
+```ts
+interface DestroyCounts {
   runs: number;
   queues: number;
   schedules: number;
   tags: number;
   tokens: number;
   indexBuckets: number;
+  batches: number;
+  bulks: number;
 }
 ```
 

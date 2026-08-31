@@ -8,15 +8,18 @@ import { env, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { scheduleDOName, type ScheduleState } from "@runmill/engine";
 import {
+  awaitEnvironmentDestroy,
   batches,
   createRunmillHandler,
   destroyEnvironment,
+  destroyEnvironmentStatus,
   queues,
   runs,
   schedules,
   wait,
   type BatchId,
-  type DestroyEnvironmentSummary,
+  type DestroyHandle,
+  type DestroyProgress,
 } from "../src/index";
 import { batchEcho, expense, heartbeat, sendDigest, sendReceipt } from "./fixtures/worker";
 
@@ -96,7 +99,7 @@ async function seed(envName: string): Promise<Seeded> {
 
   const canceled = await expense.trigger({ key: `${envName}-canceled`, amount: 20 }, { env: vars });
   await waitForStatus(canceled.runId, "waiting", vars);
-  expect(await runs.cancel(canceled.runId, { env: vars })).toEqual({ canceled: true });
+  expect(await runs.cancel(canceled.runId, { env: vars })).toMatchObject({ canceled: true });
 
   await heartbeat.reconcile(vars);
   await schedules.create(sendDigest, {
@@ -124,11 +127,15 @@ describe("destroyEnvironment", () => {
     const seeded = await seed(envName);
     const { vars } = seeded;
 
-    const summary = await destroyEnvironment(envName, {
+    const final = await awaitEnvironmentDestroy(envName, {
       confirm: envName,
       env: vars,
       since: "2h",
     });
+    expect(final.status).toBe("completed");
+    expect(final.phase).toBe("done");
+    expect(final.cursor).toBeUndefined();
+    const summary = final.destroyed;
     expect(summary.runs).toBeGreaterThanOrEqual(3);
     expect(summary.tags).toBeGreaterThanOrEqual(1);
     expect(summary.tokens).toBeGreaterThanOrEqual(2);
@@ -136,6 +143,9 @@ describe("destroyEnvironment", () => {
     expect(summary.schedules).toBeGreaterThanOrEqual(2);
     expect(summary.queues).toBeGreaterThanOrEqual(2);
     expect(summary.indexBuckets).toBeGreaterThan(0);
+    // The walk names every run it destroys before it destroys it, so the two
+    // agree unless something was already gone.
+    expect(final.matched).toBeGreaterThanOrEqual(summary.runs);
 
     expect(await runs.list({ env: vars, since: "2h", limit: 100 })).toEqual([]);
     expect(await runs.get(seeded.completedRunId, { env: vars })).toBeUndefined();
@@ -184,12 +194,57 @@ describe("destroyEnvironment", () => {
     const run = await sendReceipt.trigger({ orderId: `${envName}-twice`, to: "a@b.c" }, { env: vars });
     await run.result({ timeoutMs: 10_000 });
 
-    const first = await destroyEnvironment(envName, { confirm: envName, env: vars, since: "2h" });
-    expect(first.runs).toBe(1);
-    expect(first.queues).toBe(1);
+    const first = await awaitEnvironmentDestroy(envName, {
+      confirm: envName,
+      env: vars,
+      since: "2h",
+    });
+    expect(first.destroyed.runs).toBe(1);
+    expect(first.destroyed.queues).toBe(1);
 
+    const second = await awaitEnvironmentDestroy(envName, {
+      confirm: envName,
+      env: vars,
+      since: "2h",
+    });
+    expect(second.status).toBe("completed");
+    expect(second.destroyed).toMatchObject({
+      runs: 0,
+      queues: 0,
+      schedules: 0,
+      tags: 0,
+      tokens: 0,
+    });
+  }, 45_000);
+});
+
+describe("destroy progress", () => {
+  it("reports nothing for an environment nobody asked to destroy", async () => {
+    const envName = freshEnv();
+    expect(await destroyEnvironmentStatus(envName, { env: varsFor(envName) })).toBeUndefined();
+    const res = await api(`/api/environments/${envName}/destroy`);
+    expect(res.status).toBe(404);
+  });
+
+  it("returns the walk in flight rather than starting a second one", async () => {
+    const envName = freshEnv();
+    const vars = varsFor(envName);
+    const run = await sendReceipt.trigger({ orderId: `${envName}-once`, to: "a@b.c" }, { env: vars });
+    await run.result({ timeoutMs: 10_000 });
+
+    const first = await destroyEnvironment(envName, { confirm: envName, env: vars, since: "2h" });
     const second = await destroyEnvironment(envName, { confirm: envName, env: vars, since: "2h" });
-    expect(second).toMatchObject({ runs: 0, queues: 0, schedules: 0, tags: 0, tokens: 0 });
+    expect(first.started).toBe(true);
+    expect(second.started).toBe(false);
+    expect(second.destroyId).toBe(first.destroyId);
+
+    const final = await awaitEnvironmentDestroy(envName, {
+      confirm: envName,
+      env: vars,
+      since: "2h",
+    });
+    expect(final.destroyId).toBe(first.destroyId);
+    expect(final.status).toBe("completed");
   }, 45_000);
 });
 
@@ -230,13 +285,24 @@ describe("POST /api/environments/:name/destroy", () => {
       method: "POST",
       body: JSON.stringify({ confirm: envName, since: "2h" }),
     });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as {
-      environment: string;
-      summary: DestroyEnvironmentSummary;
-    };
+    // Accepted, not finished: the walk runs on its own object.
+    expect(res.status).toBe(202);
+    const body = (await res.json()) as DestroyHandle;
     expect(body.environment).toBe(envName);
-    expect(body.summary.runs).toBe(1);
+    expect(body.started).toBe(true);
+    expect(body.status).toBe("running");
+
+    const status = await api(`/api/environments/${envName}/destroy`);
+    expect(status.status).toBe(200);
+    const { destroy } = (await status.json()) as { destroy: DestroyProgress };
+    expect(destroy.destroyId).toBe(body.destroyId);
+
+    const final = await awaitEnvironmentDestroy(envName, {
+      confirm: envName,
+      env: vars,
+      since: "2h",
+    });
+    expect(final.destroyed.runs).toBeGreaterThanOrEqual(1);
     expect(await runs.get(run.runId, { env: vars })).toBeUndefined();
 
     // The environment serving the request kept its own state.

@@ -101,35 +101,39 @@ bun packages/runmill/bench/readplane.ts --seconds=600
 bun packages/runmill/bench/soak.ts --minutes=20 --rate=2
 bun packages/runmill/bench/sweep.ts --since=6h
 
-# Cleanup. Leaves the Worker deployed.
+# Cleanup. Leaves the Worker deployed. Follows the walk and prints the curve.
 bun packages/runmill/bench/destroy.ts --since=6h
 ```
 
-## Cleanup does not scale, and that is a finding rather than a bug in this harness
+## Cleanup
 
-`destroy.ts` calls `POST /api/environments/:name/destroy`, which deletes every
-object it finds **inside the request that called it**. That request has the
-usual 1,000 subrequest budget, so at roughly two subrequests per run it clears
-about 450 runs and then dies. It does not return a partial summary or a cursor,
-so the response tells you nothing about how far it got.
+This was a finding of round 3 and is now a fixed one. It is worth recording
+what it was, because the shape of the fix is the interesting part.
 
-After a full round this directory leaves behind tens of thousands of runs, and
-clearing them by repeated destroy calls takes hours. Do this instead:
+`destroy.ts` calls `POST /api/environments/:name/destroy`. That route used to
+delete every object it found **inside the request that called it**, against the
+usual 1,000 subrequest budget, so at roughly two subrequests per run it cleared
+about 450 runs and then died. It returned neither a partial summary nor a
+cursor, so the response said nothing about how far it got. Clearing a round's
+worth of runs meant calling it in a loop for hours and counting the runs
+yourself.
 
-1. **Pause every queue first**, so nothing creates new work under the sweep.
-   Otherwise a slow queue with a backlog keeps starting runs faster than the
-   sweep deletes them.
-2. Either let retention expire the data on its own (14 days for completed runs
-   by default), or call destroy in a loop and watch the run count yourself
-   rather than trusting the response.
-3. If the Worker is genuinely finished with, `wrangler delete --name
-   runmill-bench` removes the Worker, its Durable Object namespace, and every
-   object in it at once, which is the only fast way to empty it.
+The walk now runs on an object of its own and ticks on its own alarm, the way
+batches and bulk actions already did. The route answers in milliseconds with a
+handle, `GET` on the same path reports the phase and the counts by kind, and
+`destroy.ts` follows that to the end and prints the curve. It pauses every queue
+itself before it deletes anything, so the old instruction to pause them first no
+longer applies.
 
-Passing a wide `since` makes the first call worse rather than better: the
-default 90 days is about 8,640 bucket-shard targets to walk before any deleting
-starts, and a call that wide returns a bare
-`500 {"error":"Network connection lost."}`.
+A wide `since` is now a number of ticks rather than a number of subrequests in
+one request. The default 90 days is about 8,640 bucket-shard targets, which the
+walk gets through at a hundred object calls a tick; a narrower window is simply
+faster. Pass one that covers your data.
+
+If the Worker is genuinely finished with, `wrangler delete --name runmill-bench`
+removes the Worker, its Durable Object namespace, and every object in it at
+once, which is still the fastest way to empty it and the only way to stop paying
+for the name.
 
 `RUNMILL_BENCH_URL` overrides the origin and `RUNMILL_BENCH_KEY_FILE`
 overrides the key path, so the same drivers work against any deployment.

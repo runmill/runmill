@@ -75,7 +75,7 @@ describe("cancel", () => {
     });
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
 
-    expect(await runStub(runId).cancel()).toEqual({ canceled: true });
+    expect(await runStub(runId).cancel()).toMatchObject({ canceled: true, pending: false });
     const canceled = await runStub(runId).getState();
     expect(canceled.status).toBe("canceled");
     expect(canceled.error?.name).toBe("RunCanceled");
@@ -114,7 +114,8 @@ describe("cancel", () => {
   it("records a cancel before start and refuses to run the task", async () => {
     const runId: RunId = `run_virgin-${testEnv}`;
     const before = counters["drip.a"] ?? 0;
-    expect(await runStub(runId).cancel()).toEqual({ canceled: true });
+    // No object holds this run, so the cancel is a record rather than a stop.
+    expect(await runStub(runId).cancel()).toEqual({ canceled: true, pending: true });
 
     const started = await runStub(runId).start({
       env: testEnv,
@@ -130,8 +131,10 @@ describe("cancel", () => {
 
   it("reports false on a second cancel and on a settled run", async () => {
     const runId: RunId = `run_twice-${testEnv}`;
-    expect(await runStub(runId).cancel()).toEqual({ canceled: true });
-    expect(await runStub(runId).cancel()).toEqual({ canceled: false });
+    expect(await runStub(runId).cancel()).toEqual({ canceled: true, pending: true });
+    // The record is already there, so the second call changed nothing. The
+    // cancel still stands, which is what `pending` keeps saying.
+    expect(await runStub(runId).cancel()).toEqual({ canceled: false, pending: true });
 
     const q = queueStub("simple");
     const done = await q.enqueue({
@@ -141,7 +144,7 @@ describe("cancel", () => {
       payload: payload({ n: 2 }),
     });
     await waitFor(() => runStub(done.runId).getState(), (s) => s.status === "completed");
-    expect(await runStub(done.runId).cancel()).toEqual({ canceled: false });
+    expect(await runStub(done.runId).cancel()).toMatchObject({ canceled: false, pending: false });
     expect((await runStub(done.runId).getState()).status).toBe("completed");
   });
 
@@ -179,7 +182,7 @@ describe("cancel", () => {
     const childRunId = children[0]!.runId;
     await waitFor(() => runStub(childRunId).getState(), (s) => s.status === "waiting");
 
-    expect(await runStub(childRunId).cancel()).toEqual({ canceled: true });
+    expect(await runStub(childRunId).cancel()).toMatchObject({ canceled: true, pending: false });
     const parent = await waitFor(
       () => runStub(runId).getState(),
       (s) => s.status === "completed" || s.status === "failed"

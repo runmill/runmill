@@ -212,7 +212,9 @@ describe("bulk selection actions", () => {
     const done = await start("simple", { n: 3 });
     await settled(done);
     // A well-formed id nothing ever started, which is what a stale selection
-    // or a typo looks like.
+    // or a typo looks like. The cancel is planted on it all the same, because
+    // the action cannot tell that id apart from one whose run is still sitting
+    // in a queue, and getting the queued one right is what matters.
     const missing = newRunId();
 
     const bulkId = await startBulk("cancel", { runIds: [...live, done, missing] });
@@ -221,8 +223,8 @@ describe("bulk selection actions", () => {
     expect(record.status).toBe("completed");
     expect(record.source).toBe("selection");
     expect(record.matched).toBe(4);
-    expect(record.done).toBe(2);
-    expect(record.skipped).toBe(2);
+    expect(record.done).toBe(3);
+    expect(record.skipped).toBe(1);
     expect(record.failed).toBe(0);
     expect(record.pending).toBe(0);
     // No name was supplied, so the label comes from the kind and the count.
@@ -237,8 +239,11 @@ describe("bulk selection actions", () => {
     }
     expect(members[2]!.outcome).toBe("skipped");
     expect(members[2]!.reason).toBe("already-terminal");
-    expect(members[3]!.outcome).toBe("skipped");
-    expect(members[3]!.reason).toBe("run-not-found");
+    // Done, with the detail saying the cancel is a record waiting for a
+    // dispatch rather than a run that was stopped.
+    expect(members[3]!.outcome).toBe("done");
+    expect(members[3]!.detail).toBe("canceled-before-start");
+    expect(members[3]!.reason).toBeUndefined();
 
     for (const runId of live) {
       expect((await snapshotOf(runId)).status).toBe("canceled");
@@ -256,8 +261,8 @@ describe("bulk selection actions", () => {
       kind: "cancel",
       status: "completed",
       matched: 4,
-      done: 2,
-      skipped: 2,
+      done: 3,
+      skipped: 1,
       failed: 0,
       displayName: "Cancel 4 runs",
     });
@@ -309,16 +314,20 @@ describe("bulk selection actions", () => {
     expect((await snapshotOf(runId)).status).toBe("canceled");
   });
 
-  it("skips a missing run without stalling the targets behind it", { timeout: 30_000 }, async () => {
+  it("plants a record on an unknown id without stalling the targets behind it", { timeout: 30_000 }, async () => {
     const missing = [newRunId(), newRunId()];
     const live = await parked("after-missing");
     const bulkId = await startBulk("cancel", { runIds: [...missing, live] });
     const record = await finished(bulkId);
     expect(record.status).toBe("completed");
     expect(record.failed).toBe(0);
-    expect(record.skipped).toBe(2);
-    expect(record.done).toBe(1);
+    expect(record.skipped).toBe(0);
+    expect(record.done).toBe(3);
     expect((await snapshotOf(live)).status).toBe("canceled");
+    const { members } = await membersOf(bulkId);
+    for (const member of members.slice(0, 2)) {
+      expect(member.detail).toBe("canceled-before-start");
+    }
   });
 
   it("creating the same action twice resolves it once", { timeout: 30_000 }, async () => {

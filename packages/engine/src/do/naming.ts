@@ -17,7 +17,8 @@ export type DORole =
   | "batch"
   | "batchdir"
   | "bulk"
-  | "bulkdir";
+  | "bulkdir"
+  | "destroyer";
 
 export interface ParsedDOName {
   env: string;
@@ -125,6 +126,20 @@ export const bulkDOName = (env: string, bulkId: BulkId) => `${env}:bulk:${bulkId
  * roles separate keeps the two objects' schemas and lifetimes apart.
  */
 export const bulkDirDOName = (env: string) => `${env}:bulkdir:hub`;
+/**
+ * Name the object that retires this environment: the walk's cursor, its
+ * counters, and the queues, schedules, tags, and tokens it still has to reach.
+ *
+ * One object per environment is what makes a second destroy of an environment
+ * already being destroyed join the walk in flight instead of forking a second
+ * one. Nothing else needs a lock, because two callers addressing one object are
+ * already serialized by it.
+ *
+ * It is also the one object a destroy leaves behind, holding the receipt of
+ * what it wiped. `destroyer` shares no prefix with any other role, so it needs
+ * no special ordering in the parse.
+ */
+export const destroyerDOName = (env: string) => `${env}:destroyer:hub`;
 
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
@@ -136,7 +151,7 @@ export function parseDOName(name: string): ParsedDOName {
   // role is a prefix of another, so the rest of the alternation may stay in any
   // order.
   const m =
-    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk):(.+)$/.exec(
+    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

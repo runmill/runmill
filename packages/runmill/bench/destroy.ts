@@ -8,10 +8,16 @@
  * it is deliberately not done here, because a script that can delete a
  * deployment is a script that will eventually delete the wrong one.
  *
- * The destroy is confirmed rather than trusted. The route returns a summary of
- * what it removed, and a summary is a claim; the check afterwards is a fresh
- * read of the runs list, the batch directory, the bulk directory, the
- * waitpoint directory, and every queue's depth.
+ * The destroy is asynchronous: the route writes down the work and answers with
+ * a handle in milliseconds, and the walk runs on its own object at its own
+ * pace. So this driver starts it, follows the status route until it settles,
+ * and prints the curve on the way, which is the only honest way to report the
+ * wall clock of a job nobody is holding a request open for.
+ *
+ * The result is confirmed rather than trusted. The walk's own counts are a
+ * claim; the check afterwards is a fresh read of the runs list, the batch
+ * directory, the bulk directory, the waitpoint directory, and every queue's
+ * depth.
  */
 import { errorTally, harness } from "./lib/harness";
 import { round, sleep } from "./lib/stats";
@@ -22,6 +28,10 @@ const arg = (name: string, fallback: string): string => {
 };
 
 const SINCE = arg("since", "90d");
+/** How often the status route is read while the walk runs. */
+const POLL_MS = Number(arg("poll", "5000"));
+/** How long this driver watches before it stops watching and says so. */
+const MAX_WAIT_MS = Number(arg("wait", "3600000"));
 
 const h = harness("destroy");
 const { api, log } = h;
@@ -59,15 +69,49 @@ async function main(): Promise<void> {
   log(`destroying "${name}" with since=${SINCE}`);
   const startedAt = Date.now();
   const res = await api.destroy(name, SINCE);
-  const ms = Date.now() - startedAt;
+  const acceptedMs = Date.now() - startedAt;
   if (!res.ok || res.body === undefined) {
-    log(`destroy failed after ${round(ms)}ms: ${res.kind}`);
-    h.save("results.json", { before, failed: res.kind, ms, errors: errorTally(api) });
+    log(`destroy was not accepted after ${round(acceptedMs)}ms: ${res.kind}`);
+    h.save("results.json", { before, failed: res.kind, ms: acceptedMs, errors: errorTally(api) });
     process.exit(1);
   }
-  log(`destroy returned in ${round(ms)}ms: ${JSON.stringify(res.body.summary)}`);
+  log(
+    `accepted in ${round(acceptedMs)}ms: ${res.body.destroyId} ` +
+      `(started=${res.body.started})`
+  );
 
-  // Directory rows and index buckets settle a moment after the sweep returns.
+  // The curve, sampled while the walk runs. Each sample is one cheap read of
+  // the status route, which is deliberately not part of the work.
+  const curve: Array<{ atMs: number; phase: string; ticks: number; runs: number }> = [];
+  let final = undefined as undefined | Awaited<ReturnType<typeof api.destroyStatus>>["body"];
+  for (;;) {
+    await sleep(POLL_MS);
+    const status = await api.destroyStatus(name);
+    if (!status.ok || status.body === undefined) {
+      log(`status read failed: ${status.kind}`);
+      continue;
+    }
+    const d = status.body.destroy;
+    const atMs = Date.now() - startedAt;
+    curve.push({ atMs, phase: d.phase, ticks: d.ticks, runs: d.destroyed.runs ?? 0 });
+    log(
+      `${round(atMs / 1000)}s phase=${d.phase} ticks=${d.ticks} ` +
+        `matched=${d.matched} destroyed=${JSON.stringify(d.destroyed)}`
+    );
+    if (d.status !== "running") {
+      final = status.body;
+      break;
+    }
+    if (atMs > MAX_WAIT_MS) {
+      log(`giving up watching after ${round(atMs / 1000)}s; the walk keeps going`);
+      final = status.body;
+      break;
+    }
+  }
+  const ms = Date.now() - startedAt;
+  const walk = final!.destroy;
+
+  // Directory rows settle a moment after the walk reports done.
   await sleep(5000);
   const after = await census("after");
 
@@ -75,8 +119,14 @@ async function main(): Promise<void> {
   const results = {
     environment: name,
     since: SINCE,
+    acceptedMs,
     destroyMs: ms,
-    summary: res.body.summary,
+    destroyId: walk.destroyId,
+    status: walk.status,
+    ticks: walk.ticks,
+    matched: walk.matched,
+    summary: walk.destroyed,
+    curve,
     before,
     after,
     emptied: leftovers.length === 0,
@@ -89,8 +139,10 @@ async function main(): Promise<void> {
     "## Environment destroy",
     "",
     `Environment: ${name}`,
-    `Destroy call: ${round(ms)}ms`,
-    `Summary: ${JSON.stringify(res.body.summary)}`,
+    `Handle returned in: ${round(acceptedMs)}ms`,
+    `Walk: ${walk.status} after ${round(ms / 1000)}s and ${walk.ticks} ticks`,
+    `Matched: ${walk.matched}`,
+    `Summary: ${JSON.stringify(walk.destroyed)}`,
     `Before: ${JSON.stringify(before)}`,
     `After: ${JSON.stringify(after)}`,
     "",

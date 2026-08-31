@@ -574,6 +574,116 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE batch_meta ADD COLUMN reconcile_cursor INTEGER NOT NULL DEFAULT 0`);
     },
   },
+  {
+    to: 20,
+    describe: "dispatch acknowledgement, bulk member detail, and the environment destroyer",
+    up: (sql) => {
+      // 1. A queue leases an item and then starts its run without awaiting the
+      //    call, because awaiting it from the queue would block the release and
+      //    finish callbacks that same call makes and the two objects would
+      //    deadlock. The cost is that a dispatch which never arrives is
+      //    invisible: the lease says this queue tried, never that the run
+      //    began, so a lost dispatch looks exactly like a run quietly working
+      //    and only the full lease timeout could tell them apart.
+      //
+      //    This column is the missing half. It is set once the queue has
+      //    evidence the run object exists, which a run gives for free whenever
+      //    it parks or asks for its slot back, and otherwise by a single read
+      //    the queue makes after a short interval. An unacknowledged lease past
+      //    that interval is a lost dispatch with near certainty, and starting
+      //    the run again is the whole repair.
+      //
+      //    Items written before v20 start at zero, which costs each one that is
+      //    still executing at the upgrade a single read and nothing after that.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN dispatch_ack INTEGER NOT NULL DEFAULT 0`);
+      // 2. The scan asks for executing items that are unacknowledged and past
+      //    due, ordered oldest first, and it runs on every dispatch. Without an
+      //    index that is a scan of every executing item on the shard on every
+      //    pass. With it, a queue whose dispatches are all landing reads the
+      //    front of the index, finds nothing, and makes no calls at all, which
+      //    is the property that keeps the healthy path free.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_unacked ON queue_item (state, dispatch_ack, leased_at)`
+      );
+      // 3. A bulk cancel now plants a cancellation record on a target that has
+      //    no object yet, instead of recording it as a run it could not find.
+      //    Those targets are done: the record is committed and the dispatch
+      //    cannot miss it. They are not done in the same way as a run that was
+      //    stopped mid-flight, though, because the run still reads as pending
+      //    until its queue reaches it, and an operator looking at the action
+      //    deserves to be told which kind of done they have. `reason` cannot
+      //    carry it: that column says why a member was skipped, and these
+      //    members were not skipped.
+      //
+      //    Members written before v20 leave it NULL, which is what every member
+      //    that is not a cancel-before-start holds anyway.
+      sql.exec(`ALTER TABLE bulk_member ADD COLUMN detail TEXT`);
+      // 4. Retiring an environment is a walk over every object it owns, and
+      //    that walk does not fit in one request. Done inline it cleared about
+      //    450 runs before the subrequest ceiling stopped it, and returned an
+      //    error rather than a summary, so the caller could not even tell how
+      //    far it got. These two tables move the walk onto an object that ticks
+      //    on its own alarm, which is what batches and bulk actions already do
+      //    with work whose size nobody should hold a request open for.
+      //
+      //    One row, pinned to id 1: the object is the walk, so a second row
+      //    would mean two walks in one place. A destroy that arrives while one
+      //    is running joins it instead, and that check is a read of this row.
+      //
+      //    The counters are kept rather than derived because the objects they
+      //    count are gone by the time anyone reads them. A cursor of bucket,
+      //    shard, and run id is what lets the run walk resume mid-bucket after
+      //    a reset, and the phase is what orders everything else.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS destroy_meta (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          destroy_id TEXT NOT NULL,
+          status TEXT NOT NULL,
+          phase TEXT NOT NULL,
+          since_ms INTEGER NOT NULL,
+          until_ms INTEGER NOT NULL,
+          first_bucket INTEGER NOT NULL,
+          last_bucket INTEGER NOT NULL,
+          cursor_bucket INTEGER NOT NULL,
+          cursor_shard INTEGER NOT NULL,
+          cursor_run TEXT,
+          matched INTEGER NOT NULL DEFAULT 0,
+          runs INTEGER NOT NULL DEFAULT 0,
+          queues INTEGER NOT NULL DEFAULT 0,
+          schedules INTEGER NOT NULL DEFAULT 0,
+          tags INTEGER NOT NULL DEFAULT 0,
+          tokens INTEGER NOT NULL DEFAULT 0,
+          index_buckets INTEGER NOT NULL DEFAULT 0,
+          batches INTEGER NOT NULL DEFAULT 0,
+          bulks INTEGER NOT NULL DEFAULT 0,
+          ticks INTEGER NOT NULL DEFAULT 0,
+          error TEXT,
+          started_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          finished_at INTEGER
+        )`);
+      // 5. The work list. Queues and schedules are known when the walk starts;
+      //    tags and waitpoint tokens are discovered from the runs themselves
+      //    and only the run knows about them, so they have to be written down
+      //    as they are found or they are lost when the run's storage goes.
+      //
+      //    The primary key is what deduplicates: ten thousand runs carrying the
+      //    same tag record it once, and a token two runs waited on is wiped
+      //    once. `done` is what makes a tick resumable, because a tick that
+      //    wipes half a list and then ends must not start that list again.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS destroy_target (
+          kind TEXT NOT NULL,
+          key TEXT NOT NULL,
+          done INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (kind, key)
+        )`);
+      // 6. Every drain reads "the next few targets of this kind that are not
+      //    done", so that is the index. Without it a list of a hundred thousand
+      //    tags is re-scanned from the top on every tick.
+      sql.exec(`CREATE INDEX IF NOT EXISTS destroy_target_todo ON destroy_target (kind, done)`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

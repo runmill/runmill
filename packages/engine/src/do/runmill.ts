@@ -33,7 +33,7 @@ import {
 } from "./trace";
 import { serializeError, type SerializedError } from "../serialize";
 import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
-import { retryDOCall } from "../retry-call";
+import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
   chaosArmed,
   chaosWrap,
@@ -50,6 +50,7 @@ import {
   BATCH_DIRECTORY_CAP,
   batchDirectoryRow,
   batchListLimit,
+  MAX_BATCH_LIST_LIMIT,
   batchOutcomeLimit,
   type BatchDirectoryRow,
   type BatchDirectoryStatus,
@@ -68,6 +69,7 @@ import {
   BULK_CLOCK_SLACK_MS,
   BULK_DEFAULT_WINDOW_MS,
   BULK_DIRECTORY_CAP,
+  BULK_LIST_LIMIT_MAX,
   BULK_RESOLVE_SLICE,
   BULK_SCAN_PAGE,
   type BulkDirectoryRow,
@@ -77,10 +79,23 @@ import {
   type BulkMemberRow,
   type BulkOutcome,
   type BulkRecord,
+  type BulkDoneDetail,
   type BulkSkipReason,
   type BulkSource,
   type BulkStatus,
 } from "../bulk";
+import {
+  DESTROY_FAIL_ATTEMPTS,
+  DESTROY_FAIL_BACKOFF_MS,
+  DESTROY_FANOUT,
+  DESTROY_SCAN_PAGE,
+  DESTROY_TICK_CALLS,
+  DESTROY_TICK_MS,
+  type DestroyHandle,
+  type DestroyPhase,
+  type DestroyProgress,
+  type DestroyStatus,
+} from "../destroy";
 import {
   alertDOName,
   batchDirDOName,
@@ -174,6 +189,11 @@ export interface RunmillOptions {
     completedRuns?: DurationInput;
     failedRuns?: DurationInput;
     archiveTo?: string;
+    /**
+     * How long an object holds a cancellation record for a run that was never
+     * dispatched. Defaults to 30 days, the deduplication window.
+     */
+    cancelRecords?: DurationInput;
   };
   /**
    * Alert rules and named delivery channels. `run.failed` fires after the run
@@ -184,6 +204,13 @@ export interface RunmillOptions {
    * as one digest when the throttle window closes.
    */
   alerts?: AlertsConfig;
+  /**
+   * Pacing of an environment destroy. `tickCalls` is how many Durable Object
+   * calls one alarm tick may make, counting index reads and object wipes alike.
+   * It defaults to 100, chosen to keep a tick well inside the subrequest
+   * ceiling; lowering it makes a destroy take more ticks rather than less work.
+   */
+  destroy?: { tickCalls?: number };
   /**
    * Where trigger payloads, run outputs, and step results go when they are
    * larger than `threshold` serialized bytes. `spillTo` names an R2 binding.
@@ -336,6 +363,32 @@ export interface RunDestroyResult {
   tags: string[];
   /** Waitpoint ids that have a token directory object. */
   tokenIds: string[];
+}
+
+/**
+ * What one `cancel()` call did. Callers used to learn this by reading the run
+ * first and cancelling second, which cost two round trips and could not see a
+ * run that had no object yet at all. The call reports enough on its own that
+ * nobody needs the read.
+ */
+export interface RunCancelResult {
+  /**
+   * True when this call is what stopped the run, or what planted the
+   * cancellation record on a run that had not started. False when the run had
+   * already settled, or when the record was already there.
+   */
+  canceled: boolean;
+  /**
+   * True when the object held no run. The call left a cancellation record
+   * instead, and the first dispatch of that run id turns the record into a
+   * canceled run without executing the task. A run id that never existed reads
+   * the same way: the record is planted and expires on its own.
+   */
+  pending: boolean;
+  /** Task of the run, when the object held one. */
+  taskId?: string;
+  /** Status the run held when the call arrived, when the object held one. */
+  status?: RunStatus;
 }
 
 /** Task, payload, and routing needed to start the same work again. */
@@ -570,6 +623,16 @@ function isMissingRunError(err: unknown): boolean {
   );
 }
 
+/**
+ * True when an object of any role holds no state because no call ever reached
+ * it. An environment walk meets this constantly: a deployment that never ran a
+ * bulk action has no bulk directory, and a registered schedule this environment
+ * never reconciled has no object.
+ */
+function isUninitializedError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("not initialized");
+}
+
 /** Read a JSON array tag column, which an untagged run leaves NULL. */
 function tagsColumn(value: unknown): string[] | undefined {
   if (value === null || value === undefined) return undefined;
@@ -619,6 +682,12 @@ interface RunStubApi {
     dequeuedAt?: number;
   }): Promise<RunSnapshot>;
   resume(): Promise<void>;
+  /**
+   * Read the run. The queue uses this once per lease, and only when a lease it
+   * has no acknowledgement for is overdue, to tell a lost dispatch from a run
+   * that is simply taking its time.
+   */
+  getState(): Promise<RunSnapshot>;
   completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
   recordChildren(args: {
     env: string;
@@ -714,7 +783,7 @@ interface BatchStubApi {
 
 /** A run object seen from a batch object, which cancels members through it. */
 interface RunCancelStubApi {
-  cancel(): Promise<{ canceled: boolean }>;
+  cancel(): Promise<RunCancelResult>;
   getState(): Promise<RunSnapshot>;
 }
 
@@ -769,14 +838,159 @@ interface BatchDirectoryStubApi {
   registerBatch(args: { env: string; row: BatchDirectoryRow }): Promise<void>;
 }
 
+/**
+ * Every object the environment destroyer reaches, by the one method it needs
+ * from each. The destroyer calls nothing that the inline walk it replaces did
+ * not already call: the restructure moved where the walk runs, not what it
+ * does to anything it finds.
+ */
+interface DestroySelfStubApi {
+  destroySelf(): Promise<{ destroyed: boolean }>;
+}
+interface RunDestroyStubApi {
+  destroy(): Promise<RunDestroyResult>;
+}
+interface QueuePauseStubApi {
+  pauseQueue(): Promise<QueueStats>;
+}
+interface ScheduleDeleteStubApi {
+  deleteSchedule(): Promise<boolean>;
+}
+interface AlertScheduleListStubApi {
+  listSchedules(args: { env: string }): Promise<string[]>;
+}
+interface BulkDirectoryListStubApi {
+  listBulk(args: { env: string; limit?: number }): Promise<Array<{ bulkId: BulkId }>>;
+}
+interface BatchDirectoryListStubApi {
+  listBatches(args: { env: string; limit?: number }): Promise<Array<{ batchId: BatchId }>>;
+}
+
 /** Concurrency of a queue with no configured limit. */
 export const DEFAULT_CONCURRENCY = 100;
 const DEFAULT_IDEMPOTENCY_TTL_MS = 30 * 86_400_000; // Keep successful deduplication keys for 30 days.
+/**
+ * How long an object that holds only a cancellation record keeps it.
+ *
+ * The record has to outlive the gap between the cancel and the dispatch it is
+ * waiting to stop, and that gap is bounded by how long an item may sit pending
+ * in a queue, which nothing bounds directly. The deduplication window is the
+ * engine's existing answer to the same question: it is how long the engine is
+ * willing to remember a decision about a run id at all. Making the record
+ * shorter than that would mean the engine remembers "this id was already
+ * triggered" for longer than it remembers "and it was canceled", which is the
+ * wrong way round, so the two windows are the same length by default.
+ *
+ * The window matters more now than it did. A bulk cancel plants a record on
+ * every target it is given, so a selection carrying a mistyped id creates an
+ * object holding one row and nothing else. This is what stops those objects
+ * accumulating: the record arms a real-time alarm when it is written, and the
+ * alarm wipes the object's storage the way retention wipes a finished run.
+ */
+const DEFAULT_CANCEL_RECORD_TTL_MS = DEFAULT_IDEMPOTENCY_TTL_MS;
 const DEFAULT_LOG_CAP = 2_000; // Maximum persisted log lines per run.
 const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery uncapped
 const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+/**
+ * Fraction of the lease timeout after which an unacknowledged lease is checked
+ * for a lost dispatch. At the default 60 second lease this is five seconds.
+ *
+ * A dispatch is deliberately not awaited: awaiting a run's first pass from the
+ * queue would block the release and finish callbacks that pass makes, and the
+ * two objects would deadlock on each other's input gate. The cost of that is
+ * that a dispatch which never lands is invisible to the queue, and until now
+ * the only thing that noticed was the lease timeout a full minute later. That
+ * produced the shape the round measured: nothing completes between ten and
+ * fifty-five seconds, then everything arrives at once, and every lost dispatch
+ * holds its concurrency slot for the whole minute.
+ *
+ * Five seconds is chosen to sit well past a healthy dispatch, which is two
+ * object hops on the same colo, and well inside the minute a person waiting on
+ * the run would notice. It is expressed as a fraction rather than a constant so
+ * a deployment that shortens its lease timeout shortens this with it, and so
+ * the test fixtures, which run a one second lease, exercise the same code.
+ */
+const LOST_DISPATCH_DIVISOR = 12;
+/**
+ * Floor on that interval, so a very short configured lease cannot turn the
+ * check into a busy loop.
+ */
+const LOST_DISPATCH_MIN_MS = 50;
+/**
+ * Unacknowledged leases checked per dispatch pass. The scan is ordered oldest
+ * first and stops here, so a queue that lost a burst of dispatches recovers
+ * over several passes instead of spending one pass on all of them. The parked
+ * sweep is bounded the same way and for the same reason.
+ */
+const LOST_DISPATCH_SWEEP_LIMIT = 20;
+/**
+ * Phases of an environment destroy, in the order they run. The order is the
+ * ordering the inline walk documented and is load bearing: queues pause before
+ * anything is deleted, runs go before the queues that would re-dispatch them,
+ * schedules are deactivated before the queues they enqueue into are wiped, and
+ * every directory is read before it is wiped because it is the only enumeration
+ * of what it lists.
+ */
+const DESTROY_PHASES: readonly DestroyPhase[] = [
+  "pausing",
+  "runs",
+  "tokens",
+  "tags",
+  "schedules",
+  "queues",
+  "index",
+  "objects",
+  "done",
+];
+
+/**
+ * What one destroy tick has left to spend: calls, and clock.
+ *
+ * Both are needed and they bound different things. The call budget keeps a tick
+ * inside the subrequest ceiling. The deadline keeps the Durable Object
+ * invocation short, which is a separate hazard: an object held open for tens of
+ * seconds gets reset out from under itself, and a deployed walk met exactly
+ * that.
+ */
+interface DestroyBudget {
+  calls: number;
+  /** Wall clock at which the tick stops taking new work. */
+  until: number;
+}
+
+/** True while a tick may still start more work. */
+const destroyBudgetLeft = (budget: DestroyBudget): boolean =>
+  budget.calls > 0 && Date.now() < budget.until;
+
+/** The destroyer's single row, decoded. */
+interface DestroyMetaRow {
+  destroyId: string;
+  status: DestroyStatus;
+  phase: DestroyPhase;
+  since: number;
+  until: number;
+  firstBucket: number;
+  lastBucket: number;
+  cursorBucket: number;
+  cursorShard: number;
+  cursorRun?: RunId;
+  matched: number;
+  runs: number;
+  queues: number;
+  schedules: number;
+  tags: number;
+  tokens: number;
+  indexBuckets: number;
+  batches: number;
+  bulks: number;
+  ticks: number;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
+}
 /**
  * How far past its recorded resume time a parked item may sit before the queue
  * treats it as stranded and re-kicks it.
@@ -1028,6 +1242,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     failedMs: parseDuration(opts.retention?.failedRuns ?? "60d"),
     archiveTo: opts.retention?.archiveTo,
   };
+  const cancelRecordTtlMs =
+    opts.retention?.cancelRecords === undefined
+      ? DEFAULT_CANCEL_RECORD_TTL_MS
+      : parseDuration(opts.retention.cancelRecords);
   for (const [name, config] of Object.entries(opts.queues ?? {})) {
     const shards = config.shards;
     if (shards === undefined) continue;
@@ -1086,6 +1304,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
     }
   }
+  const destroyTickCalls = opts.destroy?.tickCalls ?? DESTROY_TICK_CALLS;
+  if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 1) {
+    throw new EngineError(
+      `destroy.tickCalls must be a whole number of at least 1 (got ${destroyTickCalls})`
+    );
+  }
   /** Shards configured for a queue, by its base name. */
   const shardsOf = (queue: string) => opts.queues?.[queue]?.shards ?? 1;
   const alertChannels: Record<string, AlertChannel> = opts.alerts?.channels ?? {};
@@ -1109,6 +1333,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #sql: SqlStorage;
     #ready = false;
     #clockOffset = 0;
+    /**
+     * True while an environment destroy tick is running.
+     *
+     * A tick spends most of its time awaiting calls to other objects, and this
+     * object's input gate is open across those awaits: that is the same
+     * property that makes a queue unable to await its own dispatches. So the
+     * alarm and an explicit `kickDestroy` can both be inside a tick at once,
+     * each reading the cursor the other has not written back yet, walking the
+     * same page and counting the same runs twice.
+     *
+     * One flag in memory is enough because one object is one instance: every
+     * call to this destroyer lands here. A reset clears the flag along with the
+     * instance, which is correct, because the tick it was guarding died with it.
+     */
+    #destroyTicking = false;
     #name?: ParsedDOName;
     /**
      * Values fetched back from R2, by object key. Spilled values never change,
@@ -1333,6 +1572,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "alert") await this.#alertAlarm();
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "bulk") await this.#bulkAlarm();
+      else if (role === "destroyer") await this.#destroyAlarm();
       else {
         // Terminal duties first. Retention sits days out, so letting the prune
         // arm run first would push the single run alarm past the duty retry and
@@ -1402,6 +1642,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A bulk action drains on its own alarm for the same reason a batch
       // does, so an advance that deleted one runs the tick it replaced.
       else if (role === "bulk") await this.#bulkAlarm();
+      // An environment destroy is the same shape again: a walk that ticks on
+      // its own alarm, so an advance that deleted one runs the tick it took.
+      else if (role === "destroyer") await this.#destroyAlarm();
       else if (pending !== null) await this.#wake(); // Runs due work or restores the alarm.
     }
 
@@ -1423,6 +1666,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "schedule") await this.#scheduleTick();
       else if (role === "alert") await this.#alertAlarm();
       else if (role === "batch") await this.#batchAlarm();
+      else if (role === "destroyer") await this.#destroyAlarm();
     }
 
     // Run methods
@@ -1547,22 +1791,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Stop a run that has not reached a terminal state. Returns false when the
-     * run already settled, so repeated calls are safe. A run that has not been
-     * dispatched keeps a cancellation record; its first start attempt then
-     * records a canceled run without executing the task.
+     * Stop a run, whether or not it has started. Repeated calls are safe.
+     *
+     * The call never refuses an object that holds nothing. A run id that has
+     * been enqueued but not yet dispatched has no object behind it, and that is
+     * the case a cancel most needs to work: the run is still entirely ahead of
+     * you. Such a call leaves a cancellation record, and the first start
+     * attempt turns it into a canceled run without executing the task.
+     *
+     * This one mechanism serves every caller. The single-run route, a batch
+     * cancelling its members, and a bulk action all reach it, so none of them
+     * has to reimplement cancel-before-start or decide for itself what a
+     * missing object means.
      */
-    async cancel(): Promise<{ canceled: boolean }> {
+    async cancel(): Promise<RunCancelResult> {
       this.#ensure();
       if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("run", "cancel");
       const run = this.#loadRun();
       if (!run) {
-        if (metaGet(this.#sql, "cancel_requested") !== undefined) return { canceled: false };
+        if (metaGet(this.#sql, "cancel_requested") !== undefined) {
+          // The record is already there, so this call changed nothing. The
+          // cancel still stands: whoever planted it gets the credit.
+          return { canceled: false, pending: true };
+        }
         metaSet(this.#sql, "cancel_requested", String(Date.now()));
-        await this.#armPruneAlarm("canceled");
-        return { canceled: true };
+        await this.#armCancelRecordPrune();
+        return { canceled: true, pending: true };
       }
-      if (isTerminalStatus(run.status)) return { canceled: false };
+      if (isTerminalStatus(run.status)) {
+        return { canceled: false, pending: false, taskId: run.taskId, status: run.status };
+      }
       this.#closeOpenAttempts(CANCEL_ERROR);
       this.#update({ status: "canceled", error: CANCEL_ERROR, duties: DUTIES_CANCELED });
       // Drop a pending sleep or waitpoint alarm before the duty list arms its
@@ -1570,7 +1828,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // queue release, the parent notify, and retention, as it always did.
       await this.ctx.storage.deleteAlarm();
       await this.#driveDuties();
-      return { canceled: true };
+      return { canceled: true, pending: false, taskId: run.taskId, status: "canceled" };
     }
 
     /**
@@ -2677,6 +2935,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * Give a freshly written cancellation record its own expiry.
+     *
+     * The record lives on an object that holds nothing else: no run row, no
+     * index row, no role. Retention cannot reach it, because retention starts
+     * from a terminal run. So the write arms the alarm itself, on wall time
+     * rather than the virtual clock, and `#pruneCancelRecord` wipes the object
+     * when it fires. That is what keeps a mistyped run id in a bulk selection
+     * from leaving an object behind forever.
+     *
+     * `prune_at` is written once. A second cancel of the same id finds the
+     * record already there, returns early, and never reaches this.
+     */
+    async #armCancelRecordPrune(): Promise<void> {
+      const at = Date.now() + cancelRecordTtlMs;
+      metaSet(this.#sql, "prune_at", String(at));
+      await this.#armAlarmAt(at);
+    }
+
+    /**
      * Delete the storage of a run canceled before it was dispatched. Such an
      * object holds only the cancellation record, so retention removes it
      * without archiving or index cleanup.
@@ -3778,9 +4055,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the lease and admission paths, and a stale resume time would put it in
      * the parked sweep as well.
      */
+    /**
+     * Move an item between `pending` and `executing`.
+     *
+     * Either transition is proof that the run object exists, because only the
+     * run itself asks for its slot back, so both acknowledge the dispatch. A
+     * run that parks and resumes therefore never costs the lost-dispatch scan
+     * a single read, however long it lives.
+     */
     #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
       this.#sql.exec(
-        `UPDATE queue_item SET state = ?, resume_at = NULL WHERE run_id = ?`,
+        `UPDATE queue_item SET state = ?, resume_at = NULL, dispatch_ack = 1 WHERE run_id = ?`,
         state,
         runId
       );
@@ -3790,10 +4075,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Park an item and record when its run expects to come back. The time is
      * the queue's own virtual clock, the same clock `score` is on, because the
      * run takes its offset from this queue when it starts.
+     *
+     * Parking is a run telling this queue it is alive, so it acknowledges the
+     * dispatch for the same reason `#setState` does.
      */
     #park(runId: RunId, resumeAt: number | undefined): void {
       this.#sql.exec(
-        `UPDATE queue_item SET state = 'parked', resume_at = ? WHERE run_id = ?`,
+        `UPDATE queue_item SET state = 'parked', resume_at = ?, dispatch_ack = 1 WHERE run_id = ?`,
         resumeAt ?? null,
         runId
       );
@@ -3879,6 +4167,150 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * Everything `start()` needs about one queued item. Three paths dispatch a
+     * run (a fresh admission, the lost-dispatch rescue, and the stale-lease
+     * re-kick) and they must all describe the run identically, because `start`
+     * is idempotent on the run id and the first description to land wins.
+     */
+    #startArgs(runId: RunId, row: QueueRow, now: number) {
+      return {
+        env: this.#who().env,
+        runId,
+        taskId: row.taskId,
+        payload: row.payload,
+        queue: this.#who().key,
+        parent: row.parent,
+        clockOffset: this.#clockOffset,
+        tags: row.tags,
+        idempotencyKey: this.#userIdemKey(runId),
+        replayOf: row.replayOf,
+        concurrencyKey: row.concurrencyKey,
+        scheduleKey: this.#scheduleKeyOf(runId),
+        parentRunId: row.parentRunId,
+        rootRunId: row.rootRunId,
+        batchId: row.batchId,
+        batchSettle: row.batchSettle,
+        createdAt: row.enqueuedAt,
+        dequeuedAt: now,
+      };
+    }
+
+    /**
+     * Interval after which an unacknowledged lease is checked, in the queue's
+     * own clock units.
+     */
+    #lostDispatchMs(leaseTimeoutMs: number): number {
+      return Math.max(LOST_DISPATCH_MIN_MS, Math.floor(leaseTimeoutMs / LOST_DISPATCH_DIVISOR));
+    }
+
+    /**
+     * Recover dispatches that never reached their run object.
+     *
+     * A lease records that this queue tried to start a run. It cannot record
+     * that the run started, because the dispatch is not awaited, so an item
+     * whose dispatch was lost is indistinguishable in storage from one whose
+     * run is quietly working. `dispatch_ack` is what tells them apart: it is
+     * set once this queue has evidence the run object exists, and until then
+     * the item is a candidate.
+     *
+     * The evidence is cheap and it is collected at most once per run. A run
+     * that reports in on its own, by parking or by asking for its slot back,
+     * sets the flag without any call at all. Only a run that is still holding
+     * its lease `#lostDispatchMs` later, and has never reported in, is read,
+     * and that read either finds the run (set the flag, never look again) or
+     * finds nothing (the dispatch was lost, start it).
+     *
+     * Two properties matter and both are load bearing:
+     *
+     * - **A healthy queue does no work here.** Runs that finish or park inside
+     *   the interval leave the table before the scan can see them, so the scan
+     *   selects nothing and not a single call is made. The guard is the
+     *   emptiness of the candidate set, checked in SQL before any stub exists.
+     * - **A long run costs one extra read, ever.** A run that legitimately
+     *   executes for minutes without suspending is read once, acknowledged,
+     *   and left alone. It is never re-read and it is never re-kicked here.
+     *
+     * A lease that was acknowledged and then died is a different failure and
+     * keeps its own recovery: the stale-lease sweep below, on the full lease
+     * timeout, which re-kicks with `start` and `resume` because the run object
+     * exists and needs another pass rather than a first one.
+     */
+    async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<void> {
+      const overdue = this.#sql
+        .exec(
+          `SELECT run_id FROM queue_item
+             WHERE state = 'executing' AND dispatch_ack = 0
+               AND leased_at IS NOT NULL AND leased_at + ? <= ?
+             ORDER BY leased_at ASC LIMIT ?`,
+          this.#lostDispatchMs(leaseTimeoutMs),
+          now,
+          LOST_DISPATCH_SWEEP_LIMIT
+        )
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
+      if (overdue.length === 0) return;
+      for (const runId of overdue) {
+        const row = this.#loadItem(runId);
+        // The item settled while this pass was running. Nothing to rescue.
+        if (!row || row.state !== "executing") continue;
+        let exists = true;
+        try {
+          await retryDOCall(() =>
+            (this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi).getState()
+          );
+        } catch (err) {
+          if (!isMissingRunError(err)) {
+            // The read failed for some other reason, so this tells us nothing
+            // about whether the run is there. Leave the lease unacknowledged
+            // and try again next pass rather than guessing, and above all do
+            // not throw: this sweep runs inside the dispatch pass, and a throw
+            // here would take the admissions and the alarm re-arm with it, so
+            // one unreadable run would stop the whole queue.
+            console.warn(
+              `[runmill] queue ${this.#who().key}: could not read ${runId} to check its dispatch`,
+              err
+            );
+            continue;
+          }
+          exists = false;
+        }
+        if (exists) {
+          // The dispatch landed. Record it so this run is never read again,
+          // and leave it to the lease timeout if it later goes quiet.
+          this.#ackDispatch(runId);
+          continue;
+        }
+        // No object holds this run, so the dispatch was lost between this
+        // queue and it. Starting it again is the whole repair: `start` creates
+        // the run and runs its first pass, exactly as the lost call would
+        // have. Refresh the lease so a second loss is caught one interval
+        // later rather than immediately.
+        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+        console.warn(
+          `[runmill] queue ${this.#who().key}: dispatch of ${runId} never landed; starting it again`
+        );
+        const kick = retryDOCall(async () => {
+          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+          await stub.start(this.#startArgs(runId, row, now));
+        });
+        this.ctx.waitUntil(
+          kick.catch((err) =>
+            console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
+          )
+        );
+      }
+    }
+
+    /**
+     * Record that the run behind this item is known to exist, which takes it
+     * out of the lost-dispatch scan for good. Called when the run reports in
+     * by itself and when a rescue read finds it.
+     */
+    #ackDispatch(runId: RunId): void {
+      this.#sql.exec(`UPDATE queue_item SET dispatch_ack = 1 WHERE run_id = ?`, runId);
+    }
+
+    /**
      * Fill free lane slots with due pending items. Start each run without
      * awaiting its pass. Awaiting from the queue would block the run's release
      * and finish callbacks, causing a deadlock.
@@ -3905,36 +4337,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           if (row.started) return stub.resume();
-          await stub.start({
-            env: this.#who().env,
-            runId,
-            taskId: row.taskId,
-            payload: row.payload,
-            queue: this.#who().key,
-            parent: row.parent,
-            clockOffset: this.#clockOffset,
-            tags: row.tags,
-            idempotencyKey: this.#userIdemKey(runId),
-            replayOf: row.replayOf,
-            concurrencyKey: row.concurrencyKey,
-            scheduleKey: this.#scheduleKeyOf(runId),
-            parentRunId: row.parentRunId,
-            rootRunId: row.rootRunId,
-            batchId: row.batchId,
-            batchSettle: row.batchSettle,
-            createdAt: row.enqueuedAt,
-            dequeuedAt: now,
-          });
+          await stub.start(this.#startArgs(runId, row, now));
         });
         this.ctx.waitUntil(
           kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
         );
       }
+      const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      await this.#sweepLostDispatch(now, leaseTimeoutMs);
       // Re-dispatch stale leases because the run object may have reset during
       // execution. `start` is idempotent, and `resume` starts another pass.
       // A stale item still occupies its lane slot, so re-kicking it stays
       // within the lane's budget.
-      const leaseTimeout = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      const leaseTimeout = leaseTimeoutMs;
       const stale = this.#sql
         .exec(
           `SELECT run_id FROM queue_item WHERE state = 'executing'
@@ -3950,26 +4365,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start({
-            env: this.#who().env,
-            runId,
-            taskId: row.taskId,
-            payload: row.payload,
-            queue: this.#who().key,
-            parent: row.parent,
-            clockOffset: this.#clockOffset,
-            tags: row.tags,
-            idempotencyKey: this.#userIdemKey(runId),
-            replayOf: row.replayOf,
-            concurrencyKey: row.concurrencyKey,
-            scheduleKey: this.#scheduleKeyOf(runId),
-            parentRunId: row.parentRunId,
-            rootRunId: row.rootRunId,
-            batchId: row.batchId,
-            batchSettle: row.batchSettle,
-            createdAt: row.enqueuedAt,
-            dequeuedAt: now,
-          });
+          await stub.start(this.#startArgs(runId, row, now));
           await stub.resume();
         });
         this.ctx.waitUntil(
@@ -4003,10 +4399,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()[0];
       const nextParked =
         parked && parked.r !== null ? Number(parked.r) + PARKED_GRACE_MS : undefined;
+      // A lost dispatch is the case where nothing else will wake this queue:
+      // the run it was waiting on does not exist, so no release and no finish
+      // is ever coming. Without its own wake the rescue would only run when
+      // some unrelated enqueue happened to arrive.
+      const unacked = this.#sql
+        .exec(
+          `SELECT MIN(leased_at) AS l FROM queue_item
+             WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL`
+        )
+        .toArray()[0];
+      const nextUnacked =
+        unacked && unacked.l !== null
+          ? Number(unacked.l) + this.#lostDispatchMs(leaseTimeout)
+          : undefined;
       const wake = [
         nextScore,
         nextLease,
         nextParked,
+        nextUnacked,
         this.#nextRateWake(now, rate, paused),
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
@@ -7367,36 +7778,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       outcome: BulkOutcome;
       taskId?: string;
       reason?: BulkSkipReason;
+      detail?: BulkDoneDetail;
       createdRunId?: RunId;
     }> {
       const env = this.#who().env;
       const runStub = () => this.#stubFor(runDOName(env, runId)) as RunBulkStubApi;
       if (kind === "cancel") {
-        let snapshot: RunSnapshot;
-        try {
-          snapshot = await retryDOCall(() => runStub().getState());
-        } catch (err) {
-          if (!isMissingRunError(err)) throw err;
-          // No object holds this run: it was never started, it was vacuumed, or
-          // the id is simply wrong. Nothing to cancel, and nothing failed.
-          //
-          // A run that is still queued also looks like this, and a bulk action
-          // does not sweep the queues for it the way the single-run cancel
-          // route does: that sweep costs one call per shard of every known
-          // queue, which is affordable once and not a hundred times a tick.
-          // Targets that come from the index have all started, so this is the
-          // shape of a stale or mistyped id rather than of live work.
-          return { outcome: "skipped", reason: "run-not-found" };
+        // The cancel is planted unconditionally, without reading the run
+        // first. Reading first is what used to make this path wrong: a run
+        // that has been enqueued and not yet dispatched has no object at all,
+        // so the read threw, the target was recorded as `run-not-found`, and
+        // the queue started that run normally a minute later. The single-run
+        // route never had that hole because it calls `cancel()` straight away,
+        // and `cancel()` on an object holding nothing writes a cancellation
+        // record the first dispatch honours. Both paths now share that one
+        // mechanism rather than each deciding what a missing object means.
+        //
+        // Dropping the read also halves the calls a cancel target costs, which
+        // is why a cancel action no longer drains slower than a replay one.
+        const result = await retryDOCall(() => runStub().cancel());
+        if (result.pending) {
+          // No object held this run, so the record is what was planted. The
+          // target is done: the cancel is committed and the dispatch cannot
+          // miss it. The detail says the run does not read as canceled yet.
+          return { outcome: "done", detail: "canceled-before-start" };
         }
-        if (isTerminalStatus(snapshot.status)) {
-          return { outcome: "skipped", reason: "already-terminal", taskId: snapshot.taskId };
-        }
-        const { canceled } = await retryDOCall(() => runStub().cancel());
-        // The run object marks itself terminal first, so a run that settled
-        // between the read above and this call reports that it was not canceled.
-        return canceled
-          ? { outcome: "done", taskId: snapshot.taskId }
-          : { outcome: "skipped", reason: "already-terminal", taskId: snapshot.taskId };
+        // The run object marks itself terminal before it answers, so a run
+        // that settled on its own reports that it was not canceled.
+        return result.canceled
+          ? { outcome: "done", taskId: result.taskId }
+          : { outcome: "skipped", reason: "already-terminal", taskId: result.taskId };
       }
       let source: ReplaySource;
       try {
@@ -7546,6 +7957,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         outcome: BulkOutcome;
         taskId?: string;
         reason?: BulkSkipReason;
+        detail?: BulkDoneDetail;
         error?: { name: string; message: string };
         createdRunId?: RunId;
       }
@@ -7554,12 +7966,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.ctx.storage.transactionSync(() => {
         this.#sql.exec(
           `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
-             reason = ?, error = ?, created_run_id = ?, updated_at = ?
+             reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
            WHERE ordinal = ? AND state = 'pending'`,
           result.outcome,
           result.outcome,
           result.taskId ?? null,
           result.reason ?? null,
+          result.detail ?? null,
           result.error ? JSON.stringify(result.error) : null,
           result.createdRunId ?? null,
           now,
@@ -7699,6 +8112,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         state: String(raw.state) as BulkMemberRow["state"],
         outcome: nullableText(raw.outcome) as BulkOutcome | undefined,
         reason: nullableText(raw.reason) as BulkSkipReason | undefined,
+        detail: nullableText(raw.detail) as BulkDoneDetail | undefined,
         error:
           error === undefined
             ? undefined
@@ -7901,6 +8315,659 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         )
         .toArray()
         .map((raw) => this.#readIndexRow(raw));
+    }
+
+    // Environment destroyer methods
+    //
+    // Retiring an environment is a walk over every object it owns. It used to
+    // run inside the request that asked for it, which meant the subrequest
+    // ceiling decided how much of an environment could be destroyed: about 450
+    // runs, then an error carrying no summary and no cursor. This object does
+    // the same walk in the same order, a bounded slice per alarm tick, and
+    // answers questions about its progress while it works.
+
+    /**
+     * Begin retiring this environment, or report the walk already retiring it.
+     *
+     * The caller supplies the queues and the schedules its deployment knows
+     * about, because only the deployment's own registry knows them; everything
+     * else the walk discovers for itself. The call returns as soon as the work
+     * is written down, which is the whole point of the restructure.
+     *
+     * A second call while a walk is running returns that walk's handle and
+     * changes nothing. That is not a lock: two callers reaching one object are
+     * serialized by the object, so the check is an ordinary read.
+     */
+    async startDestroy(args: {
+      env: string;
+      since: number;
+      until: number;
+      /** Shard keys of every queue this deployment can dispatch through. */
+      queueKeys: string[];
+      /** Schedule ids registered in this deployment's code. */
+      scheduleKeys: string[];
+    }): Promise<DestroyHandle> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
+      this.#assertRole("destroyer", "startDestroy");
+      const existing = this.#destroyRow();
+      if (existing && existing.status === "running") {
+        return {
+          environment: args.env,
+          destroyId: existing.destroyId,
+          status: "running",
+          started: false,
+        };
+      }
+      const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+      const firstBucket = Math.floor(args.since / bucketMs);
+      const lastBucket = Math.floor(args.until / bucketMs);
+      const destroyId = `destroy_${newRunId().slice("run_".length)}`;
+      const now = Date.now();
+      this.ctx.storage.transactionSync(() => {
+        // A finished walk's record is replaced rather than appended to. The
+        // object is the walk, so it holds one, and the receipt of the previous
+        // one has served its purpose once a new one starts.
+        //
+        // The two phase markers go with it. They say "this walk has already
+        // listed the schedules" and "this walk has reached object N", and a new
+        // walk has done neither: leaving them would make a second destroy of the
+        // same environment skip its schedules and every directory, silently.
+        this.#sql.exec(`DELETE FROM destroy_meta`);
+        this.#sql.exec(`DELETE FROM destroy_target`);
+        this.#sql.exec(
+          `DELETE FROM _rm_meta WHERE key IN
+             ('destroy_schedules_listed', 'destroy_objects_at', 'destroy_fail_attempts')`
+        );
+        this.#sql.exec(
+          `INSERT INTO destroy_meta
+             (id, destroy_id, status, phase, since_ms, until_ms, first_bucket, last_bucket,
+              cursor_bucket, cursor_shard, cursor_run, started_at, updated_at)
+           VALUES (1, ?, 'running', 'pausing', ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+          destroyId,
+          args.since,
+          args.until,
+          firstBucket,
+          lastBucket,
+          firstBucket,
+          now,
+          now
+        );
+        for (const key of args.queueKeys) this.#addDestroyTarget("queue", key);
+        for (const key of args.scheduleKeys) this.#addDestroyTarget("schedule", key);
+      });
+      await this.#armDestroyAlarm();
+      return { environment: args.env, destroyId, status: "running", started: true };
+    }
+
+    /** How far the walk has got. Undefined when this environment never had one. */
+    async destroyProgress(args: { env: string }): Promise<DestroyProgress | undefined> {
+      this.#ensure();
+      // An environment nobody ever asked to destroy has no object at all, and
+      // asking about it must not create one.
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
+      this.#assertRole("destroyer", "destroyProgress");
+      return this.#destroyView();
+    }
+
+    /**
+     * Run a tick now. A walk drives itself from its alarm; this is the recovery
+     * path for an alarm lost to a platform hiccup, and it is what a status read
+     * on a stalled walk can use to nudge it.
+     */
+    async kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
+      this.#assertRole("destroyer", "kickDestroy");
+      await this.#destroyAlarm();
+      return this.#destroyView();
+    }
+
+    /**
+     * One tick. Work through phases in order until the call budget runs out,
+     * then re-arm if anything is left.
+     *
+     * An error that reaches here stops the walk and is recorded with the cursor
+     * intact, rather than being retried forever. The walk is resumable by
+     * construction, so starting a new destroy picks up from an environment that
+     * is already mostly empty and costs only what is left.
+     */
+    async #destroyAlarm(): Promise<void> {
+      this.#assertRole("destroyer", "destroyAlarm");
+      const meta = this.#destroyRow();
+      if (meta === undefined || meta.status !== "running") return;
+      // A tick already in flight owns the cursor. Joining it would double-count
+      // the page it is partway through.
+      if (this.#destroyTicking) return;
+      this.#destroyTicking = true;
+      const budget: DestroyBudget = {
+        calls: destroyTickCalls,
+        until: Date.now() + DESTROY_TICK_MS,
+      };
+      try {
+        while (destroyBudgetLeft(budget)) {
+          const phase = this.#destroyRow()!.phase;
+          if (phase === "done") break;
+          const finished = await this.#destroyStep(phase, budget);
+          if (!finished) break;
+          this.#setDestroyPhase(DESTROY_PHASES[DESTROY_PHASES.indexOf(phase) + 1]!);
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const now = Date.now();
+        const attempts = Number(metaGet(this.#sql, "destroy_fail_attempts") ?? "0") + 1;
+        // A reset, or anything else the engine already treats as transient, is
+        // not a reason to stop. The walk resumes from its cursor by
+        // construction, so the only thing a failed tick costs is the work it
+        // had not committed. Giving up on the first one would end a walk that
+        // was going to finish, which is what a deployed run of this hit.
+        if (isRetryableDOError(err) && attempts < DESTROY_FAIL_ATTEMPTS) {
+          metaSet(this.#sql, "destroy_fail_attempts", String(attempts));
+          this.#sql.exec(
+            `UPDATE destroy_meta SET error = ?, updated_at = ?`,
+            `retrying after ${attempts}: ${message.slice(0, 400)}`,
+            now
+          );
+          console.warn(
+            `[runmill] destroy of ${this.#who().env}: tick ${attempts} failed, retrying`,
+            err
+          );
+          const backoff =
+            DESTROY_FAIL_BACKOFF_MS[
+              Math.min(attempts - 1, DESTROY_FAIL_BACKOFF_MS.length - 1)
+            ]!;
+          await this.ctx.storage.setAlarm(now + backoff);
+          return;
+        }
+        console.error(`[runmill] destroy of ${this.#who().env} failed`, err);
+        this.#sql.exec(
+          `UPDATE destroy_meta SET status = 'failed', error = ?, finished_at = ?, updated_at = ?`,
+          message.slice(0, 500),
+          now,
+          now
+        );
+        return;
+      } finally {
+        this.#destroyTicking = false;
+      }
+      const now = Date.now();
+      // The tick got through, so whatever went wrong before it is behind us.
+      if (metaGet(this.#sql, "destroy_fail_attempts") !== undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'destroy_fail_attempts'`);
+        this.#sql.exec(`UPDATE destroy_meta SET error = NULL`);
+      }
+      this.#sql.exec(`UPDATE destroy_meta SET ticks = ticks + 1, updated_at = ?`, now);
+      if (this.#destroyRow()!.phase === "done") {
+        this.#sql.exec(
+          `UPDATE destroy_meta SET status = 'completed', finished_at = ?, updated_at = ?`,
+          now,
+          now
+        );
+        // The work list is what the walk needed, not what it produced. The
+        // counters keep the answer.
+        this.#sql.exec(`DELETE FROM destroy_target`);
+        return;
+      }
+      await this.#armDestroyAlarm();
+    }
+
+    /**
+     * Do as much of one phase as the budget allows. Returns true when the phase
+     * has nothing left, false when it ran out of calls partway through.
+     */
+    async #destroyStep(phase: DestroyPhase, budget: DestroyBudget): Promise<boolean> {
+      const env = this.#who().env;
+      switch (phase) {
+        // 1. Stop dispatch everywhere before anything is deleted.
+        case "pausing":
+          return this.#drainDestroyTargets("queue", budget, async (key) => {
+            await retryDOCall(() =>
+              (this.#stubFor(queueDOName(env, key)) as QueuePauseStubApi).pauseQueue()
+            );
+            return false;
+          });
+        // 2. Walk the index window and destroy every run it names, collecting
+        //    the tags and waitpoint tokens only the run itself knows about.
+        case "runs":
+          return await this.#destroyRunsSlice(budget);
+        // 3. Waitpoint token objects, which the runs above named.
+        case "tokens":
+          return this.#drainDestroyTargets("token", budget, (key) =>
+            this.#wipeObject(tokenDOName(env, key), "tokens")
+          );
+        // 4. Tag objects, which hold their own copy of the run rows.
+        case "tags":
+          return this.#drainDestroyTargets("tag", budget, (key) =>
+            this.#wipeObject(tagDOName(env, key), "tags")
+          );
+        // 5. Deactivate schedules before wiping them, so a tick that is already
+        //    due cannot enqueue work into the queues wiped next.
+        case "schedules":
+          return await this.#destroySchedules(budget);
+        // 6. Queues go after the runs, so nothing re-dispatched a run
+        //    mid-deletion. They were paused in phase one, not wiped.
+        case "queues":
+          return this.#drainDestroyTargets("queue", budget, (key) =>
+            this.#wipeObject(queueDOName(env, key), "queues")
+          );
+        // 7. The index objects the run walk read.
+        case "index":
+          return this.#destroyIndexSlice(budget);
+        // 8. The hub and the directories last: every one of them was read above.
+        case "objects":
+          return await this.#destroyObjects(budget);
+        case "done":
+          return true;
+      }
+    }
+
+    /**
+     * Read run ids from index bucket-shard targets and destroy the runs they
+     * name, resuming exactly where the last tick stopped.
+     *
+     * The cursor is a bucket, a shard, and the last run id read, which is what
+     * lets a reset land mid-bucket without re-reading the bucket from the top.
+     * Paging by run id rather than re-querying the same window is also what
+     * makes the walk independent of its own deletions: a page does not shift
+     * under it when the rows it just read disappear.
+     */
+    async #destroyRunsSlice(budget: DestroyBudget): Promise<boolean> {
+      const meta = this.#destroyRow()!;
+      const env = this.#who().env;
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      let bucket = meta.cursorBucket;
+      let shard = meta.cursorShard;
+      let cursor = meta.cursorRun;
+      while (bucket <= meta.lastBucket && destroyBudgetLeft(budget)) {
+        budget.calls -= 1;
+        const rows = await retryDOCall(() =>
+          (this.#stubFor(indexDOName(env, bucket, shard)) as IndexScanStubApi).indexScan({
+            env,
+            key: `${bucket}:${shard}`,
+            since: meta.since,
+            until: meta.until,
+            after: cursor,
+            limit: DESTROY_SCAN_PAGE,
+          })
+        );
+        // Destroyed a wave at a time rather than one after another. Each run
+        // is an independent object and the calls do not order against each
+        // other, so the only thing sequencing them buys is latency.
+        let consumed = 0;
+        for (let at = 0; at < rows.length && destroyBudgetLeft(budget); at += DESTROY_FANOUT) {
+          const wave = rows.slice(at, at + Math.min(DESTROY_FANOUT, budget.calls));
+          budget.calls -= wave.length;
+          consumed += wave.length;
+          cursor = wave[wave.length - 1]!.runId;
+          const results = await Promise.all(
+            wave.map((row) =>
+              retryDOCall(() =>
+                (this.#stubFor(runDOName(env, row.runId)) as RunDestroyStubApi).destroy()
+              )
+            )
+          );
+          // Storage is written after the wave, in one pass. These are local
+          // synchronous writes, so nothing is gained by interleaving them, and
+          // a tick that dies mid-wave leaves the cursor where the last
+          // committed wave ended: the runs it destroyed are destroyed again on
+          // the retry, which is a no-op that reports nothing destroyed.
+          for (const result of results) {
+            this.#sql.exec(
+              `UPDATE destroy_meta SET matched = matched + 1, runs = runs + ? WHERE id = 1`,
+              result.destroyed ? 1 : 0
+            );
+            // Only the run knew about these, and it does not know any more.
+            for (const tag of result.tags) this.#addDestroyTarget("tag", tag);
+            for (const tokenId of result.tokenIds) this.#addDestroyTarget("token", tokenId);
+          }
+        }
+        // The budget ran out inside this page. Stop on this target with the
+        // cursor at the last run actually destroyed, so the next tick reads
+        // the rest of it. Advancing here would step over runs this tick named
+        // and never destroyed, which is the one way this walk could quietly
+        // leave work behind.
+        if (consumed < rows.length) break;
+        if (rows.length < DESTROY_SCAN_PAGE) {
+          // A short page means the target has nothing after the cursor, and
+          // nothing is being added: the queues were paused in the first phase.
+          cursor = undefined;
+          shard += 1;
+          if (shard >= shards) {
+            shard = 0;
+            bucket += 1;
+          }
+        }
+      }
+      this.#sql.exec(
+        `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = ?, cursor_run = ? WHERE id = 1`,
+        bucket,
+        shard,
+        cursor ?? null
+      );
+      if (bucket > meta.lastBucket) {
+        // The next phase to use the cursor is the index wipe, which starts at
+        // the front of the same window.
+        this.#sql.exec(
+          `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = 0, cursor_run = NULL WHERE id = 1`,
+          meta.firstBucket
+        );
+        return true;
+      }
+      return false;
+    }
+
+    /** Wipe the index objects covering the window the run walk read. */
+    async #destroyIndexSlice(budget: DestroyBudget): Promise<boolean> {
+      const meta = this.#destroyRow()!;
+      const env = this.#who().env;
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      let bucket = meta.cursorBucket;
+      let shard = meta.cursorShard;
+      while (bucket <= meta.lastBucket && destroyBudgetLeft(budget)) {
+        // A wave of index objects, for the same reason the run walk uses one:
+        // a wide window is thousands of these and they do not order against
+        // each other.
+        const wave: string[] = [];
+        while (bucket <= meta.lastBucket && wave.length < DESTROY_FANOUT && budget.calls > 0) {
+          budget.calls -= 1;
+          wave.push(indexDOName(env, bucket, shard));
+          shard += 1;
+          if (shard >= shards) {
+            shard = 0;
+            bucket += 1;
+          }
+        }
+        const wiped = await Promise.all(
+          wave.map((name) =>
+            retryDOCall(() =>
+              (this.#stubFor(name) as DestroySelfStubApi).destroySelf()
+            )
+          )
+        );
+        const held = wiped.filter((r) => r.destroyed).length;
+        if (held > 0) {
+          this.#sql.exec(
+            `UPDATE destroy_meta SET index_buckets = index_buckets + ? WHERE id = 1`,
+            held
+          );
+        }
+      }
+      this.#sql.exec(
+        `UPDATE destroy_meta SET cursor_bucket = ?, cursor_shard = ? WHERE id = 1`,
+        bucket,
+        shard
+      );
+      return bucket > meta.lastBucket;
+    }
+
+    /**
+     * Deactivate and wipe every schedule, including the dynamic ones no
+     * deployment can name from its code. The hub's registry is the only
+     * enumeration of those, which is why the hub itself is wiped later.
+     */
+    async #destroySchedules(budget: DestroyBudget): Promise<boolean> {
+      const env = this.#who().env;
+      if (metaGet(this.#sql, "destroy_schedules_listed") === undefined) {
+        if (!destroyBudgetLeft(budget)) return false;
+        budget.calls -= 1;
+        let keys: string[] = [];
+        try {
+          keys = await retryDOCall(() =>
+            (this.#stubFor(alertDOName(env)) as AlertScheduleListStubApi).listSchedules({ env })
+          );
+        } catch (err) {
+          // An environment whose alert hub never woke has no registry.
+          if (!isUninitializedError(err)) throw err;
+        }
+        for (const key of keys) this.#addDestroyTarget("schedule", key);
+        metaSet(this.#sql, "destroy_schedules_listed", "1");
+      }
+      return this.#drainDestroyTargets("schedule", budget, async (key) => {
+        const name = scheduleDOName(env, key);
+        try {
+          await retryDOCall(() =>
+            (this.#stubFor(name) as ScheduleDeleteStubApi).deleteSchedule()
+          );
+        } catch (err) {
+          // A schedule this environment never reconciled has no state.
+          if (!isUninitializedError(err)) throw err;
+        }
+        return this.#wipeObject(name, "schedules");
+      }, 2);
+    }
+
+    /**
+     * The alert hub, the waitpoint directory, and the batch and bulk objects
+     * with their directories. Each directory is the only enumeration of what it
+     * lists, so it is read before it is wiped.
+     *
+     * The sub-step is written down because listing a directory costs a call and
+     * must not be repeated when a tick ends between the listing and the drain.
+     */
+    async #destroyObjects(budget: DestroyBudget): Promise<boolean> {
+      const env = this.#who().env;
+      for (;;) {
+        if (!destroyBudgetLeft(budget)) return false;
+        const at = Number(metaGet(this.#sql, "destroy_objects_at") ?? "0");
+        switch (at) {
+          case 0:
+            budget.calls -= 1;
+            await this.#wipeObject(alertDOName(env));
+            break;
+          case 1:
+            budget.calls -= 1;
+            // A listing over the token objects already wiped, so it empties
+            // with them. Not counted: one directory per environment is not a
+            // quantity worth reporting.
+            await this.#wipeObject(tokenDirDOName(env));
+            break;
+          case 2: {
+            budget.calls -= 1;
+            let actions: Array<{ bulkId: BulkId }> = [];
+            try {
+              actions = await retryDOCall(() =>
+                (this.#stubFor(bulkDirDOName(env)) as BulkDirectoryListStubApi).listBulk({
+                  env,
+                  limit: BULK_LIST_LIMIT_MAX,
+                })
+              );
+            } catch (err) {
+              // An environment that never ran a bulk action has no directory.
+              if (!isUninitializedError(err)) throw err;
+            }
+            for (const action of actions) this.#addDestroyTarget("bulk", action.bulkId);
+            break;
+          }
+          case 3:
+            if (
+              !this.#drainDestroyTargets("bulk", budget, (key) =>
+                this.#wipeObject(bulkDOName(env, key as BulkId), "bulks")
+              )
+            ) {
+              return false;
+            }
+            break;
+          case 4:
+            budget.calls -= 1;
+            await this.#wipeObject(bulkDirDOName(env));
+            break;
+          case 5: {
+            budget.calls -= 1;
+            let batches: Array<{ batchId: BatchId }> = [];
+            try {
+              batches = await retryDOCall(() =>
+                (this.#stubFor(batchDirDOName(env)) as BatchDirectoryListStubApi).listBatches({
+                  env,
+                  limit: MAX_BATCH_LIST_LIMIT,
+                })
+              );
+            } catch (err) {
+              // An environment that never ran a batch has no directory.
+              if (!isUninitializedError(err)) throw err;
+            }
+            for (const row of batches) this.#addDestroyTarget("batch", row.batchId);
+            break;
+          }
+          case 6:
+            if (
+              !this.#drainDestroyTargets("batch", budget, (key) =>
+                this.#wipeObject(batchDOName(env, key as BatchId), "batches")
+              )
+            ) {
+              return false;
+            }
+            break;
+          case 7:
+            budget.calls -= 1;
+            await this.#wipeObject(batchDirDOName(env));
+            break;
+          default:
+            return true;
+        }
+        metaSet(this.#sql, "destroy_objects_at", String(at + 1));
+      }
+    }
+
+    /**
+     * Work through the outstanding targets of one kind, marking each done as it
+     * lands so a tick that ends partway is resumed rather than restarted.
+     *
+     * `perTarget` is how many calls one target costs, which lets a target that
+     * needs two calls reserve both before it starts one.
+     */
+    async #drainDestroyTargets(
+      kind: string,
+      budget: DestroyBudget,
+      act: (key: string) => Promise<boolean>,
+      perTarget = 1
+    ): Promise<boolean> {
+      for (;;) {
+        if (budget.calls < perTarget || !destroyBudgetLeft(budget)) return false;
+        const row = this.#sql
+          .exec(`SELECT key FROM destroy_target WHERE kind = ? AND done = 0 LIMIT 1`, kind)
+          .toArray()[0] as { key: string } | undefined;
+        if (row === undefined) return true;
+        budget.calls -= perTarget;
+        await act(String(row.key));
+        this.#sql.exec(
+          `UPDATE destroy_target SET done = 1 WHERE kind = ? AND key = ?`,
+          kind,
+          String(row.key)
+        );
+      }
+    }
+
+    /**
+     * Empty one object's storage, counting it when it held something. `column`
+     * names the counter, and is omitted for the objects the summary does not
+     * report: the directories, which record what an environment did rather than
+     * work it was doing, and of which there is one each.
+     */
+    async #wipeObject(name: string, column?: string): Promise<boolean> {
+      const { destroyed } = await retryDOCall(() =>
+        (this.#stubFor(name) as DestroySelfStubApi).destroySelf()
+      );
+      if (destroyed && column !== undefined) {
+        this.#sql.exec(`UPDATE destroy_meta SET ${column} = ${column} + 1 WHERE id = 1`);
+      }
+      return destroyed;
+    }
+
+    /** Add one object to the work list, ignoring one already on it. */
+    #addDestroyTarget(kind: string, key: string): void {
+      this.#sql.exec(
+        `INSERT OR IGNORE INTO destroy_target (kind, key) VALUES (?, ?)`,
+        kind,
+        key
+      );
+    }
+
+    #setDestroyPhase(phase: DestroyPhase): void {
+      this.#sql.exec(
+        `UPDATE destroy_meta SET phase = ?, updated_at = ? WHERE id = 1`,
+        phase,
+        Date.now()
+      );
+      // The queue shards were paused in the first phase and are wiped in the
+      // sixth, so their rows serve twice and are made outstanding again here.
+      if (phase === "queues") {
+        this.#sql.exec(`UPDATE destroy_target SET done = 0 WHERE kind = 'queue'`);
+      }
+    }
+
+    /** Wake this walk again while it has anything left to do. */
+    async #armDestroyAlarm(): Promise<void> {
+      const meta = this.#destroyRow();
+      if (meta === undefined || meta.status !== "running") return;
+      await this.ctx.storage.setAlarm(Date.now() + 1);
+    }
+
+    #destroyRow(): DestroyMetaRow | undefined {
+      const raw = this.#sql.exec(`SELECT * FROM destroy_meta WHERE id = 1`).toArray()[0] as
+        | Record<string, unknown>
+        | undefined;
+      if (raw === undefined) return undefined;
+      return {
+        destroyId: String(raw.destroy_id),
+        status: String(raw.status) as DestroyStatus,
+        phase: String(raw.phase) as DestroyPhase,
+        since: Number(raw.since_ms),
+        until: Number(raw.until_ms),
+        firstBucket: Number(raw.first_bucket),
+        lastBucket: Number(raw.last_bucket),
+        cursorBucket: Number(raw.cursor_bucket),
+        cursorShard: Number(raw.cursor_shard),
+        cursorRun: nullableText(raw.cursor_run) as RunId | undefined,
+        matched: Number(raw.matched),
+        runs: Number(raw.runs),
+        queues: Number(raw.queues),
+        schedules: Number(raw.schedules),
+        tags: Number(raw.tags),
+        tokens: Number(raw.tokens),
+        indexBuckets: Number(raw.index_buckets),
+        batches: Number(raw.batches),
+        bulks: Number(raw.bulks),
+        ticks: Number(raw.ticks),
+        error: nullableText(raw.error),
+        startedAt: Number(raw.started_at),
+        updatedAt: Number(raw.updated_at),
+        finishedAt: raw.finished_at === null ? undefined : Number(raw.finished_at),
+      };
+    }
+
+    #destroyView(): DestroyProgress | undefined {
+      const meta = this.#destroyRow();
+      if (meta === undefined) return undefined;
+      return {
+        environment: this.#who().env,
+        destroyId: meta.destroyId,
+        status: meta.status,
+        phase: meta.phase,
+        matched: meta.matched,
+        destroyed: {
+          runs: meta.runs,
+          queues: meta.queues,
+          schedules: meta.schedules,
+          tags: meta.tags,
+          tokens: meta.tokens,
+          indexBuckets: meta.indexBuckets,
+          batches: meta.batches,
+          bulks: meta.bulks,
+        },
+        since: meta.since,
+        until: meta.until,
+        cursor:
+          meta.phase === "done"
+            ? undefined
+            : `${meta.phase}:${meta.cursorBucket}:${meta.cursorShard}`,
+        ticks: meta.ticks,
+        error: meta.error,
+        startedAt: meta.startedAt,
+        updatedAt: meta.updatedAt,
+        finishedAt: meta.finishedAt,
+      };
     }
   };
 }

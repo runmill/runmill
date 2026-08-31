@@ -282,3 +282,34 @@ export const Runmill = createRunmill({
 
 Set this value higher than the longest expected step execution time. A shorter
 timeout can dispatch a healthy long-running step again.
+
+## Recovering a dispatch that never landed
+
+A queue leases an item and then starts its run without waiting for the call to
+come back. It cannot wait: the run's first pass calls the queue back to release
+or finish its slot, so a queue that awaited the dispatch would be holding its
+own input gate against the call it is waiting for, and the two objects would
+deadlock. That is a permanent constraint, not a shortcut.
+
+The consequence is that a dispatch which vanishes is invisible to the queue. The
+lease records that this queue tried, never that the run began. Waiting out the
+full lease timeout to notice is a long time to hold a concurrency slot for a run
+that does not exist, and it produces a distinctive shape under load: nothing
+completes for most of a minute, and then everything arrives at once.
+
+So a queue also checks leases it has no acknowledgement for. A lease still
+unacknowledged **one twelfth of the lease timeout** after it was taken, five
+seconds at the default, is read once. If the run object is there, the queue
+records that and never reads it again, leaving it to the stale-lease sweep
+above. If nothing holds the run, the dispatch was lost, and starting it again is
+the whole repair.
+
+A queue whose dispatches are landing does no work here at all. Runs that finish
+or park inside that window are gone from the table before the check can see
+them, so it selects nothing and makes no calls. A run that genuinely executes
+for minutes without suspending costs exactly one extra read, once, for its
+whole life: parking, resuming, and being read all count as the run reporting in.
+
+Nothing is configurable here on its own. The interval is derived from
+`leaseTimeoutMs`, so a deployment that shortens its lease shortens this with
+it.

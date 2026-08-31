@@ -1,0 +1,307 @@
+/**
+ * Dispatches that never reach their run object.
+ *
+ * A queue leases an item and then starts its run without awaiting the call,
+ * because awaiting a run's first pass from the queue would block the release
+ * and finish callbacks that pass makes and the two objects would deadlock on
+ * each other's input gate. That constraint is not negotiable, and it means a
+ * dispatch which vanishes is invisible to the queue: the lease records that
+ * this queue tried, never that the run began.
+ *
+ * Until storage v20 the only thing that noticed was the lease timeout, a full
+ * minute later, which is the shape the deployed round measured: no completions
+ * between ten and fifty-five seconds, then a spike, with every lost dispatch
+ * holding its concurrency slot for the whole minute. The fast rescue closes
+ * that gap, and these tests hold it to both halves of its contract: it recovers
+ * a lost dispatch quickly, and it costs a healthy queue nothing.
+ *
+ * This namespace runs a twelve second lease, which puts the rescue at one
+ * second and the old sweep at twelve. The gap is what makes the first test
+ * meaningful: a run recovered in a couple of seconds cannot have been recovered
+ * by the sweep, because the sweep could not have run yet.
+ */
+import { env } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  chaosFaults,
+  chaosMethodCounts,
+  queueDOName,
+  runDOName,
+  setChaosInjector,
+  type QueueStats,
+  type RunId,
+  type RunSnapshot,
+} from "../src/index";
+import { counters, slotHold } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL_LOST: DurableObjectNamespace;
+  }
+}
+
+/** The lease this namespace is configured with, and the rescue derived from it. */
+const LEASE_MS = 12_000;
+const RESCUE_MS = LEASE_MS / 12;
+
+interface QueueStub {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+  }): Promise<{ runId: RunId }>;
+  stats(): Promise<QueueStats>;
+}
+
+interface RunStub {
+  getState(): Promise<RunSnapshot>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `lost${++uniq}`;
+  slotHold.release = undefined;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
+  slotHold.release?.();
+});
+
+const ns = () => env.RUNMILL_LOST;
+const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
+const payload = (v: unknown) => superjson.stringify(v);
+const queue = (name: string) => stub<QueueStub>(queueDOName(testEnv, name));
+const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await fn();
+    if (pred(value)) return value;
+    if (Date.now() > deadline) throw new Error(`condition not met: ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+describe("a dispatch that never lands", () => {
+  it("is rescued in seconds rather than at the lease timeout", { timeout: 60_000 }, async () => {
+    // Fault every attempt of the first `start`, which is exactly one dispatch:
+    // `retryDOCall` makes three attempts and then the queue's floating promise
+    // is left with nothing but a log line. That is the lost dispatch.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["start"],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+
+    const startedAt = Date.now();
+    const { runId } = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 21 }),
+    });
+
+    // The dispatch was dropped, so nothing holds this run.
+    await sleep(200);
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["start", "start", "start"]);
+    await expect(runStub(runId).getState()).rejects.toThrow();
+
+    const snapshot = await waitFor(
+      async () => {
+        try {
+          return await runStub(runId).getState();
+        } catch {
+          return undefined;
+        }
+      },
+      (s) => s?.status === "completed",
+      LEASE_MS - 2_000
+    );
+    const elapsed = Date.now() - startedAt;
+    expect(snapshot!.output).toBe(superjson.stringify(42));
+    // Recovered before the stale-lease sweep could possibly have run, so the
+    // rescue is what recovered it.
+    expect(elapsed).toBeLessThan(LEASE_MS);
+    // And it did not fire the instant the lease was taken, which would mean it
+    // was racing healthy dispatches rather than waiting out a lost one.
+    expect(elapsed).toBeGreaterThanOrEqual(RESCUE_MS);
+
+    // The slot the lost dispatch was holding is free again.
+    await waitFor(
+      async () => await queue("solo").stats(),
+      (s) => s.executing === 0 && s.pending === 0
+    );
+  });
+
+  it("recovers a burst of lost dispatches", { timeout: 60_000 }, async () => {
+    setChaosInjector(testEnv, {
+      seed: 2,
+      rate: 1,
+      methods: ["start"],
+      modes: ["before"],
+      // Two lanes, two dispatches, three attempts each.
+      maxFaults: 6,
+    });
+    const q = queue("duo");
+    const ids: RunId[] = [];
+    for (let i = 0; i < 2; i++) {
+      const { runId } = await q.enqueue({
+        env: testEnv,
+        queue: "duo",
+        taskId: "simple",
+        payload: payload({ n: i + 1 }),
+      });
+      ids.push(runId);
+    }
+    await waitFor(
+      async () => await q.stats(),
+      (s) => s.executing === 0 && s.pending === 0,
+      LEASE_MS - 2_000
+    );
+    for (const runId of ids) {
+      expect((await runStub(runId).getState()).status).toBe("completed");
+    }
+  });
+});
+
+describe("a rescue read that fails for some other reason", () => {
+  it("leaves the queue working and recovers on a later pass", { timeout: 60_000 }, async () => {
+    // The first dispatch is lost, and then the rescue's own read is faulted
+    // too. The read tells the queue nothing in that case, so the lease must
+    // stay unacknowledged and the pass must carry on: a throw here would take
+    // the admissions and the alarm re-arm with it, and one unreadable run would
+    // stop the whole queue.
+    setChaosInjector(testEnv, {
+      seed: 5,
+      rate: 1,
+      methods: ["start", "getState"],
+      modes: ["before"],
+      // Three attempts at the lost dispatch, then three at the first rescue
+      // read. Everything after this is clean.
+      maxFaults: 6,
+    });
+
+    const { runId } = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 4 }),
+    });
+
+    const snapshot = await waitFor(
+      async () => {
+        try {
+          return await runStub(runId).getState();
+        } catch {
+          return undefined;
+        }
+      },
+      (s) => s?.status === "completed",
+      LEASE_MS - 2_000
+    );
+    expect(snapshot!.output).toBe(superjson.stringify(8));
+    // The queue is still a working queue afterwards.
+    const later = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 5 }),
+    });
+    await waitFor(
+      async () => {
+        try {
+          return (await runStub(later.runId).getState()).status;
+        } catch {
+          return "missing";
+        }
+      },
+      (s) => s === "completed"
+    );
+  });
+});
+
+describe("a queue whose dispatches are landing", () => {
+  it("does no rescue work at all", { timeout: 60_000 }, async () => {
+    // Armed at rate zero: the wrapper is on every cross-object call and counts
+    // them, and it faults nothing. That is what makes "the queue never made
+    // that call" distinguishable from "the dice never chose it".
+    setChaosInjector(testEnv, { seed: 3, rate: 0 });
+
+    const q = queue("duo");
+    const ids: RunId[] = [];
+    for (let i = 0; i < 6; i++) {
+      const { runId } = await q.enqueue({
+        env: testEnv,
+        queue: "duo",
+        taskId: "simple",
+        payload: payload({ n: i }),
+      });
+      ids.push(runId);
+    }
+    await waitFor(
+      async () => await q.stats(),
+      (s) => s.executing === 0 && s.pending === 0
+    );
+    for (const runId of ids) {
+      expect((await runStub(runId).getState()).status).toBe("completed");
+    }
+
+    // Well past the rescue interval, so a sweep that scanned on a timer rather
+    // than on the existence of an overdue unacknowledged lease would have run
+    // by now. The queue is woken again to be sure it had the chance.
+    await sleep(RESCUE_MS * 2);
+    await q.stats();
+    expect(chaosMethodCounts(testEnv)["run.getState"] ?? 0).toBe(0);
+    expect(chaosFaults(testEnv)).toHaveLength(0);
+  });
+
+  it("reads a genuinely long run once, and never again", { timeout: 60_000 }, async () => {
+    setChaosInjector(testEnv, { seed: 4, rate: 0 });
+    const q = queue("solo");
+    await q.enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "hold-slot",
+      payload: payload(null),
+    });
+    await waitFor(
+      async () => counters["hold-slot.runs"] ?? 0,
+      (n) => n > 0
+    );
+
+    // This run holds its slot without ever parking, so the queue has no
+    // evidence it exists and the rescue reads it once to find out.
+    await waitFor(
+      async () => {
+        await q.stats();
+        return chaosMethodCounts(testEnv)["run.getState"] ?? 0;
+      },
+      (n) => n >= 1,
+      LEASE_MS - 2_000
+    );
+
+    // From here the lease is acknowledged, so the run is left alone however
+    // long it takes. Several rescue intervals pass and the count does not move.
+    const after = chaosMethodCounts(testEnv)["run.getState"] ?? 0;
+    for (let i = 0; i < 3; i++) {
+      await sleep(RESCUE_MS);
+      await q.stats();
+    }
+    expect(chaosMethodCounts(testEnv)["run.getState"] ?? 0).toBe(after);
+    expect(after).toBe(1);
+
+    slotHold.release?.();
+    await waitFor(
+      async () => await q.stats(),
+      (s) => s.executing === 0 && s.pending === 0
+    );
+  });
+});

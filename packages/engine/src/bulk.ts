@@ -120,6 +120,23 @@ export type BulkOutcome = "done" | "skipped" | "failed";
 export type BulkSkipReason = "already-terminal" | "run-not-found" | "aborted";
 
 /**
+ * Extra colour on a member that succeeded, for the one case where "done" is
+ * true but not yet visible.
+ *
+ * `canceled-before-start` is a cancel that reached a run id no object had
+ * started yet. The action plants a cancellation record on the run object, the
+ * way the single-run cancel route does, and the first dispatch of that run
+ * turns the record into a canceled run without executing the task. The target
+ * is done because the cancel is committed and cannot be missed, but the run
+ * does not read as canceled until its queue reaches it.
+ *
+ * The same detail covers a run id that never existed, a typo included. The
+ * record is planted, nothing will ever redeem it, and it expires on its own.
+ * An operator who wants to tell those apart reads the run, not this field.
+ */
+export type BulkDoneDetail = "canceled-before-start";
+
+/**
  * The runs a filter action sweeps. It is the serializable half of `RunsQuery`:
  * the environment comes from the action's own object and there is no limit,
  * because a filter action takes every run that matches.
@@ -181,6 +198,8 @@ export interface BulkMemberRow {
   outcome?: BulkOutcome;
   /** Machine-readable reason for a skip. */
   reason?: BulkSkipReason;
+  /** Machine-readable colour on a member that succeeded. */
+  detail?: BulkDoneDetail;
   /** Serialized error of a member that failed after retries. */
   error?: { name: string; message: string };
   /** Run a replay created for this target. */

@@ -24,7 +24,7 @@ import {
   type ChaosConfig,
 } from "@runmill/engine";
 import { createTestEngine, type TestEngine } from "../src/test";
-import { batches, bulk, destroyEnvironment, runs } from "../src/index";
+import { awaitEnvironmentDestroy, batches, bulk, runs } from "../src/index";
 import {
   confirmWhenReady,
   discoverBatchIds,
@@ -177,10 +177,14 @@ export async function runEpisode(opts: EpisodeOptions): Promise<EpisodeResult> {
   // later episode reported zero calls and zero runs. An episode advances its
   // own clock by minutes and index rows are written on that clock, so hours of
   // headroom is generous and costs a couple of dozen objects instead.
-  await destroyEnvironment(engine.internalEnv, {
+  // The walk ticks on its own alarm now, so the episode waits for it rather
+  // than for one long call. Waiting is what keeps the next episode's index
+  // objects from inheriting this one's rows.
+  await awaitEnvironmentDestroy(engine.internalEnv, {
     confirm: engine.internalEnv,
     env: engine.bindings,
     since: "6h",
+    timeoutMs: 60_000,
   }).catch(() => undefined);
 
   return { model, report, calls: model.callCount };

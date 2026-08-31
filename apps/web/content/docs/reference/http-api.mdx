@@ -1717,11 +1717,11 @@ That response has status `404`.
 
 ## POST /api/environments/:name/destroy
 
-Wipes the stored state of the environment named in the path: its runs, tags,
-waitpoint token directories, schedules, queue shards, run index, and alert hub.
-Authentication requires admin credentials. See
-[Environments](/docs/guides/environments) for what each step does and what the
-walk can miss.
+Starts retiring the environment named in the path: its runs, tags, waitpoint
+token objects, schedules, queue shards, run index, alert hub, and its batches
+and bulk actions with their directories. Authentication requires admin
+credentials. See [Environments](/docs/guides/environments) for what each phase
+does and what the walk can miss.
 
 The route runs in the environment that serves the request and destroys the one
 in the path, so a merged branch environment can be retired from a deployment
@@ -1737,15 +1737,61 @@ that is still running.
 | `since` | string? | How far back to walk the run index, `"90d"` by default |
 | `iKnowThisIsProduction` | boolean? | Required only when `:name` is this deployment's own production environment |
 
+Status `202`, with a handle rather than a result. The walk runs on an object of
+its own, so this returns as soon as the work is written down, whatever the
+environment holds:
+
 ```json
 {
   "environment": "feature-checkout",
-  "summary": { "runs": 412, "queues": 3, "schedules": 1, "tags": 7, "tokens": 2, "indexBuckets": 720 }
+  "destroyId": "destroy_01m1b2ztpjebdamvednr8vtb4c",
+  "status": "running",
+  "started": true
 }
 ```
 
-Every count is the number of Durable Objects that held state and were wiped,
+`started` is `false` when a walk was already running, in which case this is that
+walk's handle and nothing new was started.
+
+## GET /api/environments/:name/destroy
+
+How far that walk has got. Authentication requires admin credentials.
+
+```json
+{
+  "destroy": {
+    "environment": "feature-checkout",
+    "destroyId": "destroy_01m1b2ztpjebdamvednr8vtb4c",
+    "status": "running",
+    "phase": "runs",
+    "matched": 3120,
+    "destroyed": {
+      "runs": 3118, "queues": 0, "schedules": 0, "tags": 0,
+      "tokens": 0, "indexBuckets": 0, "batches": 0, "bulks": 0
+    },
+    "since": 1785560389646,
+    "until": 1788156389646,
+    "cursor": "runs:496706:1",
+    "ticks": 42,
+    "startedAt": 1788152789655,
+    "updatedAt": 1788152880190
+  }
+}
+```
+
+`status` is `running`, `completed`, or `failed`, and a failed walk carries the
+message in `error` with its cursor intact. `phase` runs through `pausing`,
+`runs`, `tokens`, `tags`, `schedules`, `queues`, `index`, `objects`, and `done`.
+`matched` is how many run ids the index walk has named. Every count in
+`destroyed` is the number of Durable Objects that held state and were wiped,
 except `indexBuckets`, which counts every index object in the walked window.
+
+Status `404` when nobody has ever asked to destroy this environment, which is a
+different answer from a walk that found nothing:
+
+```json
+{ "error": "\"feature-checkout\" has never been destroyed" }
+```
 
 A `confirm` that does not match the path, a malformed body, or a non-string
 `since` returns status `400`:

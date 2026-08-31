@@ -17,6 +17,7 @@ import { type BatchId,
   type DurationInput,
   type IndexRow,
   type ReplaySource,
+  type RunCancelResult,
   type RunSnapshot,
   type RunStatus,
   type RunTrace,
@@ -71,7 +72,7 @@ interface RunStateStub {
   getState(): Promise<RunSnapshot>;
   /** Named `getTrace` because Workers reserves `trace` on an entrypoint. */
   getTrace(opts?: { logs?: number }): Promise<RunTrace>;
-  cancel(): Promise<{ canceled: boolean }>;
+  cancel(): Promise<RunCancelResult>;
   replaySource(): Promise<ReplaySource>;
 }
 
@@ -184,21 +185,26 @@ export const runs = {
   },
 
   /**
-   * Stop a run before it finishes. Returns `false` when the run already
-   * reached a terminal state, so repeated calls are safe.
+   * Stop a run before it finishes. `canceled` is `false` when the run had
+   * already reached a terminal state, so repeated calls are safe.
    *
    * The run object is marked first, which makes a dispatch that races this
    * call find a canceled run and refuse to execute it. A run that was still
-   * queued has no object state, so its queue item is swept afterwards.
+   * queued has no object state, so the object keeps a cancellation record the
+   * first dispatch honours, `pending` reports that, and the queue item is
+   * swept afterwards so nothing is left to dispatch at all.
+   *
+   * The cancel itself is what decides whether the run had started. Asking the
+   * run first, as this used to, answered a moment earlier than the cancel
+   * landed and cost a round trip to learn something the cancel already knew.
    */
-  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<{ canceled: boolean }> {
+  async cancel(runId: RunId, opts: { env?: unknown } = {}): Promise<RunCancelResult> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
-    const started = (await runs.get(runId, opts)) !== undefined;
     const result = await retryDOCall(() => {
       const stub = ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStateStub;
       return stub.cancel();
     });
-    if (!started) {
+    if (result.pending) {
       // A queued run never told its object which queue holds it, so every
       // shard of every known queue is swept until one reports the removal.
       for (const name of knownQueues()) {

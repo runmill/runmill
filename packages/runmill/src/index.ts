@@ -85,8 +85,10 @@ export {
 } from "./metrics";
 export {
   destroyEnvironment,
+  destroyEnvironmentStatus,
+  awaitEnvironmentDestroy,
+  type AwaitDestroyOptions,
   type DestroyEnvironmentOptions,
-  type DestroyEnvironmentSummary,
 } from "./environments";
 export {
   publicToken,
@@ -155,4 +157,10 @@ export {
   type RetryOptions,
   type StreamSource,
   type TaskContext,
+  type BulkDoneDetail,
+  type DestroyCounts,
+  type DestroyHandle,
+  type DestroyPhase,
+  type DestroyProgress,
+  type DestroyStatus,
 } from "@runmill/engine";

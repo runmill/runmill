@@ -77,7 +77,7 @@ describe("cancel and replay", () => {
     );
     expect((await queue.stats()).pending).toBe(1);
 
-    expect(await runs.cancel(run.runId, { env: vars })).toEqual({ canceled: true });
+    expect(await runs.cancel(run.runId, { env: vars })).toMatchObject({ canceled: true });
     expect(await queue.stats()).toEqual({
       pending: 0,
       executing: 0,

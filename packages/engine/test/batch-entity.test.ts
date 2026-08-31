@@ -369,7 +369,9 @@ describe("batch cancellation", () => {
       );
     }
 
-    expect(await stub<RunStub>(runDOName(testEnv, runId)).cancel()).toEqual({ canceled: true });
+    expect(await stub<RunStub>(runDOName(testEnv, runId)).cancel()).toMatchObject({
+      canceled: true,
+    });
 
     // The batch still settles, so nothing dangles, and every member counts as
     // canceled rather than failed.

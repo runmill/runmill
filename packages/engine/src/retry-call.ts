@@ -11,6 +11,14 @@ export function isRetryableDOError(err: unknown): boolean {
     message.includes("invalidating this Durable Object") ||
     message.includes("Durable Object reset") ||
     message.includes("Durable Object storage is no longer accessible") ||
+    // "Durable Object storage operation exceeded timeout which caused object to
+    // be reset." The platform is telling us the object was reset, in words that
+    // match none of the phrases above: it says "caused object to be reset"
+    // rather than "Durable Object reset". It is the same transient condition
+    // and it deserves the same backoff. A deployed environment destroy found
+    // this by being told its object had been reset and treating it as a
+    // permanent failure.
+    message.includes("caused object to be reset") ||
     // SQLite ran out of memory allocating for a statement. workerd reports it
     // as "out of memory: SQLITE_NOMEM", and it is transient: it means this
     // isolate was under allocation pressure at that instant, not that the

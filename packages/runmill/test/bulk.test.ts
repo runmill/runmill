@@ -103,13 +103,21 @@ describe("bulk actions through the SDK", () => {
     expect(detail.bulk.status).toBe("completed");
     expect(detail.bulk.displayName).toBe("stop the imports");
     expect(detail.bulk.matched).toBe(3);
-    expect(detail.bulk.done).toBe(1);
-    expect(detail.bulk.skipped).toBe(2);
+    // The live run was stopped and the unknown id got a cancellation record its
+    // first dispatch would honour. Only the run that had already finished is a
+    // skip, because only that one was asked for something already true.
+    expect(detail.bulk.done).toBe(2);
+    expect(detail.bulk.skipped).toBe(1);
     expect(detail.bulk.failed).toBe(0);
     expect(detail.members.map((m) => m.reason)).toEqual([
       undefined,
       "already-terminal",
-      "run-not-found",
+      undefined,
+    ]);
+    expect(detail.members.map((m) => m.detail)).toEqual([
+      undefined,
+      undefined,
+      "canceled-before-start",
     ]);
     expect(await runStatus(live, vars)).toBe("canceled");
     expect(await runStatus(done, vars)).toBe("completed");
@@ -117,7 +125,7 @@ describe("bulk actions through the SDK", () => {
     // The directory lists what the action did, without opening it.
     const listing = await bulk.list({ env: vars });
     expect(listing).toHaveLength(1);
-    expect(listing[0]).toMatchObject({ bulkId, kind: "cancel", status: "completed", done: 1 });
+    expect(listing[0]).toMatchObject({ bulkId, kind: "cancel", status: "completed", done: 2 });
   });
 
   it("replays a selection and links each target to the run it created", async () => {

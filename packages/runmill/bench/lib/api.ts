@@ -259,16 +259,50 @@ export class BenchApi {
     return this.get(`/alerts/activity?limit=${limit}`, { label: "alert-activity", timeoutMs: 60_000 });
   }
 
-  destroy(
-    name: string,
-    since = "90d"
-  ): Promise<Result<{ environment: string; summary: Record<string, number> }>> {
+  /**
+   * Start the destroy walk. The route answers with a handle rather than a
+   * summary, because the walk runs on its own object and its own alarm: this
+   * call returns in milliseconds whatever the environment holds.
+   */
+  destroy(name: string, since = "90d"): Promise<Result<DestroyHandleRow>> {
     return this.post(
       `/environments/${encodeURIComponent(name)}/destroy`,
       { confirm: name, since, iKnowThisIsProduction: true },
-      { label: "destroy", timeoutMs: 300_000 }
+      { label: "destroy", timeoutMs: 60_000 }
     );
   }
+
+  /** How far the walk has got. 404 until something asks for one. */
+  destroyStatus(name: string): Promise<Result<{ destroy: DestroyProgressRow }>> {
+    return this.get(`/environments/${encodeURIComponent(name)}/destroy`, {
+      label: "destroy-status",
+      timeoutMs: 60_000,
+    });
+  }
+}
+
+/** What starting a destroy answers with. */
+export interface DestroyHandleRow {
+  environment: string;
+  destroyId: string;
+  status: "running" | "completed" | "failed";
+  started: boolean;
+}
+
+/** One destroy as the status route reports it. */
+export interface DestroyProgressRow {
+  environment: string;
+  destroyId: string;
+  status: "running" | "completed" | "failed";
+  phase: string;
+  matched: number;
+  destroyed: Record<string, number>;
+  cursor?: string;
+  ticks: number;
+  error?: string;
+  startedAt: number;
+  updatedAt: number;
+  finishedAt?: number;
 }
 
 export interface TriggerResponse {

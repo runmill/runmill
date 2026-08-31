@@ -27,6 +27,8 @@ import type {
   BulkFilter,
   BulkRecord,
   BulkStartResult,
+  DestroyHandle,
+  DestroyProgress,
   IndexRow,
   MetricsRange,
   QueuesMetrics,
@@ -38,6 +40,11 @@ import type {
 import { decodeRun, type PublicRun } from "./subscriptions";
 
 export type {
+  DestroyCounts,
+  DestroyHandle,
+  DestroyPhase,
+  DestroyProgress,
+  DestroyStatus,
   BatchDirectoryRow,
   BatchDirectoryStatus,
   BatchMemberOutcome,
@@ -472,6 +479,50 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
       async abort(bulkId: BulkId): Promise<BulkRecord> {
         const res = await call(`/api/bulk/${encodeURIComponent(bulkId)}/abort`, { method: "POST" });
         return (await expectOk<{ bulk: BulkRecord }>(res)).bulk;
+      },
+    },
+
+    environments: {
+      /**
+       * Start retiring an environment: every object it owns, in the order that
+       * keeps a half-deleted run from being re-dispatched. Returns a handle as
+       * soon as the work is written down, because the walk runs on its own
+       * object and its own alarm rather than inside this request.
+       *
+       * `confirm` must equal `name`, and destroying the deployment's own
+       * production environment needs `iKnowThisIsProduction` as well. A call
+       * made while a walk is already running returns that walk's handle with
+       * `started: false`. Requires the API key.
+       */
+      async destroy(
+        name: string,
+        destroyOpts: {
+          confirm: string;
+          since?: string;
+          iKnowThisIsProduction?: boolean;
+        }
+      ): Promise<DestroyHandle> {
+        const res = await call(`/api/environments/${encodeURIComponent(name)}/destroy`, {
+          method: "POST",
+          body: JSON.stringify({
+            confirm: destroyOpts.confirm,
+            since: destroyOpts.since,
+            iKnowThisIsProduction: destroyOpts.iKnowThisIsProduction,
+          }),
+        });
+        return expectOk<DestroyHandle>(res);
+      },
+
+      /**
+       * How far a destroy has got: the phase, the counts by kind, and a cursor
+       * while it is still running. `undefined` when this environment was never
+       * asked to destroy itself, which is a different answer from a walk that
+       * found nothing.
+       */
+      async destroyStatus(name: string): Promise<DestroyProgress | undefined> {
+        const res = await call(`/api/environments/${encodeURIComponent(name)}/destroy`);
+        if (res.status === 404) return undefined;
+        return (await expectOk<{ destroy: DestroyProgress }>(res)).destroy;
       },
     },
 

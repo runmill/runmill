@@ -50,10 +50,42 @@ export const passHold: {
   reached: (() => void) | undefined;
 } = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
 
+/**
+ * Latch for `hold-slot`. A cancel aimed at a backlog needs a run that is
+ * genuinely occupying a narrow queue, and a task that parks on a waitpoint
+ * cannot provide one: parking releases the slot, which is the opposite of what
+ * the test needs. This task holds the slot until the test lets go.
+ */
+export const slotHold: { release: (() => void) | undefined } = { release: undefined };
+
 export const registry: TaskRegistry = {
   simple: {
     id: "simple",
     run: async (payload: { n: number }) => payload.n * 2,
+  },
+
+  /** Occupies its queue slot until `slotHold.release` is called. */
+  "hold-slot": {
+    id: "hold-slot",
+    run: async () => {
+      bump("hold-slot.runs");
+      await new Promise<void>((resolve) => {
+        slotHold.release = resolve;
+      });
+      return "released";
+    },
+  },
+
+  /**
+   * Records that it ran, and nothing else. A run that must never execute is
+   * proved by this counter staying where it was.
+   */
+  "count-only": {
+    id: "count-only",
+    run: async (payload: { tag: string }) => {
+      bump(`count-only.${payload.tag}`);
+      return payload.tag;
+    },
   },
 
   drip: {
@@ -720,6 +752,56 @@ export const TestRunmillBulk = defineRunmill(registry, {
   binding: "RUNMILL_BULK",
   leaseTimeoutMs: 1_000,
   bulk: { resolveSlice: 1, actChunk: 2 },
+});
+
+/**
+ * Cancel-before-dispatch, in a namespace of its own.
+ *
+ * `solo` runs one at a time, so a run holding the slot leaves everything behind
+ * it pending with no run object at all, which is exactly the shape a bulk
+ * cancel used to skip. `actChunk` is two so the cancel drains over several
+ * ticks rather than one.
+ *
+ * `cancelRecords` is three hundred milliseconds instead of thirty days. A bulk
+ * cancel plants a record on every id it is given, so a mistyped id leaves an
+ * object holding one row; the record arms its own prune alarm when it is
+ * written, and a window this short is what lets a test watch that alarm fire
+ * instead of taking the production window on faith.
+ */
+export const TestRunmillCancel = defineRunmill(registry, {
+  binding: "RUNMILL_CANCEL",
+  leaseTimeoutMs: 1_000,
+  queues: { solo: { concurrency: 1 } },
+  bulk: { actChunk: 2 },
+  retention: { cancelRecords: "300ms" },
+});
+
+/**
+ * Lost dispatches, in a namespace of its own.
+ *
+ * The lease timeout is twelve seconds rather than one, which puts the fast
+ * rescue at one second and the old stale-lease sweep at twelve. The gap is the
+ * whole point of the test: a run recovered inside a few seconds was recovered
+ * by the rescue, because the sweep could not have reached it yet.
+ */
+export const TestRunmillLostDispatch = defineRunmill(registry, {
+  binding: "RUNMILL_LOST",
+  leaseTimeoutMs: 12_000,
+  queues: { solo: { concurrency: 1 }, duo: { concurrency: 2 } },
+});
+
+/**
+ * Environment destroys, in a namespace of its own, paced down to nothing:
+ * six object calls per tick instead of a hundred. A handful of runs then takes
+ * the walk through several ticks and several phases, which is what the cursor
+ * and the resumable work list need proving and what tens of thousands of real
+ * runs would otherwise cost.
+ */
+export const TestRunmillDestroy = defineRunmill(registry, {
+  binding: "RUNMILL_DESTROY",
+  leaseTimeoutMs: 1_000,
+  queues: { solo: { concurrency: 1 } },
+  destroy: { tickCalls: 6 },
 });
 
 /**
