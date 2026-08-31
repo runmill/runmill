@@ -1,0 +1,23 @@
+{
+  // Deployed to Cloudflare for resilience round 3. This name owns one Worker,
+  // one Durable Object namespace, and one R2 bucket, and nothing else in the
+  // account. The workers.dev route is the only route: no custom domain, no
+  // zone, no DNS record.
+  "name": "runmill-bench",
+  "main": "worker.ts",
+  "compatibility_date": "2025-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  "vars": {
+    // Production on purpose. The URL is public, so the API has to fail closed,
+    // and a benchmark of the open-mode configuration would describe something
+    // nobody deploys. RUNMILL_API_KEY is a secret, set with `wrangler secret
+    // put`, and never appears in this file.
+    "RUNMILL_ENV": "production"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }],
+  "r2_buckets": [{ "binding": "SPILL", "bucket_name": "runmill-bench-spill" }]
+}

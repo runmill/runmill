@@ -1,0 +1,163 @@
+# Bench harness (resilience round 3)
+
+Throughput and latency for the Runmill engine on a **real deployed Cloudflare
+Workers environment**, driven over HTTPS from a laptop.
+
+Round 1 injected faults inside a single isolate. Round 2 killed the isolate.
+This round stops breaking things and starts measuring them, on the only
+platform whose numbers are worth quoting: Cloudflare's, over the public
+internet, with Durable Objects that really are single-threaded and really do
+have to talk to each other over a network.
+
+Like the durability harness, everything here is excluded from the normal
+suites. The directory is not in `packages/runmill/tsconfig.json`'s `include`
+list and no Vitest config references it, so `turbo test`, `turbo typecheck`,
+and `turbo build` do not see it.
+
+## Read this before interpreting any result
+
+**Every number here includes a real round trip to Cloudflare.** The driver runs
+on one machine in one place, and each trigger is an HTTPS request that has to
+reach an edge, run a Worker, call one or more Durable Objects, and come back.
+None of that is subtracted, because none of it is subtracted for a real caller
+either.
+
+That makes one control mandatory, and `flood.ts` runs it before anything else:
+the same flood aimed at `/bench/health`, a route answered inside the Worker
+that never touches a Durable Object. It is the ceiling this driver, this
+machine, and this network path can produce at each concurrency level. **A
+throughput figure only says something about the engine when it is well below
+its control.** Without that comparison, "the engine saturated" and "the client
+ran out of sockets" produce identical tables.
+
+The second thing to hold onto: **concurrency here is the driver's, not the
+queue's.** A level labelled c=128 means 128 HTTP requests in flight from the
+driver. Queue concurrency is a separate setting, left at 200 on every measured
+queue, and it is not what the levels are sweeping.
+
+## Layout
+
+```
+app/                the fixture Worker, deployed as runmill-bench
+  tasks.ts          tasks, queues, schedule, alerts, spill config
+  worker.ts         entry point, health probe, alert sink, tree starter
+  wrangler.jsonc    name: runmill-bench, class: Runmill, workers.dev only
+lib/
+  api.ts            HTTPS admin API client; failures are classified, not thrown
+  stats.ts          percentiles, the worker pool, the open-loop generator
+  harness.ts        origin, key file, artifact directory, logging
+flood.ts            A: trigger throughput, unsharded against eight shards
+batches.ts          B: 5,000 member fire-and-forget, 1,000 member wait tree
+bulk.ts             C: selection cancel mid-flight, filter replay through the gate
+readplane.ts        D: dashboard reads while a campaign runs
+soak.ts             E: 20 minutes of mixed low-rate load with invariant probes
+sweep.ts            the invariant sweep and final verdict, over HTTP
+destroy.ts          empty the environment and prove it is empty
+```
+
+Artifacts land in `/tmp/runmill-bench/<scenario>/`, never in the repository.
+The API key is read from `/tmp/runmill-bench-key.txt`, is never printed, and is
+never written into an artifact.
+
+## The fixture
+
+Two tasks carry the comparison that matters. `bench-noop` and
+`bench-noop-shard` have byte-identical bodies and differ only in their queue,
+one unsharded and one with eight shards. Everything that would appear in both
+curves (request overhead, task body cost, index writes) is common mode, so the
+gap between them is the queue object's own serialization and nothing else.
+
+Every pacing knob is left at its shipped default: four index shards, one hour
+buckets, 100 batch members created per tick, 100 bulk targets acted per tick,
+eight index targets resolved per tick. The round exists to find out what the
+defaults do, and tuning them would measure a configuration nobody runs.
+
+`RUNMILL_ENV` is `production`, so the API fails closed and the whole round is
+measured against the locked configuration rather than open mode.
+
+## Running
+
+The Worker must be deployed and the key file must exist.
+
+```bash
+cd /home/mendy/runmill
+
+# Deploy (one time). The secret is generated locally and never leaves /tmp.
+bunx wrangler deploy --config packages/runmill/bench/app/wrangler.jsonc
+node -e 'require("fs").writeFileSync("/tmp/runmill-bench-key.txt", require("crypto").randomBytes(32).toString("base64url"))'
+bunx wrangler secret put RUNMILL_API_KEY --config packages/runmill/bench/app/wrangler.jsonc < /tmp/runmill-bench-key.txt
+
+# A: trigger flood. ~25 min for the full matrix.
+bun packages/runmill/bench/flood.ts --runs=1000 --levels=8,16,32,64,128
+
+# B: batch scale.
+bun packages/runmill/bench/batches.ts --members=5000 --tree=1000
+
+# C: bulk scale. Run readplane.ts next to it, not after it.
+bun packages/runmill/bench/bulk.ts --terminal=3000 --inflight=2000 &
+bun packages/runmill/bench/readplane.ts --seconds=600
+
+# E: soak, then the verdict.
+bun packages/runmill/bench/soak.ts --minutes=20 --rate=2
+bun packages/runmill/bench/sweep.ts --since=6h
+
+# Cleanup. Leaves the Worker deployed.
+bun packages/runmill/bench/destroy.ts --since=6h
+```
+
+## Cleanup does not scale, and that is a finding rather than a bug in this harness
+
+`destroy.ts` calls `POST /api/environments/:name/destroy`, which deletes every
+object it finds **inside the request that called it**. That request has the
+usual 1,000 subrequest budget, so at roughly two subrequests per run it clears
+about 450 runs and then dies. It does not return a partial summary or a cursor,
+so the response tells you nothing about how far it got.
+
+After a full round this directory leaves behind tens of thousands of runs, and
+clearing them by repeated destroy calls takes hours. Do this instead:
+
+1. **Pause every queue first**, so nothing creates new work under the sweep.
+   Otherwise a slow queue with a backlog keeps starting runs faster than the
+   sweep deletes them.
+2. Either let retention expire the data on its own (14 days for completed runs
+   by default), or call destroy in a loop and watch the run count yourself
+   rather than trusting the response.
+3. If the Worker is genuinely finished with, `wrangler delete --name
+   runmill-bench` removes the Worker, its Durable Object namespace, and every
+   object in it at once, which is the only fast way to empty it.
+
+Passing a wide `since` makes the first call worse rather than better: the
+default 90 days is about 8,640 bucket-shard targets to walk before any deleting
+starts, and a call that wide returns a bare
+`500 {"error":"Network connection lost."}`.
+
+`RUNMILL_BENCH_URL` overrides the origin and `RUNMILL_BENCH_KEY_FILE`
+overrides the key path, so the same drivers work against any deployment.
+
+## Reading the drivers
+
+`flood.ts` drains fully between levels, so a level never inherits the previous
+level's backlog. Drain is watched on `GET /api/queues` once a second, which is
+cheap enough not to become part of the load, and the drain clock stops at the
+**first** empty reading rather than the confirming one: the confirmation costs
+another second of wall clock and belongs to the method, not the system.
+
+Latency percentiles come from index rows, not from the driver's clock. `e2e`
+is `finishedAt - createdAt` as the Worker recorded them, so it excludes the
+driver's own network time in both directions and describes the run rather than
+the request.
+
+`sweep.ts` refuses to judge a moving system: it waits for every queue to go
+quiet and stay quiet before it checks anything, because a run that is still
+executing is not a violation and calling it one would make the verdict a coin
+flip on timing. `bench-slow` is exempt by name, because the bulk campaign
+leaves runs parked there on purpose.
+
+## Adding a scenario
+
+Take an `harness("name")`, use `api` for every call so failures land in the
+classified tally, put percentiles on `api.stats(label)` by passing a stable
+`label`, and write both a `results.json` and a `report.md` into `h.out`. The
+error classifier in `lib/api.ts` is the place to add a new platform failure
+mode; unknown failures are kept verbatim rather than folded into a neighbour,
+so a new one shows up as itself the first time it happens.
