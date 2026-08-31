@@ -1,4 +1,12 @@
-export { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "./errors";
+export {
+  AbortRunError,
+  EngineError,
+  EngineFormatError,
+  FORMAT_REFUSAL_CODE,
+  isFormatRefusal,
+  StepError,
+  WaitpointTimeoutError,
+} from "./errors";
 export {
   alertGroupKey,
   validateAlertRules,
@@ -16,6 +24,7 @@ export {
   newRunId,
   newWaitpointId,
   newBatchId,
+  deriveBatchId,
   newBulkId,
   newSpillSuffix,
   isRunId,
@@ -35,6 +44,8 @@ export {
   stepFailureInjector,
   setCoupledWriteInjector,
   coupledWriteInjector,
+  setFormatRefusal,
+  formatRefusalEnv,
   setChaosInjector,
   chaosFaults,
   chaosCallCount,
@@ -152,6 +163,7 @@ export {
   BATCH_TASK_SAMPLE,
   DEFAULT_CONCURRENCY,
   MAX_QUEUE_SHARDS,
+  PARKED_GRACE_MS,
   QUEUE_DEPTH_SAMPLE_MS,
   RUN_STATUSES,
   WAITPOINT_DIRECTORY_CAP,

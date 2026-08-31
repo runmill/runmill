@@ -78,6 +78,28 @@ export function coupledWriteInjector(): CoupledWriteInjector | undefined {
   return coupledWrite;
 }
 
+let refusalEnv: string | undefined;
+
+/**
+ * Make every object of one environment refuse its own storage, as though a
+ * newer engine had written it.
+ *
+ * A version refusal happens when two deployments disagree: an older engine
+ * opens storage a newer one migrated and stops rather than guess at it. A test
+ * process runs one version of the engine, so it cannot produce that on its own
+ * (every object here is migrated by the same code that reads it), and the
+ * alternative to a seam is leaving the one engine error with its own HTTP
+ * status untested. Production never sets this, so the check is one undefined
+ * comparison per object wake.
+ */
+export function setFormatRefusal(env: string | undefined): void {
+  refusalEnv = env;
+}
+
+export function formatRefusalEnv(): string | undefined {
+  return refusalEnv;
+}
+
 // Chaos injection at the cross-Durable-Object call boundary.
 //
 // Every call one engine object makes to another goes through a single seam

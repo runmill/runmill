@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveBatchId,
   isBatchId,
   isBulkId,
   isRunId,
@@ -12,6 +13,42 @@ import {
 } from "../src/index";
 
 const SUFFIX = /^[0-7][0-9a-hjkmnp-tv-z]{25}$/;
+
+/**
+ * A batch id derived from the run and the memo key of the spawn that creates
+ * it. Every attempt of one retried spawn has to land on the same id, which is
+ * what stops a lost seal response from leaving an orphan batch running.
+ */
+describe("derived batch ids", () => {
+  it("is a well-formed batch id", async () => {
+    const id = await deriveBatchId(newRunId(), "1a2b3c4d#0");
+    expect(id.startsWith("batch_")).toBe(true);
+    expect(id.slice("batch_".length)).toMatch(SUFFIX);
+    // It has to pass the same narrowing a minted id does, or it could not name
+    // a Durable Object or survive a round trip through a URL parameter.
+    expect(isBatchId(id)).toBe(true);
+  });
+
+  it("is stable for the same run and step, which is the whole point", async () => {
+    const runId = newRunId();
+    expect(await deriveBatchId(runId, "1a2b3c4d#0")).toBe(
+      await deriveBatchId(runId, "1a2b3c4d#0")
+    );
+  });
+
+  it("separates the spawns of one run and the runs of one spawn", async () => {
+    const runId = newRunId();
+    // Two batch calls in one task body take successive memo keys.
+    expect(await deriveBatchId(runId, "1a2b3c4d#0")).not.toBe(
+      await deriveBatchId(runId, "1a2b3c4d#1")
+    );
+    // And a replay is a new run, so it correctly gets a batch of its own
+    // rather than colliding with the run it replays.
+    expect(await deriveBatchId(newRunId(), "1a2b3c4d#0")).not.toBe(
+      await deriveBatchId(newRunId(), "1a2b3c4d#0")
+    );
+  });
+});
 
 describe("typeid generation", () => {
   it("mints run ids with the run prefix and a spec-shaped suffix", () => {

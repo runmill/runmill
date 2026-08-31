@@ -12,7 +12,7 @@ import {
   type AlertsConfig,
 } from "../alerts";
 import { parseDuration, type DurationInput } from "../duration";
-import { EngineError } from "../errors";
+import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import { completeToken } from "../replay/memory-store";
@@ -32,12 +32,13 @@ import {
   type SpanRow,
 } from "./trace";
 import { serializeError, type SerializedError } from "../serialize";
-import { ensureFormat, RUN_FORMAT } from "../storage/format";
+import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
 import { retryDOCall } from "../retry-call";
 import {
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
+  formatRefusalEnv,
   stepFailureInjector,
   testEnvName,
   testEnvOverride,
@@ -212,7 +213,19 @@ export interface RunmillOptions {
    * enqueues (100 by default). Lowering them is how a test exercises several
    * appends and several drain ticks without thousands of runs.
    */
-  batch?: { appendChunk?: number; createChunk?: number };
+  batch?: {
+    appendChunk?: number;
+    createChunk?: number;
+    /**
+     * First interval, in milliseconds, at which a sealed batch reconciles its
+     * outstanding members against their runs (30 seconds by default, doubling
+     * to five minutes while passes find nothing). This is the recovery path for
+     * member reports that were lost, so it is deliberately slow: being told is
+     * the fast path and this only matters when it broke. Lowering it is how a
+     * test watches a batch heal on its own alarm instead of being nudged.
+     */
+    reconcileMs?: number;
+  };
   /**
    * Bulk action pacing. Neither number caps how many runs an action may cover;
    * both decide how the work is spread out. `resolveSlice` is the index
@@ -459,6 +472,13 @@ interface QueueRow {
   batchSettle?: boolean;
   /** Trigger time, passed to the run so `createdAt` is not the dispatch time. */
   enqueuedAt: number;
+  /**
+   * When a parked run expects to resume, in the queue's virtual time. Set for
+   * the waits that know their own deadline: a `wait.for` sleep, a step retry
+   * backoff, and a token wait with a timeout. A token wait without one records
+   * nothing, because there is no time at which it becomes late.
+   */
+  resumeAt?: number;
 }
 
 /** The single row a batch object keeps about itself, decoded. */
@@ -482,6 +502,10 @@ interface BatchMetaRow {
   notified: boolean;
   notifyAttempts: number;
   cancelSweeps: number;
+  /** Reconcile passes that have found nothing, which is the backoff position. */
+  reconcileAttempts: number;
+  /** Member ordinal the next reconcile pass starts from. */
+  reconcileCursor: number;
   createdAt: number;
   updatedAt: number;
   settledAt?: number;
@@ -605,7 +629,7 @@ interface RunStubApi {
 
 interface QueueStubApi {
   acquire(runId: RunId): Promise<boolean>;
-  release(runId: RunId): Promise<void>;
+  release(runId: RunId, resumeAt?: number): Promise<void>;
   finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
 }
 
@@ -753,6 +777,25 @@ const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery
 const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+/**
+ * How far past its recorded resume time a parked item may sit before the queue
+ * treats it as stranded and re-kicks it.
+ *
+ * The grace is what separates "late" from "lost". A run resuming normally has
+ * to travel: its alarm fires, it acquires a slot, and it replays. Sweeping the
+ * instant a resume time passes would race every healthy wake and re-kick runs
+ * that were about to come back on their own, which costs a duplicate pass for
+ * nothing. A minute is well past any healthy resume and still far inside the
+ * window where a person is waiting on the answer.
+ */
+export const PARKED_GRACE_MS = 60_000;
+/**
+ * Overdue parked items re-kicked per dispatch. The scan is ordered by resume
+ * time and stops here, so a queue holding thousands of legitimately parked runs
+ * pays for the overdue ones and nothing else. Anything past the limit is picked
+ * up by the next pass, which the sweep arms for itself.
+ */
+const PARKED_SWEEP_LIMIT = 20;
 const MAX_TAGS_PER_RUN = 10;
 const MAX_TAG_LENGTH = 128;
 const MAX_CONCURRENCY_KEY_LENGTH = 128;
@@ -827,6 +870,35 @@ const BATCH_CANCEL_SWEEPS = 30;
  */
 const BATCH_NOTIFY_ATTEMPTS = 8;
 const BATCH_NOTIFY_BASE_MS = 200;
+/**
+ * Cadence of the reconcile a sealed batch runs against its own members, in real
+ * milliseconds: the first pass, then doubling to a ceiling.
+ *
+ * A batch learns that a child finished by being told, once per child, on the
+ * child's terminal duty list. That report is the whole mechanism, so if it dies
+ * the batch waits for a message that is never coming: `sealed=true total=800
+ * created=800 settled=788` with all twelve stragglers already terminal on disk.
+ * The parent parked on that batch waits with it, forever, for work that is
+ * done.
+ *
+ * So the batch asks instead of only listening. The cadence is deliberately slow
+ * and backs off hard, because being told is the fast path and this is the path
+ * that only matters when the fast one broke: a healthy batch settles long
+ * before the first pass, and a batch whose children are genuinely still running
+ * must not turn into a poll of its own members. Progress resets the backoff,
+ * since a batch that just reclaimed a lost member is likely to have more.
+ */
+const BATCH_RECONCILE_BASE_MS = 30_000;
+const BATCH_RECONCILE_MAX_MS = 300_000;
+/**
+ * Members one reconcile pass reads. A batch has no size limit, so the pass
+ * takes a slice and resumes from a persisted cursor, rather than opening every
+ * outstanding member run in one tick.
+ */
+const BATCH_RECONCILE_CHUNK = 100;
+/** Reconcile delay for the number of passes that have found nothing. */
+const batchReconcileBackoff = (base: number, attempts: number): number =>
+  Math.min(base * 2 ** Math.min(attempts, 5), BATCH_RECONCILE_MAX_MS);
 /**
  * Enqueue attempts a batch makes for one member before it will call the member
  * dead.
@@ -994,9 +1066,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   const batchAppendChunk = opts.batch?.appendChunk ?? BATCH_APPEND_CHUNK;
   const batchCreateChunk = opts.batch?.createChunk ?? BATCH_CREATE_CHUNK;
+  const batchReconcileMs = opts.batch?.reconcileMs ?? BATCH_RECONCILE_BASE_MS;
   for (const [name, value] of [
     ["appendChunk", batchAppendChunk],
     ["createChunk", batchCreateChunk],
+    ["reconcileMs", batchReconcileMs],
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`batch.${name} must be a whole number of at least 1 (got ${value})`);
@@ -1119,16 +1193,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #ensure(): void {
-      if (this.#ready) return;
-      ensureFormat(
-        bootstrapMeta(this.#sql),
-        this.#sql,
-        DO_MIGRATIONS,
-        undefined,
-        (apply) => this.ctx.storage.transactionSync(apply)
+      if (!this.#ready) {
+        ensureFormat(
+          bootstrapMeta(this.#sql),
+          this.#sql,
+          DO_MIGRATIONS,
+          undefined,
+          (apply) => this.ctx.storage.transactionSync(apply)
+        );
+        this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
+        this.#ready = true;
+      }
+      this.#maybeRefuseFormat();
+    }
+
+    /**
+     * Test seam for the version refusal `ensureFormat` raises when storage was
+     * written by a newer engine. It sits here rather than inside `ensureFormat`
+     * because that is where the real one lands: every entry point migrates
+     * first, so a refusal reaches every method on the object, which is what
+     * makes it worth having a status of its own at the HTTP layer.
+     */
+    #maybeRefuseFormat(): void {
+      const forced = formatRefusalEnv();
+      if (forced === undefined) return;
+      if ((this.#name?.env ?? metaGet(this.#sql, "do_env")) !== forced) return;
+      throw new EngineFormatError(
+        `[${FORMAT_REFUSAL_CODE}] storage format is v${ENGINE_FORMAT_VERSION + 1}, but this ` +
+          `engine only understands v${ENGINE_FORMAT_VERSION}. Refusing to touch it. Upgrade ` +
+          `the runmill package or redeploy the newer version.`
       );
-      this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
-      this.#ready = true;
     }
 
     /** Current wall time plus the persisted test-clock offset. */
@@ -1264,6 +1358,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const pending = await this.ctx.storage.getAlarm();
       if (pending !== null && pending <= target) return;
       await this.ctx.storage.setAlarm(target);
+    }
+
+    /**
+     * Drop this object's alarm without running the work it was armed for, and
+     * report whether one was set.
+     *
+     * This is the failure the watchdogs in this file exist for, made
+     * reproducible. Local `wrangler dev` does not re-schedule persisted alarms
+     * across a restart, so every object relying on one goes quiet while its
+     * storage stays perfectly intact: the run still says it is waiting, the
+     * batch still says it is sealed, and nothing is coming. The platform can
+     * lose one too. `advanceClock` cannot stand in for it, because it deletes
+     * the alarm and then runs the role's work, which is the opposite of what a
+     * lost alarm does.
+     */
+    async dropAlarm(): Promise<boolean> {
+      this.#ensure();
+      const pending = await this.ctx.storage.getAlarm();
+      if (pending === null) return false;
+      await this.ctx.storage.deleteAlarm();
+      return true;
     }
 
     /**
@@ -3040,8 +3155,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             await this.ctx.storage.setAlarm(realAt);
           }
           await this.#indexWrite();
-          // Waiting and retry backoffs release the run's queue slot. Retried,
-          // then let go: a release that never lands leaves the item
+          // Waiting and retry backoffs release the run's queue slot, handing
+          // over the time this run expects to be back. That is the alarm above
+          // written down somewhere another object can act on: the alarm is the
+          // only thing that resumes this run, and if it is lost the queue's
+          // parked sweep is what notices the time came and went.
+          //
+          // Retried, then let go: a release that never lands leaves the item
           // "executing", which the queue's lease watchdog re-dispatches, so
           // this is the one hop on the park path that already has a keeper.
           // Throwing out of here instead is what has to be avoided, because the
@@ -3049,7 +3169,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // object and this run is the only place left that holds it.
           if (queue) {
             try {
-              await retryDOCall(() => this.#queueStub()!.release(run.id));
+              await retryDOCall(() => this.#queueStub()!.release(run.id, outcome.resumeAt));
             } catch (err) {
               console.error(`[runmill] slot release for ${run.id} failed`, err);
             }
@@ -3481,11 +3601,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return false;
     }
 
-    /** Release a run's slot as soon as it suspends. */
-    async release(runId: RunId): Promise<void> {
+    /**
+     * Release a run's slot as soon as it suspends.
+     *
+     * `resumeAt` is when the run expects to be back, for the waits that know:
+     * a sleep, a step retry backoff, and a token wait with a timeout. It is
+     * recorded so the parked sweep in `#dispatch` can tell a run that is late
+     * from one that is simply waiting. A caller that omits it (a token wait
+     * with no timeout, or an older engine mid-deploy) parks with NULL and is
+     * left to its completion, which is the only thing that can end that wait.
+     */
+    async release(runId: RunId, resumeAt?: number): Promise<void> {
       this.#assertRole("queue", "release");
       this.#ensure();
-      if (this.#loadItem(runId)) this.#setState(runId, "parked");
+      if (this.#loadItem(runId)) this.#park(runId, resumeAt);
       await this.#dispatch();
     }
 
@@ -3638,11 +3767,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         batchId: nullableText(r.batch_id) as BatchId | undefined,
         batchSettle: nullableText(r.batch_settle) === "1",
         enqueuedAt: Number(r.enqueued_at),
+        resumeAt: r.resume_at === null || r.resume_at === undefined ? undefined : Number(r.resume_at),
       };
     }
 
-    #setState(runId: RunId, state: QueueRow["state"]): void {
-      this.#sql.exec(`UPDATE queue_item SET state = ? WHERE run_id = ?`, state, runId);
+    /**
+     * Move an item to a state that is not `parked`. The recorded resume time
+     * belongs to the park it is leaving, so it clears here rather than at each
+     * caller: an item that is executing or waiting for admission is watched by
+     * the lease and admission paths, and a stale resume time would put it in
+     * the parked sweep as well.
+     */
+    #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
+      this.#sql.exec(
+        `UPDATE queue_item SET state = ?, resume_at = NULL WHERE run_id = ?`,
+        state,
+        runId
+      );
+    }
+
+    /**
+     * Park an item and record when its run expects to come back. The time is
+     * the queue's own virtual clock, the same clock `score` is on, because the
+     * run takes its offset from this queue when it starts.
+     */
+    #park(runId: RunId, resumeAt: number | undefined): void {
+      this.#sql.exec(
+        `UPDATE queue_item SET state = 'parked', resume_at = ? WHERE run_id = ?`,
+        resumeAt ?? null,
+        runId
+      );
     }
 
     /** Executing items in one lane. Items without a key form their own lane. */
@@ -3742,7 +3896,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       for (const runId of admitted) {
         const row = this.#loadItem(runId)!;
         this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ? WHERE run_id = ?`,
+          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL
+             WHERE run_id = ?`,
           now,
           runId
         );
@@ -3824,7 +3979,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
 
-      // Set the alarm to the next pending score, lease expiry, or rate token.
+      await this.#sweepParked(now);
+
+      // Set the alarm to the next pending score, lease expiry, rate token, or
+      // parked item falling past its grace.
       const next = this.#sql
         .exec(`SELECT MIN(score) AS s FROM queue_item WHERE state = 'pending' AND score > ?`, now)
         .toArray()[0];
@@ -3834,9 +3992,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()[0];
       const nextLease =
         lease && lease.l !== null ? Number(lease.l) + leaseTimeout : undefined;
-      const wake = [nextScore, nextLease, this.#nextRateWake(now, rate, paused)].filter(
-        (at): at is number => at !== undefined
-      );
+      // Without this the sweep would only ever run when something else woke the
+      // queue, which is exactly what a stranded run cannot count on: the whole
+      // point is that nothing is coming.
+      const parked = this.#sql
+        .exec(
+          `SELECT MIN(resume_at) AS r FROM queue_item
+             WHERE state = 'parked' AND resume_at IS NOT NULL`
+        )
+        .toArray()[0];
+      const nextParked =
+        parked && parked.r !== null ? Number(parked.r) + PARKED_GRACE_MS : undefined;
+      const wake = [
+        nextScore,
+        nextLease,
+        nextParked,
+        this.#nextRateWake(now, rate, paused),
+      ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.ctx.storage.setAlarm(
           Math.max(Date.now() + 1, Math.min(...wake) - this.#clockOffset)
@@ -3844,6 +4016,97 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#sampleDepth();
       this.#checkDepth();
+    }
+
+    /**
+     * Re-kick parked runs that are past due.
+     *
+     * A run that suspends on a timed wait parks its queue item and depends on
+     * one thing to come back: its own alarm. Every other queue state has a
+     * second path behind it, and this is that path. An alarm can be lost, and
+     * the loss is not exotic: local `wrangler dev` does not re-schedule
+     * persisted alarms after a restart, so every run mid-sleep at that moment
+     * is stranded, and the platform can drop one too. Without a sweep the run
+     * is unreachable by construction. A sleeper reads as `waiting` forever, and
+     * a run in a step retry backoff is worse: it reads as `running` with its
+     * lease already released, so the lease watchdog cannot see it either.
+     *
+     * The shape is the alert hub's schedule watchdog, moved onto the item that
+     * already records what it is waiting for. Overdue means the recorded resume
+     * time plus a grace period has passed, which keeps a healthy wake in
+     * flight from being raced. The re-kick is the stale-lease re-kick: `start`
+     * to restore identity if the object reset, then `resume` to drive a pass,
+     * both idempotent, both through a stub built inside the retry so a reset
+     * does not poison every attempt.
+     *
+     * The resume time is pushed forward whether or not the kick lands, so a run
+     * that stays dead is reported once per grace period rather than on every
+     * dispatch. A run that recovers overwrites it by parking again, or takes
+     * its item with it when it finishes.
+     *
+     * Items with no recorded resume time are not in this sweep and are not
+     * meant to be. That is a token wait with no timeout, which is not late and
+     * never will be: no elapsed time makes it due, so there is nothing here to
+     * detect. Its recovery is delivery of the completion, through the token
+     * object that holds the id and buffers a result that arrives early.
+     */
+    async #sweepParked(now: number): Promise<void> {
+      // The grace is subtracted here rather than added to `resume_at` in the
+      // predicate, so the comparison stays a plain range over the column. That
+      // is what lets `queue_item_parked` answer it: `resume_at + ? <= ?` is an
+      // expression, which SQLite cannot seek on, so it would read every parked
+      // row on the queue and test each one. Written this way the index seeks to
+      // the oldest parked item and stops at the first one that is not yet due,
+      // which is the difference between a queue with thousands of healthy
+      // parked runs paying for the overdue ones and paying for all of them.
+      const dueBefore = now - PARKED_GRACE_MS;
+      const overdue = this.#sql
+        .exec(
+          `SELECT run_id FROM queue_item
+             WHERE state = 'parked' AND resume_at IS NOT NULL AND resume_at <= ?
+             ORDER BY resume_at ASC LIMIT ?`,
+          dueBefore,
+          PARKED_SWEEP_LIMIT
+        )
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
+      for (const runId of overdue) {
+        const row = this.#loadItem(runId)!;
+        this.#sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, now, runId);
+        console.warn(
+          `[runmill] queue ${this.#who().key}: parked run ${runId} is past its resume time ` +
+            `by ${now - (row.resumeAt ?? now)}ms; re-kicking`
+        );
+        const kick = retryDOCall(async () => {
+          const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+          await stub.start({
+            env: this.#who().env,
+            runId,
+            taskId: row.taskId,
+            payload: row.payload,
+            queue: this.#who().key,
+            parent: row.parent,
+            clockOffset: this.#clockOffset,
+            tags: row.tags,
+            idempotencyKey: this.#userIdemKey(runId),
+            replayOf: row.replayOf,
+            concurrencyKey: row.concurrencyKey,
+            scheduleKey: this.#scheduleKeyOf(runId),
+            parentRunId: row.parentRunId,
+            rootRunId: row.rootRunId,
+            batchId: row.batchId,
+            batchSettle: row.batchSettle,
+            createdAt: row.enqueuedAt,
+            dequeuedAt: now,
+          });
+          await stub.resume();
+        });
+        this.ctx.waitUntil(
+          kick.catch((err) =>
+            console.error(`[runmill] queue ${this.#who().key}: re-kick of parked ${runId} failed`, err)
+          )
+        );
+      }
     }
 
     /**
@@ -5363,7 +5626,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = this.#now();
       this.#ensureBatchRow(args.batchId, now);
       if (this.#batchRow()!.sealed) {
-        throw new EngineError(`batch ${args.batchId} is sealed and takes no more members`);
+        // A sealed batch takes no new members, but a retried spawn re-streams
+        // the members it already streamed: every attempt of one logical spawn
+        // derives the same batch id, so an attempt whose seal landed and whose
+        // response was lost comes back through here before it re-seals. Members
+        // this batch already holds at these ordinals are that repeat, and the
+        // right answer is the count, not a throw that would fail the step it is
+        // retrying.
+        //
+        // An ordinal the batch does not hold is a different matter: the members
+        // this batch would run are the ones already in it, and quietly adding
+        // to a sealed set past its total is the one thing that cannot be
+        // allowed to happen.
+        const held = this.#sql
+          .exec(
+            `SELECT COUNT(*) AS n FROM batch_member WHERE ordinal >= ? AND ordinal <= ?`,
+            args.start,
+            args.start + args.members.length - 1
+          )
+          .toArray()[0]!;
+        if (Number(held.n) !== args.members.length) {
+          throw new EngineError(
+            `batch ${args.batchId} is sealed and takes no more members ` +
+              `(members ${args.start} to ${args.start + args.members.length - 1} are not the ` +
+              `ones it already holds)`
+          );
+        }
+        return { appended: this.#batchMemberCount() };
       }
       for (let i = 0; i < args.members.length; i++) {
         const member = args.members[i]!;
@@ -5419,12 +5708,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = this.#now();
       this.#ensureBatchRow(args.batchId, now);
       const meta = this.#batchRow()!;
-      if (!meta.sealed) {
+      if (meta.sealed) {
+        // Every attempt of one spawn derives the same batch id, so a repeat
+        // seal is the ordinary shape of a retry: the first attempt sealed and
+        // its response was lost. Repeating the same total is therefore a read,
+        // and the progress below is the answer the lost response carried.
+        //
+        // A different total is not a retry. The same logical spawn produced a
+        // different number of members on a second pass, which means the task
+        // body is not deterministic, and there is no reading of that where
+        // continuing is safe: the members already streamed in are the ones the
+        // batch would create. Refusing says so, rather than silently running
+        // whichever count arrived first.
+        if (meta.total !== undefined && meta.total !== args.total) {
+          throw new EngineError(
+            `batch ${args.batchId} is already sealed with ${meta.total} members and cannot be ` +
+              `resealed with ${args.total}. A retried batch trigger must produce the same ` +
+              `members it produced the first time.`
+          );
+        }
+      } else {
         const appended = this.#batchMemberCount();
         // A seal whose total disagrees with what arrived means a slice was
-        // lost. Refusing it fails the memoized step, which mints a new batch
-        // and streams the members again; this object stays unsealed and
-        // therefore never creates a run.
+        // lost. Refusing it fails the memoized step, and the retry streams the
+        // members into this same object again: the appends are idempotent per
+        // ordinal, so the retry fills the gap rather than starting over. This
+        // object stays unsealed until the counts agree, and an unsealed batch
+        // creates no runs.
         if (appended !== args.total) {
           throw new EngineError(
             `batch ${args.batchId} seal expected ${args.total} members but holds ${appended}`
@@ -5476,6 +5786,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#settleBatchIfDone();
         await this.#armBatchAlarm();
       }
+      return this.#batchProgress();
+    }
+
+    /**
+     * Run this batch's tick now and re-arm its alarm, reporting live progress.
+     *
+     * The hand-operated twin of what the alarm does on its own: create the next
+     * slice of members, reconcile the outstanding ones against their runs,
+     * settle if that finished the batch, and wake the parent. The reconcile
+     * cadence is deliberately slow, and a batch whose alarm was lost outright
+     * has no cadence at all, so this is the surface for someone who is looking
+     * at a stalled batch now and does not want to wait for the ladder.
+     *
+     * Returns undefined for a name that never held a batch, which is what a
+     * mistyped id looks like. Doing the tick before that check would create an
+     * empty object just to report it is empty.
+     */
+    async kickBatch(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "batch", key: args.batchId });
+      this.#assertRole("batch", "kickBatch");
+      if (this.#batchRow() === undefined) return undefined;
+      await this.#batchAlarm();
+      // The tick can be the one that prunes a batch past its retention period,
+      // which takes the row with it.
+      if (this.#batchRow() === undefined) return undefined;
       return this.#batchProgress();
     }
 
@@ -5604,9 +5941,152 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // which is exactly what a partly written batch should cost.
       if (meta === undefined || !meta.sealed) return;
       if (meta.canceling) await this.#drainBatchCancel();
-      else await this.#drainBatchCreate();
+      else {
+        await this.#drainBatchCreate();
+        // Only once the create march is done, which the pass checks for itself.
+        await this.#reconcileBatchMembers();
+      }
       await this.#settleBatchIfDone();
       await this.#armBatchAlarm();
+    }
+
+    /**
+     * Ask a bounded slice of outstanding members whether their runs have
+     * already finished, and settle the ones that have.
+     *
+     * A member reports its own outcome, once, on its run's terminal duty list.
+     * That is the fast path and it is the only path, which makes it a single
+     * point of failure for the whole batch: the report dies with a killed
+     * process, the run is terminal on disk with nothing left that will ever
+     * touch it again (a completed child is read by nobody), and the batch waits
+     * on a message that no longer exists. The parent parked on the batch waits
+     * with it. Everything about that state is recoverable, because the answer
+     * is sitting in the member run's own storage: this pass goes and reads it.
+     *
+     * Bounded on purpose. One slice per pass from a persisted cursor, so a batch
+     * of any size costs the same tick, and the cursor wraps at the end of a
+     * sweep so nothing outside the first slice is stranded. A pass that settles
+     * nothing backs the cadence off toward five minutes; a pass that settles
+     * something resets it, because a batch that just found one lost member is
+     * likely to have more.
+     */
+    async #reconcileBatchMembers(): Promise<void> {
+      const meta = this.#batchRow();
+      if (meta === undefined || !meta.sealed || meta.canceling) return;
+      if (meta.total === undefined || meta.settled >= meta.total) return;
+      // While members are still being placed, the create loop owns the alarm and
+      // is already marching. Reconciling underneath it would read members that
+      // have not been given a run yet.
+      const pendingCreate = Number(
+        this.#sql
+          .exec(`SELECT COUNT(*) AS n FROM batch_member WHERE state = 'pending-create'`)
+          .toArray()[0]!.n
+      );
+      if (pendingCreate > 0) return;
+
+      // Self-throttle, the way the schedule watchdog does. `#batchAlarm` runs
+      // this after every drain tick, and the create march ticks as fast as it
+      // can place members, so without a deadline of its own a large batch would
+      // open every outstanding member run once per create tick: a ten thousand
+      // member batch would spend a hundred create ticks making ten thousand
+      // extra calls to ask children that only just started how they are doing.
+      // On a tick that is not due this costs one key read.
+      const armNext = (attempts: number): void =>
+        metaSet(
+          this.#sql,
+          "batch_reconcile_at",
+          String(Date.now() + batchReconcileBackoff(batchReconcileMs, attempts))
+        );
+      const deadline = metaGet(this.#sql, "batch_reconcile_at");
+      if (deadline === undefined) {
+        // First tick with every member placed. Nothing can be late yet, so this
+        // one only starts the clock.
+        armNext(0);
+        return;
+      }
+      if (Date.now() < Number(deadline)) return;
+
+      const who = this.#who();
+      const slice = this.#sql
+        .exec(
+          `SELECT ordinal, run_id FROM batch_member
+             WHERE state = 'created' AND run_id IS NOT NULL AND ordinal >= ?
+             ORDER BY ordinal ASC LIMIT ?`,
+          meta.reconcileCursor,
+          BATCH_RECONCILE_CHUNK
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return { ordinal: Number(r.ordinal), runId: String(r.run_id) as RunId };
+        });
+
+      let reclaimed = 0;
+      for (const member of slice) {
+        let snapshot: RunSnapshot;
+        try {
+          snapshot = await retryDOCall(() => {
+            const stub = this.#stubFor(runDOName(who.env, member.runId)) as RunCancelStubApi;
+            return stub.getState();
+          });
+        } catch (err) {
+          // A member that cannot be read this pass is read the next one. It is
+          // still `created`, so the cursor leaves it in the sweep.
+          console.error(
+            `[runmill] batch ${meta.batchId}: reconcile of ${member.runId} could not read the run`,
+            err
+          );
+          continue;
+        }
+        if (!isTerminalStatus(snapshot.status)) continue;
+        // Re-read the member across the await above. The child's own report can
+        // land while this pass is reading its run, and `#recordBatchOutcome`
+        // bumps the counter whether or not its guarded member write matches, so
+        // recording a member that settled in the meantime would count it twice.
+        const state = this.#sql
+          .exec(`SELECT state FROM batch_member WHERE ordinal = ?`, member.ordinal)
+          .toArray()[0] as { state: string } | undefined;
+        if (state === undefined || state.state !== "created") continue;
+        console.warn(
+          `[runmill] batch ${meta.batchId}: member ${member.runId} was already ` +
+            `${snapshot.status} and had not reported; settling it from its own run`
+        );
+        this.#recordBatchOutcome(member.ordinal, "settled", {
+          ok: snapshot.status === "completed",
+          outputJson: snapshot.status === "completed" ? snapshot.output : undefined,
+          error: snapshot.error
+            ? { name: snapshot.error.name, message: snapshot.error.message }
+            : undefined,
+          canceled: snapshot.status === "canceled",
+        });
+        reclaimed += 1;
+      }
+
+      // A short slice means the sweep reached the end of the outstanding
+      // members, so the next pass starts over rather than running off the end.
+      const nextCursor =
+        slice.length < BATCH_RECONCILE_CHUNK ? 0 : slice[slice.length - 1]!.ordinal + 1;
+      const nextAttempts = reclaimed > 0 ? 0 : meta.reconcileAttempts + 1;
+      this.#sql.exec(
+        `UPDATE batch_meta SET reconcile_cursor = ?, reconcile_attempts = ?, updated_at = ?`,
+        nextCursor,
+        nextAttempts,
+        this.#now()
+      );
+      armNext(nextAttempts);
+      // Reclaiming a member can be what completes the batch, and the notify that
+      // follows must not inherit a budget that an earlier round already spent.
+      // A parent that answered "no" eight times over twenty five seconds latched
+      // `notified` and was never asked again; if this pass is what finishes the
+      // batch, the wake it owes that parent starts fresh. Guarded on the batch
+      // not having settled yet, so a batch that already delivered its wake is
+      // never asked to deliver a second one.
+      if (reclaimed > 0 && meta.settledAt === undefined && meta.parentToken !== undefined) {
+        this.#sql.exec(
+          `UPDATE batch_meta SET notified = 0, notify_attempts = 0, updated_at = ?`,
+          this.#now()
+        );
+      }
     }
 
     /**
@@ -6050,6 +6530,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         at = Date.now() + (attempts > 0 ? batchCreateBackoff(attempts) : 1);
       } else if (outstanding <= 0 && !meta.notified) {
         at = Date.now() + BATCH_NOTIFY_BASE_MS * 2 ** Math.min(meta.notifyAttempts, 5);
+      } else if (outstanding > 0) {
+        // Every member is placed and some have not reported back. This used to
+        // arm nothing at all: the batch had said everything it had to say and
+        // was waiting to be told the rest, so a lost report left it and its
+        // parent stopped for good with no timer to notice. The reconcile pass
+        // is what it wakes for now, on a slow ladder that a healthy batch never
+        // reaches because its members report first.
+        // The reconcile keeps its own deadline so the throttle and the alarm
+        // cannot drift apart: waking earlier than the deadline would just cost
+        // a tick that reads one key and goes back to sleep.
+        const deadline = metaGet(this.#sql, "batch_reconcile_at");
+        at =
+          deadline === undefined
+            ? Date.now() + batchReconcileBackoff(batchReconcileMs, meta.reconcileAttempts)
+            : Math.max(Number(deadline), Date.now() + 1);
       } else {
         at = this.#batchPruneAt();
       }
@@ -6309,6 +6804,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         notified: !!raw.notified,
         notifyAttempts: Number(raw.notify_attempts),
         cancelSweeps: Number(raw.cancel_sweeps),
+        reconcileAttempts: Number(raw.reconcile_attempts ?? 0),
+        reconcileCursor: Number(raw.reconcile_cursor ?? 0),
         createdAt: Number(raw.created_at),
         updatedAt: Number(raw.updated_at),
         settledAt: raw.settled_at === null ? undefined : Number(raw.settled_at),
@@ -6591,6 +7088,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // and a finished action republishes so the listing agrees with the
       // detail view the operator is looking at.
       if (this.#repairBulkCounters()) await this.#publishBulk();
+      return this.#bulkView();
+    }
+
+    /**
+     * Run this action's tick now and re-arm its alarm, reporting its record.
+     *
+     * The same surface `kickBatch` gives a batch. An action stuck in `resolving`
+     * is the case that needs it: resolving walks index shards across many ticks
+     * and holds its place in a cursor, so an action that lost its alarm mid
+     * resolve keeps a perfectly good cursor and nothing to advance it.
+     *
+     * Returns undefined for a name that never held an action.
+     */
+    async kickBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
+      this.#assertRole("bulk", "kickBulk");
+      if (this.#bulkRow() === undefined) return undefined;
+      await this.#bulkAlarm();
+      if (this.#bulkRow() === undefined) return undefined;
       return this.#bulkView();
     }
 

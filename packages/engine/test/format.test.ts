@@ -289,6 +289,25 @@ describe("Durable Object migration ladder", () => {
     ]);
   });
 
+  it("applies only v19 to storage already at v18", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(18);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 19)).toBe(19);
+    // Two watchdogs' worth of state, and the first index this schema has ever
+    // put on `queue_item`. A run parked before the upgrade keeps a NULL resume
+    // time, which leaves it exactly where it was: outside the sweep, waiting on
+    // its own alarm. A batch sealed before the upgrade starts its reconcile
+    // ladder at zero, which is where a batch that has never reconciled sits.
+    expect(statements).toEqual([
+      "ALTER TABLE queue_item ADD COLUMN resume_at INTEGER",
+      "CREATE INDEX IF NOT EXISTS queue_item_parked ON queue_item (state, resume_at)",
+      "ALTER TABLE batch_meta ADD COLUMN reconcile_attempts INTEGER NOT NULL DEFAULT 0",
+      "ALTER TABLE batch_meta ADD COLUMN reconcile_cursor INTEGER NOT NULL DEFAULT 0",
+    ]);
+    // The rung adds no tables, so a store at v18 keeps every table it had.
+    expect(statements.some((s) => s.startsWith("CREATE TABLE"))).toBe(false);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);

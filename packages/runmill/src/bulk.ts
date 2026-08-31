@@ -101,6 +101,7 @@ interface BulkStub {
   }): Promise<BulkMemberPage>;
   confirmBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
   abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
+  kickBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
 }
 
 interface BulkDirectoryStub {
@@ -232,5 +233,24 @@ export const bulk = {
   async abort(bulkId: BulkId, opts: { env?: unknown } = {}): Promise<BulkRecord | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "bulk.abort");
     return retryDOCall(() => bulkStub(ns, envName, bulkId).abortBulk({ env: envName, bulkId }));
+  },
+
+  /**
+   * Run one action's tick now and report its fresh record, or `undefined` when
+   * no object carries the id.
+   *
+   * An action resolves a filter and drains its targets across many ticks of its
+   * own alarm, holding its place in a cursor. If that alarm is lost, which is
+   * what a local `wrangler dev` restart does to every persisted alarm, the
+   * cursor is still right and nothing advances it: the action sits in
+   * `resolving` looking busy and making no progress. One nudge restarts it, and
+   * the tick re-arms the alarm.
+   *
+   * Safe to call on a healthy action, which is why it takes no confirmation:
+   * the tick is the work the alarm was going to do anyway.
+   */
+  async kick(bulkId: BulkId, opts: { env?: unknown } = {}): Promise<BulkRecord | undefined> {
+    const { envName, ns } = resolveTarget(opts.env, "bulk.kick");
+    return retryDOCall(() => bulkStub(ns, envName, bulkId).kickBulk({ env: envName, bulkId }));
   },
 };

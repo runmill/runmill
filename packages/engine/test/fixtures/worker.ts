@@ -72,6 +72,35 @@ export const registry: TaskRegistry = {
     },
   },
 
+  // Sleeps like `drip`, but counts every entry into the body rather than only
+  // the memoized steps. A replay pass always re-enters the body from the top,
+  // so this counter is how a test tells "the run was woken" from "the run was
+  // left alone", which `drip` cannot show: a run woken too early simply parks
+  // again and looks identical from the outside.
+  "parked-probe": {
+    id: "parked-probe",
+    run: async (_p: null, { step, wait }: TaskContext) => {
+      bump("parked-probe.body");
+      await wait.for("2 days");
+      return step.do("after", () => "woke");
+    },
+  },
+
+  // Fails its step once and backs off for a long, exact interval. A run in a
+  // step retry backoff parks its queue item while reporting `running`, with its
+  // lease already released, which is the shape the lease watchdog cannot see.
+  "retry-probe": {
+    id: "retry-probe",
+    retry: { maxAttempts: 5, minDelay: "30m", backoff: "fixed" },
+    run: async (_p: null, { step }: TaskContext) => {
+      bump("retry-probe.body");
+      return step.do("once", () => {
+        if (bump("retry-probe.attempts") < 2) throw new Error("transient outage");
+        return "recovered";
+      });
+    },
+  },
+
   approval: {
     id: "approval",
     run: async (_p: null, { wait }: TaskContext) => {
@@ -647,6 +676,25 @@ export const TestRunmillBatch = defineRunmill(registry, {
   leaseTimeoutMs: 1_000,
   queues: { "batch-kids": { concurrency: 4 } },
   batch: { appendChunk: 3, createChunk: 2 },
+});
+
+/**
+ * A fast batch reconcile in a namespace of its own, so a batch can be watched
+ * healing on its own alarm rather than on a nudge from the test. The production
+ * cadence starts at thirty seconds, which is right for a path that only matters
+ * when a member's report was lost and wrong for a suite: waiting it out would
+ * cost more than the rest of these tests combined, and advancing a clock to
+ * skip it would replace the thing under test (does the batch wake itself?) with
+ * a weaker one (does a tick do the right work?).
+ *
+ * Its own binding, because a cadence this short would have every other batch
+ * test polling its members in the background.
+ */
+export const TestRunmillBatchHeal = defineRunmill(registry, {
+  binding: "RUNMILL_BATCH_HEAL",
+  leaseTimeoutMs: 1_000,
+  queues: { "batch-kids": { concurrency: 4 } },
+  batch: { reconcileMs: 150 },
 });
 
 /**

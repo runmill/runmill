@@ -2,7 +2,7 @@ import superjson from "superjson";
 import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
 import { hashStepId } from "../hash";
-import { newBatchId, newRunId, type BatchId, type RunId } from "../id";
+import { deriveBatchId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
 import { deserializeError, serializeError } from "../serialize";
 import { byteLength } from "../storage/spill";
 import {
@@ -90,10 +90,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return never();
   }
 
+  /**
+   * Memo key the next call for `id` will take, without consuming it. A caller
+   * that has to know an operation's key before performing it reads it here, so
+   * the key it derives from is the one the operation actually records.
+   */
+  function peekKey(id: string): string {
+    return `${hashStepId(id)}#${counters.get(id) ?? 0}`;
+  }
+
   function nextKey(id: string): { key: string; mySeq: number } {
-    const n = counters.get(id) ?? 0;
-    counters.set(id, n + 1);
-    return { key: `${hashStepId(id)}#${n}`, mySeq: seq++ };
+    const key = peekKey(id);
+    counters.set(id, (counters.get(id) ?? 0) + 1);
+    return { key, mySeq: seq++ };
   }
 
   function persist(entry: MemoEntry): void {
@@ -503,6 +512,18 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   /** Stream one batch's members into its object and seal it, exactly once. */
   async function sealBatch(items: BatchItem[], waited: boolean): Promise<unknown> {
+    // The id is derived from this run and the key this step is about to take,
+    // read before the step consumes it. Every attempt of this one spawn
+    // therefore names the same batch object: a first attempt whose seal landed
+    // and whose response was lost is not orphaned, it is the batch the retry
+    // finds and re-seals with the same total.
+    //
+    // A host with no run identity has no run to derive from. That is a unit
+    // test driving the executor directly, where there is no batch object to
+    // strand, so it mints instead.
+    const runId = opts.runInfo?.id;
+    const batchId =
+      runId === undefined ? newBatchId() : await deriveBatchId(runId, peekKey("$spawn"));
     // The appends and the seal are the side effect the memo guards, so the
     // whole streaming sequence happens inside the step. The memo that survives
     // is a few dozen bytes at any batch size. The host hook is required only
@@ -515,7 +536,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
           "batch triggers are unavailable because this execution host cannot create batches"
         );
       }
-      const batchId = newBatchId();
       await create({
         batchId,
         members: encodeMembers(items),

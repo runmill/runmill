@@ -345,15 +345,29 @@ export async function sweep(api: Api, model: DriverModel): Promise<SweepReport> 
     if (snapshot.status === "waiting") {
       waiting += 1;
       if (record.expect === "wait-timer") {
-        // Parked on a sleep whose alarm this harness cannot deliver. Report
-        // it, with the overdue amount, and do not blame the engine for it.
+        // Parked on a sleep whose alarm this harness destroyed. Report it, with
+        // the overdue amount, and do not blame the engine for it.
+        //
+        // The queue does now sweep parked items: it records each one's expected
+        // resume time and re-kicks anything more than PARKED_GRACE_MS past due.
+        // Two things have to happen before that reaches a run here, though, and
+        // neither is instant. The item has to be overdue by more than the grace,
+        // and something has to drive a dispatch on its queue, because the
+        // queue's own alarm was destroyed by the same kill. So a run reported
+        // below is not necessarily unrecoverable; a run barely past due is
+        // simply inside the grace, and the next `queues/:name/resume` lever
+        // after the grace elapses is what collects it.
+        //
+        // The threshold stays at "overdue at all" rather than moving to the
+        // grace. This counter measures what has not resumed yet, and widening
+        // it to match the fix would be tuning the measurement to the answer.
         const timerStep = snapshot.steps?.find((s) => s.kind === "sleep" && s.status === "pending");
         const overdueMs = timerStep?.resumeAt ? Date.now() - timerStep.resumeAt : undefined;
         if (overdueMs !== undefined && overdueMs > 0) {
           parkedOnLostTimer += 1;
           checks.platformLimit(
             "run-parked-on-lost-timer",
-            `run ${record.runId} (${record.taskId}) is parked on a sleep that came due ${Math.round(overdueMs / 1000)}s ago; local wrangler dev never re-scheduled the alarm, and no engine sweep reaches a parked queue item`,
+            `run ${record.runId} (${record.taskId}) is parked on a sleep that came due ${Math.round(overdueMs / 1000)}s ago; local wrangler dev never re-scheduled the alarm, so it waits for the queue's parked sweep to notice on the next dispatch after the grace period`,
             { record, run: dumpRun(snapshot) }
           );
         }

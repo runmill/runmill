@@ -32,6 +32,7 @@ import {
   retryDOCall,
   BATCH_APPEND_CHUNK,
   BATCH_TASK_SAMPLE,
+  isFormatRefusal,
   isTerminalStatus,
   parseDuration,
   type BatchDirectoryRow,
@@ -127,6 +128,7 @@ interface BatchStub {
   }): Promise<{ appended: number }>;
   sealBatch(args: { env: string; batchId: BatchId; total: number }): Promise<BatchProgress>;
   batchProgress(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined>;
+  kickBatch(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined>;
   batchOutcomes(args: {
     env: string;
     batchId: BatchId;
@@ -245,14 +247,23 @@ export const batches = {
    */
   async get(batchId: BatchId, opts: BatchGetOptions = {}): Promise<BatchDetail | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "batches.get");
+    // A batch object that cannot answer falls through to the directory row,
+    // which is the whole point of the row outliving the object. A version
+    // refusal is not that case: the object is there and readable by a newer
+    // deployment, so reporting stale directory counters as the live batch would
+    // hide the skew behind numbers that look fine.
+    const rethrowRefusal = (err: unknown): undefined => {
+      if (isFormatRefusal(err)) throw err;
+      return undefined;
+    };
     const progress = await retryDOCall(() =>
       batchStub(ns, envName, batchId).batchProgress({ env: envName, batchId })
-    ).catch(() => undefined);
+    ).catch(rethrowRefusal);
     const stored = progress
       ? undefined
       : await retryDOCall(() =>
           batchDirStub(ns, envName).getBatchRow({ env: envName, batchId })
-        ).catch(() => undefined);
+        ).catch(rethrowRefusal);
 
     const headline = progress ? batchDirectoryRow(progress) : stored;
     const now = Date.now();
@@ -285,6 +296,25 @@ export const batches = {
    * batch still running returns the members that have settled so far, and a
    * batch retention has pruned returns none at all.
    */
+  /**
+   * Run one batch's tick now and report its live progress, or `undefined` when
+   * no object carries the id.
+   *
+   * A batch drains and reconciles on its own alarm. This is the surface for
+   * when that alarm is gone: local `wrangler dev` does not re-schedule
+   * persisted alarms across a restart, so a batch that was mid-create or
+   * waiting on children when the process went down keeps perfectly good state
+   * and nothing to advance it. Nudging it once is enough, because the tick
+   * re-arms the alarm it lost.
+   *
+   * Safe to call on a healthy batch: the tick is the same work the alarm does,
+   * and every part of it is idempotent.
+   */
+  async kick(batchId: BatchId, opts: BatchGetOptions = {}): Promise<BatchProgress | undefined> {
+    const { envName, ns } = resolveTarget(opts.env, "batches.kick");
+    return retryDOCall(() => batchStub(ns, envName, batchId).kickBatch({ env: envName, batchId }));
+  },
+
   async outcomes(batchId: BatchId, opts: BatchOutcomesOptions = {}): Promise<BatchOutcomePage> {
     const page = await batchOutcomesRaw(batchId, opts);
     return {

@@ -109,12 +109,37 @@ the documented entry point that re-arms one role's alarm:
 | --- | --- |
 | run killed mid-attempt, lease stale | `POST /api/queues/:name/resume` (re-dispatches every shard, sweeping stale leases) |
 | terminal run with an undelivered duty list | `GET /api/runs/:id` (re-drives duties) |
-| bulk action stopped while `acting` | `POST /api/bulk/:id/confirm` |
+| bulk action stopped while `acting` | `POST /api/bulk/:id/confirm`, or `POST /api/bulk/:id/kick` |
+| bulk action stopped while `resolving` | `POST /api/bulk/:id/kick` |
 | schedule that missed a tick | `POST /api/schedules/:id/kick` |
-| batch stalled mid-creation | no HTTP lever exists |
-| run parked on a `wait.for` timer | no HTTP lever exists |
+| batch stalled mid-creation | `POST /api/batches/:id/kick` |
+| sealed batch whose members never reported | recovers on its own, no lever needed |
+| run parked on a `wait.for` timer or a step retry backoff | recovers on its own, no lever needed |
 
-The last two rows are findings, not omissions.
+The last four rows were the findings of round 2 and are now the fixes. Three
+things changed, and each one closed a gap this harness is what exposed.
+
+A queue item parked on a timed wait now records when its run expects to be
+back, and the queue's dispatch sweep re-kicks anything that is more than a
+minute past due. That is the whole reason a lost alarm was fatal here: the run
+had no second path, and a step retry backoff was worse than a sleep because it
+reports `running` with its lease already released, which put it out of reach of
+the lease watchdog by construction rather than by accident.
+
+A sealed batch whose members are all created now reconciles against their runs
+on its own alarm, on a slow ladder that backs off toward five minutes. It used
+to arm no alarm at all in that state, which is why `sealed=true total=800
+created=800 settled=788` could sit forever with every straggler already
+terminal on disk.
+
+The two `kick` routes are the hand-operated versions of the same thing, for an
+operator who is looking at a stalled object now and does not want to wait out a
+backoff. Both are idempotent and take no confirmation.
+
+Note what did **not** change: local `wrangler dev` still never re-schedules a
+persisted alarm after a restart, so under this harness the recovery paths above
+still need something to arm the first alarm. What changed is that the recovery
+exists at all, and that the run and batch cases now have one.
 
 ## Campaign B
 

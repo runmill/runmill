@@ -1,10 +1,10 @@
-import { EngineError } from "../errors";
+import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 
 /**
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 18;
+export const ENGINE_FORMAT_VERSION = 19;
 
 /**
  * Run behavior version stored when a run is created. A run keeps that behavior
@@ -54,6 +54,7 @@ export const MIGRATIONS: Migration[] = [
   { to: 16, describe: "bulk actions, their members, and the bulk directory", up: () => {} },
   { to: 17, describe: "the batch directory", up: () => {} },
   { to: 18, describe: "per-member batch create attempts", up: () => {} },
+  { to: 19, describe: "parked resume times and the batch reconcile cursor", up: () => {} },
 ];
 
 /**
@@ -78,9 +79,10 @@ export function ensureFormat<DB>(
 ): number {
   const current = meta.getFormatVersion() ?? 0;
   if (current > target) {
-    throw new EngineError(
-      `storage format is v${current}, but this engine only understands v${target}. ` +
-        `Refusing to touch it. Upgrade the runmill package or redeploy the newer version.`
+    throw new EngineFormatError(
+      `[${FORMAT_REFUSAL_CODE}] storage format is v${current}, but this engine only ` +
+        `understands v${target}. Refusing to touch it. Upgrade the runmill package or ` +
+        `redeploy the newer version.`
     );
   }
   let version = current;

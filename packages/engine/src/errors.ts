@@ -44,5 +44,40 @@ export class WaitpointTimeoutError extends Error {
  * does not retry these errors.
  */
 export class EngineError extends Error {
-  override readonly name = "EngineError";
+  override readonly name: string = "EngineError";
+}
+
+/**
+ * Token carried inside the message of a version refusal, so the refusal is
+ * still identifiable after it crosses a Durable Object RPC boundary.
+ *
+ * Only the message reliably survives that hop: a custom class arrives on the
+ * far side as a plain `Error`, so an `instanceof` check or a `code` property
+ * reads as "some unknown failure" and the caller answers 500 for what is
+ * actually a deployment version skew, which is a thing an operator can fix in
+ * one step if they are told. Every other cross-boundary classification in this
+ * codebase matches on message text for the same reason. This one gets a token
+ * that cannot be hit by accident rather than a prose phrase that reads well
+ * today and gets reworded later.
+ */
+export const FORMAT_REFUSAL_CODE = "runmill_storage_format_too_new";
+
+/**
+ * Storage written by a newer engine than the one now running. Nothing is
+ * wrong with the data and nothing has been changed: an older deployment met
+ * storage it does not understand and stopped rather than guess at it.
+ *
+ * Separate from `EngineError` because it is the one engine failure with an
+ * obvious operator action behind it, and because a caller answering an HTTP
+ * request needs to say "your deployments disagree" rather than "something
+ * broke".
+ */
+export class EngineFormatError extends EngineError {
+  override readonly name = "EngineFormatError";
+}
+
+/** True for a version refusal, including one that arrived over an RPC hop. */
+export function isFormatRefusal(err: unknown): boolean {
+  if (err instanceof EngineFormatError) return true;
+  return err instanceof Error && err.message.includes(FORMAT_REFUSAL_CODE);
 }

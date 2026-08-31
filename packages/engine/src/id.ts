@@ -98,6 +98,51 @@ export function newBatchId(): BatchId {
   return `batch_${encodeSuffix(uuidv7Bytes())}`;
 }
 
+/**
+ * Derive the batch id one logical spawn uses, from the run that made the call
+ * and the memo key of the step that makes it.
+ *
+ * A batch trigger is a step, and a step that throws is retried. Minting a fresh
+ * id per attempt means an attempt whose seal landed but whose response was lost
+ * leaves behind a fully formed batch that runs its children to completion with
+ * nobody holding its id: the parent's memo names the next attempt's batch, and
+ * the cancel sweep, which finds open batches through the tokens in the parent's
+ * memo, cannot see it either. Deriving the id makes every attempt of one
+ * logical spawn address the same batch object, which turns a retried spawn into
+ * what its appends and its seal already are, a repeat of the same call.
+ *
+ * Both inputs are anchors the executor already relies on. A run id is globally
+ * unique and fixed for the life of the run, and the memo key is what every
+ * other memoized operation is matched on, so a pass that reaches this spawn
+ * again derives the same id by construction rather than by remembering
+ * anything. A replayed run is a new run with a new id, so it correctly gets a
+ * batch of its own.
+ *
+ * The suffix is 128 bits of SHA-256 over both, shaped into the same grammar a
+ * minted id uses, so the result is an ordinary batch id everywhere else:
+ * `isBatchId` accepts it, it names a Durable Object, and it reads the same in a
+ * URL. The one property it gives up is the creation-time ordering a real
+ * UUIDv7 suffix carries, since the timestamp field holds hash bytes. Nothing
+ * orders on it: the batch directory sorts by `created_at` and uses the id only
+ * to break ties inside a single millisecond, which stays total and stable but
+ * is no longer chronological.
+ */
+export async function deriveBatchId(runId: string, memoKey: string): Promise<BatchId> {
+  // The prefix keeps this derivation from ever colliding with some other use of
+  // a SHA-256 over the same two values, and gives the scheme a version to move
+  // if the inputs ever change.
+  const input = new TextEncoder().encode(`runmill/batch/v1\n${runId}\n${memoKey}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+  const bytes = digest.slice(0, 16);
+  // The leading base32 character is the top three bits of the first byte, so it
+  // lands in `[0-7]` on its own. These two writes only restore the version and
+  // variant nibbles, which keeps the suffix a well-formed UUID rather than
+  // sixteen arbitrary bytes wearing the same encoding.
+  bytes[6] = (bytes[6]! & 0x0f) | 0x70;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  return `batch_${encodeSuffix(bytes)}`;
+}
+
 /** Mints a bulk action id, `bulk_` followed by a base32 UUIDv7. */
 export function newBulkId(): BulkId {
   return `bulk_${encodeSuffix(uuidv7Bytes())}`;

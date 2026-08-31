@@ -527,6 +527,53 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE batch_member ADD COLUMN create_attempts INTEGER NOT NULL DEFAULT 0`);
     },
   },
+  {
+    to: 19,
+    describe: "parked resume times and the batch reconcile cursor",
+    up: (sql) => {
+      // 1. When a run suspends on a timed wait, it parks its queue item and
+      //    relies on its own alarm to come back. Every other state on the item
+      //    has a sweep behind it: `pending` has admission, `executing` has the
+      //    lease watchdog. `parked` had nothing, so an alarm lost to a local
+      //    restart or a platform hiccup stranded the run with no second path.
+      //    Recording the moment the run expects to resume is what makes the
+      //    queue able to notice, the way `next_tick` is what lets the alert hub
+      //    notice a schedule that missed its own tick.
+      //
+      //    A wait with no deadline (a token with no timeout) records NULL and
+      //    stays out of the sweep on purpose: nothing is overdue about it, and
+      //    its recovery is the completion delivery path, not a timer. Items
+      //    written before v19 keep NULL too, which puts an already parked run
+      //    in the same position it was in before the column existed.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN resume_at INTEGER`);
+      // 2. The sweep asks for parked items that are past due, and it runs on
+      //    every dispatch. Without an index that is a full scan of a table with
+      //    no size limit, so a queue holding thousands of legitimately parked
+      //    runs would pay for all of them on every tick. With it, a dispatch
+      //    that finds nothing overdue reads the front of the index and stops.
+      //    This is the first index on `queue_item`; the state-only reads that
+      //    predate it are unchanged, though they can use it as a prefix.
+      sql.exec(`CREATE INDEX IF NOT EXISTS queue_item_parked ON queue_item (state, resume_at)`);
+      // 3. A sealed batch whose members are all created arms no alarm today: it
+      //    waits to be told, once per child, that a child finished. If those
+      //    notifications die, the batch and the parent waiting on it stop
+      //    forever with the work already done. The reconcile pass fixes that by
+      //    asking the member runs directly, and it needs two pieces of state
+      //    that outlive an object reset the way `create_attempts` does.
+      //
+      //    `reconcile_attempts` is the backoff position, so a batch that keeps
+      //    finding nothing slows from seconds to minutes instead of polling its
+      //    members forever. It resets whenever a pass settles something, which
+      //    is also what gives the parent notify a fresh budget.
+      sql.exec(`ALTER TABLE batch_meta ADD COLUMN reconcile_attempts INTEGER NOT NULL DEFAULT 0`);
+      //    `reconcile_cursor` is the ordinal the next pass starts from. A pass
+      //    reads a bounded slice, so a batch with more outstanding members than
+      //    one slice holds would otherwise re-read the same head forever and
+      //    never reach the rest. The cursor wraps to zero at the end of a
+      //    sweep. Rows written before v19 start at zero, which is the start.
+      sql.exec(`ALTER TABLE batch_meta ADD COLUMN reconcile_cursor INTEGER NOT NULL DEFAULT 0`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

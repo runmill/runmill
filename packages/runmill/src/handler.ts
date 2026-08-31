@@ -10,6 +10,7 @@ import {
   alertDOName,
   isBatchId,
   isBulkId,
+  isFormatRefusal,
   isMetricsRange,
   isRunId,
   parseDuration,
@@ -184,7 +185,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
   // Waitpoint URL builders use the registered mount path.
   configureSdk({ basePath });
 
-  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+  const route = async (req: Request, env: unknown): Promise<Response | undefined> => {
     const url = new URL(req.url);
     if (url.pathname !== basePath && !url.pathname.startsWith(`${basePath}/`)) {
       return undefined; // Let the caller handle routes outside this mount.
@@ -465,7 +466,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         const logs =
           url.searchParams.get("logs") === "1" ? await stub.logs() : undefined;
         return json({ run, logs });
-      } catch {
+      } catch (err) {
+        // A run object that refuses its own storage is not a missing run. It is
+        // there, an older deployment just cannot read it, and reporting 404
+        // here is how that skew used to present: as data loss.
+        if (isFormatRefusal(err)) throw err;
         return json({ error: "run not found" }, 404);
       }
     }
@@ -625,6 +630,22 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json(page);
     }
 
+    // POST /api/batches/:id/kick runs the batch's tick now and re-arms its
+    // alarm, answering with its live progress. This is the hand operated twin
+    // of the reconcile the batch runs on its own: a batch stuck mid-create, or
+    // sealed with members that never reported back, advances here without
+    // waiting out the backoff, and a batch whose alarm was lost entirely (a
+    // local `wrangler dev` restart does that to every persisted alarm) gets the
+    // one touch it needs to arm a new one. Idempotent, so no confirmation.
+    if ((m = /^\/api\/batches\/([^/]+)\/kick$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const batchId = decodeURIComponent(m[1]!);
+      if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
+      const progress = await batches.kick(batchId, { env: vars });
+      if (!progress) return json({ error: `unknown batch "${batchId}"` }, 404);
+      return json({ progress });
+    }
+
     // GET /api/batches/:id?limit=&since= returns one batch's headline, the
     // first page of its member runs, and, while the batch object is still
     // there, its live progress. `detail.source` says which of the three the
@@ -726,15 +747,25 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // POST /api/bulk/:id/confirm lets a filter action act on what it resolved,
-    // and /abort stops an action. Both answer with the action's fresh record.
-    if ((m = /^\/api\/bulk\/([^/]+)\/(confirm|abort)$/.exec(rest)) && req.method === "POST") {
+    // /abort stops an action, and /kick runs its tick now. All three answer
+    // with the action's fresh record.
+    //
+    // `kick` is the recovery surface, and `resolving` is the state that needs
+    // it: resolving walks index shards across many ticks and keeps its place in
+    // a cursor, so an action that lost its alarm mid resolve holds a cursor that
+    // is still correct and has nothing left to advance it. It reads as busy and
+    // never moves. Like the batch and schedule kicks it is idempotent, so it
+    // takes no confirmation and is safe against a healthy action.
+    if ((m = /^\/api\/bulk\/([^/]+)\/(confirm|abort|kick)$/.exec(rest)) && req.method === "POST") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const bulkId = decodeURIComponent(m[1]!);
       if (!isBulkId(bulkId)) return json({ error: `malformed bulk id "${bulkId}"` }, 400);
       const record =
         m[2] === "confirm"
           ? await bulk.confirm(bulkId, { env: vars })
-          : await bulk.abort(bulkId, { env: vars });
+          : m[2] === "abort"
+            ? await bulk.abort(bulkId, { env: vars })
+            : await bulk.kick(bulkId, { env: vars });
       if (!record) return json({ error: `unknown bulk action "${bulkId}"` }, 404);
       return json({ bulk: record });
     }
@@ -966,7 +997,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
               nextTick: state.nextTick,
               everyMs: state.everyMs ?? base.everyMs,
             };
-          } catch {
+          } catch (err) {
+            // A version refusal is not "not configured yet". Reporting it as an
+            // inactive schedule would hide a deployment skew behind a listing
+            // that looks merely empty.
+            if (isFormatRefusal(err)) throw err;
             // A schedule is inactive until this environment reconciles it.
             return { ...base, active: false };
           }
@@ -1008,5 +1043,35 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     return json({ error: "not found" }, 404);
+  };
+
+  /**
+   * Answer every route in JSON, including the ones that fail.
+   *
+   * Without this an error nothing caught leaves the handler, and the Worker
+   * runtime answers it: an HTML error page, to a caller that asked for and
+   * parses JSON, with a status that says nothing about what happened. The two
+   * failures worth telling apart both arrive here.
+   *
+   * A version refusal is a 409. It is not a broken request and not a broken
+   * deployment: it is two deployments disagreeing, an older engine meeting
+   * storage a newer one wrote and declining to touch it. Nothing is damaged,
+   * the same request succeeds against the newer deployment, and the engine's
+   * own message names the two versions and the fix, so it is passed through
+   * whole. A 500 would send an operator looking for a bug, and a 404, which is
+   * what the run read used to answer, would send them looking for a run that is
+   * sitting right there.
+   *
+   * Everything else is a 500 with its message, which is the convention the
+   * routes above already follow for the failures they catch by hand.
+   */
+  return async (req: Request, env: unknown): Promise<Response | undefined> => {
+    try {
+      return await route(req, env);
+    } catch (err) {
+      if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
+      console.error("[runmill] request failed", err);
+      return json({ error: err instanceof Error ? err.message : String(err) }, 500);
+    }
   };
 }
