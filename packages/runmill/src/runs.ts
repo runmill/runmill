@@ -4,7 +4,7 @@
  */
 import { type BatchId,
   type RunId,
-  parseDuration,
+  parseSince,
   queryRuns,
   queueDOName,
   queueShardDOName,
@@ -14,7 +14,7 @@ import { type BatchId,
   shardIndexFor,
   newRunId,
   tagDOName,
-  type DurationInput,
+  type SinceInput,
   type IndexRow,
   type ReplaySource,
   type RunCancelResult,
@@ -32,8 +32,18 @@ import { parseTaskPayload } from "./task";
 export interface RunsListOptions {
   task?: string;
   status?: RunStatus;
-  /** Activity window. Defaults to `"24h"` and does not apply to tag queries. */
-  since?: DurationInput;
+  /**
+   * How far back to list: a duration window ending now (`"24h"`), or an
+   * absolute start as a `Date` or datetime string. Defaults to `"24h"` and
+   * does not apply to tag queries.
+   */
+  since?: SinceInput;
+  /**
+   * Where the window ends: a duration back from now, or an absolute end as a
+   * `Date` or datetime string. Defaults to an hour past now so runs on a
+   * virtual clock still list. Does not apply to tag queries.
+   */
+  until?: SinceInput;
   tag?: string;
   /**
    * Keep only runs that no other run triggered. Runs recorded before storage
@@ -131,8 +141,10 @@ export const runs = {
         throw err;
       }
     }
-    const until = Date.now() + 3_600_000; // Include test runs using a virtual clock.
-    const since = Date.now() - parseDuration(opts.since ?? "24h");
+    // The default end sits an hour past now to include runs on a virtual clock.
+    const until =
+      opts.until === undefined ? Date.now() + 3_600_000 : parseSince(opts.until);
+    const since = parseSince(opts.since ?? "24h");
     return queryRuns(ns, {
       env: envName,
       since,

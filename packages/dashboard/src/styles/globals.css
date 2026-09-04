@@ -206,8 +206,11 @@
 }
 
 /* Chrome pinned to the bottom edge clears the home indicator. */
+/* Adds the home-indicator inset on top of the element's own bottom padding,
+   declared as --safe-pad beside this class. A plain override would zero the
+   pad on any screen without an inset and push the content off centre. */
 .safe-bottom {
-  padding-bottom: env(safe-area-inset-bottom, 0px);
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + var(--safe-pad, 0px));
 }
 
 @theme inline {

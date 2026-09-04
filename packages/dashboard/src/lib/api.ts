@@ -441,7 +441,10 @@ export function decodeSuperjson(encoded: string | undefined): unknown {
 export interface RunsListParams {
   task?: string;
   status?: RunStatus;
+  /** A duration window ending now (`"24h"`), or an absolute ISO start. */
   since?: string;
+  /** Where the window ends, same forms as `since`. Unset leaves it open. */
+  until?: string;
   tag?: string;
   /** Keep only runs no other run triggered. Sent as `root=1`. */
   root?: boolean;

@@ -31,6 +31,13 @@ const UNIT_MS: Record<string, number> = {
 
 const DURATION_RE = /^\s*(\d+(?:\.\d+)?)\s*([a-z]+)\s*$/i;
 
+/**
+ * A point in time given either as a duration back from now (`"24h"`, or raw
+ * milliseconds) or as the instant itself (a `Date`, or a datetime string such
+ * as `"2026-09-01T12:00:00Z"`).
+ */
+export type SinceInput = DurationInput | Date;
+
 /** Parse `"5s"`, `"10m"`, `"2 days"`, `"1h"`, or a raw millisecond number. */
 export function parseDuration(input: DurationInput): number {
   if (typeof input === "number") {
@@ -47,4 +54,32 @@ export function parseDuration(input: DurationInput): number {
     );
   }
   return Math.round(parseFloat(m[1]!) * unit);
+}
+
+/**
+ * Resolve a `since` value to epoch milliseconds. A duration counts back from
+ * `now`; a `Date` or a datetime string is the instant itself. A string is
+ * tried as a duration first, so `"24h"` is always a window, never a time, and
+ * a datetime without a timezone designator follows `Date.parse`, which reads
+ * date-only strings as UTC and date-time strings as local time (UTC on
+ * Workers).
+ */
+export function parseSince(input: SinceInput, now: number = Date.now()): number {
+  if (input instanceof Date) {
+    const ms = input.getTime();
+    if (Number.isNaN(ms)) throw new EngineError("invalid since: the Date is invalid");
+    return ms;
+  }
+  if (typeof input === "number") return now - parseDuration(input);
+  try {
+    return now - parseDuration(input);
+  } catch {
+    const ms = Date.parse(input);
+    if (Number.isNaN(ms)) {
+      throw new EngineError(
+        `invalid since: "${input}" (expected a duration like "24h" or a datetime like "2026-09-01T12:00:00Z")`
+      );
+    }
+    return ms;
+  }
 }

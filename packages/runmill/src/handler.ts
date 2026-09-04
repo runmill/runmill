@@ -14,6 +14,7 @@ import {
   isMetricsRange,
   isRunId,
   parseDuration,
+  parseSince,
   retryDOCall,
   runDOName,
   scheduleDOName,
@@ -108,6 +109,25 @@ function readRange(url: URL): { range?: MetricsRange } | { error: string } {
     return { error: `range must be one of ${METRICS_RANGES.map((r) => `"${r}"`).join(", ")}` };
   }
   return { range: raw };
+}
+
+/**
+ * Validate a `since` or `until` query parameter, a duration window or an
+ * absolute datetime, before it reaches the SDK, so a typo answers 400 with
+ * the parse error instead of surfacing as a 500.
+ */
+function readSince(
+  url: URL,
+  param: "since" | "until" = "since"
+): { value?: string } | { error: string } {
+  const raw = url.searchParams.get(param);
+  if (raw === null || raw === "") return {};
+  try {
+    parseSince(raw);
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : String(err) };
+  }
+  return { value: raw };
 }
 
 /** Fields a bulk filter accepts, which are the runs query minus env and limit. */
@@ -406,7 +426,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
     }
 
-    // GET /api/runs?task=&status=&since=&tag=&root=1&ckey=&schedule=&batch=&limit=
+    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&limit=
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -424,11 +444,16 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (batchParam !== undefined && !isBatchId(batchParam)) {
         return json({ error: `malformed batch id "${batchParam}"` }, 400);
       }
+      const sinceRead = readSince(url);
+      if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
+      const untilRead = readSince(url, "until");
+      if ("error" in untilRead) return json({ error: untilRead.error }, 400);
       const rows = await runs.list({
         env: vars,
         task: url.searchParams.get("task") ?? undefined,
         status: (url.searchParams.get("status") as RunStatus | null) ?? undefined,
-        since: url.searchParams.get("since") ?? "24h",
+        since: sinceRead.value ?? "24h",
+        until: untilRead.value,
         tag: url.searchParams.get("tag") ?? undefined,
         rootOnly,
         concurrencyKey: url.searchParams.get("ckey") ?? undefined,
@@ -664,9 +689,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const limit = Number(url.searchParams.get("limit") ?? 100);
+      const sinceRead = readSince(url);
+      if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
       const detail = await batches.get(batchId, {
         env: vars,
-        since: url.searchParams.get("since") ?? undefined,
+        since: sinceRead.value,
         runs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
       });
       if (!detail) return json({ error: `unknown batch "${batchId}"` }, 404);
@@ -950,8 +977,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (body.confirm !== name) {
         return json({ error: `body needs { "confirm": "${name}" } to match the path` }, 400);
       }
-      if (body.since !== undefined && typeof body.since !== "string") {
-        return json({ error: "since must be a duration string" }, 400);
+      if (body.since !== undefined) {
+        if (typeof body.since !== "string") {
+          return json({ error: "since must be a duration or datetime string" }, 400);
+        }
+        try {
+          parseSince(body.since);
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : String(err) }, 400);
+        }
       }
       if (envInfo.isProduction && name === envInfo.name && body.iKnowThisIsProduction !== true) {
         return json(

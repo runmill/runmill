@@ -26,6 +26,7 @@ import {
   OperationProgress,
   type ProgressSegment,
 } from "@/components/shared/operation-progress";
+import { RunId } from "@/components/shared/run-id";
 import { Chip, StatusChip, batchStatusStyle } from "@/components/shared/status-chip";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -44,10 +45,6 @@ const POLL_MS = 2_000;
 const IDLE_MS = 3_600_000;
 
 const format = (n: number) => n.toLocaleString("en-US");
-
-function shortRunId(runId: string): string {
-  return runId.length <= 16 ? runId : `${runId.slice(0, 4)}…${runId.slice(-8)}`;
-}
 
 export function BatchPage() {
   const { batchId = "" } = useParams<{ batchId: string }>();
@@ -129,7 +126,7 @@ export function BatchPage() {
         >
           <ArrowLeft className="h-3.5 w-3.5" />
         </Button>
-        <PageTitle title="Batch" subtitle={shortBatchId(batchId)} />
+        <PageTitle title="Batch" subtitle={shortBatchId(batchId)} copy={batchId} />
         {row !== undefined && (
           <Chip style={batchStatusStyle(row.status)} live={!settled} />
         )}
@@ -183,13 +180,10 @@ export function BatchPage() {
                     {row.parentRunId === undefined ? (
                       <span className="text-muted-foreground">none, started outside a run</span>
                     ) : (
-                      <Link
+                      <RunId
+                        id={row.parentRunId}
                         to={`/runs/${encodeURIComponent(row.parentRunId)}`}
-                        className="font-mono hover:underline"
-                        title={row.parentRunId}
-                      >
-                        {shortRunId(row.parentRunId)}
-                      </Link>
+                      />
                     )}
                   </dd>
                 </div>
@@ -269,13 +263,11 @@ export function BatchPage() {
                   {detail.runs.map((member) => (
                     <tr key={member.runId} className="border-b border-border/60">
                       <td className="py-1.5 pr-4">
-                        <Link
+                        <RunId
+                          id={member.runId}
                           to={`/runs/${encodeURIComponent(member.runId)}`}
-                          className="font-mono text-[11px] hover:underline"
-                          title={member.runId}
-                        >
-                          {shortRunId(member.runId)}
-                        </Link>
+                          className="text-[11px]"
+                        />
                       </td>
                       <td className="py-1.5 pr-4 text-xs">{member.taskId}</td>
                       <td className="py-1.5 pr-4">

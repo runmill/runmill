@@ -111,7 +111,7 @@ export function SideSheet({
       <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">{children}</div>
 
       {footer !== undefined && (
-        <div className="safe-bottom flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-3">
+        <div className="safe-bottom flex shrink-0 items-center justify-end gap-2 border-t border-border px-4 py-3 [--safe-pad:0.75rem]">
           {footer}
         </div>
       )}

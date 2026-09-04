@@ -90,6 +90,86 @@ describe("runs API and tags", () => {
     expect(await runs.get("run_no-such", { env: testVars() })).toBeUndefined();
   });
 
+  it("since takes an absolute datetime as well as a window", async () => {
+    const run = await sendReceipt.trigger(
+      { orderId: "since-abs-1", to: "a@b.c" },
+      { env: testVars() }
+    );
+    await run.result();
+
+    // A Date and an ISO string both mean "from this instant", so a start an
+    // hour ago finds the run and a start in the future does not.
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    const byDate = await listUntil(
+      { task: "send-receipt", since: hourAgo, env: testVars() },
+      (r) => r.some((row) => row.runId === run.runId)
+    );
+    expect(byDate.some((r) => r.runId === run.runId)).toBe(true);
+
+    const byIso = await runs.list({
+      task: "send-receipt",
+      since: hourAgo.toISOString(),
+      env: testVars(),
+    });
+    expect(byIso.some((r) => r.runId === run.runId)).toBe(true);
+
+    const future = new Date(Date.now() + 30 * 60_000).toISOString();
+    const ahead = await runs.list({ task: "send-receipt", since: future, env: testVars() });
+    expect(ahead.some((r) => r.runId === run.runId)).toBe(false);
+
+    // Over HTTP the same ISO value filters, and a value that is neither a
+    // duration nor a datetime answers 400 rather than 500.
+    const auth = { Authorization: "Bearer rm_test_key" };
+    const ok = await SELF.fetch(
+      `https://app/admin/runmill/api/runs?since=${encodeURIComponent(hourAgo.toISOString())}`,
+      { headers: auth }
+    );
+    expect(ok.status).toBe(200);
+    const bad = await SELF.fetch("https://app/admin/runmill/api/runs?since=banana", {
+      headers: auth,
+    });
+    expect(bad.status).toBe(400);
+    const body = (await bad.json()) as { error: string };
+    expect(body.error).toContain("invalid since");
+  });
+
+  it("until closes the window from the other side", async () => {
+    const run = await sendReceipt.trigger(
+      { orderId: "until-1", to: "a@b.c" },
+      { env: testVars() }
+    );
+    await run.result();
+
+    // A window that ends after the run holds it; one that ends before the run
+    // was triggered cannot.
+    const hourAgo = new Date(Date.now() - 3_600_000);
+    const open = await listUntil(
+      {
+        task: "send-receipt",
+        since: hourAgo,
+        until: new Date(Date.now() + 2 * 3_600_000),
+        env: testVars(),
+      },
+      (r) => r.some((row) => row.runId === run.runId)
+    );
+    expect(open.some((r) => r.runId === run.runId)).toBe(true);
+
+    const closed = await runs.list({
+      task: "send-receipt",
+      since: hourAgo,
+      until: hourAgo.toISOString(),
+      env: testVars(),
+    });
+    expect(closed.some((r) => r.runId === run.runId)).toBe(false);
+
+    // Over HTTP `until` validates like `since`: a typo answers 400.
+    const auth = { Authorization: "Bearer rm_test_key" };
+    const bad = await SELF.fetch("https://app/admin/runmill/api/runs?until=banana", {
+      headers: auth,
+    });
+    expect(bad.status).toBe(400);
+  });
+
   it("works over HTTP: trigger with tags, list by tag", async () => {
     const tag = `org:http-${crypto.randomUUID().slice(0, 8)}`;
     const auth = { Authorization: "Bearer rm_test_key" };

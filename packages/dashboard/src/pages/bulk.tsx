@@ -19,6 +19,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { CardList, RecordCard } from "@/components/shared/record-card";
+import { RunId } from "@/components/shared/run-id";
 import { Chip, bulkStatusStyle } from "@/components/shared/status-chip";
 import { Button } from "@/components/ui/button";
 import {
@@ -112,9 +113,11 @@ function ActionCard({ row }: { row: BulkDirectoryRow }) {
       subtitle={
         <span className="flex items-center gap-2">
           <KindTag kind={row.kind} />
-          <span className="font-mono text-[11px] text-muted-foreground">
-            {shortBulkId(row.bulkId)}
-          </span>
+          <RunId
+            id={row.bulkId}
+            short={shortBulkId}
+            className="text-[11px] text-muted-foreground"
+          />
         </span>
       }
       fields={[
@@ -148,9 +151,11 @@ function ActionRow({ row }: { row: BulkDirectoryRow }) {
         >
           {row.displayName}
         </Link>
-        <span className="ml-2 font-mono text-[10px] text-muted-foreground">
-          {shortBulkId(row.bulkId)}
-        </span>
+        <RunId
+          id={row.bulkId}
+          short={shortBulkId}
+          className="ml-2 text-[10px] text-muted-foreground"
+        />
       </td>
       <td className="py-1.5 pr-4">
         <Chip

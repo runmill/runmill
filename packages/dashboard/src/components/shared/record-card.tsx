@@ -27,12 +27,18 @@ export interface CardField {
 export function CardList({
   children,
   className,
+  listRef,
 }: {
   children: ReactNode;
   className?: string;
+  /** The `<ul>` itself, for a virtualizer that measures where the list starts. */
+  listRef?: (el: HTMLUListElement | null) => void;
 }) {
   return (
-    <ul className={cn("divide-y divide-border/60 border-t border-border md:hidden", className)}>
+    <ul
+      ref={listRef}
+      className={cn("divide-y divide-border/60 border-t border-border md:hidden", className)}
+    >
       {children}
     </ul>
   );
@@ -47,6 +53,8 @@ export function RecordCard({
   fields,
   actions,
   className,
+  measureRef,
+  index,
 }: {
   /** Opens this route when the card body is tapped. */
   to?: string;
@@ -60,6 +68,9 @@ export function RecordCard({
   /** Buttons under the fields, outside the tappable body. */
   actions?: ReactNode;
   className?: string;
+  /** Set together with `index` when a virtualized list measures the card. */
+  measureRef?: (el: Element | null) => void;
+  index?: number;
 }) {
   const body = (
     <>
@@ -87,7 +98,7 @@ export function RecordCard({
   );
 
   return (
-    <li className={cn("px-3 py-3", className)}>
+    <li ref={measureRef} data-index={index} className={cn("px-3 py-3", className)}>
       <div className="flex items-start gap-3">
         {leading !== undefined && <div className="shrink-0 pt-0.5">{leading}</div>}
         {to === undefined ? (

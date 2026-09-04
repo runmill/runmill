@@ -243,7 +243,8 @@ Query parameters:
 |---|---|---|---|
 | `task` | string | No | Filter by task id |
 | `status` | string | No | One of `running`, `waiting`, `completed`, `failed`, `canceled`, `pending-version` |
-| `since` | string | No | Window over last activity, such as `"30s"`, `"24h"`, or `"2 days"`. Default `24h`. Tag queries ignore this option and return the retained tag list. |
+| `since` | string | No | Window over last activity, such as `"30s"`, `"24h"`, or `"2 days"`, or an absolute start as a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Tag queries ignore this option and return the retained tag list. URL-encode a `+` timezone offset as `%2B`, or use `Z`. |
+| `until` | string | No | Where the window ends: a duration back from now or an absolute datetime, like `since`. Defaults to an hour past now so runs on a virtual clock still list. Ignored for tag queries |
 | `tag` | string | No | Filter by tag. Runmill returns that tag's retained live list |
 | `root` | string | No | Set `root=1` to keep only runs that no other run triggered. Any other value leaves parentage unfiltered |
 | `ckey` | string | No | Exact `concurrencyKey` the run dispatched through |
@@ -1191,7 +1192,7 @@ Query parameters:
 | Name | Type | Required | Description |
 |---|---|---|---|
 | `limit` | number | No | Max member runs. Default `100` |
-| `since` | string | No | How far back to look for member runs, such as `"7d"`. Default `24h`. Read only when `source` is `index`; every other batch carries its own stamps and the member window comes from those |
+| `since` | string | No | How far back to look for member runs, such as `"7d"` or a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Read only when `source` is `index`; every other batch carries its own stamps and the member window comes from those |
 
 ```bash
 curl "https://example.com/admin/runmill/api/batches/batch_01k9v3n8x0f2ab7cd9egh4jkmn" \
@@ -1734,7 +1735,7 @@ that is still running.
 | Field | Type | Description |
 |---|---|---|
 | `confirm` | string | Must equal `:name` exactly |
-| `since` | string? | How far back to walk the run index, `"90d"` by default |
+| `since` | string? | How far back to walk the run index: a duration window like `"90d"` (the default), or an absolute start as a datetime like `2026-06-01T00:00:00Z` |
 | `iKnowThisIsProduction` | boolean? | Required only when `:name` is this deployment's own production environment |
 
 Status `202`, with a handle rather than a result. The walk runs on an object of
@@ -1793,8 +1794,8 @@ different answer from a walk that found nothing:
 { "error": "\"feature-checkout\" has never been destroyed" }
 ```
 
-A `confirm` that does not match the path, a malformed body, or a non-string
-`since` returns status `400`:
+A `confirm` that does not match the path, a malformed body, or a `since` that
+is neither a duration nor a datetime returns status `400`:
 
 ```json
 { "error": "body needs { \"confirm\": \"feature-checkout\" } to match the path" }

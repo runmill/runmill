@@ -34,7 +34,7 @@ import {
   BATCH_TASK_SAMPLE,
   isFormatRefusal,
   isTerminalStatus,
-  parseDuration,
+  parseSince,
   type BatchDirectoryRow,
   type BatchId,
   type BatchMemberOutcome,
@@ -43,7 +43,7 @@ import {
   type BatchOutcomePageRaw,
   type BatchProgress,
   type BatchTriggerResult,
-  type DurationInput,
+  type SinceInput,
   type IndexRow,
 } from "@runmill/engine";
 import { resolveTarget } from "./env";
@@ -81,10 +81,11 @@ export interface BatchGetOptions {
   /**
    * How far back to look for member runs when the batch has neither an object
    * nor a directory row, which is the shape of a batch from before storage v15.
-   * Defaults to `"24h"`. Ignored for every other batch, because a batch that
+   * Defaults to `"24h"`; also accepts an absolute start as a `Date` or a
+   * datetime string. Ignored for every other batch, because a batch that
    * registered carries its own stamps and the window comes from those.
    */
-  since?: DurationInput;
+  since?: SinceInput;
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
 }
@@ -272,7 +273,7 @@ export const batches = {
     // an unregistered batch needs one.
     const since = headline
       ? headline.createdAt - MEMBER_WINDOW_SLACK_MS
-      : now - parseDuration(opts.since ?? "24h");
+      : parseSince(opts.since ?? "24h", now);
     const until = headline
       ? (headline.settledAt ?? Math.max(headline.updatedAt, now)) + MEMBER_WINDOW_SLACK_MS
       : now + MEMBER_WINDOW_SLACK_MS;

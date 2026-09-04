@@ -12,9 +12,10 @@
 import { KeyRound, RefreshCw, Search } from "lucide-react";
 import { useQueryState } from "nuqs";
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { JsonEditor } from "@/components/shared/json-editor";
+import { CopyButton, RunId } from "@/components/shared/run-id";
 import { CardList, RecordCard } from "@/components/shared/record-card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -31,11 +32,6 @@ const LIST_LIMIT = 500;
 const DIRECTORY_CAP = 2000;
 
 const POLL_MS = 20_000;
-
-/** Head and tail of a run id, matching the runs list. */
-function shortRunId(runId: string): string {
-  return runId.length <= 16 ? runId : `${runId.slice(0, 4)}…${runId.slice(-8)}`;
-}
 
 export function TokensPage() {
   const [tokenId, setTokenId] = useQueryState("token", tokenIdParser);
@@ -147,7 +143,12 @@ export function TokensPage() {
 function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
   return (
     <RecordCard
-      title={<span className="break-all font-mono text-xs">{row.tokenId}</span>}
+      title={
+        <span className="group/id flex items-start gap-1">
+          <span className="break-all font-mono text-xs">{row.tokenId}</span>
+          <CopyButton value={row.tokenId} className="mt-0.5" />
+        </span>
+      }
       trailing={<StateChip state={row.state} />}
       fields={[
         {
@@ -156,9 +157,7 @@ function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => v
             row.runId === undefined ? (
               "none yet"
             ) : (
-              <Link to={`/runs/${row.runId}`} className="font-mono hover:underline">
-                {shortRunId(row.runId)}
-              </Link>
+              <RunId id={row.runId} to={`/runs/${row.runId}`} />
             ),
         },
         { label: "Task", value: row.taskId ?? "-" },
@@ -185,7 +184,9 @@ function TokenCard({ row, onComplete }: { row: WaitpointRow; onComplete: () => v
 function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: () => void }) {
   return (
     <tr className="border-b border-border/60">
-      <td className="py-1.5 pr-4 font-mono text-xs">{row.tokenId}</td>
+      <td className="py-1.5 pr-4">
+        <RunId id={row.tokenId} short={(value) => value} className="text-xs" />
+      </td>
       <td className="py-1.5 pr-4">
         <StateChip state={row.state} />
       </td>
@@ -198,13 +199,7 @@ function TokenRow({ row, onComplete }: { row: WaitpointRow; onComplete: () => vo
             none yet
           </span>
         ) : (
-          <Link
-            to={`/runs/${row.runId}`}
-            title={row.runId}
-            className="font-mono text-xs hover:underline"
-          >
-            {shortRunId(row.runId)}
-          </Link>
+          <RunId id={row.runId} to={`/runs/${row.runId}`} className="text-xs" />
         )}
       </td>
       <td className="py-1.5 pr-4 text-xs font-medium">{row.taskId ?? "-"}</td>
@@ -346,13 +341,12 @@ function CompleteSection({
           <span className="mb-1 block text-[10px] uppercase tracking-wider text-muted-foreground">
             Result payload
           </span>
-          <textarea
+          <JsonEditor
             value={payload}
-            onChange={(e) => setPayload(e.target.value)}
-            spellCheck={false}
-            aria-label="Completion payload"
+            onChange={setPayload}
+            ariaLabel="Completion payload"
             placeholder={'{\n  "approved": true\n}'}
-            className="min-h-28 w-full border border-input bg-transparent px-3 py-2 font-mono text-xs focus-visible:outline-none"
+            className="min-h-28 w-full"
           />
           <p className="mt-1 text-[11px] text-muted-foreground">
             The body is the value the waiting run receives from wait.forToken. Left empty it

@@ -151,7 +151,10 @@ export interface ClientQueue {
 export interface ClientRunsListOptions {
   task?: string;
   status?: RunStatus;
-  since?: string;
+  /** A duration window ending now (`"24h"`), or an absolute start. */
+  since?: string | Date;
+  /** Where the window ends: a duration back from now, or an absolute end. */
+  until?: string | Date;
   tag?: string;
   /** Runs started by one batch trigger. Sent as `batch=`. */
   batch?: BatchId;
@@ -305,7 +308,7 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
       async list(listOpts: ClientRunsListOptions = {}): Promise<IndexRow[]> {
         const params = new URLSearchParams();
         for (const [k, v] of Object.entries(listOpts)) {
-          if (v !== undefined) params.set(k, String(v));
+          if (v !== undefined) params.set(k, v instanceof Date ? v.toISOString() : String(v));
         }
         const qs = params.size > 0 ? `?${params}` : "";
         const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
@@ -365,11 +368,16 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
        */
       async get(
         batchId: BatchId,
-        getOpts: { limit?: number; since?: string } = {}
+        getOpts: { limit?: number; since?: string | Date } = {}
       ): Promise<ClientBatchDetail | undefined> {
         const params = new URLSearchParams();
         if (getOpts.limit !== undefined) params.set("limit", String(getOpts.limit));
-        if (getOpts.since !== undefined) params.set("since", getOpts.since);
+        if (getOpts.since !== undefined) {
+          params.set(
+            "since",
+            getOpts.since instanceof Date ? getOpts.since.toISOString() : getOpts.since
+          );
+        }
         const qs = params.size > 0 ? `?${params}` : "";
         const res = await call(`/api/batches/${encodeURIComponent(batchId)}${qs}`);
         if (res.status === 404) return undefined;
@@ -498,7 +506,8 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         name: string,
         destroyOpts: {
           confirm: string;
-          since?: string;
+          /** A duration window ending now (`"90d"`), or an absolute start. */
+          since?: string | Date;
           iKnowThisIsProduction?: boolean;
         }
       ): Promise<DestroyHandle> {

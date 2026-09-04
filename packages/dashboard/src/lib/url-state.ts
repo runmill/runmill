@@ -29,9 +29,6 @@ export const RUN_STATUSES = [
   "pending-version",
 ] as const satisfies readonly RunStatus[];
 
-/** Time ranges offered by the runs list. */
-export const TIME_RANGES = ["15m", "1h", "6h", "24h", "7d"] as const;
-export type TimeRange = (typeof TIME_RANGES)[number];
 
 /** Ranges the metrics endpoints accept. Mirrors `MetricsRange` in the engine. */
 export const METRICS_RANGES = ["6h", "12h", "24h"] as const;
@@ -76,8 +73,18 @@ export const queueFilterParser = parseAsString.withDefault(ANY);
 /** `tag`: run tag to filter by, or `all`. */
 export const tagFilterParser = parseAsString.withDefault(ANY);
 
-/** `range`: how far back the list looks. */
-export const rangeParser = parseAsStringLiteral(TIME_RANGES).withDefault("24h");
+/**
+ * `range`: how far back the list looks, as `<n><unit>` with `m`, `h`, or `d`
+ * (`"15m"`, `"7d"`). Free text rather than an enum because the created filter
+ * accepts any count; a malformed value reads as the default downstream.
+ */
+export const rangeParser = parseAsString.withDefault("24h");
+
+/** `from`: absolute start of the created window, ISO. Overrides `range`. */
+export const createdFromParser = parseAsString.withDefault("");
+
+/** `to`: absolute end of the created window, ISO. Overrides `range`. */
+export const createdToParser = parseAsString.withDefault("");
 
 /** `root`: hide runs that were triggered by another run. */
 export const rootOnlyParser = parseAsBoolean.withDefault(false);
@@ -115,6 +122,8 @@ export const runsListParsers = {
   queue: queueFilterParser,
   tag: tagFilterParser,
   range: rangeParser,
+  from: createdFromParser,
+  to: createdToParser,
   root: rootOnlyParser,
   morefilters: moreFiltersParser,
   colpicker: columnPickerParser,

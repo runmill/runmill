@@ -18,10 +18,10 @@
  * side like the other three, and the batches page links here with it set.
  *
  * Cancel and Replay over a selection, and over everything the current filter
- * matches, both post one `POST /api/bulk` and hand off to that action's page.
- * The dashboard runs no loop of its own: an action of any size is one object
- * with an alarm, and a filter action counts its true matched total and waits
- * for a human before it touches anything.
+ * matches, both post one `POST /api/bulk` and confirm in the side sheet. The
+ * dashboard runs no loop of its own: an action of any size is one object with
+ * an alarm. A filter action resolves its true matched total while the sheet is
+ * open and touches nothing until the one confirm click releases it.
  */
 import {
   Ban,
@@ -30,18 +30,21 @@ import {
   Columns3,
   FileText,
   ListFilter,
+  Loader2,
   Play,
   RefreshCw,
   RotateCcw,
   Wand2,
 } from "lucide-react";
 import { useQueryStates } from "nuqs";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { isBatchId, isRunId } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
+import { CreatedFilter } from "@/components/shared/created-filter";
 import { EmptyState } from "@/components/shared/empty-state";
 import { CardList, RecordCard, type CardField } from "@/components/shared/record-card";
+import { RunId } from "@/components/shared/run-id";
 import { SideSheet } from "@/components/shared/side-sheet";
 import { StatusChip, StatusDot, statusStyle } from "@/components/shared/status-chip";
 import { Badge } from "@/components/ui/badge";
@@ -71,22 +74,29 @@ import {
   type RunListRow,
   type RunStatus,
 } from "@/lib/api";
+import { rangeLabel, resolveCreated } from "@/lib/created";
+import { useMediaQuery } from "@/lib/use-media-query";
 import { usePoll } from "@/lib/use-poll";
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
-import {
-  ANY,
-  RUN_STATUSES,
-  TIME_RANGES,
-  type TimeRange,
-  runsListParsers,
-} from "@/lib/url-state";
+import { useAutoLoad, useVirtualRows } from "@/lib/use-virtual-rows";
+import { ANY, RUN_STATUSES, runsListParsers } from "@/lib/url-state";
 import { cn, formatAbsoluteTime, formatDuration, formatRelativeTime } from "@/lib/utils";
 
-/** Rows fetched per request. "Load more" grows the window by another page. */
+/** Rows fetched per request. Scrolling near the foot widens the window. */
 const PAGE_SIZE = 100;
 
-/** Ceiling on the window, so a held-down "load more" cannot ask for the world. */
-const MAX_ROWS = 1000;
+/** How much the window grows per scroll to the foot. */
+const LOAD_STEP = 300;
+
+/**
+ * Ceiling on the window. Rows are virtually mounted, so the ceiling protects
+ * the poll (which refetches the whole window) rather than the DOM.
+ */
+const MAX_ROWS = 10_000;
+
+/** Expected height of one table row or card, until it is measured. */
+const ROW_ESTIMATE = 34;
+const CARD_ESTIMATE = 120;
 
 /** Foreground refresh cadence. A hidden tab polls nothing (see `usePoll`). */
 const POLL_MS = 12_000;
@@ -121,15 +131,6 @@ const COLUMNS: { id: string; label: string; locked?: boolean }[] = [
 
 const TERMINAL: readonly RunStatus[] = ["completed", "failed", "canceled"];
 
-/** Milliseconds each range on this page covers, for turning it into a `since`. */
-const RANGE_MS: Record<TimeRange, number> = {
-  "15m": 900_000,
-  "1h": 3_600_000,
-  "6h": 21_600_000,
-  "24h": 86_400_000,
-  "7d": 604_800_000,
-};
-
 /** The filter state of this page, as the URL parsers produce it. */
 interface RunsFilters {
   status: RunStatus[];
@@ -137,6 +138,8 @@ interface RunsFilters {
   queue: string;
   tag: string;
   range: string;
+  from: string;
+  to: string;
   root: boolean;
   runid: string;
   schedule: string;
@@ -167,14 +170,15 @@ interface FilterPlan {
  * The names differ on purpose and the ingress rejects unknown fields, so the
  * mapping is spelled out rather than spread: `task` becomes `taskId`, `ckey`
  * becomes `concurrencyKey`, `schedule` becomes `scheduleKey`, `batch` becomes
- * `batchKey`, `root` becomes `rootOnly`, and the range becomes a `since`
- * timestamp. `until` is left off, so the action sweeps up to a little past now,
- * which is where a run on a virtual clock ahead of ours writes its index row.
+ * `batchKey`, `root` becomes `rootOnly`, and the created window becomes a
+ * `since` timestamp plus, when the window has a closed end, an `until`. An
+ * open end is left off, so the action sweeps up to a little past now, which is
+ * where a run on a virtual clock ahead of ours writes its index row.
  */
 function buildBulkFilter(filters: RunsFilters): FilterPlan {
-  const filter: BulkFilter = {
-    since: Date.now() - (RANGE_MS[filters.range as TimeRange] ?? RANGE_MS["24h"]),
-  };
+  const window = resolveCreated(filters.range, filters.from, filters.to);
+  const filter: BulkFilter = { since: window.sinceMs };
+  if (window.untilMs !== undefined) filter.until = window.untilMs;
   const unsupported: string[] = [];
   let active = false;
 
@@ -235,12 +239,7 @@ function buildBulkFilter(filters: RunsFilters): FilterPlan {
   return { active, filter, unsupported };
 }
 
-/** Head and tail of a run id. Run ids are time ordered, so the tail carries the difference. */
-function shortRunId(runId: string): string {
-  return runId.length <= 16 ? runId : `${runId.slice(0, 4)}…${runId.slice(-8)}`;
-}
-
-/** The same head and tail treatment for a batch id, whose prefix is longer. */
+/** The head and tail treatment of a run id, for a batch id's longer prefix. */
 function shortBatchId(batchId: string): string {
   return batchId.length <= 18 ? batchId : `${batchId.slice(0, 6)}…${batchId.slice(-8)}`;
 }
@@ -308,19 +307,29 @@ export function RunsPage() {
   // reaches the request and the panel explains the rest.
   const serverBatch = isBatchId(filters.batch.trim()) ? filters.batch.trim() : undefined;
 
+  // The created window: a relative range or an absolute pair. Its `since` and
+  // `until` are stable strings, so they can key the poll below.
+  const created = resolveCreated(filters.range, filters.from, filters.to);
+
+  // The rows come back with the limit they answered, because `usePoll` keeps
+  // the previous page on screen while a wider one loads and the footer has to
+  // know which of the two it is describing.
   const runsState = usePoll(
     () =>
-      api.runs.list({
-        status: serverStatus,
-        task: serverTask,
-        tag: serverTag,
-        root: filters.root ? true : undefined,
-        concurrencyKey: serverCkey,
-        scheduleKey: serverSchedule,
-        batch: serverBatch,
-        since: filters.range,
-        limit,
-      }),
+      api.runs
+        .list({
+          status: serverStatus,
+          task: serverTask,
+          tag: serverTag,
+          root: filters.root ? true : undefined,
+          concurrencyKey: serverCkey,
+          scheduleKey: serverSchedule,
+          batch: serverBatch,
+          since: created.since,
+          until: created.until,
+          limit,
+        })
+        .then((runs) => ({ runs, limit })),
     [
       serverStatus,
       serverTask,
@@ -329,7 +338,8 @@ export function RunsPage() {
       serverCkey,
       serverSchedule,
       serverBatch,
-      filters.range,
+      created.since,
+      created.until,
       limit,
     ],
     POLL_MS
@@ -347,10 +357,13 @@ export function RunsPage() {
     serverCkey,
     serverSchedule,
     serverBatch,
-    filters.range,
+    created.since,
+    created.until,
   ]);
 
-  const fetched = runsState.data;
+  const fetched = runsState.data?.runs;
+  /** The limit the rows on screen answered. Behind `limit` while one loads. */
+  const loadedLimit = runsState.data?.limit;
   const now = Date.now();
 
   // Left over for this page: two or more statuses (the index takes one) and
@@ -386,6 +399,68 @@ export function RunsPage() {
       hide: filters.hide.includes(id)
         ? filters.hide.filter((h) => h !== id)
         : [...filters.hide, id],
+    });
+
+  // One list at a time: the table from `md` up, cards below it. Rendering only
+  // the active shape, instead of CSS-hiding the other, is what lets the rows
+  // be virtualized: a hidden list would measure every row at zero height.
+  const wide = useMediaQuery("(min-width: 768px)");
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLElement | null>(null);
+  const virtual = useVirtualRows({
+    scrollRef,
+    listRef,
+    count: rows?.length ?? 0,
+    estimate: wide ? ROW_ESTIMATE : CARD_ESTIMATE,
+  });
+
+  // The window widens itself whenever the rendered slice nears the tail.
+  // While the wider fetch is in flight, `fetched` is shorter than the limit,
+  // which is what keeps this from firing again until the rows arrive.
+  const canLoadMore = fetched !== undefined && fetched.length >= limit && limit < MAX_ROWS;
+  useAutoLoad(virtual, rows?.length ?? 0, canLoadMore, () =>
+    setLimit((l) => Math.min(MAX_ROWS, l + LOAD_STEP))
+  );
+
+  // The footer claims the end only when the rows on screen answered the
+  // current limit and still came up short. Anything else is a load in flight,
+  // and saying "end" over a page that is still filling would be a lie.
+  const answered = fetched !== undefined && loadedLimit === limit;
+  const atEnd = answered && fetched.length < limit;
+  const atCap = answered && fetched.length >= limit && limit >= MAX_ROWS;
+
+  // Whether "Clear filters" has anything to clear: any non-default control,
+  // including a narrowed created window.
+  const filtersActive =
+    filters.status.length > 0 ||
+    filters.task !== ANY ||
+    filters.queue !== ANY ||
+    (filters.tag !== ANY && filters.tag !== "") ||
+    filters.root ||
+    filters.runid.trim() !== "" ||
+    filters.schedule !== "" ||
+    filters.batch.trim() !== "" ||
+    filters.ckey.trim() !== "" ||
+    filters.ikey.trim() !== "" ||
+    filters.range !== "24h" ||
+    filters.from !== "" ||
+    filters.to !== "";
+
+  const clearFilters = () =>
+    void setFilters({
+      status: [],
+      task: ANY,
+      queue: ANY,
+      tag: ANY,
+      root: false,
+      runid: "",
+      schedule: "",
+      batch: "",
+      ckey: "",
+      ikey: "",
+      range: "24h",
+      from: "",
+      to: "",
     });
 
   return (
@@ -465,30 +540,14 @@ export function RunsPage() {
 
           <TagFilter value={filters.tag} onChange={(tag) => void setFilters({ tag })} />
 
-          <Select
-            value={filters.range}
-            onValueChange={(range) =>
-              void setFilters({ range: range as (typeof TIME_RANGES)[number] })
+          <CreatedFilter
+            value={{ range: filters.range, from: filters.from, to: filters.to }}
+            disabled={serverTag !== undefined}
+            disabledReason="A tag query reads the tag object, which is not bucketed by time, so the window does not narrow it."
+            onChange={(next) =>
+              void setFilters({ range: next.range, from: next.from, to: next.to })
             }
-          >
-            <SelectTrigger
-              className={cn("h-7 w-[84px] text-xs", serverTag !== undefined && "opacity-60")}
-              title={
-                serverTag !== undefined
-                  ? "A tag query reads the tag object, which is not bucketed by time, so the range does not narrow it."
-                  : undefined
-              }
-            >
-              <SelectValue />
-            </SelectTrigger>
-            <SelectContent>
-              {TIME_RANGES.map((range) => (
-                <SelectItem key={range} value={range} className="text-xs">
-                  {range}
-                </SelectItem>
-              ))}
-            </SelectContent>
-          </Select>
+          />
 
           <Tooltip>
             <TooltipTrigger asChild>
@@ -578,7 +637,7 @@ export function RunsPage() {
           the bottom edge over the home indicator, where a thumb already is. On a
           wide screen it goes back to sitting under the filters it describes. */}
       {(selectedIds.length > 0 || plan.active) && (
-        <div className="safe-bottom order-last flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-secondary px-3 py-1.5 md:order-none md:border-b md:border-t-0 md:px-6">
+        <div className="safe-bottom order-last flex shrink-0 flex-wrap items-center gap-2 border-t border-border bg-secondary px-3 py-1.5 [--safe-pad:0.375rem] md:order-none md:border-b md:border-t-0 md:px-6">
           {selectedIds.length > 0 && (
             <>
               <span className="text-xs font-medium tabular-nums">
@@ -665,7 +724,7 @@ export function RunsPage() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto px-3 sm:px-6">
         {rows === undefined ? (
           <div className="divide-y divide-border/50 border-t border-border">
             {[...Array(10)].map((_, i) => (
@@ -685,7 +744,16 @@ export function RunsPage() {
             description={
               (fetched?.length ?? 0) > 0
                 ? "The filters applied on this page matched none of the runs in the window."
-                : `No runs in the last ${filters.range}.`
+                : created.absolute
+                  ? "No runs in the selected window."
+                  : `No runs in the last ${created.label}.`
+            }
+            action={
+              filtersActive ? (
+                <Button variant="outline" size="sm" className="h-7 px-3 text-xs" onClick={clearFilters}>
+                  Clear filters
+                </Button>
+              ) : undefined
             }
           />
         ) : (
@@ -693,49 +761,70 @@ export function RunsPage() {
             {/* Select-all lives in the table head on a wide screen. The card
                 list has no head, so it gets the same control as a row of its
                 own rather than losing bulk selection on a phone. */}
-            <div className="flex items-center gap-2 border-b border-border py-2 md:hidden">
-              <input
-                type="checkbox"
-                aria-label="Select every run on this page"
-                className="size-5"
-                checked={allChecked}
-                onChange={() =>
-                  setSelected(
-                    allChecked ? {} : Object.fromEntries(rows.map((r) => [r.runId, true]))
-                  )
-                }
-              />
-              <span className="text-xs text-muted-foreground">
-                {selectedIds.length === 0
-                  ? "Select all on this page"
-                  : `${selectedIds.length} selected`}
-              </span>
-            </div>
+            {!wide && (
+              <>
+                <div className="flex items-center gap-2 border-b border-border py-2">
+                  <input
+                    type="checkbox"
+                    aria-label="Select every loaded run"
+                    className="size-5"
+                    checked={allChecked}
+                    onChange={() =>
+                      setSelected(
+                        allChecked ? {} : Object.fromEntries(rows.map((r) => [r.runId, true]))
+                      )
+                    }
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    {selectedIds.length === 0
+                      ? "Select all loaded runs"
+                      : `${selectedIds.length} selected`}
+                  </span>
+                </div>
 
-            <CardList>
-              {rows.map((run) => (
-                <RunCard
-                  key={run.runId}
-                  run={run}
-                  now={now}
-                  kind={taskKind.get(run.taskId)}
-                  shows={shows}
-                  checked={selected[run.runId] === true}
-                  onToggleSelect={() =>
-                    setSelected((s) => ({ ...s, [run.runId]: s[run.runId] !== true }))
-                  }
-                  onTag={(tag) => void setFilters({ tag })}
-                />
-              ))}
-            </CardList>
+                <CardList
+                  listRef={(el) => {
+                    listRef.current = el;
+                  }}
+                >
+                  {virtual.padTop > 0 && (
+                    <li aria-hidden style={{ height: virtual.padTop }} />
+                  )}
+                  {virtual.indexes.map((i) => {
+                    const run = rows[i];
+                    if (run === undefined) return null;
+                    return (
+                      <RunCard
+                        key={run.runId}
+                        run={run}
+                        now={now}
+                        kind={taskKind.get(run.taskId)}
+                        shows={shows}
+                        checked={selected[run.runId] === true}
+                        onToggleSelect={() =>
+                          setSelected((s) => ({ ...s, [run.runId]: s[run.runId] !== true }))
+                        }
+                        onTag={(tag) => void setFilters({ tag })}
+                        measureRef={virtual.measure}
+                        index={i}
+                      />
+                    );
+                  })}
+                  {virtual.padBottom > 0 && (
+                    <li aria-hidden style={{ height: virtual.padBottom }} />
+                  )}
+                </CardList>
+              </>
+            )}
 
-            <table className="hidden w-full text-sm md:table">
+            {wide && (
+            <table className="w-full text-sm">
               <thead className="sticky top-0 z-10 bg-background">
                 <tr className="border-b border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
                   <th className="w-8 py-2">
                     <input
                       type="checkbox"
-                      aria-label="Select every run on this page"
+                      aria-label="Select every loaded run"
                       checked={allChecked}
                       onChange={() =>
                         setSelected(
@@ -769,14 +858,23 @@ export function RunsPage() {
                   )}
                 </tr>
               </thead>
-              <tbody>
-                {rows.map((run) => {
+              <tbody
+                ref={(el) => {
+                  listRef.current = el;
+                }}
+              >
+                {virtual.padTop > 0 && <tr aria-hidden style={{ height: virtual.padTop }} />}
+                {virtual.indexes.map((i) => {
+                  const run = rows[i];
+                  if (run === undefined) return null;
                   const live = LIVE_STATUSES.includes(run.status);
                   const queueMs = queueTimeOf(run);
                   const durationMs = durationOf(run, now);
                   return (
                     <tr
                       key={run.runId}
+                      ref={virtual.measure}
+                      data-index={i}
                       onClick={() => navigate(`/runs/${run.runId}`)}
                       className="cursor-pointer border-b border-border/60 hover:bg-muted/50"
                     >
@@ -791,14 +889,7 @@ export function RunsPage() {
                         />
                       </td>
                       <td className="py-1.5 pr-4">
-                        <Link
-                          to={`/runs/${run.runId}`}
-                          title={run.runId}
-                          onClick={(e) => e.stopPropagation()}
-                          className="font-mono text-xs hover:underline"
-                        >
-                          {shortRunId(run.runId)}
-                        </Link>
+                        <RunId id={run.runId} to={`/runs/${run.runId}`} className="text-xs" />
                       </td>
                       <td className="py-1.5 pr-4">
                         <span className="flex items-center gap-1.5">
@@ -813,14 +904,15 @@ export function RunsPage() {
                               Root
                             </Badge>
                           ) : (
-                            <Link
-                              to={`/runs/${run.parentRunId}`}
-                              title={`Triggered by ${run.parentRunId}`}
-                              onClick={(e) => e.stopPropagation()}
-                              className="font-mono text-[10px] text-muted-foreground hover:underline"
-                            >
-                              child of {shortRunId(run.parentRunId)}
-                            </Link>
+                            <span className="flex items-center gap-0.5 text-[10px] text-muted-foreground">
+                              child of
+                              <RunId
+                                id={run.parentRunId}
+                                to={`/runs/${run.parentRunId}`}
+                                className="text-[10px]"
+                                linkClassName="text-muted-foreground"
+                              />
+                            </span>
                           )}
                         </span>
                       </td>
@@ -865,13 +957,13 @@ export function RunsPage() {
                           {run.batchKey === undefined ? (
                             ""
                           ) : (
-                            <Link
+                            <RunId
+                              id={run.batchKey}
                               to={`/runs?batch=${encodeURIComponent(run.batchKey)}`}
-                              title={`Every run in ${run.batchKey}`}
-                              className="border border-border px-1 font-mono text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground"
-                            >
-                              {shortBatchId(run.batchKey)}
-                            </Link>
+                              short={shortBatchId}
+                              className="text-[10px]"
+                              linkClassName="border border-border px-1 text-[10px] text-muted-foreground hover:bg-muted hover:text-foreground"
+                            />
                           )}
                         </td>
                       )}
@@ -908,22 +1000,38 @@ export function RunsPage() {
                     </tr>
                   );
                 })}
+                {virtual.padBottom > 0 && (
+                  <tr aria-hidden style={{ height: virtual.padBottom }} />
+                )}
               </tbody>
             </table>
+            )}
 
-            <div className="flex items-center justify-center gap-3 py-4">
-              {fetched !== undefined && fetched.length >= limit && limit < MAX_ROWS ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 px-3 text-xs"
-                  onClick={() => setLimit(Math.min(MAX_ROWS, limit + PAGE_SIZE))}
-                >
-                  Load more
-                </Button>
+            <div className="flex flex-col items-center gap-2 py-4">
+              {atEnd || atCap ? (
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    {atCap
+                      ? `Stopped at ${MAX_ROWS.toLocaleString()} rows. Narrow the window to see the rest.`
+                      : created.absolute
+                        ? "End of the selected window"
+                        : `End of the ${created.label} window`}
+                  </span>
+                  {atEnd && filtersActive && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 px-3 text-xs"
+                      onClick={clearFilters}
+                    >
+                      Clear filters
+                    </Button>
+                  )}
+                </>
               ) : (
-                <span className="text-[11px] text-muted-foreground">
-                  End of the {filters.range} window
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Loading more runs…
                 </span>
               )}
             </div>
@@ -964,6 +1072,8 @@ function RunCard({
   checked,
   onToggleSelect,
   onTag,
+  measureRef,
+  index,
 }: {
   run: RunListRow;
   now: number;
@@ -972,6 +1082,8 @@ function RunCard({
   checked: boolean;
   onToggleSelect: () => void;
   onTag: (tag: string) => void;
+  measureRef?: (el: Element | null) => void;
+  index?: number;
 }) {
   const queueMs = queueTimeOf(run);
   const durationMs = durationOf(run, now);
@@ -996,7 +1108,10 @@ function RunCard({
   if (shows("queue")) fields.push({ label: "Queue", value: run.queue ?? "" });
   if (shows("concurrencyKey")) fields.push({ label: "Lane", value: run.concurrencyKey ?? "" });
   if (shows("batch") && run.batchKey !== undefined) {
-    fields.push({ label: "Batch", value: shortBatchId(run.batchKey) });
+    fields.push({
+      label: "Batch",
+      value: <RunId id={run.batchKey} short={shortBatchId} className="text-xs" />,
+    });
   }
   if (shows("updated")) {
     fields.push({ label: "Updated", value: formatRelativeTime(run.updatedAt) });
@@ -1010,6 +1125,8 @@ function RunCard({
   return (
     <RecordCard
       to={`/runs/${run.runId}`}
+      measureRef={measureRef}
+      index={index}
       leading={
         <input
           type="checkbox"
@@ -1028,8 +1145,12 @@ function RunCard({
       trailing={<StatusChip status={run.status} live={LIVE_STATUSES.includes(run.status)} />}
       subtitle={
         <span className="flex flex-wrap items-center gap-x-2 font-mono text-[11px] text-muted-foreground">
-          {shortRunId(run.runId)}
-          {run.parentRunId !== undefined && <span>child of {shortRunId(run.parentRunId)}</span>}
+          <RunId id={run.runId} className="text-[11px]" />
+          {run.parentRunId !== undefined && (
+            <span className="flex items-center gap-1">
+              child of <RunId id={run.parentRunId} className="text-[11px]" />
+            </span>
+          )}
         </span>
       }
       fields={fields}
@@ -1381,16 +1502,31 @@ function describeFilter(filter: BulkFilter): string[] {
   if (filter.since !== undefined) {
     parts.push(`last changed since ${formatAbsoluteTime(filter.since)}`);
   }
+  if (filter.until !== undefined) {
+    parts.push(`and before ${formatAbsoluteTime(filter.until)}`);
+  }
   return parts;
 }
 
+/** What a pending filter action has resolved so far. */
+interface PendingResolve {
+  bulkId: string;
+  matched: number;
+  /** True while the index sweep is still counting. */
+  resolving: boolean;
+}
+
 /**
- * Confirm, post one bulk action, and hand off to its page.
+ * One confirmation, in place.
  *
- * There is no loop here and no result list. A selection of ten thousand ids and
- * a filter matching a million runs are the same request: the action is an object
- * with an alarm, and its own page is where progress, per-target outcomes, and
- * the confirmation gate live.
+ * A selection posts on the confirm click and starts at once: the operator
+ * picked the runs, so the click is the whole decision. A filter action starts
+ * resolving the moment the sheet opens: the engine walks the run index into a
+ * stable snapshot and pauses holding the true matched count, the sheet shows
+ * that count ticking up, and the same single button releases it once the count
+ * is final. Closing the sheet before confirming aborts the pending action, so
+ * an abandoned sheet leaves nothing behind. Either way the action's page opens
+ * next with live progress; there is no second confirmation there.
  */
 function BulkSheet({
   intent,
@@ -1408,6 +1544,8 @@ function BulkSheet({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [name, setName] = useState("");
+  const [pending, setPending] = useState<PendingResolve | undefined>(undefined);
+  const confirmedRef = useRef(false);
 
   // Each opening starts from a clean sheet.
   useEffect(() => {
@@ -1415,23 +1553,80 @@ function BulkSheet({
       setBusy(false);
       setError(undefined);
       setName("");
+      setPending(undefined);
+      confirmedRef.current = false;
     }
+  }, [intent]);
+
+  // A filter action resolves while the sheet is open, and the effect's cleanup
+  // aborts it unless the confirm went through, so closing the sheet is the
+  // same as never having asked. The filter is captured when the sheet opens;
+  // the URL cannot change underneath an open sheet.
+  // biome-ignore lint: the intent is the lifetime of the pending action
+  useEffect(() => {
+    if (intent === undefined || intent.scope !== "filter") return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let startedId: string | undefined;
+    void (async () => {
+      try {
+        const { bulkId } = await api.bulk.startFilter(intent.kind, filter);
+        startedId = bulkId;
+        if (cancelled) {
+          void api.bulk.abort(bulkId).catch(() => undefined);
+          return;
+        }
+        setPending({ bulkId, matched: 0, resolving: true });
+        const poll = async () => {
+          try {
+            const detail = await api.bulk.get(bulkId, { limit: 1 });
+            if (cancelled) return;
+            const record = detail.bulk;
+            setPending({
+              bulkId,
+              matched: record.matched,
+              resolving: record.status === "resolving",
+            });
+            if (record.status === "resolving") timer = setTimeout(() => void poll(), 1000);
+          } catch (err) {
+            if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+          }
+        };
+        void poll();
+      } catch (err) {
+        if (!cancelled) setError(err instanceof Error ? err.message : String(err));
+      }
+    })();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (startedId !== undefined && !confirmedRef.current) {
+        void api.bulk.abort(startedId).catch(() => undefined);
+      }
+    };
   }, [intent]);
 
   if (intent === undefined) return null;
   const copy = BULK_COPY[intent.kind];
   const selection = intent.scope === "selection";
+  const resolved = pending !== undefined && !pending.resolving;
 
-  const start = async () => {
+  const confirm = async () => {
     setBusy(true);
     setError(undefined);
     try {
-      const label = name.trim() === "" ? undefined : name.trim();
-      const { bulkId } = selection
-        ? await api.bulk.start(intent.kind, runIds, label)
-        : await api.bulk.startFilter(intent.kind, filter, label);
-      onStarted(bulkId);
+      if (selection) {
+        const label = name.trim() === "" ? undefined : name.trim();
+        const { bulkId } = await api.bulk.start(intent.kind, runIds, label);
+        onStarted(bulkId);
+      } else {
+        if (pending === undefined) return;
+        confirmedRef.current = true;
+        await api.bulk.confirm(pending.bulkId);
+        onStarted(pending.bulkId);
+      }
     } catch (err) {
+      confirmedRef.current = false;
       setError(err instanceof Error ? err.message : String(err));
       setBusy(false);
     }
@@ -1447,7 +1642,7 @@ function BulkSheet({
       description={
         selection
           ? `${runIds.length} selected`
-          : "The count is resolved by the action, not guessed here"
+          : "The count is resolved from the index, not guessed"
       }
       icon={
         intent.kind === "cancel" ? (
@@ -1471,10 +1666,16 @@ function BulkSheet({
             variant={intent.kind === "cancel" ? "destructive" : "default"}
             size="sm"
             className="h-8 text-xs"
-            disabled={busy || (selection && runIds.length === 0)}
-            onClick={() => void start()}
+            disabled={busy || (selection ? runIds.length === 0 : !resolved)}
+            onClick={() => void confirm()}
           >
-            {busy ? "Starting..." : selection ? copy.verb : "Resolve targets"}
+            {busy
+              ? "Starting..."
+              : selection
+                ? `${copy.verb} ${runIds.length.toLocaleString()} ${runIds.length === 1 ? "run" : "runs"}`
+                : resolved
+                  ? `${copy.verb} ${pending.matched.toLocaleString()} ${pending.matched === 1 ? "run" : "runs"}`
+                  : "Resolving..."}
           </Button>
         </>
       }
@@ -1483,19 +1684,11 @@ function BulkSheet({
 
       {selection ? (
         <p className="text-xs text-muted-foreground">
-          The action starts immediately: you picked the runs, so there is nothing left to
-          confirm. Its page opens next, with live progress and one row per target.
+          The action starts on the click: you picked the runs, so the button is the whole
+          confirmation. Its page opens next, with live progress and one row per target.
         </p>
       ) : (
         <>
-          <div className="flex items-start gap-2 border border-status-warning/40 bg-status-warning/10 px-3 py-2">
-            <Wand2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-warning" />
-            <p className="text-xs">
-              Nothing is touched yet. The action walks the run index, counts every run this
-              filter matches, and then waits. Its page shows the true total with a Confirm
-              button, and Abort discards it.
-            </p>
-          </div>
           <div className="border border-border">
             <p className="border-b border-border px-2 py-1 text-[10px] uppercase tracking-wider text-muted-foreground">
               Runs where
@@ -1508,18 +1701,54 @@ function BulkSheet({
               ))}
             </ul>
           </div>
+          <div className="flex items-start gap-2 border border-border bg-muted/30 px-3 py-2">
+            <Wand2
+              className={cn(
+                "mt-0.5 h-3.5 w-3.5 shrink-0",
+                resolved ? "text-status-success" : "animate-pulse text-status-warning"
+              )}
+            />
+            <p className="text-xs">
+              {pending === undefined ? (
+                error === undefined ? (
+                  "Counting matches from the run index..."
+                ) : (
+                  "The count could not be started."
+                )
+              ) : pending.resolving ? (
+                <>
+                  Counting matches from the run index:{" "}
+                  <span className="font-mono tabular-nums">
+                    {pending.matched.toLocaleString()}
+                  </span>{" "}
+                  so far. Nothing is touched while it counts.
+                </>
+              ) : (
+                <>
+                  <span className="font-mono tabular-nums">
+                    {pending.matched.toLocaleString()}
+                  </span>{" "}
+                  {pending.matched === 1 ? "run matches" : "runs match"} this filter, counted
+                  rather than estimated. Nothing has been touched; the button releases the
+                  action, and closing this sheet discards it.
+                </>
+              )}
+            </p>
+          </div>
         </>
       )}
 
-      <label className="flex flex-col gap-1">
-        <span className="text-[11px] text-muted-foreground">Name (optional)</span>
-        <Input
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          placeholder={selection ? `${copy.verb} ${runIds.length} runs` : `${copy.verb} runs`}
-          className="h-8 text-xs"
-        />
-      </label>
+      {selection && (
+        <label className="flex flex-col gap-1">
+          <span className="text-[11px] text-muted-foreground">Name (optional)</span>
+          <Input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder={`${copy.verb} ${runIds.length} runs`}
+            className="h-8 text-xs"
+          />
+        </label>
+      )}
 
       {error !== undefined && <p className="text-xs text-status-error">{error}</p>}
 
@@ -1530,9 +1759,7 @@ function BulkSheet({
               key={runId}
               className="flex items-center gap-2 border-b border-border/60 px-2 py-1 last:border-b-0"
             >
-              <span className="font-mono text-[11px]" title={runId}>
-                {shortRunId(runId)}
-              </span>
+              <RunId id={runId} className="text-[11px]" />
             </div>
           ))}
         </div>

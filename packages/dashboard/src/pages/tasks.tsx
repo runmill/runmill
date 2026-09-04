@@ -15,6 +15,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { JsonEditor } from "@/components/shared/json-editor";
 import { CardList, RecordCard } from "@/components/shared/record-card";
 import { SideSheet } from "@/components/shared/side-sheet";
 import { Badge } from "@/components/ui/badge";
@@ -421,13 +422,12 @@ function TriggerSheet({
           </span>
           <span className="ml-auto font-mono text-[10px] text-muted-foreground">JSON</span>
         </div>
-        <textarea
+        <JsonEditor
           value={payload}
-          onChange={(e) => setPayload(e.target.value)}
-          spellCheck={false}
-          aria-label="Trigger payload"
+          onChange={setPayload}
+          ariaLabel="Trigger payload"
           placeholder={'{\n  "orderId": "ord_123"\n}'}
-          className="min-h-40 flex-1 border border-input bg-transparent px-3 py-2 font-mono text-xs focus-visible:outline-none"
+          className="min-h-40 flex-1"
         />
         <p className="mt-1 text-[11px] text-muted-foreground">
           Left empty, the task is triggered with no payload.{" "}

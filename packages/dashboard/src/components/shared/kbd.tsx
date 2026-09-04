@@ -21,30 +21,3 @@ export function Kbd({ children, className }: { children: ReactNode; className?: 
     </kbd>
   );
 }
-
-/**
- * A key cap and what it does, for the hints footer and inline affordances.
- * The whole pair goes on a touch device, not just the cap, since the label
- * alone would read as a floating word.
- */
-export function KeyHint({
-  keys,
-  label,
-  className,
-}: {
-  keys: string;
-  label: string;
-  className?: string;
-}) {
-  return (
-    <span
-      className={cn(
-        "hidden items-center gap-1 text-[10px] text-muted-foreground fine:flex",
-        className
-      )}
-    >
-      <Kbd>{keys}</Kbd>
-      <span className="truncate">{label}</span>
-    </span>
-  );
-}

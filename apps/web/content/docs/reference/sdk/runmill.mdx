@@ -22,6 +22,11 @@ Several options accept `DurationInput`. It can be a duration string
 such as `"5s"`, `"10m"`, `"2 days"`, `"1h"`, or `"1w"`, or a number of
 milliseconds.
 
+The `since` options accept `SinceInput`, which is a `DurationInput` counted
+back from now, or an absolute start as a `Date` or a datetime string such as
+`"2026-09-01T12:00:00Z"`. A string is tried as a duration first, so `"24h"`
+is always a window, never a time.
+
 ## Defining work
 
 ### task
@@ -525,7 +530,7 @@ The handler serves these routes relative to its mount path:
 | Method and path | Auth scope | Description |
 | --- | --- | --- |
 | `POST /api/tasks/:id/trigger` | key or `trigger:<taskId>` | Accepts `{ payload?, payloadSuperjson?, idempotencyKey?, delay?, tags?, concurrencyKey?, queue?, publicTokenExpiresIn?, force? }` and returns `{ runId, deduplicated, token? }`. Disabled tasks return `403`. Invalid payloads, unknown queue overrides, and malformed JSON return `400`. Schema failures include `issues`. |
-| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `tag`, `root=1`, `ckey`, `schedule`, and `limit` query parameters. `since` defaults to `24h` and `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
+| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule`, and `limit` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
 | `GET /api/runs/:id` | key or `run:<id>` | Returns `{ run: RunSnapshot, logs? }`. Set `logs=1` to include log lines. An unknown run returns `404`. |
 | `GET /api/runs/:id/trace` | key or `run:<id>` | Returns `{ trace: RunTrace }`: lifecycle stamps, a flat span list, log lines, and child runs. `logs` caps the log lines and defaults to 500. An unknown run returns `404` and a malformed run id returns `400`. |
 | `POST /api/runs/:id/cancel` | key only | Stops a queued, running, or waiting run and returns `{ canceled }`. A run that already settled returns `{ canceled: false }`. |
@@ -901,7 +906,8 @@ tag. A tag with no runs returns an empty list.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `DurationInput` | `"24h"` | Window over last activity. Ignored for tag queries. |
+| `since` | `SinceInput` | `"24h"` | Window over last activity, or an absolute start as a `Date` or datetime string. Ignored for tag queries. |
+| `until` | `SinceInput` | an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List runs with this tag. |
 | `rootOnly` | `boolean` | none | Keep only runs that no other run triggered. |
 | `concurrencyKey` | `string` | none | Exact fairness lane the run dispatched through. |
@@ -1367,7 +1373,7 @@ if (detail?.source === "object") {
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
 | `runs` | `number` | `100` | Member index rows to return with the headline. |
-| `since` | `DurationInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
+| `since` | `SinceInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
 | `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
 
 ### BatchDetail
@@ -1929,7 +1935,7 @@ const final = await awaitEnvironmentDestroy("feature-checkout", {
 interface DestroyEnvironmentOptions {
   confirm: string;
   env?: unknown;
-  since?: DurationInput;
+  since?: SinceInput;
 }
 ```
 
@@ -1937,7 +1943,7 @@ interface DestroyEnvironmentOptions {
 |---|---|
 | `confirm` | Must equal `envName` exactly. Anything else throws `EngineError` before the first object is touched |
 | `env` | Worker bindings, when the call runs outside `withRunmill` |
-| `since` | How far back to walk the run index, `"90d"` by default |
+| `since` | How far back to walk the run index: a duration window, `"90d"` by default, or an absolute start as a `Date` or datetime string |
 
 ### AwaitDestroyOptions
 

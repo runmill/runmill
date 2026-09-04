@@ -2,9 +2,8 @@
  * The application shell: a fixed nav rail beside the routed content.
  *
  * The rail carries the product mark, the environment switcher, the
- * destinations, the palette trigger, and a footer of keyboard hints, so the
- * chrome answers "where am I, which environment, and what can I press" without
- * opening anything.
+ * destinations, and the palette trigger, so the chrome answers "where am I,
+ * which environment, and where can I go" without opening anything.
  *
  * Below `lg` there is no room for a 240px rail beside a dense table, so the
  * same three things move into a top bar and a drawer: the mark and the
@@ -21,7 +20,8 @@ import { Link, NavLink, Outlet, useLocation } from "react-router-dom";
 import { KeyGate } from "@/components/key-gate";
 import { CommandPalette } from "@/components/layout/command-palette";
 import { DESTINATIONS } from "@/components/layout/destinations";
-import { Kbd, KeyHint } from "@/components/shared/kbd";
+import { Kbd } from "@/components/shared/kbd";
+import { CopyButton } from "@/components/shared/run-id";
 import { Sheet } from "@/components/shared/side-sheet";
 import { DialogTitle } from "@/components/ui/dialog";
 import {
@@ -44,12 +44,6 @@ const MOD_LABEL = /mac|iphone|ipad/i.test(
 )
   ? "cmd k"
   : "ctrl k";
-
-/** Hints for shortcuts the shell itself binds. Screens add their own. */
-const KEY_HINTS = [
-  { keys: MOD_LABEL, label: "command palette" },
-  { keys: "esc", label: "dismiss" },
-];
 
 export function Shell() {
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -153,12 +147,6 @@ export function Shell() {
               <Kbd className="ml-auto">{MOD_LABEL}</Kbd>
             </button>
             {themeButton}
-          </div>
-
-          <div className="hidden grid-cols-2 gap-x-2 gap-y-1 border-t border-sidebar-border px-3 py-2 fine:grid">
-            {KEY_HINTS.map((hint) => (
-              <KeyHint key={hint.keys} keys={hint.keys} label={hint.label} />
-            ))}
           </div>
         </aside>
 
@@ -292,12 +280,26 @@ export function PageMain({
   );
 }
 
-export function PageTitle({ title, subtitle }: { title: string; subtitle?: string }) {
+export function PageTitle({
+  title,
+  subtitle,
+  copy,
+}: {
+  title: string;
+  subtitle?: string;
+  /** Full value the subtitle abbreviates. When set, a copy button rides along. */
+  copy?: string;
+}) {
   return (
     <div className="flex min-w-0 flex-1 items-center gap-3">
       <div className="min-w-0">
         <h2 className="truncate font-semibold">{title}</h2>
-        {subtitle && <p className="truncate font-mono text-xs text-muted-foreground">{subtitle}</p>}
+        {subtitle && (
+          <p className="group/id flex items-center gap-1 font-mono text-xs text-muted-foreground">
+            <span className="truncate">{subtitle}</span>
+            {copy !== undefined && <CopyButton value={copy} />}
+          </p>
+        )}
       </div>
     </div>
   );

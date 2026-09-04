@@ -124,7 +124,8 @@ and `batchKey?` for a run a batch trigger started.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `string` | server default `"24h"` | Window over last activity, e.g. `"7d"`. Ignored for tag queries. |
+| `since` | `string \| Date` | server default `"24h"` | Window over last activity, e.g. `"7d"`, or an absolute start as a `Date` or a datetime string. Ignored for tag queries. |
+| `until` | `string \| Date` | server default, an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List one tag's runs. |
 | `batch` | `BatchId` | none | List the runs one batch trigger started. A malformed id throws with status `400`. |
 | `limit` | `number` | server default `100` | Max rows. |
@@ -293,7 +294,7 @@ for (const b of await client.batches.list({ limit: 50 })) {
 ```ts
 batches.get(
   batchId: BatchId,
-  getOpts?: { limit?: number; since?: string }
+  getOpts?: { limit?: number; since?: string | Date }
 ): Promise<ClientBatchDetail | undefined>
 ```
 

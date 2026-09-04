@@ -17,10 +17,11 @@
 import { Boxes, RefreshCw } from "lucide-react";
 import { useQueryState } from "nuqs";
 import { useMemo } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useNavigate } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { CardList, RecordCard } from "@/components/shared/record-card";
+import { RunId } from "@/components/shared/run-id";
 import { Chip, batchStatusStyle } from "@/components/shared/status-chip";
 import { Button } from "@/components/ui/button";
 import {
@@ -85,7 +86,7 @@ function BatchCard({ row }: { row: BatchDirectoryRow }) {
   return (
     <RecordCard
       to={`/batches/${encodeURIComponent(row.batchId)}`}
-      title={<span className="truncate font-mono text-sm">{shortBatchId(row.batchId)}</span>}
+      title={<RunId id={row.batchId} short={shortBatchId} className="text-sm" />}
       trailing={
         <Chip style={batchStatusStyle(row.status)} live={LIVE_STATUSES.includes(row.status)} />
       }
@@ -118,14 +119,7 @@ function BatchRow({ row }: { row: BatchDirectoryRow }) {
       className="cursor-pointer border-b border-border/60 hover:bg-muted/50"
     >
       <td className="py-1.5 pr-4">
-        <Link
-          to={to}
-          title={row.batchId}
-          onClick={(e) => e.stopPropagation()}
-          className="font-mono text-xs hover:underline"
-        >
-          {shortBatchId(row.batchId)}
-        </Link>
+        <RunId id={row.batchId} to={to} short={shortBatchId} className="text-xs" />
       </td>
       <td className="py-1.5 pr-4">
         <span className="flex flex-wrap items-baseline gap-1.5">

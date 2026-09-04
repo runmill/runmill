@@ -40,7 +40,9 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { isRunId, RunSubscription, type RunSubscriptionState } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { JsonEditor } from "@/components/shared/json-editor";
 import { JsonPanel } from "@/components/shared/json-panel";
+import { RunId } from "@/components/shared/run-id";
 import { Kbd } from "@/components/shared/kbd";
 import { LifecycleStrip } from "@/components/shared/lifecycle-strip";
 import { SideSheet } from "@/components/shared/side-sheet";
@@ -56,6 +58,13 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   api,
@@ -93,7 +102,7 @@ import {
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
 import { usePoll } from "@/lib/use-poll";
 import { LOG_MODES, runDetailParsers, type InspectorTab } from "@/lib/url-state";
-import { cn, formatAbsoluteTime, formatClockTime, formatDuration, truncate } from "@/lib/utils";
+import { cn, formatAbsoluteTime, formatClockTime, formatDuration } from "@/lib/utils";
 
 /** Fallback cadence while the run is live and the tab is visible. */
 const POLL_MS = 5000;
@@ -634,7 +643,7 @@ export function RunPage() {
           <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => navigate("/runs")}>
             <ArrowLeft className="h-4 w-4" />
           </Button>
-          <PageTitle title="Run" subtitle={runId} />
+          <PageTitle title="Run" subtitle={runId} copy={runId} />
         </PageHeader>
         <div className="flex-1 overflow-auto p-3 sm:p-6">
           {loadError !== undefined ? (
@@ -669,7 +678,7 @@ export function RunPage() {
         >
           <ArrowLeft className="h-4 w-4" />
         </Button>
-        <PageTitle title={taskId} subtitle={runId} />
+        <PageTitle title={taskId} subtitle={runId} copy={runId} />
         <div className="flex shrink-0 items-center gap-2">
           <StatusChip status={status} live={!terminal} />
           {/* Provenance is context, not an action. It yields the row to the two
@@ -682,13 +691,15 @@ export function RunPage() {
               </Badge>
             ))}
             {replayOf !== undefined && (
-              <Link
-                to={`/runs/${replayOf}`}
-                className="text-xs text-muted-foreground hover:text-foreground hover:underline"
-                title={replayOf}
-              >
-                replay of <span className="font-mono">{truncate(replayOf, 14)}</span>
-              </Link>
+              <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                replay of
+                <RunId
+                  id={replayOf}
+                  to={`/runs/${replayOf}`}
+                  className="text-xs"
+                  linkClassName="text-muted-foreground hover:text-foreground"
+                />
+              </span>
             )}
           </span>
           <Button
@@ -1352,8 +1363,6 @@ function RunOverview({
         </InfoRow>
       </div>
 
-      <LifecycleStrip run={trace.run} className="shrink-0 border border-border px-3 py-2" />
-
       {error !== undefined && (
         <div className="shrink-0">
           <StackTrace error={error} />
@@ -1587,12 +1596,12 @@ function WaitpointAction({ tokenId, onCompleted }: { tokenId: string; onComplete
             <DialogTitle>Complete waitpoint</DialogTitle>
             <DialogDescription className="break-all font-mono text-xs">{tokenId}</DialogDescription>
           </DialogHeader>
-          <textarea
+          <JsonEditor
             value={value}
-            onChange={(e) => setValue(e.target.value)}
+            onChange={setValue}
             placeholder='{"approved": true}'
-            spellCheck={false}
-            className="flex min-h-32 w-full border border-input bg-transparent px-3 py-2 font-mono text-sm focus-visible:outline-none"
+            ariaLabel="Waitpoint result payload"
+            className="min-h-32 w-full"
           />
           {error !== undefined && <p className="text-sm text-status-error">{error}</p>}
           {done && <p className="text-sm text-status-success">Waitpoint completed.</p>}
@@ -1817,11 +1826,16 @@ function runContext(trace: RunTrace, detail: RunDetail | undefined): unknown {
 /* ------------------------------------------------------------ replay sheet */
 
 /**
- * Replay as an editable form. The textarea starts from the run's own payload,
+ * Replay as an editable form. The editor starts from the run's own payload,
  * and an untouched one is left out of the request so the engine reuses the
  * stored value byte for byte, including a spilled one. An edited payload takes
  * the trigger path instead, so the task's schema judges it and its complaints
  * land under the editor.
+ *
+ * The environment picker lists what `GET /api/environment` reports, which is
+ * exactly one entry today because a deployment serves a single environment.
+ * The control exists so the day the API can enumerate branch environments the
+ * replay can aim at one; until then it is pinned and says why.
  */
 function ReplaySheet({
   open,
@@ -1852,6 +1866,8 @@ function ReplaySheet({
   }, [payloadJson]);
   const [draft, setDraft] = useState(stored);
   const [parseError, setParseError] = useState<string | undefined>(undefined);
+  const { current, environments } = useEnvironments();
+  const [targetEnv, setTargetEnv] = useState<string | undefined>(undefined);
 
   // Each opening starts from the run's own payload again.
   useEffect(() => {
@@ -1913,6 +1929,32 @@ function ReplaySheet({
         </InfoRow>
       </div>
 
+      <label className="flex shrink-0 flex-col gap-1">
+        <span className="text-[11px] text-muted-foreground">Environment</span>
+        <Select
+          value={targetEnv ?? current?.name ?? ""}
+          onValueChange={setTargetEnv}
+          disabled={environments.length <= 1}
+        >
+          <SelectTrigger className="h-8 text-xs" aria-label="Environment to replay into">
+            <SelectValue placeholder="resolving" />
+          </SelectTrigger>
+          <SelectContent>
+            {environments.map((e) => (
+              <SelectItem key={e.name} value={e.name} className="text-xs">
+                {e.name}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {environments.length <= 1 && (
+          <span className="text-[10px] text-muted-foreground">
+            This deployment serves only {current?.name ?? "one environment"}. Branch
+            environments are separate deployments, each with a dashboard of its own.
+          </span>
+        )}
+      </label>
+
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="mb-1 flex items-center gap-2">
           <span className="text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
@@ -1922,13 +1964,12 @@ function ReplaySheet({
             {edited ? "edited" : "as recorded"}
           </span>
         </div>
-        <textarea
+        <JsonEditor
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-          spellCheck={false}
-          aria-label="Replay payload"
+          onChange={setDraft}
+          ariaLabel="Replay payload"
           placeholder="null"
-          className="min-h-32 flex-1 border border-input bg-transparent px-3 py-2 font-mono text-xs focus-visible:outline-none"
+          className="min-h-32 flex-1"
         />
         <p className="mt-1 text-[11px] text-muted-foreground">
           {edited

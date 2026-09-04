@@ -22,12 +22,12 @@ import {
   DESTROY_DEFAULT_WINDOW,
   DEFAULT_INDEX_BUCKET_MS,
   EngineError,
-  parseDuration,
+  parseSince,
   queueShardKey,
   retryDOCall,
   type DestroyHandle,
   type DestroyProgress,
-  type DurationInput,
+  type SinceInput,
 } from "@runmill/engine";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
@@ -43,14 +43,15 @@ export interface DestroyEnvironmentOptions {
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
   /**
-   * How far back to walk run index buckets. Defaults to `"90d"`. Runs that
-   * last changed before this window are not found.
+   * How far back to walk run index buckets: a duration window ending now, or
+   * an absolute start as a `Date` or datetime string. Defaults to `"90d"`.
+   * Runs that last changed before this point are not found.
    *
    * A wide window is no longer expensive to ask for. It used to decide whether
    * the call returned at all, because the walk had to reach the end of the
    * window inside one request; it now decides how many ticks the walk takes.
    */
-  since?: DurationInput;
+  since?: SinceInput;
 }
 
 export interface AwaitDestroyOptions extends DestroyEnvironmentOptions {
@@ -146,7 +147,7 @@ export async function destroyEnvironment(
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
   const until = now + DEFAULT_INDEX_BUCKET_MS;
-  const since = now - parseDuration(opts.since ?? DESTROY_DEFAULT_WINDOW);
+  const since = parseSince(opts.since ?? DESTROY_DEFAULT_WINDOW, now);
   const stub = ns.get(ns.idFromName(destroyerDOName(envName))) as unknown as DestroyerStub;
   return retryDOCall(() =>
     stub.startDestroy({

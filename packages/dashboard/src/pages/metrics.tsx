@@ -21,7 +21,6 @@ import {
 import { PageHeader, PageMain, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { RelativeTime } from "@/components/shared/relative-time";
-import { StatusDot } from "@/components/shared/status-chip";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   api,
@@ -30,7 +29,7 @@ import {
   type RunsMetrics,
 } from "@/lib/api";
 import { useEnvironments } from "@/lib/environments";
-import { useDocumentVisible, usePoll } from "@/lib/use-poll";
+import { usePoll } from "@/lib/use-poll";
 import { METRICS_RANGES, type MetricsRange, metricsRangeParser } from "@/lib/url-state";
 import { cn, formatClockTime, formatDuration, truncate } from "@/lib/utils";
 
@@ -187,14 +186,11 @@ function LiveStrip({
   metrics,
   queueCount,
   live,
-  streaming,
 }: {
   range: MetricsRange;
   metrics: RunsMetrics | undefined;
   queueCount: number | undefined;
   live: { running: number; waiting: number } | undefined;
-  /** True while the tab is visible, which is exactly when the polls run. */
-  streaming: boolean;
 }) {
   const busiest = metrics?.tasks[0];
   const probeNote = `Runs still in this status among the last 24 hours of index rows, up to ${PROBE_LIMIT}.`;
@@ -264,14 +260,6 @@ function LiveStrip({
           ariaLabel="Total runs per bucket over the selected range"
           className="w-40"
         />
-        <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-muted-foreground">
-          {streaming ? (
-            <StatusDot status="running" live />
-          ) : (
-            <span className="h-2 w-2 shrink-0 rounded-full bg-muted-foreground" />
-          )}
-          {streaming ? "streaming" : "paused"}
-        </span>
       </div>
     </div>
   );
@@ -390,7 +378,10 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
           No task ran in the last {range}.
         </p>
       ) : (
-        <table className="w-full min-w-[560px] text-xs">
+        // The five columns need more width than a phone has, so the table
+        // scrolls inside the card rather than pushing the page sideways.
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[560px] text-xs">
           <thead>
             <tr className="border-b border-dashed border-border text-left text-[10px] uppercase tracking-wider text-muted-foreground">
               <th className="py-1.5 pr-3 font-medium">Task</th>
@@ -423,7 +414,8 @@ function TaskDurations({ metrics, range }: { metrics: RunsMetrics; range: Metric
               </tr>
             ))}
           </tbody>
-        </table>
+          </table>
+        </div>
       )}
 
       {metrics.tasks.length > rows.length && (
@@ -595,7 +587,6 @@ function AlertActivity({ rows }: { rows: AlertActivityRow[] }) {
 export function MetricsPage() {
   const [range, setRange] = useQueryState("mrange", metricsRangeParser);
   const { current } = useEnvironments();
-  const streaming = useDocumentVisible();
 
   const runsState = usePoll(() => api.metrics.runs(range), [range], POLL_MS);
   const queuesState = usePoll(() => api.metrics.queues(range), [range], POLL_MS);
@@ -634,7 +625,6 @@ export function MetricsPage() {
         metrics={metrics}
         queueCount={queueMetrics?.queues.length}
         live={liveState.data}
-        streaming={streaming}
       />
 
       <PageMain className="space-y-4">

@@ -12,12 +12,13 @@
  * count, so the number on the Confirm button is the number of runs that will be
  * touched, counted rather than estimated.
  */
-import { ArrowLeft, Ban, Check, ExternalLink, RotateCcw, Wand2 } from "lucide-react";
+import { ArrowLeft, Ban, Check, ExternalLink, Loader2, RotateCcw, Wand2 } from "lucide-react";
 import { useQueryState } from "nuqs";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
+import { RunId } from "@/components/shared/run-id";
 import {
   OperationProgress,
   type ProgressSegment,
@@ -42,6 +43,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { ApiError, api, type BulkFilter, type BulkMemberRow, type BulkOutcome } from "@/lib/api";
 import { usePoll } from "@/lib/use-poll";
+import { useAutoLoad, useVirtualRows } from "@/lib/use-virtual-rows";
 import { ANY, bulkOutcomeFilterParser } from "@/lib/url-state";
 import { cn, formatAbsoluteTime, formatRelativeTime } from "@/lib/utils";
 import { shortBulkId } from "./bulk";
@@ -51,6 +53,9 @@ const PAGE_SIZE = 100;
 
 /** Ceiling on the window. The route caps a member page here too. */
 const MAX_ROWS = 1_000;
+
+/** Expected height of one target row, until it is measured. */
+const ROW_ESTIMATE = 34;
 
 /**
  * Cadence once the action is finished, which is to say: never again. A
@@ -63,11 +68,6 @@ const IDLE_MS = 3_600_000;
 const POLL_MS = 2_000;
 
 const format = (n: number) => n.toLocaleString("en-US");
-
-/** Head and tail of a run id, matching the runs list. */
-function shortRunId(runId: string): string {
-  return runId.length <= 16 ? runId : `${runId.slice(0, 4)}…${runId.slice(-8)}`;
-}
 
 /** Why a target was skipped, in words rather than in the wire name. */
 const SKIP_REASON: Record<string, string> = {
@@ -107,20 +107,26 @@ function FilterRow({ filter }: { filter: BulkFilter }) {
   );
 }
 
-function MemberRow({ member }: { member: BulkMemberRow }) {
+function MemberRow({
+  member,
+  measureRef,
+  index,
+}: {
+  member: BulkMemberRow;
+  measureRef?: (el: Element | null) => void;
+  index?: number;
+}) {
   return (
-    <tr className="border-b border-border/60">
+    <tr ref={measureRef} data-index={index} className="border-b border-border/60">
       <td className="py-1.5 pr-4 font-mono text-[11px] tabular-nums text-muted-foreground">
         {member.ordinal}
       </td>
       <td className="py-1.5 pr-4">
-        <Link
+        <RunId
+          id={member.runId}
           to={`/runs/${encodeURIComponent(member.runId)}`}
-          className="font-mono text-[11px] hover:underline"
-          title={member.runId}
-        >
-          {shortRunId(member.runId)}
-        </Link>
+          className="text-[11px]"
+        />
       </td>
       <td className="py-1.5 pr-4 text-xs">{member.taskId ?? "-"}</td>
       <td className="py-1.5 pr-4">
@@ -152,14 +158,14 @@ function MemberRow({ member }: { member: BulkMemberRow }) {
       </td>
       <td className="py-1.5 text-right">
         {member.createdRunId !== undefined ? (
-          <Link
-            to={`/runs/${encodeURIComponent(member.createdRunId)}`}
-            className="inline-flex items-center gap-1 font-mono text-[11px] hover:underline"
-            title={member.createdRunId}
-          >
-            {shortRunId(member.createdRunId)}
+          <span className="inline-flex items-center gap-1">
+            <RunId
+              id={member.createdRunId}
+              to={`/runs/${encodeURIComponent(member.createdRunId)}`}
+              className="text-[11px]"
+            />
             <ExternalLink className="h-3 w-3" />
-          </Link>
+          </span>
         ) : (
           <span className="text-[11px] text-muted-foreground">-</span>
         )}
@@ -183,8 +189,15 @@ export function BulkActionPage() {
   // The cadence is part of the loop's cache key, so flipping it when the action
   // finishes retires the poll after one last read.
   const [pollMs, setPollMs] = useState(POLL_MS);
-  const detailState = usePoll(() => api.bulk.get(bulkId, { limit }), [bulkId, limit], pollMs);
-  const detail = detailState.data;
+  // The page carries the limit it answered, so the footer can tell a wider
+  // fetch in flight apart from the target list actually ending.
+  const detailState = usePoll(
+    () => api.bulk.get(bulkId, { limit }).then((d) => ({ d, limit })),
+    [bulkId, limit],
+    pollMs
+  );
+  const detail = detailState.data?.d;
+  const loadedLimit = detailState.data?.limit;
   const record = detail?.bulk;
   const finished = record?.status === "completed" || record?.status === "aborted";
   const moving = record?.status === "resolving" || record?.status === "acting";
@@ -197,6 +210,23 @@ export function BulkActionPage() {
     if (outcomeFilter === "pending") return rows.filter((m) => m.outcome === undefined);
     return rows.filter((m) => m.outcome === outcomeFilter);
   }, [detail?.members, outcomeFilter]);
+
+  // The target table is windowed and grows itself as the foot scrolls into
+  // view, like the runs list. The route caps a member page at MAX_ROWS, so
+  // past that the note under the table explains where the rest live.
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLElement | null>(null);
+  const virtual = useVirtualRows({
+    scrollRef,
+    listRef,
+    count: members.length,
+    estimate: ROW_ESTIMATE,
+  });
+  const canLoadMore =
+    detail?.cursor !== undefined && limit < MAX_ROWS && (detail?.members.length ?? 0) >= limit;
+  useAutoLoad(virtual, members.length, canLoadMore, () =>
+    setLimit((n) => Math.min(MAX_ROWS, n + PAGE_SIZE))
+  );
 
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -256,6 +286,7 @@ export function BulkActionPage() {
         <PageTitle
           title={record?.displayName ?? "Bulk action"}
           subtitle={shortBulkId(bulkId)}
+          copy={bulkId}
         />
         {record !== undefined && (
           <Chip style={bulkStatusStyle(record.status)} live={moving} />
@@ -291,7 +322,7 @@ export function BulkActionPage() {
         </div>
       )}
 
-      <div className="min-h-0 flex-1 overflow-auto px-3 py-4 sm:px-6">
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-auto px-3 py-4 sm:px-6">
         {record === undefined ? (
           <div className="flex flex-col gap-3">
             <Skeleton className="h-4 w-48" />
@@ -427,29 +458,46 @@ export function BulkActionPage() {
                     <th className="py-2 text-right font-medium">Created run</th>
                   </tr>
                 </thead>
-                <tbody>
-                  {members.map((member) => (
-                    <MemberRow key={member.ordinal} member={member} />
-                  ))}
+                <tbody
+                  ref={(el) => {
+                    listRef.current = el;
+                  }}
+                >
+                  {virtual.padTop > 0 && (
+                    <tr aria-hidden style={{ height: virtual.padTop }} />
+                  )}
+                  {virtual.indexes.map((i) => {
+                    const member = members[i];
+                    if (member === undefined) return null;
+                    return (
+                      <MemberRow
+                        key={member.ordinal}
+                        member={member}
+                        measureRef={virtual.measure}
+                        index={i}
+                      />
+                    );
+                  })}
+                  {virtual.padBottom > 0 && (
+                    <tr aria-hidden style={{ height: virtual.padBottom }} />
+                  )}
                 </tbody>
               </table>
             )}
 
             <div className="flex items-center gap-3 py-4">
-              {detail?.cursor !== undefined && limit < MAX_ROWS ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-7 text-xs"
-                  onClick={() => setLimit((n) => Math.min(MAX_ROWS, n + PAGE_SIZE))}
-                >
-                  Load more
-                </Button>
+              {loadedLimit !== limit ? (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  Loading more targets…
+                </span>
               ) : (
                 <span className="text-[11px] text-muted-foreground">
                   {detail?.cursor === undefined
                     ? "End of the target list"
-                    : `Stopped at ${format(MAX_ROWS)} rows`}
+                    : limit >= MAX_ROWS
+                      ? `Stopped at ${format(MAX_ROWS)} rows. The rest are reachable through the runs list.`
+                      : "Scroll for more"}
                 </span>
               )}
             </div>
