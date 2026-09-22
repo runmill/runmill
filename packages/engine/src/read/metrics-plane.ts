@@ -1,6 +1,6 @@
 import { retryDOCall } from "../retry-call";
 import { indexDOName } from "../do/naming";
-import { RUN_STATUSES, type RunStatus } from "../do/runmill";
+import { RUN_STATUSES, type RunStatus } from "../do/model";
 import {
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,

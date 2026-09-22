@@ -15,7 +15,7 @@
  * `do/runmill.ts` and the read planes can name them without an import cycle.
  */
 import type { BatchId, BulkId, RunId } from "./id";
-import type { RunStatus } from "./do/runmill";
+import type { RunStatus } from "./do/model";
 
 /**
  * Index objects one resolve tick scans. Each unit is one paged read of one

@@ -14,6 +14,7 @@ import { type RunId,
   type RunSnapshot,
   type TaskContext,
 } from "@runmill/engine";
+import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
 import { resolveEnvInfo, type EnvInfo } from "./env";
 import { sdkConfig } from "./config";
@@ -139,6 +140,14 @@ export interface TriggerOptions {
   publicTokenExpiresIn?: DurationInput;
   /** Allow this trigger even when the task's `enabled` predicate returns false. */
   force?: boolean;
+  /**
+   * Run that is triggering this one, when the caller is not inside its task
+   * body. The engine's HTTP route passes these through for an app pass, whose
+   * body runs in another process; inside a Worker task body they come from
+   * the ambient context and need not be given.
+   */
+  parentRunId?: string;
+  rootRunId?: string;
 }
 
 interface QueueStub {
@@ -161,14 +170,52 @@ interface RunStub {
   getState(): Promise<RunSnapshot>;
 }
 
+/**
+ * How a handle reads its run: a Durable Object stub inside the Worker, or the
+ * engine's HTTP API from an app.
+ */
+export interface RunBackend {
+  state(): Promise<RunSnapshot>;
+  token(expiresIn?: DurationInput): Promise<string>;
+}
+
+function doBackend(
+  ns: DurableObjectNamespace,
+  envName: string,
+  runId: RunId,
+  vars: Record<string, unknown>
+): RunBackend {
+  const stub = () => ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStub;
+  return {
+    state: () => stub().getState(),
+    token: (expiresIn) => publicToken({ run: runId }, { expiresIn, env: vars }),
+  };
+}
+
+function httpBackend(app: AppConfig, runId: RunId): RunBackend {
+  return {
+    state: async () => {
+      const res = await engineFetch(app, `/api/runs/${encodeURIComponent(runId)}`);
+      if (!res.ok) throw await engineError(res, `reading run ${runId}`);
+      return ((await res.json()) as { run: RunSnapshot }).run;
+    },
+    token: async (expiresIn) => {
+      const res = await engineFetch(app, "/api/tokens", {
+        method: "POST",
+        body: JSON.stringify({ scope: `run:${runId}`, expiresIn }),
+      });
+      if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
+      return ((await res.json()) as { token: string }).token;
+    },
+  };
+}
+
 export class RunHandle<O = unknown> {
   constructor(
-    private readonly ns: DurableObjectNamespace,
-    private readonly envName: string,
+    private readonly backend: RunBackend,
     readonly runId: RunId,
     readonly taskId: string,
     readonly deduplicated: boolean,
-    private readonly vars: Record<string, unknown>,
     /**
      * JWT that grants read access to this run. In keyless non-production
      * deployments, Runmill still returns a token but does not require it.
@@ -176,20 +223,16 @@ export class RunHandle<O = unknown> {
     readonly publicAccessToken: string
   ) {}
 
-  #stub(): RunStub {
-    return this.ns.get(this.ns.idFromName(runDOName(this.envName, this.runId))) as unknown as RunStub;
-  }
-
   /**
    * Mint a JWT that grants read access to this run. Return it with `runId`
    * when a browser needs to subscribe through `runmill/react`.
    */
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
-    return publicToken({ run: this.runId }, { expiresIn: opts.expiresIn, env: this.vars });
+    return this.backend.token(opts.expiresIn);
   }
 
   async state(): Promise<RunSnapshot> {
-    return this.#stub().getState();
+    return this.backend.state();
   }
 
   /**
@@ -280,14 +323,22 @@ export class TaskHandle<P, O, Id extends string = string> {
     // the link; nothing about dispatch changes. The parent's own root travels
     // with it, because the child cannot read it back without a sub-request.
     const parentContext = currentTaskContext();
-    const parentRunId = parentContext?.run.id;
-    const parentRootId = parentContext?.run.rootId;
-    const vars = (opts.env ?? ambient?.env) as Record<string, unknown> | undefined;
+    const parentRunId = opts.parentRunId ?? parentContext?.run.id;
+    const parentRootId = opts.rootRunId ?? parentContext?.run.rootId;
+    let vars = (opts.env ?? ambient?.env) as Record<string, unknown> | undefined;
+    // Outside a Worker there is no ambient context. An app configured with
+    // RUNMILL_URL triggers through the engine's API instead.
+    let app: AppConfig | undefined;
     if (!vars) {
-      throw new Error(
-        `cannot trigger "${this.id}": no ambient runmill context and no { env } option. ` +
-          `Wrap your handler in withRunmill(env, ctx, ...) or pass { env }.`
-      );
+      app = resolveAppConfig();
+      if (!app) {
+        throw new Error(
+          `cannot trigger "${this.id}": no ambient runmill context and no { env } option. ` +
+            `In a Worker, wrap your handler in withRunmill(env, ctx, ...) or pass { env }. ` +
+            `In an app, set RUNMILL_URL and RUNMILL_API_KEY.`
+        );
+      }
+      vars = app.vars;
     }
     const payload = this.def.schema ? await parsePayload(this.def.schema, rawPayload, this.id) : rawPayload;
     const envInfo = resolveEnvInfo(vars);
@@ -299,7 +350,14 @@ export class TaskHandle<P, O, Id extends string = string> {
     const binding = sdkConfig().binding;
     const ns = vars[binding] as DurableObjectNamespace | undefined;
     if (!ns) {
-      throw new Error(`missing DO namespace binding "${binding}". Check the Wrangler config`);
+      app ??= resolveAppConfig(vars);
+      if (!app) {
+        throw new Error(
+          `missing DO namespace binding "${binding}". Check the Wrangler config, or set ` +
+            `RUNMILL_URL to trigger through the engine's API from an app`
+        );
+      }
+      return this.#triggerThroughEngine(app, payload, opts, { parentRunId, rootRunId: parentRootId });
     }
     const queue = resolveTriggerQueue(opts.queue, this.def, this.id);
     // Generate the run ID before enqueueing so a retry after a Durable Object
@@ -346,7 +404,56 @@ export class TaskHandle<P, O, Id extends string = string> {
       { run: runId },
       { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
     );
-    return new RunHandle<O>(ns, envInfo.name, runId, this.id, deduplicated, vars, publicAccessToken);
+    return new RunHandle<O>(
+      doBackend(ns, envInfo.name, runId, vars),
+      runId,
+      this.id,
+      deduplicated,
+      publicAccessToken
+    );
+  }
+
+  /**
+   * Trigger over the engine's HTTP API. The app identifies itself on the
+   * request, which is how a deployment the engine has not seen gets its
+   * manifest fetched and registered without a step of its own.
+   */
+  async #triggerThroughEngine(
+    app: AppConfig,
+    payload: P,
+    opts: TriggerOptions,
+    parent: { parentRunId?: string; rootRunId?: string }
+  ): Promise<RunHandle<O>> {
+    const duration = (value: DurationInput | undefined): string | undefined =>
+      value === undefined ? undefined : typeof value === "number" ? `${value}ms` : value;
+    const res = await engineFetch(app, `/api/tasks/${encodeURIComponent(this.id)}/trigger`, {
+      method: "POST",
+      body: JSON.stringify({
+        payloadSuperjson: superjson.stringify(payload),
+        idempotencyKey: opts.idempotencyKey,
+        delay: duration(opts.delay),
+        tags: opts.tags,
+        concurrencyKey: opts.concurrencyKey,
+        queue: opts.queue === undefined ? undefined : typeof opts.queue === "string" ? opts.queue : opts.queue.name,
+        publicTokenExpiresIn: duration(opts.publicTokenExpiresIn),
+        force: opts.force,
+        parentRunId: parent.parentRunId,
+        rootRunId: parent.rootRunId,
+      }),
+    });
+    if (!res.ok) {
+      let body: { error?: string; issues?: ReadonlyArray<StandardSchemaV1.Issue> } = {};
+      try {
+        body = (await res.json()) as typeof body;
+      } catch {
+        // Not JSON.
+      }
+      if (res.status === 403) throw new TaskDisabledError(body.error ?? `task "${this.id}" is disabled`);
+      if (res.status === 400 && body.issues) throw new PayloadValidationError(this.id, body.issues);
+      throw new Error(`trigger "${this.id}" failed (${res.status}): ${body.error ?? res.statusText}`);
+    }
+    const body = (await res.json()) as { runId: RunId; deduplicated: boolean; token: string };
+    return new RunHandle<O>(httpBackend(app, body.runId), body.runId, this.id, body.deduplicated, body.token);
   }
 }
 

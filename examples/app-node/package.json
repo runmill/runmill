@@ -1,0 +1,22 @@
+{
+  "name": "@runmill/example-app-node",
+  "version": "0.0.0",
+  "description": "An engine-only Runmill Worker plus a Node.js app that serves the tasks over HTTP.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "app": "bun app/server.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "runmill": "workspace:*"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250801.0",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.6.0",
+    "wrangler": "^4.0.0"
+  }
+}

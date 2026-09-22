@@ -8,7 +8,8 @@ serves them at its mount path, so `wrangler deploy` publishes the dashboard
 with the Worker.
 
 ```ts
-import { createRunmillHandler, withRunmill } from "runmill";
+import { withRunmill } from "runmill";
+import { createRunmillHandler } from "runmill/worker";
 
 const runmillApi = createRunmillHandler(); // mounts at /admin/runmill
 

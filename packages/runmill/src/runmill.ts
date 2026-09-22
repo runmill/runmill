@@ -1,5 +1,5 @@
+import { defineRunmill } from "@runmill/engine/do";
 import {
-  defineRunmill,
   EngineError,
   validateAlertRules,
   type IndexConfig,
@@ -83,6 +83,12 @@ export interface RunmillConfig {
    * action may cover; both decide how the work is spread out.
    */
   bulk?: RunmillOptions["bulk"];
+  /**
+   * Apps that serve task code over HTTP need no configuration here: they
+   * register themselves through the handler. This option only tunes how the
+   * engine reaches them, and it exists so tests can run an app in process.
+   */
+  apps?: RunmillOptions["apps"];
 }
 
 /**
@@ -146,6 +152,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     binding,
     queues: [...queueNames],
     queueConfigs: queues,
+    appsFetch: config.apps?.fetch,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,
       type: channel.type,
@@ -179,5 +186,6 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     trace: config.trace,
     batch: config.batch,
     bulk: config.bulk,
+    apps: config.apps,
   });
 }

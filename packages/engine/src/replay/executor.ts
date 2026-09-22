@@ -289,9 +289,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
           runAttempts,
         });
       }
+      if (opts.beforeStep?.(id) === "detach") {
+        return suspend({ type: "suspended", reason: "detach", key, resumeAt: now(), runAttempts });
+      }
       return attemptStep(existing, stepOpts, fn);
     }
 
+    if (opts.beforeStep?.(id) === "detach") {
+      return suspend({ type: "suspended", reason: "detach", key, resumeAt: now(), runAttempts });
+    }
     const entry: MemoEntry = {
       key,
       id,
@@ -304,6 +310,35 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     encountered.add(key);
     entries.set(key, entry);
     return attemptStep(entry, stepOpts, fn);
+  }
+
+  /**
+   * Park on a wait, or stay resident when the host offers to. A resident
+   * wait keeps the pass alive: the host settles its promise when the sleep
+   * elapses or the token completes, the entry is recorded as it would be on
+   * the next pass, and the body continues here. `detach` parks the wait the
+   * ordinary way, ending the pass.
+   */
+  function stay(entry: MemoEntry, park: () => Promise<never>): Promise<unknown> {
+    const resident = opts.residentWait?.(entry);
+    if (resident === undefined) return park();
+    return resident.then((result) => {
+      if (closed || done) return never();
+      if (result.type === "detach") return park();
+      if (result.type === "failed") {
+        entry.status = "failed";
+        entry.error = result.error;
+        persist(entry);
+        emitSpan(waitSpan(entry, { endedAt: now(), status: "failed", error: entry.error }));
+        throw new WaitpointTimeoutError(entry.tokenId);
+      }
+      entry.status = "completed";
+      if (result.result !== undefined) entry.result = result.result;
+      if (entry.kind === "token") entry.resumeAt = undefined;
+      persist(entry);
+      emitSpan(waitSpan(entry, { endedAt: now(), status: "completed" }));
+      return entry.kind === "token" ? superjson.parse(entry.result ?? "null") : undefined;
+    });
   }
 
   function parkSleep(id: string, resumeAtOf: () => number): Promise<void> {
@@ -319,13 +354,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(waitSpan(existing, { endedAt: now(), status: "completed" }));
         return Promise.resolve();
       }
-      return suspend({
-        type: "suspended",
-        reason: "sleep",
-        key,
-        resumeAt: existing.resumeAt,
-        runAttempts,
-      });
+      return stay(existing, () =>
+        suspend({ type: "suspended", reason: "sleep", key, resumeAt: existing.resumeAt, runAttempts })
+      ) as Promise<void>;
     }
     const resumeAt = resumeAtOf();
     const entry: MemoEntry = {
@@ -347,7 +378,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     }
     persist(entry);
     emitSpan(waitSpan(entry, {}));
-    return suspend({ type: "suspended", reason: "sleep", key, resumeAt, runAttempts });
+    return stay(entry, () =>
+      suspend({ type: "suspended", reason: "sleep", key, resumeAt, runAttempts })
+    ) as Promise<void>;
   }
 
   function forToken(tokenOpts: TokenOptions = {}): Promise<unknown> {
@@ -373,13 +406,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         emitSpan(waitSpan(existing, { endedAt: now(), status: "failed", error: existing.error }));
         return Promise.reject(err);
       }
-      return suspend({
-        type: "suspended",
-        reason: "token",
-        key,
-        resumeAt: existing.resumeAt,
-        runAttempts,
-      });
+      return stay(existing, () =>
+        suspend({ type: "suspended", reason: "token", key, resumeAt: existing.resumeAt, runAttempts })
+      );
     }
     const entry: MemoEntry = {
       key,
@@ -395,7 +424,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     encountered.add(key);
     persist(entry);
     emitSpan(waitSpan(entry, {}));
-    return suspend({ type: "suspended", reason: "token", key, resumeAt: entry.resumeAt, runAttempts });
+    return stay(entry, () =>
+      suspend({ type: "suspended", reason: "token", key, resumeAt: entry.resumeAt, runAttempts })
+    );
   }
 
   /**
@@ -752,6 +783,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       isProduction: (info?.env ?? "local") === "production",
     },
     logger: { debug: logAt("debug"), info: logAt("info"), warn: logAt("warn"), error: logAt("error") },
+    signal: opts.signal,
     metadata: metadataApi,
     stream: streamTo as TaskContext["stream"],
     triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],

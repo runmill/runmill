@@ -1,9 +1,17 @@
 /** Test worker that exports a task registry and engine class for Miniflare. */
+import { defineRunmill } from "../../src/do/index";
 import superjson from "superjson";
 import {
   AbortRunError,
-  defineRunmill,
+  FRAME_CONTENT_TYPE,
+  HEADERS,
   queueDOName,
+  runDOName,
+  runPass,
+  verifySignature,
+  type BatchOutcomePageRaw,
+  type PassBegin,
+  type WaitPollResult,
   type AlertChannel,
   type AlertDelivery,
   type BatchRunResult,
@@ -914,3 +922,234 @@ export const TestRunmillAlert = defineRunmill(registry, {
 export default {
   fetch: () => new Response("runmill test worker"),
 };
+
+// App-hosted passes
+//
+// The app half of the protocol, run in this isolate: the apps class below
+// fetches through `appFetch`, which parses the pass request, runs the task
+// with `runPass`, and returns the frame stream as the response body. This is
+// the same code path an app on Vercel takes, minus the network.
+
+/** What the fake app is doing, settable per test. */
+export const appControl: {
+  /**
+   * `reject-once` answers 503 to the next request; `silent-once` attaches
+   * and then sends nothing until the engine gives up on it. Both fall back to
+   * `normal` after one request.
+   */
+  mode: "normal" | "reject-once" | "silent-once";
+  /** Invocation deadline handed to the next pass only. */
+  deadlineOnce?: number;
+  /** Every pass gets a deadline already inside the detach margin. */
+  deadlineAlways?: boolean;
+  /** Longest a pass stays resident in a wait. Zero parks every wait. */
+  residentMs: number;
+  /** The engine namespace, so host hooks can reach the run object. */
+  ns?: DurableObjectNamespace;
+  /** Every pass request the fake app received. */
+  calls: PassBegin[];
+} = { mode: "normal", calls: [], residentMs: 5_000 };
+
+/** Latch for `app-hang`, which stays inside its body until released. */
+export const appHold: { release: (() => void) | undefined; reached: (() => void) | undefined } = {
+  release: undefined,
+  reached: undefined,
+};
+
+export const appCounters: Record<string, number> = {};
+const appBump = (k: string) => (appCounters[k] = (appCounters[k] ?? 0) + 1);
+
+/** Tasks the fake app serves. The apps class below registers none of these. */
+export const appRegistry: TaskRegistry = {
+  "app-observant": {
+    id: "app-observant",
+    run: async (payload: { n: number }, { step, logger, metadata, stream }: TaskContext) => {
+      logger.info("app starting", { n: payload.n });
+      metadata.set("phase", "working");
+      const doubled = await step.do("double", () => payload.n * 2);
+      await stream("progress", ["half", "done"]);
+      metadata.append("events", "doubled");
+      logger.warn("app done");
+      return { doubled };
+    },
+  },
+  "app-sleeper": {
+    id: "app-sleeper",
+    run: async (payload: { n: number }, { step, wait }: TaskContext) => {
+      const first = await step.do("first", () => {
+        appBump("app-sleeper.first");
+        return payload.n + 1;
+      });
+      await wait.for("1s");
+      const second = await step.do("second", () => {
+        appBump("app-sleeper.second");
+        return first + 1;
+      });
+      return second;
+    },
+  },
+  "app-parent": {
+    id: "app-parent",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      // One child in the Worker's registry, one served by this app.
+      const local = await ctx.triggerAndWait("simple", { n: payload.n });
+      const remote = await ctx.triggerAndWait("app-observant", { n: payload.n });
+      return { local, remote };
+    },
+  },
+  "app-batch": {
+    id: "app-batch",
+    run: async (payload: { ns: number[] }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.ns.map((n) => ({ taskId: "simple", payload: { n } }))
+      );
+      return { total: result.total, outputs: await batchOutputs(result) };
+    },
+  },
+  "app-hang": {
+    id: "app-hang",
+    run: async (_p: null, { signal }: TaskContext) => {
+      appHold.reached?.();
+      await new Promise<void>((resolve) => {
+        appHold.release = resolve;
+        signal?.addEventListener("abort", () => resolve());
+      });
+      return signal?.aborted ? "aborted" : "released";
+    },
+  },
+  "app-steps": {
+    id: "app-steps",
+    run: async (_p: null, { step }: TaskContext) => {
+      const a = await step.do("a", () => appBump("app-steps.a"));
+      const b = await step.do("b", () => appBump("app-steps.b"));
+      const c = await step.do("c", () => appBump("app-steps.c"));
+      return [a, b, c];
+    },
+  },
+  /** Login, then wait for a code the way a browser waits for a 2FA email. */
+  "app-2fa": {
+    id: "app-2fa",
+    run: async (payload: { token: string; slowLogin?: boolean }, { step, wait }: TaskContext) => {
+      await step.do("login", async () => {
+        appBump("app-2fa.login");
+        if (payload.slowLogin) await new Promise((r) => setTimeout(r, 400));
+        return "logged-in";
+      });
+      const code = await wait.forToken<{ code: string }>({ id: payload.token, timeout: "5m" });
+      return step.do("finish", () => `code:${code.code}`);
+    },
+  },
+  /** A short sleep between two steps. */
+  "app-nap": {
+    id: "app-nap",
+    run: async (_p: null, { step, wait }: TaskContext) => {
+      const a = await step.do("a", () => appBump("app-nap.a"));
+      await wait.for(300);
+      const b = await step.do("b", () => appBump("app-nap.b"));
+      return [a, b];
+    },
+  },
+  "app-fails": {
+    id: "app-fails",
+    retry: { maxAttempts: 1 },
+    run: async () => {
+      throw new Error("app task failed");
+    },
+  },
+};
+
+interface PassRunStub {
+  passAwaitWait(args: { pass: number; ticket: string; key: string; timeoutMs?: number }): Promise<WaitPollResult>;
+  passSpawnChildren(args: {
+    pass: number;
+    ticket: string;
+    items: Array<{ childRunId: RunId; taskId: string; payload: string }>;
+  }): Promise<void>;
+  passCreateBatch(args: Record<string, unknown>): Promise<void>;
+  passBatchOutcomes(args: Record<string, unknown>): Promise<BatchOutcomePageRaw>;
+}
+
+/** The fake app's route: the engine's `fetch` for the apps class. */
+export async function appFetch(url: string, init: RequestInit): Promise<Response> {
+  const body = String(init.body);
+  const headers = new Headers(init.headers);
+  // The test worker has no API key, so the engine signs with the open-mode secret.
+  if (!(await verifySignature("runmill-open-mode", body, headers.get(HEADERS.signature)))) {
+    return new Response("bad signature", { status: 401 });
+  }
+  const begin = JSON.parse(body) as PassBegin;
+  appControl.calls.push(begin);
+  const mode = appControl.mode;
+  appControl.mode = "normal";
+  if (mode === "reject-once") return new Response("busy", { status: 503 });
+  if (mode === "silent-once") {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(JSON.stringify({ t: "hello", region: "test" }) + "\n"));
+        init.signal?.addEventListener("abort", () => {
+          try {
+            c.error(new Error("aborted"));
+          } catch {
+            // Already closed.
+          }
+        });
+      },
+    });
+    return new Response(stream, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+  }
+  const task = appRegistry[begin.taskId];
+  if (!task) return new Response(`unknown task ${begin.taskId}`, { status: 404 });
+  const ns = appControl.ns!;
+  const envName = headers.get(HEADERS.env)!;
+  const runStub = ns.get(ns.idFromName(runDOName(envName, begin.runId as RunId))) as unknown as PassRunStub;
+  const deadline = appControl.deadlineAlways ? Date.now() + 1_000 : appControl.deadlineOnce;
+  appControl.deadlineOnce = undefined;
+  const { body: frames } = runPass({
+    begin,
+    run: task.run,
+    retry: task.retry,
+    env: {},
+    hello: { region: "test", deploymentId: "dpl_test" },
+    deadline,
+    heartbeatMs: 200,
+    signal: init.signal ?? undefined,
+    residentWait:
+      appControl.residentMs <= 0
+        ? undefined
+        : {
+            maxMs: appControl.residentMs,
+            poll: (key, timeoutMs) =>
+              runStub.passAwaitWait({ pass: begin.pass, ticket: begin.ticket, key, timeoutMs }),
+          },
+    host: {
+      spawnChildren: (items) =>
+        runStub.passSpawnChildren({ pass: begin.pass, ticket: begin.ticket, items }),
+      createBatch: (args) =>
+        runStub.passCreateBatch({ pass: begin.pass, ticket: begin.ticket, ...args }),
+      readBatchOutcomes: (batchId, query) =>
+        runStub.passBatchOutcomes({
+          pass: begin.pass,
+          ticket: begin.ticket,
+          batchId,
+          cursor: query.cursor,
+          limit: query.limit,
+        }),
+    },
+  });
+  return new Response(frames, { headers: { "content-type": FRAME_CONTENT_TYPE } });
+}
+
+/**
+ * Engine class whose registry holds one Worker task and whose passes for
+ * everything else go to the fake app. A short grace makes a silent session
+ * lost in a test's lifetime.
+ */
+export const TestRunmillApps = defineRunmill(
+  { simple: registry.simple! },
+  {
+    binding: "RUNMILL_APPS",
+    leaseTimeoutMs: 1_000,
+    queues: { "app-q": { concurrency: 2 } },
+    apps: { fetch: appFetch, sessionGraceMs: 1_500 },
+  }
+);

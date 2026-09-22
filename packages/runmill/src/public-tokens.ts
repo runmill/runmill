@@ -12,7 +12,9 @@ export type PublicScope =
   | { run: string }
   | { tag: string }
   | { trigger: string }
-  | { waitpoint: string };
+  | { waitpoint: string }
+  /** Connect as a runner of the named app. */
+  | { runner: string };
 
 export interface PublicTokenOptions {
   expiresIn?: DurationInput;
@@ -71,6 +73,7 @@ export function scopeString(scope: PublicScope): string {
   if ("run" in scope) return `run:${scope.run}`;
   if ("tag" in scope) return `tag:${scope.tag}`;
   if ("waitpoint" in scope) return `waitpoint:${scope.waitpoint}`;
+  if ("runner" in scope) return `runner:${scope.runner}`;
   return `trigger:${scope.trigger}`;
 }
 
@@ -93,6 +96,8 @@ export function parseScopeString(value: string): PublicScope | undefined {
       return { trigger: id };
     case "waitpoint":
       return { waitpoint: id };
+    case "runner":
+      return { runner: id };
     default:
       return undefined;
   }

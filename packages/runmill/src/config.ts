@@ -17,6 +17,12 @@ export interface SdkConfig {
   queues: string[];
   /** Resolved limits by queue name, with durations already in milliseconds. */
   queueConfigs: Record<string, QueueConfig>;
+  /**
+   * How the Worker reaches apps that serve task code: for fetching a manifest
+   * from an app's route. Defaults to the global fetch; tests route it in
+   * process.
+   */
+  appsFetch?: (url: string, init: RequestInit) => Promise<Response>;
 }
 
 let config: SdkConfig = {

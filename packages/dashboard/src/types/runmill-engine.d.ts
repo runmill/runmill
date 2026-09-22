@@ -481,7 +481,7 @@ export interface LogLine {
   at: number;
 }
 
-export type TraceSpanKind = "queue" | "attempt" | "retry-gap" | "step" | "wait" | "child";
+export type TraceSpanKind = "queue" | "attempt" | "retry-gap" | "dispatch" | "step" | "wait" | "child";
 
 export type TraceSpanStatus = "running" | "waiting" | "completed" | "failed" | "canceled";
 
@@ -508,6 +508,27 @@ export interface RunTraceHeader {
   dequeuedAt?: number;
   startedAt?: number;
   finishedAt?: number;
+  /** App that serves the task, when one does. */
+  app?: string;
+}
+
+/** Latest pass of a task an app serves. See packages/engine/src/protocol.ts. */
+export type RunSessionState = "dispatching" | "queued" | "attached" | "ended" | "lost" | "failed";
+export interface RunSessionInfo {
+  pass: number;
+  attempt: number;
+  app: string;
+  appUrl: string;
+  deploymentId?: string;
+  region?: string;
+  /** Connected runner instance that took the pass, when one did. */
+  instance?: string;
+  state: RunSessionState;
+  dispatchedAt: number;
+  attachedAt?: number;
+  lastSeenAt: number;
+  endedAt?: number;
+  error?: string;
 }
 
 export interface RunChildRef {

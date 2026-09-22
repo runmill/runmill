@@ -12,7 +12,7 @@ import {
   verifyPublicToken,
   wait,
   withRunmill,
-} from "../src/index";
+} from "../src/worker";
 import { createTestEngine } from "../src/test";
 import {
   approvals,

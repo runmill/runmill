@@ -684,6 +684,94 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`CREATE INDEX IF NOT EXISTS destroy_target_todo ON destroy_target (kind, done)`);
     },
   },
+  {
+    to: 21,
+    describe: "app-hosted passes: run sessions and the app registry",
+    up: (sql) => {
+      // 1. A task whose code lives in an app rather than in this Worker runs
+      //    each pass over HTTP. The session row is the engine's record of that
+      //    invocation: when it was dispatched, when the app answered, when it
+      //    was last heard from, and how it ended. The pass number is the key,
+      //    because a run has at most one session per pass and the ticket the
+      //    app presents is bound to it. A row in `dispatching` or `attached`
+      //    whose `last_seen_at` falls past the grace is a lost session, which
+      //    is what the run's alarm looks for.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS run_session (
+          pass INTEGER PRIMARY KEY,
+          attempt INTEGER NOT NULL,
+          ticket TEXT NOT NULL,
+          app TEXT NOT NULL,
+          app_url TEXT NOT NULL,
+          deployment_id TEXT,
+          region TEXT,
+          state TEXT NOT NULL,
+          dispatched_at INTEGER NOT NULL,
+          attached_at INTEGER,
+          last_seen_at INTEGER NOT NULL,
+          ended_at INTEGER,
+          error TEXT
+        )`);
+      // 2. The environment's app registry, on its own hub object. One row per
+      //    app: where its route is, which deployment last registered it, and
+      //    the manifest it sent. The manifest is stored whole because it is
+      //    small and the registry's only reader walks it to find a task; the
+      //    bypass secret sits in its own column so a listing can leave it out.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS app_registry (
+          name TEXT PRIMARY KEY,
+          url TEXT NOT NULL,
+          deployment_id TEXT,
+          branch TEXT,
+          sdk TEXT,
+          manifest TEXT NOT NULL,
+          bypass TEXT,
+          registered_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        )`);
+    },
+  },
+  {
+    to: 22,
+    describe: "connected runners: the pool and the instance on a session",
+    up: (sql) => {
+      // 1. A runner that dials in rather than being called at a URL. The pool
+      //    object keeps one row per connected instance: what it serves and
+      //    how many passes it takes at once. The socket itself is the sign of
+      //    life; a row whose socket is gone is dropped on the next look.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS pool_instance (
+          instance TEXT PRIMARY KEY,
+          app TEXT NOT NULL,
+          capacity INTEGER NOT NULL,
+          tasks TEXT NOT NULL,
+          sdk TEXT,
+          connected_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL
+        )`);
+      // 2. Which instance holds which run's pass. Capacity is the count of
+      //    these per instance, so it survives the pool object hibernating.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS pool_assignment (
+          run_id TEXT PRIMARY KEY,
+          instance TEXT NOT NULL,
+          pass INTEGER NOT NULL,
+          assigned_at INTEGER NOT NULL
+        )`);
+      // 3. Passes no instance had room for, oldest first. Freed capacity or
+      //    a new runner takes from here.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS pool_waiting (
+          run_id TEXT PRIMARY KEY,
+          pass INTEGER NOT NULL,
+          ticket TEXT NOT NULL,
+          task_id TEXT NOT NULL,
+          queued_at INTEGER NOT NULL
+        )`);
+      // 4. The runner instance a pass went to, on the run's session row.
+      sql.exec(`ALTER TABLE run_session ADD COLUMN instance TEXT`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

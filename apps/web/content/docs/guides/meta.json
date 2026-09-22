@@ -1,4 +1,16 @@
 {
   "title": "Guides",
-  "pages": ["dashboard", "realtime", "react", "external-client", "testing", "alerting", "retention", "large-payloads", "deploy", "environments"]
+  "pages": [
+    "dashboard",
+    "apps",
+    "realtime",
+    "react",
+    "external-client",
+    "testing",
+    "alerting",
+    "retention",
+    "large-payloads",
+    "deploy",
+    "environments"
+  ]
 }

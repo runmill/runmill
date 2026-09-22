@@ -17,7 +17,8 @@ import {
   stream,
   AbortRunError,
   TaskDisabledError,
-} from "../../src/index";
+} from "../../src/worker";
+import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
 
 export const receipts: string[] = [];
@@ -380,7 +381,86 @@ const captureChannel = (name: string): AlertChannel => ({
   },
 });
 
+// An app that serves task code over HTTP, run in this isolate. Nothing below
+// registers `appEcho` or `appParent` in the Worker: the engine reaches them
+// through the app's route, and the route reaches the engine back through the
+// Worker's own handler. `appControl.env` carries the bindings the test
+// received, because a module has no bindings of its own.
+export const appControl: { env?: unknown; passes: number; approvalPasses: number } = {
+  passes: 0,
+  approvalPasses: 0,
+};
+
+export const appEcho = task({
+  id: "app-echo",
+  queue: { name: "app-lane", concurrency: 3 },
+  run: async (payload: { text: string }, { step, logger, metadata }) => {
+    appControl.passes += 1;
+    logger.info("echoing", { text: payload.text });
+    metadata.set("seen", payload.text);
+    const upper = await step.do("upper", () => payload.text.toUpperCase());
+    return { echoed: upper };
+  },
+});
+
+export const appApproval = task({
+  id: "app-approval",
+  run: async (payload: { key: string }, { step, wait }) => {
+    appControl.approvalPasses += 1;
+    await step.do("ask", () => "asked");
+    const decision = await wait.forToken<{ approved: boolean }>({ id: payload.key, timeout: "1m" });
+    return decision.approved ? "approved" : "rejected";
+  },
+});
+
+/** Served only by a connected runner a test starts. Not in any manifest here. */
+export const gpuTask = task({
+  id: "gpu-task",
+  run: async (payload: { n: number; holdMs?: number }, { step, logger }) => {
+    logger.info("gpu task", { n: payload.n });
+    const squared = await step.do("square", async () => {
+      if (payload.holdMs) await new Promise((r) => setTimeout(r, payload.holdMs));
+      return payload.n * payload.n;
+    });
+    return { squared };
+  },
+});
+
+export const appParent = task({
+  id: "app-parent",
+  run: async (payload: { orderId: string }, ctx) => {
+    // A child the Worker registers, and a plain trigger from an app pass.
+    const child = await ctx.triggerAndWait("send-receipt", { orderId: payload.orderId, to: "a@b.c" });
+    const fired = await sendDigest.trigger({ userId: `from-${payload.orderId}` });
+    return { child, fired: fired.runId };
+  },
+});
+
+const ENGINE_URL = "https://app/admin/runmill";
+const APP_URL = "https://bots.local/api/runmill";
+
+/** The Worker's own handler, called in process, as the app's fetch. */
+const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
+  const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
+  return worker.fetch(new Request(url, init), appControl.env, ctx);
+};
+
+export const appHandler = createServeHandler({
+  tasks: { appEcho, appParent, appApproval },
+  url: ENGINE_URL,
+  apiKey: "rm_test_key",
+  app: "bots",
+  appUrl: APP_URL,
+  region: "test",
+  residentWaits: "10s",
+  fetch: inProcessEngineFetch,
+  env: { RUNMILL_URL: ENGINE_URL, RUNMILL_API_KEY: "rm_test_key", RUNMILL_APP_URL: APP_URL, RUNMILL_FETCH: inProcessEngineFetch },
+});
+
 export const Runmill = createRunmill({
+  // Longer than the five second keepalive a pass sends while a step runs,
+  // so a slow step is not mistaken for a dead pass.
+  apps: { fetch: (url, init) => appHandler.fetch(new Request(url, init)), sessionGraceMs: 8_000 },
   tasks: [
     sendReceipt,
     doomed,
@@ -442,7 +522,7 @@ export const Runmill = createRunmill({
 
 const runmillApi = createRunmillHandler();
 
-export default {
+const worker = {
   async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
     return withRunmill(env, ctx, async () => {
       const apiResponse = await runmillApi(req, env);
@@ -488,3 +568,5 @@ export default {
     });
   },
 };
+
+export default worker;

@@ -3,7 +3,7 @@ import { EngineError } from "../errors";
 import { hashStepId } from "../hash";
 import { retryDOCall } from "../retry-call";
 import { indexDOName } from "../do/naming";
-import type { RunStatus } from "../do/runmill";
+import type { RunStatus } from "../do/model";
 
 /**
  * Run status queries use sharded index Durable Objects. Each object is keyed

@@ -3,11 +3,11 @@
  * keep the newest rows, streams keep the first chunks, and an invalid cap
  * rejects the config.
  */
+import { defineRunmill } from "../src/do/index";
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
-  defineRunmill,
   runDOName,
   type LogLine,
   type RunSnapshot,

@@ -2282,3 +2282,67 @@ type StreamSource =
 ```
 
 `stream()` and `ctx.stream` accept any `StreamSource`.
+
+## Entry points
+
+| Import | Runs in | Exports |
+| --- | --- | --- |
+| `runmill` | Workers, Node.js, edge runtimes | `task`, `queue`, `schedule`, `wait`, `logger`, `metadata`, `stream`, `batch`, `runs`, `queues`, and the rest of the SDK |
+| `runmill/worker` | Workers only | Everything in `runmill` plus `createRunmill` and `createRunmillHandler` |
+| `runmill/next` | Next.js App Router | `serve` |
+| `runmill/node` | Node.js | `serve`, `connect` |
+| `runmill/serve` | Anything with the Fetch API | `createServeHandler` |
+
+## serve
+
+```ts
+import { serve } from "runmill/next";
+export const { GET, POST, PUT } = serve({ tasks: jobs });
+```
+
+```ts
+import { serve } from "runmill/node";
+serve({ tasks }).listen(80);
+```
+
+Serves task code from an app. See [Run tasks in your app](/docs/guides/apps).
+
+| Option | Meaning |
+| --- | --- |
+| `tasks` | Task handles, as an array or a module namespace such as `import * as jobs`. |
+| `url`, `apiKey` | The engine. Default to `RUNMILL_URL` and `RUNMILL_API_KEY`. |
+| `app`, `appUrl` | This app's name and route URL. Default to `RUNMILL_APP` and `RUNMILL_APP_URL`, then Vercel's variables. |
+| `env` | What tasks receive as `ctx.env`. Defaults to `process.env`. |
+| `maxRuntime` | Longest a pass runs before it detaches ahead of a step. Defaults to four minutes on Vercel. |
+| `region` | Reported on every pass. Defaults to `VERCEL_REGION`. |
+| `residentWaits` | Longest a pass stays alive inside a wait before parking it. Defaults to `"5s"`; `false` parks every wait. |
+
+The handler answers `GET` with the manifest, `PUT` by registering with the
+engine, and `POST` by running one pass and streaming its frames. `runmill/node`'s
+`serve` returns a Node request listener with `.listen(port)`, which registers
+the app once the server is up, and `.handler.fetch` for other servers.
+
+`createRunmill` accepts `apps: { fetch, sessionGraceMs }` to tune how the
+engine reaches apps: `fetch` replaces the global one, and `sessionGraceMs` is
+how long a pass may go without a frame before it counts as lost (30 seconds).
+
+## connect
+
+```ts
+import { connect } from "runmill/node";
+const runner = connect({ tasks, app: "gpu", capacity: 2 });
+await runner.ready();
+```
+
+Connects this process to the engine as one instance of an app, for machines
+the engine cannot reach or a fleet it should place work on by capacity. See
+[Connected runners](/docs/guides/apps#connected-runners). Takes every `serve`
+option except `appUrl`, plus:
+
+| Option | Meaning |
+| --- | --- |
+| `instance` | Name of this process. Defaults to a random id. |
+| `capacity` | Passes this instance runs at once. Defaults to 1. |
+| `onStatus` | Called on connect, disconnect with the retry delay, and close. |
+
+Returns `{ instance, inFlight, ready(), close() }`.

@@ -3,6 +3,7 @@
  * Dependency-free CLI for Node.js 18 and newer.
  *
  *   npx runmill init       configures Wrangler and creates a starter task
+ *   npx runmill init --engine   configures an engine-only Worker; tasks live in your app
  *   npx runmill trigger    starts a task through the HTTP API
  *   npx runmill runs       lists runs through the HTTP API
  *   npx runmill trace      prints one run's span tree
@@ -192,7 +193,7 @@ const RUNMILL_ENTRY = `/**
  * Export Runmill from your Worker entry so the RUNMILL Durable Object
  * binding can find it. Mount runmillHandler inside withRunmill().
  */
-import { createRunmill, createRunmillHandler } from "runmill";
+import { createRunmill, createRunmillHandler } from "runmill/worker";
 import { helloRunmill } from "./example";
 
 export const Runmill = createRunmill({
@@ -202,13 +203,27 @@ export const Runmill = createRunmill({
 export const runmillHandler = createRunmillHandler();
 `;
 
-function scaffold() {
+const ENGINE_ENTRY = `/**
+ * The engine alone. Task code lives in your app, which serves it with
+ * runmill/next or runmill/node; this Worker holds the engine, the HTTP API,
+ * and the dashboard. Add tasks to the array to run some here as well.
+ */
+import { createRunmill, createRunmillHandler } from "runmill/worker";
+
+export const Runmill = createRunmill({ tasks: [] });
+
+export const runmillHandler = createRunmillHandler();
+`;
+
+function scaffold(engineOnly) {
   const root = existsSync("src") ? "src" : ".";
   const dir = join(root, "jobs");
-  const files = [
-    [join(dir, "example.ts"), EXAMPLE_TASK],
-    [join(dir, "runmill.ts"), RUNMILL_ENTRY],
-  ];
+  const files = engineOnly
+    ? [[join(dir, "runmill.ts"), ENGINE_ENTRY]]
+    : [
+        [join(dir, "example.ts"), EXAMPLE_TASK],
+        [join(dir, "runmill.ts"), RUNMILL_ENTRY],
+      ];
   for (const [path, content] of files) {
     if (existsSync(path)) {
       console.log(`${path} already exists. Left it unchanged.`);
@@ -221,12 +236,40 @@ function scaffold() {
   return dir;
 }
 
-function initCommand() {
+function initCommand(rest = []) {
   if (!existsSync("package.json")) {
     fail("no package.json found. Run this command at your project root");
   }
+  const engineOnly = rest.includes("--engine");
   initWranglerConfig();
-  const dir = scaffold();
+  const dir = scaffold(engineOnly);
+  if (engineOnly) {
+    console.log(`
+Wire your Worker entry:
+
+  import { withRunmill } from "runmill";
+  import { runmillHandler } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+  export { Runmill } from "./${join(dir, "runmill").replace(/^src\//, "")}";
+
+  export default {
+    async fetch(req, env, ctx) {
+      return withRunmill(env, ctx, async () => (await runmillHandler(req, env)) ?? new Response("ok"));
+    },
+  };
+
+Then, in the app that holds your tasks:
+
+  npm install runmill
+  # app/api/runmill/route.ts
+  import { serve } from "runmill/next";
+  import * as jobs from "@/jobs";
+  export const { GET, POST, PUT } = serve({ tasks: jobs });
+
+Set RUNMILL_URL to this Worker's mount (http://localhost:8787/admin/runmill
+during wrangler dev) and RUNMILL_API_KEY to the secret you give the Worker.
+`);
+    return;
+  }
   console.log(`
 Wire your Worker entry:
 
@@ -394,7 +437,8 @@ async function replayCommand(rest) {
 const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
 
 Usage:
-  runmill init                              update Wrangler config and create a starter task
+  runmill init [--engine]                   update Wrangler config and create a starter task,
+                                            or an engine-only Worker whose tasks live in an app
   runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
                             [--queue q] [--concurrency-key k]
   runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50]
@@ -414,7 +458,7 @@ URL is http://localhost:8787/admin/runmill.
 
 switch (command) {
   case "init":
-    initCommand();
+    initCommand(args.slice(1));
     break;
   case "trigger":
     await triggerCommand(args.slice(1));

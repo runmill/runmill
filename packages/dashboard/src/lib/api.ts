@@ -3,6 +3,7 @@
  * from localStorage. A 401 response updates the store used by the key prompt.
  */
 import superjson from "superjson";
+import type { RunSessionInfo } from "@runmill/engine";
 import type {
   BatchDirectoryRow,
   BatchProgress,
@@ -215,6 +216,8 @@ export interface RunDetail {
   finishedAt?: number;
   /** One record per task body attempt, oldest first. */
   attempts: RunAttemptRecord[];
+  /** Latest app pass, for a task an app serves. Absent for a Worker task. */
+  session?: RunSessionInfo;
 }
 
 export interface LogLine {
@@ -233,6 +236,8 @@ export interface TaskInfo {
   kind: "task" | "schedule";
   /** True when the deployed task declares a payload schema. */
   hasSchema: boolean;
+  /** App that serves the task. Absent for a task registered in the Worker. */
+  app?: string;
 }
 
 export interface ScheduleInfo {

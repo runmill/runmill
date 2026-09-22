@@ -24,7 +24,7 @@ import {
   task,
   wait,
   withRunmill,
-} from "runmill";
+} from "runmill/worker";
 import { webhook } from "runmill/alerts";
 
 

@@ -1,8 +1,10 @@
 # Runmill
 
 Runmill runs background jobs, schedules, and durable workflows inside your
-Cloudflare account. Your Worker contains the SDK, execution engine, HTTP API,
-and dashboard. Run state stays in Durable Object storage.
+Cloudflare account. Your Worker contains the execution engine, HTTP API, and
+dashboard. Run state stays in Durable Object storage. Task code runs in the
+Worker, or in any app that answers HTTP: a Next.js route on Vercel, a container
+with Chromium in it, a Node.js server of your own.
 
 > Runmill is pre-release software. The package and its APIs may change before
 > 1.0, and it is not ready for production workloads yet.
@@ -40,8 +42,9 @@ export const sendReceipt = task({
 });
 ```
 
-Export the generated `Runmill` class from your Worker entry, mount the Runmill
-handler, then start local development:
+Export the generated `Runmill` class from your Worker entry with
+`createRunmill` from `runmill/worker`, mount the Runmill handler, then start
+local development:
 
 ```bash
 npx wrangler dev
@@ -51,6 +54,23 @@ The dashboard is available at
 [`http://localhost:8787/admin/runmill`](http://localhost:8787/admin/runmill).
 Read the [quickstart](https://runmill.dev/docs/quickstart) for the Worker entry
 code and deployment setup.
+
+## Run tasks in your app
+
+The Worker can be the engine alone. Serve tasks from a Next.js app with one
+route file, and the Worker dispatches each pass to it over HTTP. Steps, logs,
+spans, and streams land in the same run as they happen.
+
+```ts
+// app/api/runmill/route.ts
+import { serve } from "runmill/next";
+import * as jobs from "@/jobs";
+export const { GET, POST, PUT } = serve({ tasks: jobs });
+```
+
+Set `RUNMILL_URL` and `RUNMILL_API_KEY` on the app. `runmill/node` does the
+same for a container or a plain Node.js server. Read
+[Run tasks in your app](https://runmill.dev/docs/guides/apps).
 
 ## Execution model
 

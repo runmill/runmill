@@ -11,7 +11,7 @@ import {
   resolveEnvInfo,
   TaskDisabledError,
   RunFailedError,
-} from "../src/index";
+} from "../src/worker";
 import { configureSdk, sdkConfig } from "../src/config";
 import { resolvePayloadSettings } from "../src/payloads";
 import { receipts, sendReceipt, doomed, slowGreet } from "./fixtures/worker";

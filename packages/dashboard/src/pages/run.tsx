@@ -145,6 +145,7 @@ const SPAN_KIND_LABEL: Record<TraceSpanKind, string> = {
   queue: "queue time",
   attempt: "attempt",
   "retry-gap": "retry backoff",
+  dispatch: "dispatch to app",
   step: "step",
   wait: "wait",
   child: "child run",
@@ -189,6 +190,10 @@ function spanVisual(span: TraceSpan): { className: string; style?: CSSProperties
   if (span.kind === "queue") {
     return { className: "bg-muted-foreground/25 border border-muted-foreground/30" };
   }
+  if (span.kind === "dispatch" && span.status !== "failed") {
+    // The engine waiting on the app to answer: a cold start shows here.
+    return { className: "bg-status-active/25 border border-dashed border-status-active/50" };
+  }
   if (span.status === "failed") return { className: "bg-status-error/70" };
   if (span.status === "canceled") return { className: "bg-muted-foreground/40" };
   if (span.status === "running") return { className: "bg-status-active/70" };
@@ -207,6 +212,7 @@ const SPAN_LEGEND: { label: string; swatch?: string; hatch?: "warning" | "muted"
   { label: "failed", swatch: "bg-status-error/70" },
   { label: "parked wait (billed 0ms)", hatch: "warning" },
   { label: "retry backoff", hatch: "muted" },
+  { label: "dispatch to app", swatch: "bg-status-active/25 border border-dashed border-status-active/50" },
 ];
 
 function LegendSwatch({ swatch, hatch }: { swatch?: string; hatch?: "warning" | "muted" }) {
@@ -1157,7 +1163,10 @@ function SpanRow({
           className={cn(
             "truncate font-mono text-[11px]",
             span.status === "failed" ? "text-status-error" : "text-foreground",
-            (span.kind === "wait" || span.kind === "retry-gap" || span.kind === "queue") &&
+            (span.kind === "wait" ||
+              span.kind === "retry-gap" ||
+              span.kind === "queue" ||
+              span.kind === "dispatch") &&
               "text-muted-foreground",
             internal && "italic text-muted-foreground"
           )}
@@ -1430,7 +1439,8 @@ function SpanInspector({
 }) {
   const end = spanEnd(span, liveEdge);
   const open = isOpen(span);
-  const parked = span.kind === "wait" || span.kind === "retry-gap" || span.kind === "queue";
+  const parked =
+    span.kind === "wait" || span.kind === "retry-gap" || span.kind === "queue" || span.kind === "dispatch";
 
   // A failed attempt bar carries the attempt record's error, so the inspector
   // always explains why that attempt died even when the span itself is bare.
@@ -1682,6 +1692,44 @@ function InspectorDetail({
           </Badge>
         )}
       </InfoRow>
+      {(detail?.session ?? trace.run.app) !== undefined && (
+        <InfoRow label="App">
+          <span className="flex flex-wrap items-center gap-1">
+            <Badge variant="outline" className="font-mono text-[10px]">
+              {detail?.session?.app ?? trace.run.app}
+            </Badge>
+            {detail?.session !== undefined && (
+              <Badge
+                variant={
+                  detail.session.state === "lost" || detail.session.state === "failed"
+                    ? "destructive"
+                    : "secondary"
+                }
+                className="h-5 px-1.5 text-[10px] uppercase"
+                title={detail.session.error}
+              >
+                {detail.session.state}
+              </Badge>
+            )}
+            {detail?.session?.instance !== undefined && (
+              <span className="font-mono text-[10px] text-muted-foreground" title="Connected runner instance">
+                {detail.session.instance}
+              </span>
+            )}
+            {detail?.session?.region !== undefined && (
+              <span className="font-mono text-[10px] text-muted-foreground">{detail.session.region}</span>
+            )}
+            {detail?.session?.deploymentId !== undefined && (
+              <span
+                className="max-w-[10rem] truncate font-mono text-[10px] text-muted-foreground"
+                title={detail.session.deploymentId}
+              >
+                {detail.session.deploymentId}
+              </span>
+            )}
+          </span>
+        </InfoRow>
+      )}
       <InfoRow label="Concurrency key">
         {detail?.concurrencyKey === undefined ? (
           <Absent label="none" />

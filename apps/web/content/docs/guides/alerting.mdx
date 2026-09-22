@@ -8,7 +8,7 @@ rules select the events sent to those channels. Channel factories come from
 `runmill/alerts`.
 
 ```ts
-import { createRunmill } from "runmill";
+import { createRunmill } from "runmill/worker";
 import { slack, email } from "runmill/alerts";
 
 export const Runmill = createRunmill({

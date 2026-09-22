@@ -8,7 +8,8 @@ named after its task id. Define a shared queue with `queue()`, refer to an
 existing queue by name, or configure a task's queue inline.
 
 ```ts
-import { createRunmill, queue, task } from "runmill";
+import { queue, task } from "runmill";
+import { createRunmill } from "runmill/worker";
 
 export const emails = queue({ name: "emails", concurrency: 10 });
 

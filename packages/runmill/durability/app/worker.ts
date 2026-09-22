@@ -12,7 +12,7 @@
  * point instead; every other campaign asserts on runs that must still exist
  * when the assertion runs.
  */
-import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill";
+import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill/worker";
 import { durabilityConfig } from "./tasks";
 
 export const Runmill = createRunmill(

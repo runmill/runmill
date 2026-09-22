@@ -20,7 +20,7 @@ import {
   type BatchId,
   type DestroyHandle,
   type DestroyProgress,
-} from "../src/index";
+} from "../src/worker";
 import { batchEcho, expense, heartbeat, sendDigest, sendReceipt } from "./fixtures/worker";
 
 declare module "cloudflare:test" {

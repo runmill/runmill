@@ -1,0 +1,426 @@
+/**
+ * Passes that run in an app over HTTP. The fake app in the fixture speaks the
+ * real protocol through `runPass`, so these cover the engine side end to end:
+ * registration, dispatch, frames landing in the run's tables, sleeps across
+ * passes, children and batches from an app pass, loss, refusal, cancel,
+ * deadline detach, and ticket fencing.
+ */
+import { env } from "cloudflare:test";
+import superjson from "superjson";
+import { beforeEach, describe, expect, it } from "vitest";
+import {
+  appsDOName,
+  queueDOName,
+  runDOName,
+  tokenDOName,
+  type AppManifest,
+  type AppRecord,
+  type AppTaskRoute,
+  type RunId,
+  type RunSnapshot,
+  type RunTrace,
+} from "../src/index";
+import { appControl, appCounters, appHold, appRegistry } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL_APPS: DurableObjectNamespace;
+  }
+}
+
+interface RunStub {
+  getState(): Promise<RunSnapshot>;
+  getTrace(opts?: { logs?: number }): Promise<RunTrace>;
+  logs(): Promise<Array<{ level: string; message: string }>>;
+  advanceClock(ms: number): Promise<void>;
+  cancel(): Promise<{ canceled: boolean }>;
+  passSpawnChildren(args: { pass: number; ticket: string; items: unknown[] }): Promise<void>;
+}
+
+interface QueueStub {
+  enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+}
+
+interface AppsStub {
+  registerApp(args: { env: string; manifest: AppManifest; bypass?: string }): Promise<{ changed: boolean }>;
+  listApps(args: { env: string }): Promise<AppRecord[]>;
+  resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined>;
+  removeApp(args: { env: string; app: string }): Promise<boolean>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `apps${++uniq}`;
+  appControl.mode = "normal";
+  appControl.deadlineOnce = undefined;
+  appControl.deadlineAlways = false;
+  appControl.residentMs = 5_000;
+  appControl.calls = [];
+  appControl.ns = env.RUNMILL_APPS;
+  appHold.release = undefined;
+  appHold.reached = undefined;
+});
+
+const stub = <T>(name: string) => env.RUNMILL_APPS.get(env.RUNMILL_APPS.idFromName(name)) as unknown as T;
+const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
+const hub = () => stub<AppsStub>(appsDOName(testEnv));
+
+const manifest = (over: Partial<AppManifest> = {}): AppManifest => ({
+  version: 1,
+  app: "bots",
+  url: "https://bots.test/api/runmill",
+  deploymentId: "dpl_test",
+  tasks: Object.keys(appRegistry).map((id) => ({
+    id,
+    kind: "task" as const,
+    queue: id === "app-observant" ? "app-q" : id,
+    hasSchema: false,
+    retry: appRegistry[id]!.retry,
+  })),
+  queues: { "app-q": { concurrency: 2 } },
+  ...over,
+});
+
+async function registerApp(over?: Partial<AppManifest>) {
+  return hub().registerApp({ env: testEnv, manifest: manifest(over), bypass: "byp" });
+}
+
+async function trigger(taskId: string, payload: unknown): Promise<RunId> {
+  const queue = manifest().tasks.find((t) => t.id === taskId)?.queue ?? taskId;
+  const { runId } = await stub<QueueStub>(queueDOName(testEnv, queue)).enqueue({
+    env: testEnv,
+    queue,
+    taskId,
+    payload: superjson.stringify(payload),
+  });
+  return runId;
+}
+
+async function waitFor(
+  runId: RunId,
+  ok: (s: RunSnapshot) => boolean,
+  what: string,
+  timeoutMs = 20_000
+): Promise<RunSnapshot> {
+  const deadline = Date.now() + timeoutMs;
+  let last: RunSnapshot | undefined;
+  for (;;) {
+    try {
+      last = await run(runId).getState();
+      if (ok(last)) return last;
+    } catch {
+      // Not dispatched yet.
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`${runId} never reached ${what}; last status ${last?.status}, session ${last?.session?.state}`);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const dispatchSpans = (trace: RunTrace) => trace.spans.filter((s) => s.kind === "dispatch");
+
+interface TokenStub {
+  completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+}
+const completeToken = (key: string, value: unknown) =>
+  stub<TokenStub>(tokenDOName(testEnv, key)).completeTokenById({
+    env: testEnv,
+    key,
+    resultJson: superjson.stringify(value),
+  });
+
+describe("the app registry", () => {
+  it("records an app, resolves its tasks, and keeps task ids unique", async () => {
+    expect((await registerApp()).changed).toBe(true);
+    expect((await registerApp()).changed).toBe(false);
+    const apps = await hub().listApps({ env: testEnv });
+    expect(apps.map((a) => a.app)).toEqual(["bots"]);
+    expect(apps[0]!.hasBypass).toBe(true);
+    expect(apps[0]!.tasks.map((t) => t.id)).toContain("app-observant");
+    const route = await hub().resolveAppTask({ env: testEnv, taskId: "app-observant" });
+    expect(route?.url).toBe("https://bots.test/api/runmill");
+    expect(route?.bypass).toBe("byp");
+    expect(route?.task.queue).toBe("app-q");
+    expect(await hub().resolveAppTask({ env: testEnv, taskId: "nope" })).toBeUndefined();
+    await expect(
+      hub().registerApp({
+        env: testEnv,
+        manifest: manifest({ app: "other", tasks: [manifest().tasks[0]!] }),
+      })
+    ).rejects.toThrow(/already served by app "bots"/);
+    await expect(
+      hub().registerApp({
+        env: testEnv,
+        manifest: manifest({ app: "other", tasks: [{ id: "simple", kind: "task", queue: "simple", hasSchema: false }] }),
+      })
+    ).rejects.toThrow(/registered in this Worker/);
+    expect(await hub().removeApp({ env: testEnv, app: "bots" })).toBe(true);
+    expect(await hub().resolveAppTask({ env: testEnv, taskId: "app-observant" })).toBeUndefined();
+  });
+});
+
+describe("a pass that runs in an app", () => {
+  it("lands every frame in the run's own tables", async () => {
+    await registerApp();
+    const runId = await trigger("app-observant", { n: 21 });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual({ doubled: 42 });
+    expect(done.queueName).toBe("app-q");
+    expect(done.steps.map((s) => [s.id, s.status])).toEqual([["double", "completed"]]);
+    expect(superjson.parse(done.metadata.phase!)).toBe("working");
+    expect(superjson.parse(done.metadata.events!)).toEqual(["doubled"]);
+    expect(done.streams.progress).toEqual(["half", "done"]);
+    expect(done.session?.state).toBe("ended");
+    expect(done.session?.app).toBe("bots");
+    expect(done.session?.region).toBe("test");
+    expect(done.session?.deploymentId).toBe("dpl_test");
+    const logs = await run(runId).logs();
+    expect(logs.map((l) => `${l.level}:${l.message}`)).toEqual(["info:app starting", "warn:app done"]);
+    const trace = await run(runId).getTrace();
+    expect(trace.run.app).toBe("bots");
+    const dispatch = dispatchSpans(trace);
+    expect(dispatch).toHaveLength(1);
+    expect(dispatch[0]!.status).toBe("completed");
+    expect(dispatch[0]!.meta?.session).toBe("ended");
+    expect(dispatch[0]!.parentId).toBe("attempt:1");
+    expect(trace.spans.filter((s) => s.kind === "step").map((s) => s.name)).toEqual(["double"]);
+    // The pass request itself carried the signed begin body.
+    expect(appControl.calls).toHaveLength(1);
+    expect(appControl.calls[0]!.taskId).toBe("app-observant");
+    expect(appControl.calls[0]!.pass).toBe(1);
+  });
+
+  it("parks on a sleep and continues in a second pass without re-running steps", async () => {
+    await registerApp();
+    appControl.residentMs = 0; // every wait parks
+    const runId = await trigger("app-sleeper", { n: 1 });
+    const parked = await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    expect(parked.session?.state).toBe("ended");
+    expect(appCounters["app-sleeper.first"]).toBe(1);
+    await run(runId).advanceClock(2_000);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe(3);
+    expect(appCounters["app-sleeper.first"]).toBe(1);
+    expect(appCounters["app-sleeper.second"]).toBe(1);
+    expect(appControl.calls.map((c) => c.pass)).toEqual([1, 2]);
+    // The second pass began from the memo the first one recorded.
+    expect(appControl.calls[1]!.memo.map((e) => [e.id, e.status])).toEqual([
+      ["first", "completed"],
+      ["$sleep", "pending"],
+    ]);
+    expect(dispatchSpans(await run(runId).getTrace())).toHaveLength(2);
+  });
+
+  it("spawns children in the Worker and in the app, and settles on both", async () => {
+    await registerApp();
+    const runId = await trigger("app-parent", { n: 5 });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toEqual({
+      local: { ok: true, output: 10 },
+      remote: { ok: true, output: { doubled: 10 } },
+    });
+    const trace = await run(runId).getTrace();
+    expect(trace.children.map((c) => c.taskId).sort()).toEqual(["app-observant", "simple"]);
+    expect(trace.children.every((c) => c.waited)).toBe(true);
+  });
+
+  it("runs a batch from an app pass", async () => {
+    await registerApp();
+    const runId = await trigger("app-batch", { ns: [1, 2, 3] });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toEqual({ total: 3, outputs: [2, 4, 6] });
+  });
+
+  it("fails the run when the app's task throws", async () => {
+    await registerApp();
+    const runId = await trigger("app-fails", null);
+    const done = await waitFor(runId, (s) => s.status === "failed", "failed");
+    expect(done.error?.message).toBe("app task failed");
+    expect(done.session?.state).toBe("ended");
+  });
+
+  it("parks a task nothing serves as pending-version", async () => {
+    const runId = await trigger("app-observant", { n: 1 });
+    const parked = await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    expect(parked.session).toBeUndefined();
+  });
+});
+
+describe("a pass that stays resident in a wait", () => {
+  it("holds the process through a token wait and continues in the same pass", async () => {
+    await registerApp();
+    const loginsBefore = appCounters["app-2fa.login"] ?? 0;
+    const runId = await trigger("app-2fa", { token: "code-for-alice" });
+    const waiting = await waitFor(
+      runId,
+      (s) => s.status === "waiting" && s.session?.state === "attached",
+      "waiting while attached"
+    );
+    expect(waiting.steps.map((e) => [e.id, e.status])).toEqual([
+      ["login", "completed"],
+      ["$token:code-for-alice", "pending"],
+    ]);
+    expect(appCounters["app-2fa.login"]).toBe(loginsBefore + 1);
+    expect(await completeToken("code-for-alice", { code: "4242" })).toBe(true);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("code:4242");
+    // One invocation carried the whole run: login, the wait, and the finish.
+    expect(appControl.calls).toHaveLength(1);
+    expect(appCounters["app-2fa.login"]).toBe(loginsBefore + 1);
+    const trace = await run(runId).getTrace();
+    expect(dispatchSpans(trace)).toHaveLength(1);
+    const wait = trace.spans.find((s) => s.kind === "wait")!;
+    expect(wait.status).toBe("completed");
+    expect(wait.endedAt).toBeDefined();
+  });
+
+  it("sleeps in place when the sleep fits the budget", async () => {
+    await registerApp();
+    const runId = await trigger("app-nap", null);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual([1, 1]);
+    expect(appControl.calls).toHaveLength(1);
+    expect(done.steps.map((e) => [e.id, e.status])).toEqual([
+      ["a", "completed"],
+      ["$sleep", "completed"],
+      ["b", "completed"],
+    ]);
+  });
+
+  it("parks the wait when it outlives the budget, and finishes in a later pass", async () => {
+    await registerApp();
+    appControl.residentMs = 300;
+    const loginsBefore = appCounters["app-2fa.login"] ?? 0;
+    const runId = await trigger("app-2fa", { token: "code-for-bob" });
+    const parked = await waitFor(
+      runId,
+      (s) => s.status === "waiting" && s.session?.state === "ended",
+      "parked after the budget"
+    );
+    expect(parked.steps.find((e) => e.id === "login")?.status).toBe("completed");
+    expect(appControl.calls).toHaveLength(1);
+    expect(await completeToken("code-for-bob", { code: "1111" })).toBe(true);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("code:1111");
+    expect(appControl.calls).toHaveLength(2);
+    // The second pass replayed the login from the memo rather than running it.
+    expect(appCounters["app-2fa.login"]).toBe(loginsBefore + 1);
+  });
+
+  it("keeps a completion that lands before the body reaches its wait", async () => {
+    await registerApp();
+    const runId = await trigger("app-2fa", { token: "code-early", slowLogin: true });
+    await waitFor(runId, (s) => s.session?.state === "attached", "attached");
+    // The login step is still running; the code arrives now.
+    expect(await completeToken("code-early", { code: "0000" })).toBe(true);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("code:0000");
+    expect(appControl.calls).toHaveLength(1);
+  });
+
+  it("stops polling when the run is canceled mid-wait", async () => {
+    await registerApp();
+    const runId = await trigger("app-2fa", { token: "code-never" });
+    await waitFor(runId, (s) => s.status === "waiting" && s.session?.state === "attached", "waiting");
+    expect((await run(runId).cancel()).canceled).toBe(true);
+    const after = await run(runId).getState();
+    expect(after.status).toBe("canceled");
+    expect(after.session?.state).toBe("ended");
+    // A late completion changes nothing.
+    expect(await completeToken("code-never", { code: "late" })).toBe(false);
+  });
+});
+
+describe("a pass the app does not finish", () => {
+  it("is dispatched again after the app answers with an error", async () => {
+    await registerApp();
+    appControl.mode = "reject-once";
+    const runId = await trigger("app-observant", { n: 2 });
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual({ doubled: 4 });
+    const dispatch = dispatchSpans(await run(runId).getTrace());
+    expect(dispatch.map((s) => s.status)).toEqual(["failed", "completed"]);
+    expect(dispatch[0]!.error?.message).toMatch(/answered 503/);
+    expect(dispatch[0]!.meta?.session).toBe("failed");
+  });
+
+  it("is dispatched again after the app goes silent", async () => {
+    await registerApp();
+    appControl.mode = "silent-once";
+    const runId = await trigger("app-observant", { n: 3 });
+    await waitFor(runId, (s) => s.session?.state === "attached", "attached");
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toEqual({ doubled: 6 });
+    const dispatch = dispatchSpans(await run(runId).getTrace());
+    expect(dispatch.map((s) => s.meta?.session)).toEqual(["lost", "ended"]);
+    expect(appControl.calls.map((c) => c.pass)).toEqual([1, 2]);
+  });
+
+  it("detaches before a step that would not fit the invocation and continues in the next one", async () => {
+    await registerApp();
+    appControl.deadlineOnce = Date.now() + 1_000; // inside the 15s detach margin
+    const runId = await trigger("app-steps", null);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual([1, 1, 1]);
+    expect(appCounters["app-steps.a"]).toBe(1);
+    expect(appControl.calls.map((c) => c.pass)).toEqual([1, 2]);
+    // The first pass ran nothing: it detached at its first step.
+    expect(appControl.calls[1]!.memo).toEqual([]);
+    expect(done.session?.pass).toBe(2);
+  });
+
+  it("backs off an app that detaches without ever completing a step", async () => {
+    await registerApp();
+    appControl.deadlineAlways = true;
+    const ranBefore = appCounters["app-steps.a"] ?? 0;
+    const runId = await trigger("app-steps", null);
+    await waitFor(runId, (s) => s.session !== undefined, "dispatched");
+    // Without the backoff the engine would invoke again the instant each
+    // pass detached, which is hundreds of passes in this window.
+    await new Promise((r) => setTimeout(r, 1_500));
+    const snap = await run(runId).getState();
+    expect(snap.status).toBe("running");
+    expect(appControl.calls.length).toBeGreaterThanOrEqual(2);
+    expect(appControl.calls.length).toBeLessThan(12);
+    expect(appCounters["app-steps.a"] ?? 0).toBe(ranBefore);
+    // Once the app can make progress, the run finishes on its next pass.
+    appControl.deadlineAlways = false;
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    // The counters are shared across tests, so the outputs are one past what
+    // earlier tests left, and each step ran exactly once.
+    expect(superjson.parse(done.output!)).toEqual([ranBefore + 1, ranBefore + 1, ranBefore + 1]);
+  });
+
+  it("aborts the app's pass when the run is canceled", async () => {
+    await registerApp();
+    let reached: () => void;
+    const atHold = new Promise<void>((r) => (reached = r));
+    appHold.reached = () => reached();
+    const runId = await trigger("app-hang", null);
+    await atHold;
+    const attached = await waitFor(runId, (s) => s.session?.state === "attached", "attached");
+    expect(attached.status).toBe("running");
+    expect((await run(runId).cancel()).canceled).toBe(true);
+    const after = await run(runId).getState();
+    expect(after.status).toBe("canceled");
+    expect(after.session?.state).toBe("ended");
+    // The task saw the abort through its signal and unwound on its own.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(appHold.release).toBeDefined();
+  });
+
+  it("refuses a ticket from a pass that is over", async () => {
+    await registerApp();
+    const runId = await trigger("app-observant", { n: 1 });
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    const begin = appControl.calls[0]!;
+    await expect(
+      run(runId).passSpawnChildren({ pass: begin.pass, ticket: begin.ticket, items: [] })
+    ).rejects.toThrow(/stale pass ticket/);
+    await expect(
+      run(runId).passSpawnChildren({ pass: 99, ticket: "nope", items: [] })
+    ).rejects.toThrow(/stale pass ticket/);
+  });
+});

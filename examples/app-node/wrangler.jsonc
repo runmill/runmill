@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "runmill-example-app-node",
+  "main": "src/worker.ts",
+  "compatibility_date": "2025-08-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "dev": { "port": 8788 },
+  "vars": {
+    "RUNMILL_ENV": "dev"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
+  },
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+}

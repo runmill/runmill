@@ -58,7 +58,7 @@ export const helloRunmill = task({
 
 ```ts
 // src/jobs/runmill.ts
-import { createRunmill, createRunmillHandler } from "runmill";
+import { createRunmill, createRunmillHandler } from "runmill/worker";
 import { helloRunmill } from "./example";
 
 export const Runmill = createRunmill({
@@ -70,8 +70,15 @@ export const runmillHandler = createRunmillHandler();
 
 `createRunmill` returns the Durable Object class named by the Wrangler binding.
 Its `tasks` array is the registry for this deployment. Add every task and
-schedule that Runmill should execute. `createRunmillHandler` handles the
+schedule that should run inside the Worker. `createRunmillHandler` handles the
 dashboard, run API, external triggers, and waitpoint completion requests.
+
+`runmill/worker` holds the two APIs that depend on the Workers runtime. Everything
+else, including `task`, `wait`, `logger`, and `trigger`, comes from `runmill`, which
+also loads in Node.js. That is what lets task code live in a Next.js app or a
+container instead of the Worker: the Worker becomes the engine, and the app serves
+the tasks. The `tasks` array may then be empty. See
+[Run tasks in your app](/docs/guides/apps).
 
 ## Wire your Worker entry
 

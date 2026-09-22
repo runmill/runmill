@@ -47,7 +47,8 @@ run waits.
 Register every task and export the returned Durable Object class:
 
 ```ts
-import { createRunmill, createRunmillHandler, withRunmill } from "runmill";
+import { withRunmill } from "runmill";
+import { createRunmill, createRunmillHandler } from "runmill/worker";
 import { sendReceipt } from "./send-receipt";
 
 export const Runmill = createRunmill({ tasks: [sendReceipt] });

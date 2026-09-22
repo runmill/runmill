@@ -11,7 +11,7 @@
  * config are the same as the default entry, because they decide the namespace
  * id and therefore which objects on disk a process opens.
  */
-import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill";
+import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill/worker";
 import { durabilityConfig } from "./tasks";
 
 export const Runmill = createRunmill(

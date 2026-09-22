@@ -4,11 +4,11 @@
  * Producers route with `shardIndexFor`, so a concurrency key or an idempotency
  * key always reaches the same shard.
  */
+import { defineRunmill } from "../src/do/index";
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import { type RunId,
-  defineRunmill,
   isBatchId,
   parseDuration,
   queueDOName,

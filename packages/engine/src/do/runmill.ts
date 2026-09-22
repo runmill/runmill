@@ -19,6 +19,7 @@ import { completeToken } from "../replay/memory-store";
 import type {
   MemoEntry,
   MemoStore,
+  ReplayOutcome,
   ResolvedRetry,
   RetryOptions,
   SpanEvent,
@@ -32,6 +33,30 @@ import {
   type SpanRow,
 } from "./trace";
 import { serializeError, type SerializedError } from "../serialize";
+import {
+  BATCH_TASK_SAMPLE,
+  DEFAULT_CONCURRENCY,
+  isTerminalStatus,
+  MAX_QUEUE_SHARDS,
+  PARKED_GRACE_MS,
+  QUEUE_DEPTH_SAMPLE_MS,
+  RUN_STATUSES,
+  WAITPOINT_DIRECTORY_CAP,
+  type RunStatus,
+} from "./model";
+
+// Re-exported so the package index and older imports keep one source of truth.
+export {
+  BATCH_TASK_SAMPLE,
+  DEFAULT_CONCURRENCY,
+  isTerminalStatus,
+  MAX_QUEUE_SHARDS,
+  PARKED_GRACE_MS,
+  QUEUE_DEPTH_SAMPLE_MS,
+  RUN_STATUSES,
+  WAITPOINT_DIRECTORY_CAP,
+  type RunStatus,
+};
 import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
@@ -58,6 +83,7 @@ import {
   type BatchMemberSpec,
   type BatchMemberState,
   type BatchOutcomePageRaw,
+  type BatchOutcomeQuery,
   type BatchOutcomeRow,
   type BatchProgress,
 } from "../batch";
@@ -112,8 +138,34 @@ import {
   tagDOName,
   tokenDirDOName,
   tokenDOName,
+  appsDOName,
+  poolDOName,
   type ParsedDOName,
 } from "./naming";
+import {
+  FRAME_CONTENT_TYPE,
+  HEADERS,
+  VERCEL_BYPASS_HEADER,
+  newTicket,
+  protocolSecret,
+  readFrames,
+  signPayload,
+  type AppManifest,
+  type AppRecord,
+  type AppTaskRoute,
+  type PassBegin,
+  type PassFrame,
+  type RunSessionInfo,
+  type RunSessionState,
+  type WaitPollResult,
+  CONNECT_URL_PREFIX,
+  isLiveSessionState,
+  type ExecutorMessage,
+  type PoolAssignment,
+  type PoolMessage,
+  type RunnerInstance,
+  type RunnerMessage,
+} from "../protocol";
 import { shardIndexFor } from "../hash";
 import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, metaGet, metaSet } from "./schema";
 import {
@@ -271,32 +323,17 @@ export interface RunmillOptions {
    * runs.
    */
   bulk?: { resolveSlice?: number; actChunk?: number };
-}
-
-export type RunStatus =
-  | "running"
-  | "waiting"
-  | "completed"
-  | "failed"
-  | "canceled"
-  | "pending-version";
-
-/**
- * Every status a run can hold, in lifecycle order. Metrics series and charts
- * iterate this so a new status appears everywhere at once.
- */
-export const RUN_STATUSES: readonly RunStatus[] = [
-  "running",
-  "waiting",
-  "completed",
-  "failed",
-  "canceled",
-  "pending-version",
-];
-
-/** A terminal run never executes another replay pass. */
-export function isTerminalStatus(status: RunStatus): boolean {
-  return status === "completed" || status === "failed" || status === "canceled";
+  /**
+   * How passes reach apps that serve task code over HTTP. `fetch` replaces
+   * the global one, which is how tests run the app half in the same isolate.
+   * `sessionGraceMs` is how long a pass may go without a frame before the
+   * engine treats the session as lost and dispatches another pass (30
+   * seconds by default; the app sends a keepalive every five).
+   */
+  apps?: {
+    fetch?: (url: string, init: RequestInit) => Promise<Response>;
+    sessionGraceMs?: number;
+  };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -359,6 +396,11 @@ export interface RunSnapshot {
   finishedAt?: number;
   /** One record per task body attempt, oldest first. */
   attempts: RunAttemptRecord[];
+  /**
+   * Latest app pass of a task an app serves: where it went and whether it is
+   * still attached. Absent for a task that runs in the Worker.
+   */
+  session?: RunSessionInfo;
 }
 
 /**
@@ -511,6 +553,30 @@ interface RunRow {
   startedAt?: number;
   finishedAt?: number;
   tags: string[];
+}
+
+/** One app pass of this run, as `run_session` stores it. */
+interface SessionRow extends RunSessionInfo {
+  ticket: string;
+}
+
+function sessionFromRow(r: Record<string, unknown>): SessionRow {
+  return {
+    pass: Number(r.pass),
+    attempt: Number(r.attempt),
+    ticket: String(r.ticket),
+    app: String(r.app),
+    appUrl: String(r.app_url),
+    deploymentId: r.deployment_id === null ? undefined : String(r.deployment_id),
+    region: r.region === null ? undefined : String(r.region),
+    instance: r.instance === null || r.instance === undefined ? undefined : String(r.instance),
+    state: r.state as RunSessionState,
+    dispatchedAt: Number(r.dispatched_at),
+    attachedAt: r.attached_at === null ? undefined : Number(r.attached_at),
+    lastSeenAt: Number(r.last_seen_at),
+    endedAt: r.ended_at === null ? undefined : Number(r.ended_at),
+    error: r.error === null ? undefined : String(r.error),
+  };
 }
 
 interface QueueRow {
@@ -709,6 +775,26 @@ interface QueueStubApi {
   acquire(runId: RunId): Promise<boolean>;
   release(runId: RunId, resumeAt?: number): Promise<void>;
   finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
+  renew(runId: RunId): Promise<void>;
+}
+
+interface AppsStubApi {
+  resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined>;
+}
+
+interface PoolStubApi {
+  poolAssign(args: {
+    env: string;
+    runId: RunId;
+    pass: number;
+    ticket: string;
+    taskId: string;
+  }): Promise<PoolAssignment>;
+  poolRelease(args: { env: string; runId: RunId }): Promise<void>;
+}
+
+interface RunnerGoneStubApi {
+  runnerGone(args: { pass: number; instance: string }): Promise<void>;
 }
 
 interface IndexStubApi {
@@ -877,8 +963,6 @@ interface BatchDirectoryListStubApi {
   listBatches(args: { env: string; limit?: number }): Promise<Array<{ batchId: BatchId }>>;
 }
 
-/** Concurrency of a queue with no configured limit. */
-export const DEFAULT_CONCURRENCY = 100;
 const DEFAULT_IDEMPOTENCY_TTL_MS = 30 * 86_400_000; // Keep successful deduplication keys for 30 days.
 /**
  * How long an object that holds only a cancellation record keeps it.
@@ -904,6 +988,18 @@ const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery
 const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+/**
+ * How long an app pass may go without a frame before it counts as lost. The
+ * app heartbeats every five seconds while its body is busy, so six missed
+ * beats is a dead invocation or a broken connection, not a slow step.
+ */
+const DEFAULT_SESSION_GRACE_MS = 30_000;
+/**
+ * How long a connected runner may go without a heartbeat before the pool
+ * forgets it. Runners beat every fifteen seconds; four missed beats is a
+ * dead process whose socket close never arrived.
+ */
+const RUNNER_SILENCE_MS = 60_000;
 /**
  * Fraction of the lease timeout after which an unacknowledged lease is checked
  * for a lost dispatch. At the default 60 second lease this is five seconds.
@@ -1003,18 +1099,6 @@ interface DestroyMetaRow {
   finishedAt?: number;
 }
 /**
- * How far past its recorded resume time a parked item may sit before the queue
- * treats it as stranded and re-kicks it.
- *
- * The grace is what separates "late" from "lost". A run resuming normally has
- * to travel: its alarm fires, it acquires a slot, and it replays. Sweeping the
- * instant a resume time passes would race every healthy wake and re-kick runs
- * that were about to come back on their own, which costs a duplicate pass for
- * nothing. A minute is well past any healthy resume and still far inside the
- * window where a person is waiting on the answer.
- */
-export const PARKED_GRACE_MS = 60_000;
-/**
  * Overdue parked items re-kicked per dispatch. The scan is ordered by resume
  * time and stops here, so a queue holding thousands of legitimately parked runs
  * pays for the overdue ones and nothing else. Anything past the limit is picked
@@ -1024,8 +1108,6 @@ const PARKED_SWEEP_LIMIT = 20;
 const MAX_TAGS_PER_RUN = 10;
 const MAX_TAG_LENGTH = 128;
 const MAX_CONCURRENCY_KEY_LENGTH = 128;
-/** Upper bound on queue shards. Beyond this, fan-out reads cost more than they save. */
-export const MAX_QUEUE_SHARDS = 64;
 const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
 /**
  * Depth readings kept per queue shard. Samples are written on the dispatch
@@ -1035,8 +1117,6 @@ const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
  * samples that reach further back than a busy queue's.
  */
 const QUEUE_DEPTH_SAMPLES = 288;
-/** Sample bucket width. Readings inside one bucket collapse to their peak. */
-export const QUEUE_DEPTH_SAMPLE_MS = 60_000;
 /**
  * Duration samples one index object returns to the metrics plane, per task and
  * in total. A metrics request fans out to every index object in its window, so
@@ -1045,14 +1125,6 @@ export const QUEUE_DEPTH_SAMPLE_MS = 60_000;
  */
 const METRICS_SAMPLES_PER_TASK_PER_SHARD = 40;
 const METRICS_SAMPLES_PER_SHARD = 200;
-/**
- * Distinct task ids one batch summary names. A batch is usually one task
- * fanned out, so a handful is the whole story; a wider batch reports
- * `moreTasks` instead of listing them all. It lives here rather than in the
- * batch plane because the index object applies it while grouping, and the
- * batch plane already imports its statuses from this module.
- */
-export const BATCH_TASK_SAMPLE = 5;
 /** Attempts per delivery, counting the inline one. Later attempts run on the hub alarm. */
 const ALERT_DELIVERY_ATTEMPTS = 8;
 const ALERT_RETRY_BASE_MS = 30_000;
@@ -1064,13 +1136,6 @@ const ALERT_CONTROL_WINDOW_MS = 3_600_000;
  * waited on the token. Rows past this age count as absent.
  */
 const TOKEN_BUFFER_TTL_MS = 30 * 86_400_000;
-/**
- * Rows the environment's waitpoint directory keeps. A registration past this
- * drops the oldest rows, so the listing is the newest tokens rather than all
- * of them. Nothing reads the directory to run a task, so a dropped row costs
- * a line in a listing and nothing else.
- */
-export const WAITPOINT_DIRECTORY_CAP = 2_000;
 /**
  * Members a batch object records on the run that made the call. A batch has no
  * size limit, and one `run_child` row per member would put the growth this
@@ -1369,6 +1434,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   /** Shards configured for a queue, by its base name. */
   const shardsOf = (queue: string) => opts.queues?.[queue]?.shards ?? 1;
+  const appFetch: (url: string, init: RequestInit) => Promise<Response> =
+    opts.apps?.fetch ?? ((url, init) => fetch(url, init));
+  const sessionGraceMs = opts.apps?.sessionGraceMs ?? DEFAULT_SESSION_GRACE_MS;
   const alertChannels: Record<string, AlertChannel> = opts.alerts?.channels ?? {};
   validateAlertRules(opts.alerts?.rules ?? []);
   const alertRules = (opts.alerts?.rules ?? []).map((rule) => ({
@@ -1418,6 +1486,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * redundant upsert.
      */
     #depthSample?: QueueDepthSample;
+    /** True while a pass executes in this object. See `#replayPass`. */
+    #localPass = false;
+    /** Aborts the pass in flight, local or app-hosted, when the run is canceled. */
+    #passAbort?: AbortController;
+    /**
+     * A wake that arrived while a pass was in flight and was refused for it.
+     * Honored once that pass yields, so a completion that lands mid-pass gets
+     * the pass it was owed rather than a duplicate of the one running.
+     */
+    #rewakeRequested = false;
+    /** Virtual time the session watchdog alarm was last armed for. */
+    #sessionAlarmAt?: number;
+    /** Virtual time the queue lease was last renewed for an app pass. */
+    #leaseRenewedAt = 0;
+    /**
+     * Polls from a resident app pass, by the memo key they wait on. A
+     * completion hands its result to them instead of starting a pass.
+     */
+    #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
+    /**
+     * Executor socket messages applied one at a time. A frame that awaits a
+     * cross-object call would otherwise let the next message overtake it.
+     */
+    #executorChain: Promise<void> = Promise.resolve();
 
     constructor(ctx: DurableObjectState, env: Env) {
       super(ctx, env);
@@ -1637,6 +1729,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // still has work, and re-arming retention is the last duty on the list.
         if (await this.#driveDuties()) return;
         if (await this.#maybePrune()) return;
+        if (await this.#sessionWatchdog()) return;
         await this.#wake();
       }
     }
@@ -1880,6 +1973,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#closeOpenAttempts(CANCEL_ERROR);
       this.#update({ status: "canceled", error: CANCEL_ERROR, duties: DUTIES_CANCELED });
+      // A pass in flight learns of the cancel through its signal. For an app
+      // pass that is the request closing, which is how the app sees it too.
+      this.#passAbort?.abort();
+      this.#passAbort = undefined;
+      const live = this.#sessionRow();
+      if (live) this.#markSession(live.pass, { state: "ended", endedAt: this.#now() });
+      for (const ws of this.#executorSockets()) this.#closeSocket(ws, 1000, "run canceled");
       // Drop a pending sleep or waitpoint alarm before the duty list arms its
       // own. The index write is the first duty, so it still runs before the
       // queue release, the parent notify, and retention, as it always did.
@@ -1922,9 +2022,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A canceled run keeps its pending waitpoint rows. Completing one must
       // not wake it, so report that nothing was waiting.
       if (this.#loadRun()?.status === "canceled") return false;
-      const ok = completeToken(new SqliteMemoStore(this.#sql), tokenId, resultJson);
-      if (ok) await this.#wake();
-      return ok;
+      const store = new SqliteMemoStore(this.#sql);
+      const ok = completeToken(store, tokenId, resultJson);
+      if (!ok) return false;
+      // A pass resident on this wait takes the completion where it stands.
+      const key = store.all().find((e) => e.kind === "token" && e.tokenId === tokenId)?.key;
+      if (key !== undefined && this.#resolveWaiters(key, { state: "completed", result: resultJson })) {
+        return true;
+      }
+      // A live app pass that has not reached the wait finds the completion
+      // when it does: in its poll if it stays, or in its settle if it parks.
+      // A pass now would run alongside it.
+      if (this.#activeSession()) return true;
+      await this.#wake();
+      return true;
     }
 
     async getState(): Promise<RunSnapshot> {
@@ -1973,6 +2084,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         startedAt: run.startedAt,
         finishedAt: run.finishedAt,
         attempts: this.#attemptRecords(),
+        session: this.#sessionInfo(),
       };
     }
 
@@ -2011,12 +2123,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           dequeuedAt: run.dequeuedAt,
           startedAt: run.startedAt,
           finishedAt: run.finishedAt,
+          app: this.#sessionRow()?.app,
         },
         attempts: this.#attemptRecords(),
         spans,
         logs: await this.logs({ limit: opts.logs ?? 500 }),
         children: this.#childRows(),
         truncated: this.#spansTruncated(),
+        sessions: this.#sessionRows().map(({ ticket: _ticket, ...info }) => info),
       });
     }
 
@@ -2095,7 +2209,45 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const wsEnv = url.searchParams.get("env");
       const wsTag = url.searchParams.get("tag");
       if (wsEnv && wsTag) this.#adopt({ env: wsEnv, role: "tag", key: wsTag });
+      // A runner's control socket. The pool learns of the runner from its
+      // first message; until then the socket is an unregistered guest.
+      if (wsEnv && url.searchParams.get("pool") === "1") {
+        this.#adopt({ env: wsEnv, role: "pool", key: "hub" });
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+        this.ctx.acceptWebSocket(server, ["runner"]);
+        server.serializeAttachment({ role: "runner" });
+        return new Response(null, { status: 101, webSocket: client });
+      }
       const role = metaGet(this.#sql, "do_role");
+      // An executor socket: a connected runner taking one pass of this run.
+      // The ticket is the pass's own secret, so nothing else authenticates it.
+      const ticket = url.searchParams.get("ticket");
+      if (role === "run" && ticket !== null) {
+        const pass = Number(url.searchParams.get("pass"));
+        const session = this.#sessionRow(pass);
+        const run = this.#loadRun();
+        if (
+          !session ||
+          !run ||
+          session.ticket !== ticket ||
+          !isLiveSessionState(session.state) ||
+          session.state === "attached" ||
+          isTerminalStatus(run.status)
+        ) {
+          return new Response("stale pass ticket: this pass is not the run's live session", {
+            status: 409,
+          });
+        }
+        const pair = new WebSocketPair();
+        const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
+        this.ctx.acceptWebSocket(server, ["executor"]);
+        server.serializeAttachment({ role: "executor", pass });
+        this.#sql.exec(`UPDATE run_session SET last_seen_at = ? WHERE pass = ?`, this.#now(), pass);
+        const message: ExecutorMessage = { t: "begin", begin: await this.#buildBegin(run, session) };
+        server.send(JSON.stringify(message));
+        return new Response(null, { status: 101, webSocket: client });
+      }
       if (role === "tag") {
         const pair = new WebSocketPair();
         const [client, server] = Object.values(pair) as [WebSocket, WebSocket];
@@ -2125,12 +2277,72 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return new Response(null, { status: 101, webSocket: client });
     }
 
-    async webSocketMessage(): Promise<void> {
-      // Subscribers are read-only. Ignore client messages.
+    async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+      this.#ensure();
+      const attachment = ws.deserializeAttachment() as { role?: string; pass?: number } | null;
+      // Subscribers are read-only. Ignore their messages.
+      if (attachment?.role === "runner") return this.#poolMessage(ws, message);
+      if (attachment?.role !== "executor" || attachment.pass === undefined) return;
+      const pass = attachment.pass;
+      const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+      const chained = this.#executorChain.then(() => this.#executorFrames(ws, pass, text));
+      this.#executorChain = chained.catch(() => {});
+      await chained;
     }
 
-    async webSocketClose(): Promise<void> {
-      // Hibernation API handles subscriber cleanup.
+    /** Apply the frames in one executor socket message, in order. */
+    async #executorFrames(ws: WebSocket, pass: number, text: string): Promise<void> {
+      const session = this.#sessionRow(pass);
+      const run = this.#loadRun();
+      if (!session || !run || !isLiveSessionState(session.state) || isTerminalStatus(run.status)) {
+        this.#closeSocket(ws, 1008, "stale pass");
+        return;
+      }
+      for (const line of text.split("\n")) {
+        if (line.trim().length === 0) continue;
+        let frame: PassFrame;
+        try {
+          frame = JSON.parse(line) as PassFrame;
+        } catch {
+          continue;
+        }
+        if (await this.#applyFrame(run, pass, session.attempt, frame)) {
+          this.#closeSocket(ws, 1000, "pass ended");
+          return;
+        }
+      }
+    }
+
+    async webSocketClose(ws: WebSocket): Promise<void> {
+      this.#ensure();
+      const attachment = ws.deserializeAttachment() as
+        | { role?: string; pass?: number; instance?: string }
+        | null;
+      if (attachment?.role === "runner") return this.#runnerClosed(attachment.instance);
+      if (attachment?.role !== "executor" || attachment.pass === undefined) return;
+      // The runner went away mid-pass. The session's own watchdog would notice
+      // in time; saying so now starts the next pass sooner.
+      await this.#sessionFailed(attachment.pass, "the runner disconnected");
+    }
+
+    async webSocketError(ws: WebSocket): Promise<void> {
+      return this.webSocketClose(ws);
+    }
+
+    #closeSocket(ws: WebSocket, code: number, reason: string): void {
+      try {
+        ws.close(code, reason);
+      } catch {
+        // Already closed.
+      }
+    }
+
+    /** Executor sockets of this run, live or not yet reaped. */
+    #executorSockets(): WebSocket[] {
+      return this.ctx.getWebSockets().filter((ws) => {
+        const attachment = ws.deserializeAttachment() as { role?: string } | null;
+        return attachment?.role === "executor";
+      });
     }
 
     #broadcast(event: Record<string, unknown>): void {
@@ -2138,6 +2350,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       metaSet(this.#sql, "event_seq", String(seq));
       const message = JSON.stringify({ seq, ...event });
       for (const ws of this.ctx.getWebSockets()) {
+        // Executor sockets carry frames the other way and want none of this.
+        const attachment = ws.deserializeAttachment() as { role?: string } | null;
+        if (attachment?.role === "executor" || attachment?.role === "runner") continue;
         try {
           ws.send(message);
         } catch {
@@ -2531,7 +2746,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
       }
       this.#clearResumeRetry();
-      await this.#replayPass();
+      await this.#replayPass({ requested: true });
     }
 
     /**
@@ -3293,7 +3508,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.#driveDuties();
     }
 
-    async #replayPass(): Promise<void> {
+    async #replayPass(opts: { requested?: boolean } = {}): Promise<void> {
       const run = this.#loadRun();
       if (!run) return;
       if (isTerminalStatus(run.status)) {
@@ -3310,14 +3525,100 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
       const task = registry[run.taskId];
       if (!task) {
-        // Keep a run pending when the deployed registry no longer contains
-        // its task. A later deploy may restore the task.
-        this.#update({ status: "pending-version" });
-        await this.#indexWrite();
+        // A task this Worker does not register may live in an app that serves
+        // it over HTTP. The environment's app registry says which one.
+        const route = await this.#resolveAppTask(run.taskId);
+        if (!route) {
+          // Keep a run pending when nothing serves its task. A later deploy
+          // or app registration may restore it.
+          this.#update({ status: "pending-version" });
+          await this.#indexWrite();
+          return;
+        }
+        await this.#remotePass(run, route, opts.requested === true);
         return;
       }
 
+      // A pass in flight on this object makes a second one a duplicate: the
+      // queue's lease watchdog, a waitpoint completion, and this object's own
+      // alarm can each ask for one while the first is still inside a step,
+      // and the second would run that step again. The flag lives in memory
+      // because a reset is exactly the case where a new pass is right: the
+      // one that was running died with the instance.
+      if (this.#localPass) {
+        // A wake refused here is not dropped: a completion that landed
+        // mid-pass is applied to the memo already, and the pass it asked for
+        // starts when this one yields. A queue re-kick asks for nothing.
+        if (opts.requested) this.#rewakeRequested = true;
+        return;
+      }
+      this.#localPass = true;
+      const abort = new AbortController();
+      this.#passAbort = abort;
+      let rewake = false;
+      try {
+        rewake = await this.#localPassRun(run, task, abort.signal);
+      } finally {
+        this.#localPass = false;
+        if (this.#passAbort === abort) this.#passAbort = undefined;
+      }
+      await this.#afterPass(rewake);
+    }
+
+    /**
+     * Start the pass a finished one owes: one a completion asked for while it
+     * ran, or one its own settle found was already due.
+     */
+    async #afterPass(rewake: boolean): Promise<void> {
+      const requested = this.#rewakeRequested;
+      this.#rewakeRequested = false;
+      if (rewake || requested) await this.#wake();
+    }
+
+    /** Execute one pass in this object, the way every pass ran before apps. */
+    async #localPassRun(
+      run: RunRow,
+      task: TaskDefinition<any, any>,
+      signal: AbortSignal
+    ): Promise<boolean> {
       const who = this.#who();
+      const { pass, attempt, initialMetadata } = this.#openPass(run);
+      const outcome = await executeReplay({
+        run: task.run,
+        payload: await this.#resolve(run.payload),
+        store: await this.#replayMemo(),
+        now: () => this.#now(),
+        // Without a payloads option the hook below refuses values past the
+        // inline limit, so the executor only calls it when one appears.
+        spillThreshold: spill?.threshold ?? MAX_INLINE_BYTES,
+        spillValue: (kind, value) => this.#spill(kind, run.id, value),
+        retry: task.retry,
+        runAttempts: run.runAttempts,
+        runInfo: this.#runInfo(run, who),
+        initialMetadata,
+        env: testEnvOverride(who.env) ?? this.env,
+        signal,
+        warn: (m) => console.warn(`[runmill] run ${run.id}: ${m}`),
+        injectStepFailure: (stepId, attempt) =>
+          stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
+        emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
+        emitSpan: (span) => this.#spanSink(pass, attempt, span),
+        metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
+        emitStreamChunk: (stream, index, data) => this.#streamSink(stream, index, data),
+        emitStreamEnd: (stream, count) => this.#streamEnd(stream, count),
+        createBatch: (args) => this.#createBatch(run, args),
+        readBatchOutcomes: (batchId, query) => this.#readBatchOutcomes(batchId, query),
+        spawnChildren: (items) => this.#spawnChildren(run, items),
+      });
+      return this.#settlePass(run, attempt, outcome);
+    }
+
+    /**
+     * Open one pass: count it, stamp the first start, open the attempt record,
+     * and read the metadata the body starts from. Shared by passes that run
+     * here and passes an app runs.
+     */
+    #openPass(run: RunRow): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
       const pass = Number(metaGet(this.#sql, "pass_count") ?? 0) + 1;
       metaSet(this.#sql, "pass_count", String(pass));
       this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
@@ -3330,138 +3631,165 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const r = raw as Record<string, unknown>;
         initialMetadata[String(r.key)] = String(r.value);
       }
-      const outcome = await executeReplay({
-        run: task.run,
-        payload: await this.#resolve(run.payload),
-        store: await this.#replayMemo(),
-        now: () => this.#now(),
-        // Without a payloads option the hook below refuses values past the
-        // inline limit, so the executor only calls it when one appears.
-        spillThreshold: spill?.threshold ?? MAX_INLINE_BYTES,
-        spillValue: (kind, value) => this.#spill(kind, run.id, value),
-        retry: task.retry,
-        runAttempts: run.runAttempts,
-        runInfo: {
-          id: run.id,
-          taskId: run.taskId,
-          queue: this.#baseQueue() ?? run.taskId,
-          createdAt: run.createdAt,
-          tags: run.tags,
-          idempotencyKey: metaGet(this.#sql, "idem_key"),
-          concurrencyKey: metaGet(this.#sql, "concurrency_key"),
-          rootId: this.#rootRunId(run.id),
-          env: testEnvName(who.env) ?? who.env,
-        },
-        initialMetadata,
-        env: testEnvOverride(who.env) ?? this.env,
-        warn: (m) => console.warn(`[runmill] run ${run.id}: ${m}`),
-        injectStepFailure: (stepId, attempt) =>
-          stepFailureInjector()?.({ env: who.env, taskId: run.taskId, runId: run.id, stepId, attempt }),
-        emitLog: (level, message, dataJson) => this.#logSink(pass, level, message, dataJson),
-        emitSpan: (span) => this.#spanSink(pass, attempt, span),
-        metadataOp: (op, key, valueJson) => this.#metadataSink(op, key, valueJson),
-        emitStreamChunk: (stream, index, data) => this.#streamSink(stream, index, data),
-        emitStreamEnd: (stream, count) => this.#streamEnd(stream, count),
-        createBatch: async ({ batchId, members, waitToken }) => {
-          const target = batchDOName(who.env, batchId);
-          // Streaming happens inside the memoized step, so a batch of any size
-          // leaves the parent holding `{ batchId, total }` and nothing else.
-          // Each append is keyed by ordinal, so a chunk retried after a reset
-          // rewrites the same rows rather than adding members twice.
-          for (let at = 0; at < members.length; at += batchAppendChunk) {
-            const slice = members.slice(at, at + batchAppendChunk);
-            await retryDOCall(() => {
-              const stub = this.#stubFor(target) as BatchStubApi;
-              return stub.appendBatchMembers({
-                env: who.env,
-                batchId,
-                start: at,
-                members: slice,
-              });
-            });
-          }
-          await retryDOCall(() => {
-            const stub = this.#stubFor(target) as BatchStubApi;
-            return stub.sealBatch({
-              env: who.env,
-              batchId,
-              total: members.length,
-              // Only a batch someone is waiting for names a waitpoint. A
-              // fire-and-forget batch still records the run that started it,
-              // so its members carry parentage and a root.
-              parent:
-                waitToken === undefined
-                  ? undefined
-                  : { env: who.env, runId: run.id, token: waitToken },
-              parentRunId: run.id,
-              rootRunId: this.#rootRunId(run.id),
-              clockOffset: this.#clockOffset,
-            });
-          });
-        },
-        readBatchOutcomes: async (batchId, query) =>
-          retryDOCall(() => {
-            const stub = this.#stubFor(batchDOName(who.env, batchId)) as BatchStubApi;
-            return stub.batchOutcomes({
-              env: who.env,
-              batchId,
-              cursor: query.cursor,
-              limit: query.limit,
-            });
-          }),
-        spawnChildren: async (items) => {
-          // Group by target queue shard, then chunk each group past platform
-          // limits. A child carries no concurrency key, so its own idempotency
-          // key routes it: the same child always reaches the same shard, which
-          // keeps that shard's dedup table authoritative for it.
-          const byShard = new Map<string, typeof items>();
-          for (const item of items) {
-            const childTask = registry[item.taskId];
-            if (!childTask) throw new EngineError(`triggerAndWait: unknown task "${item.taskId}"`);
-            const childQueue = childTask.queue ?? item.taskId;
-            const shards = shardsOf(childQueue);
-            const shardKey = queueShardKey(
-              childQueue,
-              shardIndexFor(`child:${item.childRunId}`, shards)
-            );
-            let group = byShard.get(shardKey);
-            if (!group) byShard.set(shardKey, (group = []));
-            group.push(item);
-          }
-          for (const [shardKey, group] of byShard) {
-            const stub = this.#stubFor(queueDOName(who.env, shardKey)) as {
-              enqueueMany(args: Record<string, unknown>): Promise<unknown>;
-            };
-            for (let at = 0; at < group.length; at += SPAWN_CHUNK) {
-              await stub.enqueueMany({
-                env: who.env,
-                queue: shardKey,
-                items: group.slice(at, at + SPAWN_CHUNK).map((item) => ({
-                  taskId: item.taskId,
-                  payload: item.payload,
-                  runId: item.childRunId,
-                  idempotencyKey: `child:${item.childRunId}`,
-                  parent: { env: who.env, runId: run.id, token: `$child:${item.childRunId}` },
-                  // The parent link travels inside `parent`; only the root has
-                  // to be passed down, because a child cannot reach it.
-                  rootRunId: this.#rootRunId(run.id),
-                })),
-              });
-              // Awaited children are recorded here, on the parent itself, so
-              // the listing needs no call back from the queue.
-              for (const item of group.slice(at, at + SPAWN_CHUNK)) {
-                this.#recordChild({
-                  runId: item.childRunId,
-                  taskId: item.taskId,
-                  createdAt: this.#now(),
-                  waited: true,
-                });
-              }
-            }
-          }
-        },
-      });
+      return { pass, attempt, initialMetadata };
+    }
 
+    /** The facts `ctx.run` and `ctx.environment` report, fixed for the run. */
+    #runInfo(run: RunRow, who: ParsedDOName): PassBegin["runInfo"] {
+      return {
+        id: run.id,
+        taskId: run.taskId,
+        queue: this.#baseQueue() ?? run.taskId,
+        createdAt: run.createdAt,
+        tags: run.tags,
+        idempotencyKey: metaGet(this.#sql, "idem_key"),
+        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
+        rootId: this.#rootRunId(run.id),
+        env: testEnvName(who.env) ?? who.env,
+      };
+    }
+
+    /**
+     * Stream the members of one batch into its object and seal it. This is
+     * the side effect the `$spawn` memo guards, so it runs once per batch
+     * however many times the run replays, and each append is keyed by ordinal
+     * so a chunk retried after a reset rewrites the same rows rather than
+     * adding members twice.
+     */
+    async #createBatch(
+      run: RunRow,
+      args: { batchId: BatchId; members: BatchMemberSpec[]; waitToken?: string }
+    ): Promise<void> {
+      const who = this.#who();
+      const { batchId, members, waitToken } = args;
+      const target = batchDOName(who.env, batchId);
+      // Streaming happens inside the memoized step, so a batch of any size
+      // leaves the parent holding `{ batchId, total }` and nothing else.
+      for (let at = 0; at < members.length; at += batchAppendChunk) {
+        const slice = members.slice(at, at + batchAppendChunk);
+        await retryDOCall(() => {
+          const stub = this.#stubFor(target) as BatchStubApi;
+          return stub.appendBatchMembers({
+            env: who.env,
+            batchId,
+            start: at,
+            members: slice,
+          });
+        });
+      }
+      await retryDOCall(() => {
+        const stub = this.#stubFor(target) as BatchStubApi;
+        return stub.sealBatch({
+          env: who.env,
+          batchId,
+          total: members.length,
+          // Only a batch someone is waiting for names a waitpoint. A
+          // fire-and-forget batch still records the run that started it,
+          // so its members carry parentage and a root.
+          parent:
+            waitToken === undefined
+              ? undefined
+              : { env: who.env, runId: run.id, token: waitToken },
+          parentRunId: run.id,
+          rootRunId: this.#rootRunId(run.id),
+          clockOffset: this.#clockOffset,
+        });
+      });
+    }
+
+    /** One page of a settled batch's outcomes, straight from the batch object. */
+    async #readBatchOutcomes(batchId: BatchId, query: BatchOutcomeQuery): Promise<BatchOutcomePageRaw> {
+      const who = this.#who();
+      return retryDOCall(() => {
+        const stub = this.#stubFor(batchDOName(who.env, batchId)) as BatchStubApi;
+        return stub.batchOutcomes({
+          env: who.env,
+          batchId,
+          cursor: query.cursor,
+          limit: query.limit,
+        });
+      });
+    }
+
+    /**
+     * Queue and shard count of a task a child may be started on. A task this
+     * Worker registers answers from its config; a task an app serves answers
+     * from the app's manifest, which is where its queue was declared.
+     */
+    async #childRoute(taskId: string): Promise<{ queue: string; shards: number }> {
+      const local = registry[taskId];
+      if (local) {
+        const queue = local.queue ?? taskId;
+        return { queue, shards: shardsOf(queue) };
+      }
+      const route = await this.#resolveAppTask(taskId);
+      if (!route) throw new EngineError(`triggerAndWait: unknown task "${taskId}"`);
+      return { queue: route.task.queue, shards: route.task.queueConfig?.shards ?? 1 };
+    }
+
+    /**
+     * Enqueue awaited children. Items are grouped by target queue shard, then
+     * chunked past platform limits. A child carries no concurrency key, so its
+     * own idempotency key routes it: the same child always reaches the same
+     * shard, which keeps that shard's dedup table authoritative for it.
+     */
+    async #spawnChildren(
+      run: RunRow,
+      items: Array<{ childRunId: RunId; taskId: string; payload: string }>
+    ): Promise<void> {
+      const who = this.#who();
+      const routes = new Map<string, { queue: string; shards: number }>();
+      const byShard = new Map<string, typeof items>();
+      for (const item of items) {
+        let route = routes.get(item.taskId);
+        if (!route) routes.set(item.taskId, (route = await this.#childRoute(item.taskId)));
+        const shardKey = queueShardKey(
+          route.queue,
+          shardIndexFor(`child:${item.childRunId}`, route.shards)
+        );
+        let group = byShard.get(shardKey);
+        if (!group) byShard.set(shardKey, (group = []));
+        group.push(item);
+      }
+      for (const [shardKey, group] of byShard) {
+        const stub = this.#stubFor(queueDOName(who.env, shardKey)) as {
+          enqueueMany(args: Record<string, unknown>): Promise<unknown>;
+        };
+        for (let at = 0; at < group.length; at += SPAWN_CHUNK) {
+          await stub.enqueueMany({
+            env: who.env,
+            queue: shardKey,
+            items: group.slice(at, at + SPAWN_CHUNK).map((item) => ({
+              taskId: item.taskId,
+              payload: item.payload,
+              runId: item.childRunId,
+              idempotencyKey: `child:${item.childRunId}`,
+              parent: { env: who.env, runId: run.id, token: `$child:${item.childRunId}` },
+              // The parent link travels inside `parent`; only the root has
+              // to be passed down, because a child cannot reach it.
+              rootRunId: this.#rootRunId(run.id),
+            })),
+          });
+          // Awaited children are recorded here, on the parent itself, so
+          // the listing needs no call back from the queue.
+          for (const item of group.slice(at, at + SPAWN_CHUNK)) {
+            this.#recordChild({
+              runId: item.childRunId,
+              taskId: item.taskId,
+              createdAt: this.#now(),
+              waited: true,
+            });
+          }
+        }
+      }
+    }
+
+    /**
+     * Apply what a pass concluded. Returns true when the run needs another
+     * pass right away: a token it parked on had completed while it ran.
+     */
+    async #settlePass(run: RunRow, attempt: number, outcome: ReplayOutcome): Promise<boolean> {
+      const who = this.#who();
       // This pass may not have been the only one.
       //
       // Nothing serializes replay passes: `resume` (ordinary dispatch and the
@@ -3484,7 +3812,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // cancel that lands mid-pass is the same case and was the only one this
       // used to check.
       const settled = this.#loadRun();
-      if (settled && isTerminalStatus(settled.status)) return;
+      if (settled && isTerminalStatus(settled.status)) return false;
 
       const queue = this.#queueStub();
       switch (outcome.type) {
@@ -3499,7 +3827,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             const error = serializeError(err);
             this.#closeAttempt(attempt, error);
             await this.#settleFailed(run, error, outcome.runAttempts);
-            return;
+            return false;
           }
           this.#closeAttempt(attempt);
           // Parents and live subscribers receive the output itself; only the
@@ -3516,15 +3844,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // every `triggerAndWait`, so a fault on the finish used to skip the
           // notify and leave the parent waiting forever.
           await this.#driveDuties();
-          return;
+          return false;
         }
         case "failed":
           this.#closeAttempt(attempt, outcome.error);
           await this.#settleFailed(run, outcome.error, outcome.runAttempts);
-          return;
+          return false;
         case "suspended": {
           const status: RunStatus =
             outcome.reason === "sleep" || outcome.reason === "token" ? "waiting" : "running";
+          let resumeAt = outcome.resumeAt;
+          // A detach asks for another pass at once. One that recorded no new
+          // step since the last detach is an app that cannot make progress,
+          // usually a deadline set inside its own margin, and asking again at
+          // full speed would only burn invocations. Back off instead, and
+          // start over the moment a pass gets somewhere.
+          if (outcome.reason === "detach") {
+            const memoCount = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM memo`).toArray()[0]?.n ?? 0);
+            const last = metaGet(this.#sql, "detach_memo");
+            const streak = last === String(memoCount) ? Number(metaGet(this.#sql, "detach_streak") ?? 0) + 1 : 0;
+            metaSet(this.#sql, "detach_memo", String(memoCount));
+            metaSet(this.#sql, "detach_streak", String(streak));
+            if (streak > 0) {
+              resumeAt = this.#now() + runRetryBackoff(streak);
+              if (streak === 3) {
+                console.warn(
+                  `[runmill] run ${run.id}: the app keeps detaching without completing a step; ` +
+                    `check that its maxRuntime leaves room for one`
+                );
+              }
+            }
+          }
           // Only a body retry ends the attempt. A sleep, a token wait, and a
           // step backoff all happen inside the attempt that is running.
           if (outcome.reason === "run-retry") this.#closeAttempt(attempt, outcome.error);
@@ -3532,44 +3882,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.
           let early: { tokenId: string; result: string } | undefined;
+          // A completion that landed while this pass was still running could
+          // not start a pass of its own, so the run owes it one now.
+          let alreadyDone = false;
           if (outcome.reason === "token" && outcome.key !== undefined) {
             const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === outcome.key);
             const tokenId = entry?.tokenId;
-            if (entry !== undefined && tokenId && isDirectoryToken(tokenId)) {
-              try {
-                const registered = await retryDOCall(() => {
-                  const dir = this.#stubFor(tokenDOName(who.env, tokenId)) as TokenStubApi;
-                  return dir.registerToken({ env: who.env, key: tokenId, runId: run.id });
-                });
-                // A rolling deploy can pair this run with a token object still
-                // running code that returns nothing from registerToken.
-                if (registered?.buffered !== undefined) {
-                  early = { tokenId, result: registered.buffered };
-                }
-              } catch (err) {
-                console.error(`[runmill] token registration "${tokenId}" failed`, err);
-              }
-              // Parking is where a token becomes something a person can act
-              // on, so it is where the environment's directory learns about
-              // it. A token whose buffered completion just arrived is already
-              // finished and leaves the listing instead of entering it.
-              if (early) await this.#unregisterWaitpoint(tokenId);
-              else {
-                await this.#registerWaitpoint({
-                  tokenId,
-                  runId: run.id,
-                  taskId: run.taskId,
-                  createdAt: entry.createdAt,
-                  timeoutAt: entry.resumeAt,
-                });
-              }
-            } else if (entry !== undefined && tokenId?.startsWith("$batch:")) {
-              early = await this.#pullBatchCompletion(tokenId);
+            if (entry !== undefined && entry.status === "completed") {
+              alreadyDone = true;
+            } else if (entry !== undefined && tokenId) {
+              early = await this.#registerParkedToken(run, entry);
             }
           }
-          if (outcome.resumeAt !== undefined) {
+          if (resumeAt !== undefined) {
             // Memo stores virtual time; alarms are real time.
-            const realAt = Math.max(Date.now() + 1, outcome.resumeAt - this.#clockOffset);
+            const realAt = Math.max(Date.now() + 1, resumeAt - this.#clockOffset);
             await this.ctx.storage.setAlarm(realAt);
           }
           await this.#indexWrite();
@@ -3587,7 +3914,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // object and this run is the only place left that holds it.
           if (queue) {
             try {
-              await retryDOCall(() => this.#queueStub()!.release(run.id, outcome.resumeAt));
+              await retryDOCall(() => this.#queueStub()!.release(run.id, resumeAt));
             } catch (err) {
               console.error(`[runmill] slot release for ${run.id} failed`, err);
             }
@@ -3596,7 +3923,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // after the slot release, so it takes the same path as a completion
           // that arrives later.
           if (early) {
-            const taken = await this.completeWaitpoint(early.tokenId, early.result);
+            // Applied to the memo here rather than through `completeWaitpoint`,
+            // whose wake would be refused while this pass is still yielding.
+            // The pass it owes starts once this one returns.
+            const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
+            if (taken) alreadyDone = true;
             // Only a batch completion this run collected for itself leaves the
             // batch still believing it owes a wake, and only the run that
             // consumed the entry can say so.
@@ -3604,9 +3935,1006 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               await this.#ackBatchWake(early.tokenId);
             }
           }
-          return;
+          return alreadyDone;
         }
       }
+      return false;
+    }
+
+    /**
+     * Make a parked token reachable: register the run with the token object,
+     * which is how `wait.complete(id)` finds it, and list the token in the
+     * environment's directory. Returns a completion that had already arrived
+     * and was buffered, which the caller applies. Called where a pass parks
+     * on the token and where an app pass stays resident on it.
+     */
+    async #registerParkedToken(
+      run: RunRow,
+      entry: MemoEntry
+    ): Promise<{ tokenId: string; result: string } | undefined> {
+      const who = this.#who();
+      const tokenId = entry.tokenId;
+      if (!tokenId) return undefined;
+      if (isDirectoryToken(tokenId)) {
+        let early: { tokenId: string; result: string } | undefined;
+        try {
+          const registered = await retryDOCall(() => {
+            const dir = this.#stubFor(tokenDOName(who.env, tokenId)) as TokenStubApi;
+            return dir.registerToken({ env: who.env, key: tokenId, runId: run.id });
+          });
+          // A rolling deploy can pair this run with a token object still
+          // running code that returns nothing from registerToken.
+          if (registered?.buffered !== undefined) {
+            early = { tokenId, result: registered.buffered };
+          }
+        } catch (err) {
+          console.error(`[runmill] token registration "${tokenId}" failed`, err);
+        }
+        // Parking is where a token becomes something a person can act on, so
+        // it is where the environment's directory learns about it. A token
+        // whose buffered completion just arrived is already finished and
+        // leaves the listing instead of entering it.
+        if (early) await this.#unregisterWaitpoint(tokenId);
+        else {
+          await this.#registerWaitpoint({
+            tokenId,
+            runId: run.id,
+            taskId: run.taskId,
+            createdAt: entry.createdAt,
+            timeoutAt: entry.resumeAt,
+          });
+        }
+        return early;
+      }
+      if (tokenId.startsWith("$batch:")) return this.#pullBatchCompletion(tokenId);
+      return undefined;
+    }
+
+    /** Hand a result to every poll parked on a memo key. Reports whether any was. */
+    #resolveWaiters(key: string, result: WaitPollResult): boolean {
+      const list = this.#waiters.get(key);
+      if (!list || list.length === 0) return false;
+      this.#waiters.delete(key);
+      for (const resolve of list) resolve(result);
+      return true;
+    }
+
+    /** Tell every parked poll to stop: the pass they belong to is over. */
+    #detachWaiters(): void {
+      for (const key of [...this.#waiters.keys()]) {
+        this.#resolveWaiters(key, { state: "detach" });
+      }
+    }
+
+    /**
+     * A resident app pass asking whether the wait under `key` is over. Answers
+     * at once for a settled entry, and otherwise holds the call until a
+     * completion lands or `timeoutMs` passes, in which case the app polls
+     * again. Holding the call is what lets a completion reach the pass within
+     * the same second, without the app spinning.
+     */
+    async passAwaitWait(args: {
+      pass: number;
+      ticket: string;
+      key: string;
+      timeoutMs?: number;
+    }): Promise<WaitPollResult> {
+      this.#assertRole("run", "passAwaitWait");
+      this.#ensure();
+      const run = this.#checkTicket(args.pass, args.ticket);
+      // The poll is its own request and can arrive ahead of the frame that
+      // records the wait, which is still in the pass's response stream. An
+      // entry this object has not seen yet is held like a pending one; the
+      // frame lands in the meantime, and a completion or the timeout answers.
+      const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === args.key);
+      if (entry?.status === "completed") {
+        return {
+          state: "completed",
+          result: entry.result === undefined ? undefined : await this.#resolve(entry.result),
+        };
+      }
+      if (entry?.status === "failed") {
+        return {
+          state: "failed",
+          error: entry.error ?? { name: "WaitpointTimeoutError", message: "waitpoint timed out" },
+        };
+      }
+      if (isTerminalStatus(run.status)) return { state: "detach" };
+      const timeoutMs = Math.min(Math.max(args.timeoutMs ?? 25_000, 1_000), 25_000);
+      return new Promise<WaitPollResult>((resolve) => {
+        const list = this.#waiters.get(args.key) ?? [];
+        const settle = (result: WaitPollResult) => {
+          clearTimeout(timer);
+          resolve(result);
+        };
+        const timer = setTimeout(() => {
+          const current = this.#waiters.get(args.key);
+          if (current) {
+            const at = current.indexOf(settle);
+            if (at >= 0) current.splice(at, 1);
+          }
+          resolve({ state: "pending" });
+        }, timeoutMs);
+        list.push(settle);
+        this.#waiters.set(args.key, list);
+      });
+    }
+
+    // App-hosted passes
+    //
+    // A task an app serves runs each pass as one HTTP request from this
+    // object to the app's route. The app streams frames back, and every frame
+    // lands in the same tables a pass run here writes, so nothing downstream
+    // can tell the two apart. What follows is the session bookkeeping around
+    // that request: dispatch, liveness, loss, and the ticket the app presents
+    // when it needs an answer from this object.
+
+    /** Where an app-hosted task lives, from the environment's app registry. */
+    async #resolveAppTask(taskId: string): Promise<AppTaskRoute | undefined> {
+      const who = this.#who();
+      try {
+        return await retryDOCall(() =>
+          (this.#stubFor(appsDOName(who.env)) as AppsStubApi).resolveAppTask({
+            env: who.env,
+            taskId,
+          })
+        );
+      } catch (err) {
+        console.error(`[runmill] run ${who.key}: app registry lookup for "${taskId}" failed`, err);
+        return undefined;
+      }
+    }
+
+    #sessionRow(pass?: number): SessionRow | undefined {
+      const rows =
+        pass === undefined
+          ? this.#sql.exec(`SELECT * FROM run_session ORDER BY pass DESC LIMIT 1`).toArray()
+          : this.#sql.exec(`SELECT * FROM run_session WHERE pass = ?`, pass).toArray();
+      const r = rows[0] as Record<string, unknown> | undefined;
+      return r === undefined ? undefined : sessionFromRow(r);
+    }
+
+    #sessionRows(): SessionRow[] {
+      return this.#sql
+        .exec(`SELECT * FROM run_session ORDER BY pass`)
+        .toArray()
+        .map((r) => sessionFromRow(r as Record<string, unknown>));
+    }
+
+    /** The public view of the latest session, for snapshots. */
+    #sessionInfo(): RunSessionInfo | undefined {
+      const s = this.#sessionRow();
+      if (!s) return undefined;
+      const { ticket: _ticket, ...info } = s;
+      return info;
+    }
+
+    #markSession(
+      pass: number,
+      patch: { state: RunSessionState; endedAt?: number; error?: string }
+    ): void {
+      // Whatever the pass was polling for, the pass is over.
+      this.#detachWaiters();
+      const before = this.#sessionRow(pass);
+      // Only a live session moves to a terminal state, so a late abort cannot
+      // overwrite the loss the watchdog already recorded.
+      this.#sql.exec(
+        `UPDATE run_session SET state = ?, ended_at = COALESCE(?, ended_at), error = COALESCE(?, error)
+           WHERE pass = ? AND state IN ('dispatching', 'queued', 'attached')`,
+        patch.state,
+        patch.endedAt ?? null,
+        patch.error ?? null,
+        pass
+      );
+      // A pass the pool placed or is holding gives its place back.
+      if (before && isLiveSessionState(before.state) && before.appUrl.startsWith(CONNECT_URL_PREFIX)) {
+        const who = this.#who();
+        this.ctx.waitUntil(
+          retryDOCall(() =>
+            (this.#stubFor(poolDOName(who.env)) as PoolStubApi).poolRelease({ env: who.env, runId: who.key as RunId })
+          ).catch((err) => console.warn(`[runmill] pool release for ${who.key} failed`, err))
+        );
+      }
+    }
+
+    /**
+     * The session a new pass must not duplicate: one still dispatching or
+     * attached and heard from inside the grace. One past the grace is lost,
+     * and is recorded as such here so the caller may replace it.
+     */
+    #activeSession(): SessionRow | undefined {
+      const s = this.#sessionRow();
+      if (!s || !isLiveSessionState(s.state)) return undefined;
+      const now = this.#now();
+      if (s.lastSeenAt + this.#sessionGrace(s) > now) return s;
+      this.#passAbort?.abort();
+      this.#passAbort = undefined;
+      this.#markSession(s.pass, {
+        state: "lost",
+        endedAt: now,
+        error: `no frames from the app for ${Math.round((now - s.lastSeenAt) / 1000)}s`,
+      });
+      return undefined;
+    }
+
+    /**
+     * How long a session may go silent. A pass waiting at the pool for a
+     * runner is silent by nature, so it gets a long leash and re-asks the
+     * pool when it runs out, which costs one call and changes nothing.
+     */
+    #sessionGrace(s: SessionRow): number {
+      return s.state === "queued" ? sessionGraceMs * 20 : sessionGraceMs;
+    }
+
+    /** Dispatch one pass to the app that serves this run's task. */
+    async #remotePass(run: RunRow, route: AppTaskRoute, requested: boolean): Promise<void> {
+      if (this.#activeSession()) {
+        if (requested) this.#rewakeRequested = true;
+        return;
+      }
+      const who = this.#who();
+      const { pass, attempt } = this.#openPass(run);
+      const ticket = newTicket();
+      const now = this.#now();
+      this.#sql.exec(
+        `INSERT INTO run_session (pass, attempt, ticket, app, app_url, state, dispatched_at, last_seen_at)
+           VALUES (?, ?, ?, ?, ?, 'dispatching', ?, ?)`,
+        pass,
+        attempt,
+        ticket,
+        route.app,
+        route.url,
+        now,
+        now
+      );
+      if (route.url.startsWith(CONNECT_URL_PREFIX)) {
+        // The app's runners dial in. Ask the pool for one; the runner then
+        // opens an executor socket to this object and the pass runs over it.
+        await this.#poolDispatch(run, pass, ticket);
+        this.#sessionAlarmAt = undefined;
+        await this.#armSessionWatchdog(now);
+        return;
+      }
+      const begin = await this.#buildBegin(run, this.#sessionRow(pass)!);
+      const abort = new AbortController();
+      this.#passAbort = abort;
+      // The request is not awaited: it lasts as long as the pass, and the
+      // caller is the queue's dispatch or this object's own alarm, neither of
+      // which should wait on a task body. `waitUntil` keeps this object alive
+      // for the duration, which is what holding the request costs.
+      this.ctx.waitUntil(this.#drivePass(run, route, pass, attempt, begin, abort));
+      this.#sessionAlarmAt = undefined;
+      await this.#armSessionWatchdog(now);
+    }
+
+    /** Everything a pass needs, read from this object's storage. */
+    async #buildBegin(run: RunRow, session: SessionRow): Promise<PassBegin> {
+      const who = this.#who();
+      const initialMetadata: Record<string, string> = {};
+      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+        const r = raw as Record<string, unknown>;
+        initialMetadata[String(r.key)] = String(r.value);
+      }
+      return {
+        version: 1,
+        runId: run.id,
+        pass: session.pass,
+        attempt: session.attempt,
+        ticket: session.ticket,
+        taskId: run.taskId,
+        payload: await this.#resolve(run.payload),
+        memo: (await this.#replayMemo()).all(),
+        runAttempts: run.runAttempts,
+        runInfo: this.#runInfo(run, who),
+        initialMetadata,
+        now: this.#now(),
+      };
+    }
+
+    /**
+     * Ask the environment's pool for a connected runner. One with room takes
+     * the pass now; otherwise the pass waits at the pool, and the session says
+     * so, until capacity frees or a runner connects.
+     */
+    async #poolDispatch(run: RunRow, pass: number, ticket: string): Promise<void> {
+      const who = this.#who();
+      let result: PoolAssignment;
+      try {
+        result = await retryDOCall(() =>
+          (this.#stubFor(poolDOName(who.env)) as PoolStubApi).poolAssign({
+            env: who.env,
+            runId: run.id,
+            pass,
+            ticket,
+            taskId: run.taskId,
+          })
+        );
+      } catch (err) {
+        await this.#sessionFailed(pass, `the runner pool could not be reached: ${err instanceof Error ? err.message : err}`);
+        return;
+      }
+      if (result.assigned) {
+        this.#sql.exec(`UPDATE run_session SET instance = ? WHERE pass = ?`, result.instance, pass);
+        return;
+      }
+      this.#sql.exec(
+        `UPDATE run_session SET state = 'queued', error = ? WHERE pass = ? AND state = 'dispatching'`,
+        result.reason,
+        pass
+      );
+    }
+
+    /** The pool reports that the runner holding this pass disconnected. */
+    async runnerGone(args: { pass: number; instance: string }): Promise<void> {
+      this.#assertRole("run", "runnerGone");
+      this.#ensure();
+      const session = this.#sessionRow(args.pass);
+      if (!session || session.instance !== args.instance) return;
+      await this.#sessionFailed(args.pass, `runner ${args.instance} disconnected`);
+    }
+
+    /** Make the pass request and apply every frame the app streams back. */
+    async #drivePass(
+      run: RunRow,
+      route: AppTaskRoute,
+      pass: number,
+      attempt: number,
+      begin: PassBegin,
+      abort: AbortController
+    ): Promise<void> {
+      const who = this.#who();
+      const body = JSON.stringify(begin);
+      const secret = protocolSecret(this.env as Record<string, unknown>);
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+        accept: FRAME_CONTENT_TYPE,
+        [HEADERS.signature]: await signPayload(secret, body),
+        [HEADERS.run]: run.id,
+        [HEADERS.pass]: String(pass),
+        [HEADERS.env]: who.env,
+      };
+      if (route.bypass) headers[VERCEL_BYPASS_HEADER] = route.bypass;
+      let outcomeSeen = false;
+      try {
+        const res = await appFetch(route.url, { method: "POST", headers, body, signal: abort.signal });
+        if (!res.ok || !res.body) {
+          const text = res.body ? (await res.text().catch(() => "")).slice(0, 300) : "";
+          await this.#sessionFailed(pass, `the app answered ${res.status}${text ? `: ${text}` : ""}`);
+          return;
+        }
+        for await (const frame of readFrames(res.body)) {
+          const session = this.#sessionRow(pass);
+          if (!session || !isLiveSessionState(session.state)) break;
+          if (await this.#applyFrame(run, pass, attempt, frame)) {
+            outcomeSeen = true;
+            break;
+          }
+        }
+        if (!outcomeSeen) {
+          try {
+            await res.body.cancel();
+          } catch {
+            // Already closed by the app, which is the case being handled.
+          }
+          await this.#sessionFailed(pass, "the app closed the pass without reporting an outcome");
+        }
+      } catch (err) {
+        if (abort.signal.aborted) {
+          this.#markSession(pass, { state: "ended", endedAt: this.#now() });
+          return;
+        }
+        await this.#sessionFailed(pass, err instanceof Error ? err.message : String(err));
+      } finally {
+        if (this.#passAbort === abort) this.#passAbort = undefined;
+      }
+    }
+
+    /**
+     * Record that a pass request did not produce an outcome and arm the retry.
+     * A session that had attached is `lost`; one that never did is `failed`.
+     * The run keeps its slot: the queue item stays executing, and the alarm
+     * armed here brings the run back through `#wake` for another pass.
+     */
+    async #sessionFailed(pass: number, error: string): Promise<void> {
+      const session = this.#sessionRow(pass);
+      if (!session || !isLiveSessionState(session.state)) return;
+      const state: RunSessionState = session.state === "attached" ? "lost" : "failed";
+      this.#markSession(pass, { state, endedAt: this.#now(), error });
+      console.warn(`[runmill] run ${this.#who().key}: app pass ${pass} ${state}: ${error}`);
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) return;
+      const failures = Number(metaGet(this.#sql, "session_failures") ?? 0) + 1;
+      metaSet(this.#sql, "session_failures", String(failures));
+      await this.#armAlarmAt(Date.now() + runRetryBackoff(failures));
+    }
+
+    /**
+     * Apply one frame from the app. Returns true when it was the outcome,
+     * which ends the pass.
+     */
+    async #applyFrame(run: RunRow, pass: number, attempt: number, frame: PassFrame): Promise<boolean> {
+      const now = this.#now();
+      this.#sql.exec(`UPDATE run_session SET last_seen_at = ? WHERE pass = ?`, now, pass);
+      await this.#armSessionWatchdog(now);
+      this.#renewLease(run);
+      switch (frame.t) {
+        case "hello":
+          this.#sql.exec(
+            `UPDATE run_session SET state = 'attached', attached_at = COALESCE(attached_at, ?),
+               deployment_id = COALESCE(?, deployment_id), region = COALESCE(?, region),
+               instance = COALESCE(?, instance)
+             WHERE pass = ? AND state IN ('dispatching', 'queued')`,
+            now,
+            frame.deploymentId ?? null,
+            frame.region ?? null,
+            frame.instance ?? null,
+            pass
+          );
+          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'session_failures'`);
+          return false;
+        case "step": {
+          const entry: MemoEntry = { ...frame.entry };
+          // The app's view of an entry can be older than this object's: a
+          // completion that landed while the pass ran settled the entry here
+          // before the app reached the wait and reported it pending. The
+          // settled row stays; the app learns of it when it polls or parks.
+          if (entry.status === "pending") {
+            const current = this.#sql
+              .exec(`SELECT status FROM memo WHERE key = ?`, entry.key)
+              .toArray()[0] as { status: string } | undefined;
+            if (current !== undefined && current.status !== "pending") return false;
+          }
+          if (entry.result !== undefined) {
+            try {
+              entry.result = await this.#spill("step", run.id, entry.result);
+            } catch (err) {
+              // A result the engine cannot store fails the run, as it does for
+              // a pass run here. The app is told by the request closing.
+              this.#passAbort?.abort();
+              this.#markSession(pass, { state: "ended", endedAt: now });
+              await this.#settlePass(run, attempt, {
+                type: "failed",
+                error: serializeError(err),
+                aborted: false,
+                runAttempts: run.runAttempts,
+              });
+              return true;
+            }
+          }
+          new SqliteMemoStore(this.#sql).put(entry);
+          return false;
+        }
+        case "span":
+          this.#spanSink(pass, attempt, frame.span);
+          return false;
+        case "log":
+          this.#logSink(pass, frame.level, frame.message, frame.data);
+          return false;
+        case "metadata":
+          this.#metadataSink(frame.op, frame.key, frame.value);
+          return false;
+        case "stream":
+          this.#streamSink(frame.stream, frame.index, frame.data);
+          return false;
+        case "stream-end":
+          this.#streamEnd(frame.stream, frame.count);
+          return false;
+        case "heartbeat":
+          return false;
+        case "waiting": {
+          // The pass is staying alive inside a wait. The run reads as waiting,
+          // and a token it waits on is registered now, the way a parked pass
+          // registers it, so a completion can find this run.
+          const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === frame.key);
+          if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
+            const early = await this.#registerParkedToken(run, entry);
+            if (early) {
+              const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
+              if (taken && early.tokenId.startsWith("$batch:")) await this.#ackBatchWake(early.tokenId);
+              this.#resolveWaiters(entry.key, { state: "completed", result: early.result });
+            }
+          }
+          this.#update({ status: "waiting" });
+          await this.#indexWrite();
+          return false;
+        }
+        case "resumed":
+          this.#update({ status: "running" });
+          await this.#indexWrite();
+          return false;
+        case "outcome": {
+          this.#markSession(pass, { state: "ended", endedAt: now });
+          const rewake = await this.#settlePass(run, attempt, frame.outcome);
+          await this.#afterPass(rewake);
+          return true;
+        }
+        default:
+          return false;
+      }
+    }
+
+    /**
+     * Keep the queue's lease on this run fresh while an app pass runs, so the
+     * lease watchdog does not re-kick a run that is simply taking its time.
+     * Renewed at a third of the lease, which is often enough to stay well
+     * ahead of it and rare enough to cost nothing.
+     */
+    #renewLease(run: RunRow): void {
+      const now = this.#now();
+      const lease = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
+      if (now - this.#leaseRenewedAt < lease / 3) return;
+      this.#leaseRenewedAt = now;
+      const queue = this.#queueStub();
+      if (!queue) return;
+      this.ctx.waitUntil(
+        retryDOCall(() => this.#queueStub()!.renew(run.id)).catch((err) => {
+          console.warn(`[runmill] lease renewal for ${run.id} failed`, err);
+        })
+      );
+    }
+
+    /**
+     * Arm the alarm that notices a silent session. Re-armed at most once per
+     * half grace, so a busy stream does not write the alarm on every frame.
+     */
+    async #armSessionWatchdog(nowVirtual: number): Promise<void> {
+      const due = nowVirtual + sessionGraceMs;
+      if (this.#sessionAlarmAt !== undefined && due < this.#sessionAlarmAt + sessionGraceMs / 2) return;
+      this.#sessionAlarmAt = due;
+      await this.#armAlarmAt(due - this.#clockOffset);
+    }
+
+    /**
+     * Alarm-side check of the live session. Returns true when the alarm was
+     * for a session that is still healthy, in which case there is nothing
+     * else for the run's alarm to do. A session past its grace is marked lost
+     * and the caller goes on to start another pass.
+     */
+    async #sessionWatchdog(): Promise<boolean> {
+      const session = this.#sessionRow();
+      if (!session || !isLiveSessionState(session.state)) return false;
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) return false;
+      const now = this.#now();
+      if (session.lastSeenAt + this.#sessionGrace(session) > now) {
+        this.#sessionAlarmAt = undefined;
+        await this.#armSessionWatchdog(session.lastSeenAt);
+        return true;
+      }
+      this.#passAbort?.abort();
+      this.#passAbort = undefined;
+      this.#markSession(session.pass, {
+        state: "lost",
+        endedAt: now,
+        error: `no frames from the app for ${Math.round((now - session.lastSeenAt) / 1000)}s`,
+      });
+      console.warn(`[runmill] run ${run.id}: app pass ${session.pass} lost; dispatching again`);
+      return false;
+    }
+
+    /** The run behind a live pass ticket, or a refusal the app can act on. */
+    #checkTicket(pass: number, ticket: string): RunRow {
+      const session = this.#sessionRow(pass);
+      if (!session || session.ticket !== ticket || !isLiveSessionState(session.state)) {
+        throw new EngineError(
+          `stale pass ticket: pass ${pass} is not the run's live session. Stop this pass; the engine has started another.`
+        );
+      }
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) {
+        throw new EngineError("stale pass ticket: the run is no longer executing");
+      }
+      this.#sql.exec(`UPDATE run_session SET last_seen_at = ? WHERE pass = ?`, this.#now(), pass);
+      return run;
+    }
+
+    /** `triggerAndWait` from an app pass: enqueue the children it minted. */
+    async passSpawnChildren(args: {
+      pass: number;
+      ticket: string;
+      items: Array<{ childRunId: RunId; taskId: string; payload: string }>;
+    }): Promise<void> {
+      this.#assertRole("run", "passSpawnChildren");
+      this.#ensure();
+      const run = this.#checkTicket(args.pass, args.ticket);
+      await this.#spawnChildren(run, args.items);
+    }
+
+    /** `batchTriggerAndWait` and `batchTrigger` from an app pass. */
+    async passCreateBatch(args: {
+      pass: number;
+      ticket: string;
+      batchId: BatchId;
+      members: BatchMemberSpec[];
+      waitToken?: string;
+    }): Promise<void> {
+      this.#assertRole("run", "passCreateBatch");
+      this.#ensure();
+      const run = this.#checkTicket(args.pass, args.ticket);
+      await this.#createBatch(run, {
+        batchId: args.batchId,
+        members: args.members,
+        waitToken: args.waitToken,
+      });
+    }
+
+    /** One page of a settled batch's outcomes, read from an app pass. */
+    async passBatchOutcomes(args: {
+      pass: number;
+      ticket: string;
+      batchId: BatchId;
+      cursor?: number;
+      limit?: number;
+    }): Promise<BatchOutcomePageRaw> {
+      this.#assertRole("run", "passBatchOutcomes");
+      this.#ensure();
+      this.#checkTicket(args.pass, args.ticket);
+      return this.#readBatchOutcomes(args.batchId, { cursor: args.cursor, limit: args.limit });
+    }
+
+    // Runner pool methods
+    //
+    // Runners that dial in hold a control socket here. The pool knows what
+    // each one serves and how many passes it has, places a pass on the least
+    // loaded runner with room, and keeps the passes nobody had room for until
+    // capacity frees or a runner connects.
+
+    #poolInstances(): RunnerInstance[] {
+      // A row whose socket is gone belongs to a runner that died while this
+      // object was away. Drop it, and its assignments with it.
+      const live = new Set<string>();
+      for (const ws of this.ctx.getWebSockets("runner")) {
+        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
+        if (attachment?.instance) live.add(attachment.instance);
+      }
+      const rows = this.#sql.exec(`SELECT * FROM pool_instance`).toArray() as Array<Record<string, unknown>>;
+      const instances: RunnerInstance[] = [];
+      const now = this.#now();
+      for (const r of rows) {
+        const instance = String(r.instance);
+        if (!live.has(instance) || Number(r.last_seen_at) + RUNNER_SILENCE_MS < now) {
+          this.#forgetRunner(instance);
+          continue;
+        }
+        const inFlight = Number(
+          this.#sql.exec(`SELECT COUNT(*) AS n FROM pool_assignment WHERE instance = ?`, instance).toArray()[0]?.n ?? 0
+        );
+        instances.push({
+          instance,
+          app: String(r.app),
+          capacity: Number(r.capacity),
+          inFlight,
+          tasks: JSON.parse(String(r.tasks)) as string[],
+          sdk: r.sdk === null ? undefined : String(r.sdk),
+          connectedAt: Number(r.connected_at),
+        });
+      }
+      return instances;
+    }
+
+    /** Drop a runner and everything it held. Its runs learn through their watchdogs. */
+    #forgetRunner(instance: string): void {
+      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, instance);
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, instance);
+      const socket = this.#runnerSocket(instance);
+      if (socket) this.#closeSocket(socket, 1011, "forgotten");
+    }
+
+    #runnerSocket(instance: string): WebSocket | undefined {
+      return this.ctx.getWebSockets("runner").find((ws) => {
+        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
+        return attachment?.instance === instance;
+      });
+    }
+
+    /** Place a pass on a runner, or record it as waiting. */
+    #place(
+      runId: RunId,
+      pass: number,
+      ticket: string,
+      taskId: string,
+      instances: RunnerInstance[]
+    ): PoolAssignment {
+      const who = this.#who();
+      const able = instances.filter((i) => i.tasks.includes(taskId));
+      if (able.length === 0) {
+        return { assigned: false, queued: true, reason: `no connected runner serves task "${taskId}"` };
+      }
+      const room = able
+        .filter((i) => i.inFlight < i.capacity)
+        .sort((a, b) => a.inFlight / a.capacity - b.inFlight / b.capacity || a.inFlight - b.inFlight);
+      const message: PoolMessage = { t: "assign", runId, pass, ticket, taskId, env: who.env };
+      for (const pick of room) {
+        const socket = this.#runnerSocket(pick.instance);
+        if (socket === undefined) {
+          this.#forgetRunner(pick.instance);
+          continue;
+        }
+        try {
+          socket.send(JSON.stringify(message));
+        } catch {
+          // The socket died between the look and the send. Forget the runner
+          // and give the pass to the next one.
+          this.#forgetRunner(pick.instance);
+          continue;
+        }
+        this.#sql.exec(
+          `INSERT INTO pool_assignment (run_id, instance, pass, assigned_at) VALUES (?, ?, ?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET instance = excluded.instance, pass = excluded.pass, assigned_at = excluded.assigned_at`,
+          runId,
+          pick.instance,
+          pass,
+          this.#now()
+        );
+        pick.inFlight += 1;
+        return { assigned: true, instance: pick.instance };
+      }
+      return {
+        assigned: false,
+        queued: true,
+        reason: `every runner serving task "${taskId}" is at capacity`,
+      };
+    }
+
+    /** A run asking for a runner to take one pass. */
+    async poolAssign(args: {
+      env: string;
+      runId: RunId;
+      pass: number;
+      ticket: string;
+      taskId: string;
+    }): Promise<PoolAssignment> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "pool", key: "hub" });
+      this.#assertRole("pool", "poolAssign");
+      // A run asking again replaces whatever it asked for before.
+      this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, args.runId);
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE run_id = ?`, args.runId);
+      const result = this.#place(args.runId, args.pass, args.ticket, args.taskId, this.#poolInstances());
+      if (!result.assigned) {
+        this.#sql.exec(
+          `INSERT INTO pool_waiting (run_id, pass, ticket, task_id, queued_at) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(run_id) DO UPDATE SET pass = excluded.pass, ticket = excluded.ticket, task_id = excluded.task_id, queued_at = excluded.queued_at`,
+          args.runId,
+          args.pass,
+          args.ticket,
+          args.taskId,
+          this.#now()
+        );
+      }
+      return result;
+    }
+
+    /** A pass ended, however it ended. Its place goes to whoever waits. */
+    async poolRelease(args: { env: string; runId: RunId }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "pool", key: "hub" });
+      this.#assertRole("pool", "poolRelease");
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE run_id = ?`, args.runId);
+      this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, args.runId);
+      this.#dispatchWaiting();
+    }
+
+    async listRunners(args: { env: string }): Promise<RunnerInstance[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "pool", key: "hub" });
+      this.#assertRole("pool", "listRunners");
+      return this.#poolInstances();
+    }
+
+    /** Hand waiting passes to runners with room, oldest first. */
+    #dispatchWaiting(): void {
+      const instances = this.#poolInstances();
+      const waiting = this.#sql
+        .exec(`SELECT * FROM pool_waiting ORDER BY queued_at`)
+        .toArray() as Array<Record<string, unknown>>;
+      for (const w of waiting) {
+        const result = this.#place(
+          String(w.run_id) as RunId,
+          Number(w.pass),
+          String(w.ticket),
+          String(w.task_id),
+          instances
+        );
+        if (result.assigned) this.#sql.exec(`DELETE FROM pool_waiting WHERE run_id = ?`, String(w.run_id));
+      }
+    }
+
+    async #poolMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+      if (this.#who().role !== "pool") return;
+      const text = typeof message === "string" ? message : new TextDecoder().decode(message);
+      let parsed: RunnerMessage;
+      try {
+        parsed = JSON.parse(text) as RunnerMessage;
+      } catch {
+        return;
+      }
+      if (parsed.t === "heartbeat") {
+        const attachment = ws.deserializeAttachment() as { instance?: string } | null;
+        if (attachment?.instance) {
+          this.#sql.exec(
+            `UPDATE pool_instance SET last_seen_at = ? WHERE instance = ?`,
+            this.#now(),
+            attachment.instance
+          );
+        }
+        return;
+      }
+      if (parsed.t !== "register") return;
+      if (!parsed.instance || !parsed.app || !Array.isArray(parsed.tasks)) {
+        const error: PoolMessage = { t: "error", message: "register needs an instance, an app, and tasks" };
+        ws.send(JSON.stringify(error));
+        return;
+      }
+      const capacity = Math.max(1, Math.floor(Number(parsed.capacity) || 1));
+      // A reconnecting runner with the same instance id replaces its old row
+      // and drops whatever the old socket was assigned: those passes died
+      // with the old process, and their runs are finding that out.
+      const previous = this.#runnerSocket(parsed.instance);
+      if (previous && previous !== ws) this.#closeSocket(previous, 1000, "replaced by a new connection");
+      ws.serializeAttachment({ role: "runner", instance: parsed.instance });
+      this.#sql.exec(
+        `INSERT INTO pool_instance (instance, app, capacity, tasks, sdk, connected_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(instance) DO UPDATE SET app = excluded.app, capacity = excluded.capacity, tasks = excluded.tasks, sdk = excluded.sdk, connected_at = excluded.connected_at, last_seen_at = excluded.last_seen_at`,
+        parsed.instance,
+        parsed.app,
+        capacity,
+        JSON.stringify(parsed.tasks),
+        parsed.sdk ?? null,
+        this.#now(),
+        this.#now()
+      );
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, parsed.instance);
+      const registered: PoolMessage = { t: "registered", instance: parsed.instance };
+      ws.send(JSON.stringify(registered));
+      this.#dispatchWaiting();
+    }
+
+    /** A runner's control socket closed. Its passes are lost; tell their runs. */
+    async #runnerClosed(instance: string | undefined): Promise<void> {
+      if (this.#who().role !== "pool" || !instance) return;
+      // Another socket may already carry this instance id: a reconnect that
+      // registered before the old socket's close arrived.
+      if (this.#runnerSocket(instance)) return;
+      const who = this.#who();
+      const held = this.#sql
+        .exec(`SELECT run_id, pass FROM pool_assignment WHERE instance = ?`, instance)
+        .toArray() as Array<{ run_id: string; pass: number }>;
+      this.#sql.exec(`DELETE FROM pool_assignment WHERE instance = ?`, instance);
+      this.#sql.exec(`DELETE FROM pool_instance WHERE instance = ?`, instance);
+      for (const row of held) {
+        this.ctx.waitUntil(
+          retryDOCall(() =>
+            (this.#stubFor(runDOName(who.env, String(row.run_id) as RunId)) as RunnerGoneStubApi).runnerGone({
+              pass: Number(row.pass),
+              instance,
+            })
+          ).catch(() => {})
+        );
+      }
+      this.#dispatchWaiting();
+    }
+
+    // App registry methods
+
+    /**
+     * Record an app and the tasks it serves. A task id belongs to one app per
+     * environment, and the check is here because this object is the only
+     * place that sees every app. A registration that changes nothing is
+     * reported as such so a caller can skip the queue and schedule fan-out.
+     */
+    async registerApp(args: {
+      env: string;
+      manifest: AppManifest;
+      bypass?: string;
+    }): Promise<{ changed: boolean }> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "apps", key: "hub" });
+      this.#assertRole("apps", "registerApp");
+      const manifest = args.manifest;
+      if (!manifest.app || !manifest.url) throw new EngineError("app manifest needs a name and a url");
+      for (const row of this.#appRows()) {
+        if (row.app === manifest.app) continue;
+        for (const task of row.tasks) {
+          if (manifest.tasks.some((t) => t.id === task.id)) {
+            throw new EngineError(
+              `task "${task.id}" is already served by app "${row.app}"; a task id belongs to one app`
+            );
+          }
+        }
+      }
+      if (registry[manifest.tasks.find((t) => registry[t.id] !== undefined)?.id ?? ""]) {
+        const clash = manifest.tasks.find((t) => registry[t.id] !== undefined)!;
+        throw new EngineError(
+          `task "${clash.id}" is registered in this Worker; an app cannot serve it too`
+        );
+      }
+      const stored = JSON.stringify(manifest);
+      const existing = this.#sql
+        .exec(`SELECT manifest, bypass FROM app_registry WHERE name = ?`, manifest.app)
+        .toArray()[0] as { manifest: string; bypass: string | null } | undefined;
+      const changed = existing === undefined || existing.manifest !== stored;
+      const now = this.#now();
+      this.#sql.exec(
+        `INSERT INTO app_registry (name, url, deployment_id, branch, sdk, manifest, bypass, registered_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           url = excluded.url,
+           deployment_id = excluded.deployment_id,
+           branch = excluded.branch,
+           sdk = excluded.sdk,
+           manifest = excluded.manifest,
+           bypass = COALESCE(excluded.bypass, app_registry.bypass),
+           updated_at = excluded.updated_at`,
+        manifest.app,
+        manifest.url,
+        manifest.deploymentId ?? null,
+        manifest.branch ?? null,
+        manifest.sdk ?? null,
+        stored,
+        args.bypass ?? null,
+        now,
+        now
+      );
+      return { changed };
+    }
+
+    async listApps(args: { env: string }): Promise<AppRecord[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "apps", key: "hub" });
+      this.#assertRole("apps", "listApps");
+      return this.#appRows();
+    }
+
+    /** The app serving a task, with what a pass needs to reach it. */
+    async resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "apps", key: "hub" });
+      this.#assertRole("apps", "resolveAppTask");
+      for (const raw of this.#sql.exec(`SELECT * FROM app_registry`).toArray()) {
+        const r = raw as Record<string, unknown>;
+        const manifest = JSON.parse(String(r.manifest)) as AppManifest;
+        const task = manifest.tasks.find((t) => t.id === args.taskId);
+        if (!task) continue;
+        return {
+          app: manifest.app,
+          url: String(r.url),
+          deploymentId: r.deployment_id === null ? undefined : String(r.deployment_id),
+          bypass: r.bypass === null ? undefined : String(r.bypass),
+          task,
+        };
+      }
+      return undefined;
+    }
+
+    async removeApp(args: { env: string; app: string }): Promise<boolean> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "apps", key: "hub" });
+      this.#assertRole("apps", "removeApp");
+      const before = this.#sql.exec(`SELECT COUNT(*) AS n FROM app_registry WHERE name = ?`, args.app).toArray()[0];
+      this.#sql.exec(`DELETE FROM app_registry WHERE name = ?`, args.app);
+      return Number(before?.n ?? 0) > 0;
+    }
+
+    #appRows(): AppRecord[] {
+      return this.#sql
+        .exec(`SELECT * FROM app_registry ORDER BY name`)
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          const manifest = JSON.parse(String(r.manifest)) as AppManifest;
+          return {
+            app: manifest.app,
+            url: String(r.url),
+            deploymentId: r.deployment_id === null ? undefined : String(r.deployment_id),
+            branch: r.branch === null ? undefined : String(r.branch),
+            sdk: r.sdk === null ? undefined : String(r.sdk),
+            tasks: manifest.tasks,
+            registeredAt: Number(r.registered_at),
+            updatedAt: Number(r.updated_at),
+            hasBypass: r.bypass !== null && r.bypass !== undefined,
+          };
+        });
     }
 
     // Queue methods
@@ -3616,7 +4944,35 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the `#i` suffix, and the config is stored under the base queue name.
      */
     #queueConfig(): QueueConfig | undefined {
-      return opts.queues?.[baseQueueName(this.#who().key)];
+      const configured = opts.queues?.[baseQueueName(this.#who().key)];
+      if (configured) return configured;
+      // A queue an app declared has its limits pushed here at registration,
+      // because this Worker's config never saw them.
+      const stored = metaGet(this.#sql, "queue_config");
+      return stored === undefined ? undefined : (JSON.parse(stored) as QueueConfig);
+    }
+
+    /**
+     * Record the limits an app declared for this queue. Called on every shard
+     * when the app registers; a queue this Worker also configures keeps the
+     * Worker's numbers.
+     */
+    async configureQueue(args: { env: string; queue: string; config: QueueConfig }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "queue", key: args.queue });
+      this.#assertRole("queue", "configureQueue");
+      metaSet(this.#sql, "queue_config", JSON.stringify(args.config));
+    }
+
+    /** Refresh an executing item's lease while an app pass is still reporting. */
+    async renew(runId: RunId): Promise<void> {
+      this.#assertRole("queue", "renew");
+      this.#ensure();
+      this.#sql.exec(
+        `UPDATE queue_item SET leased_at = ? WHERE run_id = ? AND state = 'executing'`,
+        this.#now(),
+        runId
+      );
     }
 
     /**

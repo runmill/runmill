@@ -18,7 +18,9 @@ export type DORole =
   | "batchdir"
   | "bulk"
   | "bulkdir"
-  | "destroyer";
+  | "destroyer"
+  | "apps"
+  | "pool";
 
 export interface ParsedDOName {
   env: string;
@@ -140,6 +142,19 @@ export const bulkDirDOName = (env: string) => `${env}:bulkdir:hub`;
  * no special ordering in the parse.
  */
 export const destroyerDOName = (env: string) => `${env}:destroyer:hub`;
+/**
+ * Name the environment's app registry: which apps serve task code over HTTP,
+ * at what URL, and which tasks each one declared. One object per environment,
+ * because a task id has to be unique across every app of the environment and
+ * one object is what enforces that.
+ */
+export const appsDOName = (env: string) => `${env}:apps:hub`;
+/**
+ * Name the environment's runner pool: the control sockets of every connected
+ * runner, what each one can take, and the passes waiting for one. One object
+ * per environment, because placement needs to see every runner at once.
+ */
+export const poolDOName = (env: string) => `${env}:pool:hub`;
 
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
@@ -151,7 +166,7 @@ export function parseDOName(name: string): ParsedDOName {
   // role is a prefix of another, so the rest of the alternation may stay in any
   // order.
   const m =
-    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer):(.+)$/.exec(
+    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

@@ -1,0 +1,78 @@
+/**
+ * What an app tells the engine about the tasks it serves. Built from the
+ * same task handles the Worker would register, so a task moves between the
+ * two by moving its import.
+ */
+import { EngineError, type AppManifest, type AppTaskManifest, type QueueConfig, parseDuration } from "@runmill/engine";
+import { queueNameOf, queueSettingsOf, resolveQueueSettings, sameRateLimit } from "../queue";
+import { ScheduleHandle } from "../schedule";
+import { TaskHandle } from "../task";
+
+/** Task handles from an array or a module namespace such as `import * as jobs`. */
+export function collectTasks(input: unknown): Array<TaskHandle<any, any>> {
+  const values = Array.isArray(input) ? input : Object.values(input as Record<string, unknown>);
+  const handles: Array<TaskHandle<any, any>> = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    if (!(value instanceof TaskHandle)) continue;
+    if (seen.has(value.id)) throw new EngineError(`duplicate task id "${value.id}"`);
+    seen.add(value.id);
+    handles.push(value);
+  }
+  return handles;
+}
+
+export function buildManifest(
+  handles: Array<TaskHandle<any, any>>,
+  info: { app: string; url: string; deploymentId?: string; branch?: string; sdk?: string }
+): AppManifest {
+  const queues: Record<string, QueueConfig> = {};
+  const tasks: AppTaskManifest[] = [];
+  for (const handle of handles) {
+    const queue = queueNameOf(handle.def.queue, handle.id);
+    const declared = resolveQueueSettings(queue, queueSettingsOf(handle.def.queue));
+    const existing = queues[queue];
+    if (existing) {
+      if (
+        (declared.concurrency !== undefined &&
+          existing.concurrency !== undefined &&
+          declared.concurrency !== existing.concurrency) ||
+        (declared.shards !== undefined && existing.shards !== undefined && declared.shards !== existing.shards) ||
+        (declared.rateLimit !== undefined &&
+          existing.rateLimit !== undefined &&
+          !sameRateLimit(declared.rateLimit, existing.rateLimit))
+      ) {
+        throw new EngineError(`queue "${queue}" is declared with conflicting limits`);
+      }
+    }
+    const merged: QueueConfig = { ...existing, ...declared };
+    if (Object.keys(merged).length > 0) queues[queue] = merged;
+    const task: AppTaskManifest = {
+      id: handle.id,
+      kind: handle instanceof ScheduleHandle ? "schedule" : "task",
+      queue,
+      queueConfig: Object.keys(declared).length > 0 ? declared : undefined,
+      retry: handle.def.retry,
+      hasSchema: handle.def.schema !== undefined,
+    };
+    if (handle instanceof ScheduleHandle) {
+      const def = handle.scheduleDef;
+      task.schedule = {
+        cron: def.cron,
+        everyMs: def.every === undefined ? undefined : parseDuration(def.every),
+        timezone: def.timezone,
+      };
+    }
+    tasks.push(task);
+  }
+  return {
+    version: 1,
+    app: info.app,
+    url: info.url,
+    deploymentId: info.deploymentId,
+    branch: info.branch,
+    sdk: info.sdk,
+    tasks,
+    queues,
+  };
+}

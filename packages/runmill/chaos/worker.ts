@@ -21,7 +21,7 @@ import {
   metadata,
   wait,
   WaitpointTimeoutError,
-} from "../src/index";
+} from "../src/worker";
 
 /** Main work queue. Wide enough that a campaign is not serialized by it. */
 export const cxMain = queue({ name: "cx-main", concurrency: 8 });

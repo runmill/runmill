@@ -16,7 +16,7 @@ import type { LogMode } from "@/lib/url-state";
 export const ROOT_SPAN_ID = "__run";
 
 /** Kinds whose time is parked rather than executed, so nothing bills for it. */
-const PARKED_KINDS = new Set(["queue", "wait", "retry-gap"]);
+const PARKED_KINDS = new Set(["queue", "wait", "retry-gap", "dispatch"]);
 
 export interface TraceNode {
   span: TraceSpan;

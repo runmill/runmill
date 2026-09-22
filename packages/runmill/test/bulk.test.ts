@@ -75,6 +75,12 @@ async function parkedTarget(key: string, vars: unknown): Promise<RunId> {
     () => runStatus(run.runId, vars),
     (status) => status === "waiting"
   );
+  // The run reads as waiting before its index row does, and a filter action
+  // resolves against the index. Wait for the row the filter will see.
+  await waitFor(
+    () => runs.list({ env: vars, task: "bulk-gate", status: "waiting", since: "1h" }),
+    (rows) => rows.some((row) => row.runId === run.runId)
+  );
   return run.runId;
 }
 

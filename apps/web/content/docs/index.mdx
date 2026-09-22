@@ -3,9 +3,12 @@ title: Introduction
 description: Run background jobs, schedules, and durable workflows in your Cloudflare account.
 ---
 
-Runmill runs background jobs, schedules, and durable workflows inside your
+Runmill runs background jobs, schedules, and durable workflows from your
 Cloudflare Worker. It stores run state in Durable Object SQLite. You do not
-need a Runmill server or Redis.
+need a Runmill server or Redis. Task code runs in the Worker, or in any app
+that can answer an HTTP request: a Next.js route on Vercel, a container with
+Chromium in it, a Node.js server of your own. The engine, dashboard, and
+trace are the same either way.
 
 `runmill init` adds one Durable Object binding to your Wrangler config.
 `wrangler deploy` then deploys the engine, dashboard, HTTP API, and WebSocket
@@ -52,6 +55,10 @@ await sendReceipt.trigger({ orderId: "o_123", to: "a@b.c" });
 - **Queues.** Named queues limit concurrent execution and support delayed runs.
   Waiting runs release their slot, so a parent and its children can share a
   constrained queue without deadlocking. See [Queues](/docs/concepts/queues).
+- **Apps.** Serve tasks from a Next.js route or a Node.js server with one
+  export, and the Worker dispatches each pass to it over HTTP. Steps, waits,
+  logs, and streams land in the same run as they happen. See
+  [Run tasks in your app](/docs/guides/apps).
 - **Schedules.** Define a cron expression or an interval such as
   `every: "15m"`. Schedules support timezones and environment predicates. See
   [Schedules](/docs/concepts/schedules).

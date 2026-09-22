@@ -1,0 +1,70 @@
+/**
+ * Run statuses and engine constants shared by every host. This module has no
+ * Cloudflare dependency, so an app that runs task code outside a Worker can
+ * import it through the package index without pulling in the Durable Object.
+ */
+
+export type RunStatus =
+  | "running"
+  | "waiting"
+  | "completed"
+  | "failed"
+  | "canceled"
+  | "pending-version";
+
+/**
+ * Every status a run can hold, in lifecycle order. Metrics series and charts
+ * iterate this so a new status appears everywhere at once.
+ */
+export const RUN_STATUSES: readonly RunStatus[] = [
+  "running",
+  "waiting",
+  "completed",
+  "failed",
+  "canceled",
+  "pending-version",
+];
+
+/** A terminal run never executes another replay pass. */
+export function isTerminalStatus(status: RunStatus): boolean {
+  return status === "completed" || status === "failed" || status === "canceled";
+}
+
+/** Concurrency of a queue with no configured limit. */
+export const DEFAULT_CONCURRENCY = 100;
+
+/**
+ * How far past its recorded resume time a parked item may sit before the queue
+ * treats it as stranded and re-kicks it.
+ *
+ * The grace is what separates "late" from "lost". A run resuming normally has
+ * to travel: its alarm fires, it acquires a slot, and it replays. Sweeping the
+ * instant a resume time passes would race every healthy wake and re-kick runs
+ * that were about to come back on their own, which costs a duplicate pass for
+ * nothing. A minute is well past any healthy resume and still far inside the
+ * window where a person is waiting on the answer.
+ */
+export const PARKED_GRACE_MS = 60_000;
+
+/** Upper bound on queue shards. Beyond this, fan-out reads cost more than they save. */
+export const MAX_QUEUE_SHARDS = 64;
+
+/** Sample bucket width. Readings inside one bucket collapse to their peak. */
+export const QUEUE_DEPTH_SAMPLE_MS = 60_000;
+
+/**
+ * Distinct task ids one batch summary names. A batch is usually one task
+ * fanned out, so a handful is the whole story; a wider batch reports
+ * `moreTasks` instead of listing them all. It lives here rather than in the
+ * batch plane because the index object applies it while grouping, and the
+ * batch plane already imports its statuses from this module.
+ */
+export const BATCH_TASK_SAMPLE = 5;
+
+/**
+ * Rows the environment's waitpoint directory keeps. A registration past this
+ * drops the oldest rows, so the listing is the newest tokens rather than all
+ * of them. Nothing reads the directory to run a task, so a dropped row costs
+ * a line in a listing and nothing else.
+ */
+export const WAITPOINT_DIRECTORY_CAP = 2_000;

@@ -4,7 +4,7 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 20;
+export const ENGINE_FORMAT_VERSION = 22;
 
 /**
  * Run behavior version stored when a run is created. A run keeps that behavior
@@ -60,6 +60,8 @@ export const MIGRATIONS: Migration[] = [
     describe: "dispatch acknowledgement, bulk member detail, and the environment destroyer",
     up: () => {},
   },
+  { to: 21, describe: "app-hosted passes: run sessions and the app registry", up: () => {} },
+  { to: 22, describe: "connected runners: the pool and the instance on a session", up: () => {} },
 ];
 
 /**

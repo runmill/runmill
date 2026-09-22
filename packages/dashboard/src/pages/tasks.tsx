@@ -61,7 +61,10 @@ function TaskCard({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void }
           {task.kind}
         </Badge>
       }
-      fields={[{ label: "Queue", value: task.queue, wide: true }]}
+      fields={[
+        { label: "Queue", value: task.queue, wide: true },
+        ...(task.app !== undefined ? [{ label: "App", value: task.app, wide: true }] : []),
+      ]}
       actions={
         <>
           <Button variant="outline" size="sm" className="tap h-9 px-3 text-xs" asChild>
@@ -100,6 +103,11 @@ function TaskRow({ task, onTrigger }: { task: TaskInfo; onTrigger: () => void })
         >
           {task.queue}
         </Link>
+        {task.app !== undefined && (
+          <Badge variant="outline" className="ml-2 h-5 px-1.5 font-mono text-[10px]" title="Served by this app">
+            {task.app}
+          </Badge>
+        )}
       </td>
       <td className="py-1.5 text-right">
         <span className="flex items-center justify-end gap-1">

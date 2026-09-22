@@ -1,0 +1,299 @@
+---
+title: Run tasks in your app
+description: Serve task code from a Next.js app, a container, or a Node.js server, and let the Worker dispatch passes to it over HTTP.
+---
+
+The Worker does not have to hold your task code. An **app** is any process
+that answers HTTP: a Next.js route on Vercel, a Node.js server in a container
+with Chromium installed, a Fly machine. It defines tasks with the same `task()`
+call, and the Worker dispatches each pass of a run to it. Everything the pass
+does, every step result, log line, span, metadata write, and stream chunk,
+streams back into the run as it happens, so the dashboard shows an app-hosted
+run exactly the way it shows one that ran in the Worker.
+
+Nothing is queued or retried in the app. It executes one pass of one run and
+reports. The engine keeps every decision.
+
+## The engine Worker
+
+Deploy the Worker once, with or without tasks of its own:
+
+```ts
+// src/worker.ts
+import { withRunmill } from "runmill";
+import { createRunmill, createRunmillHandler } from "runmill/worker";
+
+export const Runmill = createRunmill({ tasks: [] });
+const runmillApi = createRunmillHandler();
+
+export default {
+  async fetch(req: Request, env: unknown, ctx: ExecutionContext): Promise<Response> {
+    return withRunmill(env, ctx, async () => (await runmillApi(req, env)) ?? new Response("ok"));
+  },
+};
+```
+
+`npx runmill init --engine` writes this shape. Set `RUNMILL_API_KEY` as a
+Wrangler secret and note the mount URL, for example
+`https://jobs.example.workers.dev/admin/runmill`. The dashboard lives there.
+
+Tasks the Worker registers and tasks apps serve share one environment, one set
+of queues, and one dashboard. A task id belongs to exactly one of them.
+
+## Next.js on Vercel
+
+Add two variables to the project: `RUNMILL_URL`, the mount above, and
+`RUNMILL_API_KEY`. Then add one route file:
+
+```ts
+// app/api/runmill/route.ts
+import { serve } from "runmill/next";
+import * as jobs from "@/jobs";
+
+export const { GET, POST, PUT } = serve({ tasks: jobs });
+export const maxDuration = 300;
+```
+
+`jobs` is any module that exports task handles. Define them as you would in a
+Worker:
+
+```ts
+// jobs/receipts.ts
+import { task, wait } from "runmill";
+
+export const sendReceipt = task({
+  id: "send-receipt",
+  queue: { name: "emails", concurrency: 10 },
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    const pdf = await step.do("render", () => renderPdf(payload.orderId));
+    await step.do("send", () => sendEmail(payload.to, pdf));
+    await wait.for("30 days");
+    await step.do("follow-up", () => sendFollowUp(payload.to));
+    return { sent: true };
+  },
+});
+```
+
+Trigger from a server action or route handler with the same call as anywhere
+else. Outside a Worker, `trigger` goes through the engine's API using
+`RUNMILL_URL` and `RUNMILL_API_KEY`:
+
+```ts
+const run = await sendReceipt.trigger({ orderId, to });
+run.runId; // read it back with run.state(), or follow it with runmill/react
+```
+
+### Registration
+
+The engine learns about an app three ways, and any one is enough:
+
+- **The first trigger.** Every call from an app names its route URL and Vercel
+  deployment id. A deployment the engine has not seen has its manifest
+  fetched from the route's `GET` before the call is answered. A fresh deploy, a
+  preview, or a local `next dev` registers itself this way.
+- **`PUT` to the route.** `curl -X PUT https://your-app/api/runmill` makes the
+  app register itself. Put it in a deploy hook when a task should be reachable
+  before anything triggers it, such as a schedule.
+- **`PUT /api/apps` on the engine** with the manifest from the route's `GET`.
+
+The manifest carries task ids, queues and their limits, retry settings, and
+schedules. Queue limits an app declares are pushed to the queues when it
+registers. Schedules it declares start ticking.
+
+### What changes inside a task
+
+- `ctx.env` is the app's `process.env`. Worker bindings such as R2 or D1 are
+  not reachable from an app. A task that needs one triggers a Worker-registered
+  task with `triggerAndWait`.
+- A pass runs inside one invocation. Before starting a step that would not fit
+  in the time left, the pass ends and the engine invokes the route again, which
+  replays completed steps from the memo and continues. Set `maxRuntime` in
+  `serve()` below the route's `maxDuration`; on Vercel it defaults to four
+  minutes. A step must fit inside one invocation.
+- A short wait stays in the pass; a long one ends it. See
+  [Resident waits](#resident-waits).
+- A step's completion travels one network hop before it is recorded. A crash in
+  that instant runs the step again on the next pass. Give external calls an
+  idempotency key when a repeat would matter, as you would for any step.
+- Cancel closes the request. `ctx.signal` fires inside the task; on Vercel, set
+  `supportsCancellation: true` for the route so the handler observes it.
+- Set `RUNMILL_ENV` on the app to the engine's environment name so `enabled`
+  predicates and tokens minted by `wait.createToken` agree with the engine.
+
+### Deployment protection
+
+If the Vercel project protects deployments, add `VERCEL_AUTOMATION_BYPASS_SECRET`
+to the project's environment. The app forwards it when it registers, and the
+engine sends it as `x-vercel-protection-bypass` on every pass.
+
+## A container
+
+A container is an app that runs its own HTTP server. Use it for anything the
+Worker and a Vercel function cannot run, such as a real Chromium:
+
+```ts
+// server.ts
+import { serve } from "runmill/node";
+import * as tasks from "./tasks";
+
+serve({ tasks, maxRuntime: "12m" }).listen(Number(process.env.PORT ?? 80));
+```
+
+```dockerfile
+# Dockerfile.vercel
+FROM mcr.microsoft.com/playwright:v1.54.2-noble
+WORKDIR /app
+COPY . .
+RUN npm ci && npm run build
+CMD ["node", "dist/server.js"]
+```
+
+`listen` registers the app with the engine when the server is up, so schedules
+declared here tick without a request ever arriving. On Vercel, declare the
+service in `vercel.json` with its `maxDuration`, and set `maxConcurrency: 1` on
+it when one pass should have the whole instance, which a browser usually does.
+Anywhere else, the same image runs unchanged.
+
+`serve()` from `runmill/node` also exposes `.handler.fetch`, a Fetch-style
+handler for Hono, Bun, or any other server.
+
+## Connected runners
+
+An app behind a URL scales by putting more copies behind that URL. A fleet
+of machines with no shared address, or no address at all, connects instead:
+
+```ts
+// gpu-box/runner.ts
+import { connect } from "runmill/node";
+import * as tasks from "./tasks";
+
+connect({ tasks, app: "gpu", capacity: 2, residentWaits: "5m" });
+```
+
+Each process that runs this is one **instance** of the `gpu` app. It dials the
+engine, registers the tasks it serves and how many passes it takes at once,
+and waits. When a run of one of those tasks dispatches, the engine's pool
+hands the pass to the connected instance with the most room, that instance
+opens a socket straight to the run object, and the pass runs over it with the
+same frames, the same trace, and the same resident waits as any other. Three
+GPU boxes running `connect()` are three instances, and the engine places each
+job on the one with a free slot.
+
+Nothing is queued in the runner. A pass no instance has room for waits at the
+engine, the run's session reads `queued` with the reason, and it is placed
+the moment a pass ends or a runner connects. A runner that disconnects
+mid-pass loses that pass; the engine notices at once and hands the run to the
+next runner, replaying completed steps from the memo.
+
+`connect()` takes the same options as `serve()` plus `instance`, a name for
+this process, and `capacity`. It reconnects on its own with backoff, and
+`close()` stops taking passes, aborts the ones running, and disconnects.
+`GET /api/runners` lists what is connected, and a run's App row names the
+instance that ran it.
+
+The runner needs `RUNMILL_URL` and `RUNMILL_API_KEY`, and nothing inbound.
+
+## Resident waits
+
+A wait normally ends the pass. The engine records it, the invocation returns,
+and when the wait is over the engine invokes the route again, which replays
+completed steps from the memo and continues. Nothing in the app survives
+between the two invocations, and nothing is billed while the run waits. For a
+30 day wait that is right.
+
+Some waits need the process to survive. A browser that submitted a login is
+waiting for a 2FA code that arrives by email, and the code has to be typed
+into that same page. If the wait ended the pass, the next invocation would
+start a new browser and have to log in again.
+
+A **resident wait** keeps the invocation open. The wait is recorded exactly as
+it would be otherwise and shows as a wait span, but the app holds the pass and
+asks the engine for the completion. When the code arrives, through the same
+`POST /api/waitpoints/:id/complete` route or `wait.complete(id)`, the engine
+hands it to the waiting pass and the body continues in the same process. The
+run reads as `waiting` while it stays, keeps its queue slot, and the
+invocation is billed. If the wait outlasts the budget, the pass ends and the
+engine takes over as usual, so nothing depends on the app staying.
+
+`serve({ residentWaits })` sets the budget. It defaults to five seconds, so a
+`wait.for("2s")` between steps stays put and a `wait.for("1h")` parks. A
+container holding a browser sets minutes:
+
+```ts
+serve({ tasks, maxRuntime: "12m", residentWaits: "5m" }).listen(80);
+```
+
+The budget is also capped by the time left in the invocation. `false` parks
+every wait. The same `wait.forToken` call works either way; only where the
+process spends the wait differs.
+
+```ts
+export const login = task({
+  id: "login",
+  run: async (payload: { account: string }, { step, wait }) => {
+    const page = await step.do("submit-password", () => submitPassword(payload.account));
+    // The email Worker completes this token when the code arrives. The pass
+    // stays resident, so `page` is still the page that asked for the code.
+    const { code } = await wait.forToken<{ code: string }>({ id: `2fa:${payload.account}`, timeout: "5m" });
+    return step.do("enter-code", () => enterCode(page, code));
+  },
+});
+```
+
+## Local development
+
+Run the engine with `wrangler dev` and point the app at it:
+
+```bash
+RUNMILL_URL=http://localhost:8787/admin/runmill next dev
+```
+
+Without `RUNMILL_API_KEY` the local engine runs in open mode and the app needs
+no key either. Trigger a task from the app, or `curl -X PUT
+http://localhost:3000/api/runmill`, and the dashboard at
+`http://localhost:8787/admin/runmill` shows the run with every step, log, and
+span as the app produces them. Chromium in a container app runs on your machine.
+
+## What the dashboard shows
+
+- The run's **App** row names the app, the deployment, the region the pass
+  reported, and the session state: `dispatching`, `attached`, `ended`, `lost`,
+  or `failed`.
+- The trace has a **dispatch** span per pass, from the engine's request to the
+  app's first frame. A cold start is that bar. A pass the app never answered is
+  a failed dispatch span carrying the reason.
+- The tasks page lists app-served tasks with their app.
+
+## When the app goes quiet
+
+The app sends a keepalive every five seconds while a step is busy. A pass that
+goes thirty seconds without a frame is marked lost, and the engine invokes the
+route again with everything recorded so far. A route that answers an error is
+retried on a backoff that starts at 200 milliseconds and stops at five minutes.
+The run keeps its queue slot throughout, so a queue's concurrency bounds
+app-hosted passes the way it bounds Worker passes.
+
+A pass the engine has replaced cannot write: its ticket is refused with `409`
+and the app stops. That is what keeps a frozen invocation that wakes up later
+from running a step twice.
+
+## Environment variables
+
+| Variable | Where | Purpose |
+| --- | --- | --- |
+| `RUNMILL_URL` | app | Engine mount. Required. |
+| `RUNMILL_API_KEY` | app and Worker | Authenticates the app to the engine and signs pass requests. |
+| `RUNMILL_APP` | app | App name. Defaults to the Vercel project name, then `app`. |
+| `RUNMILL_APP_URL` | app | Absolute route URL. Defaults to Vercel's deployment URL plus `/api/runmill`, then the first request's URL. |
+| `RUNMILL_ENV` | app | Environment name, matching the engine. |
+| `VERCEL_AUTOMATION_BYPASS_SECRET` | app | Forwarded so the engine can reach protected deployments. |
+
+## Limits
+
+- One engine deployment serves one environment. A Vercel preview registers into
+  the environment of the engine it points at; per-branch environments are not
+  derived yet.
+- `batch.trigger` from inside an app pass is supported; `batch.trigger` from
+  app code outside a task is not yet.
+- An app pass carries its memo snapshot in the request. Keep step results
+  under a few hundred kilobytes each, which is the advice for any step.

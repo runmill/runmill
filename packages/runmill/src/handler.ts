@@ -8,6 +8,7 @@
 import superjson from "superjson";
 import {
   alertDOName,
+  poolDOName,
   isBatchId,
   isBulkId,
   isFormatRefusal,
@@ -34,6 +35,16 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
+import { HEADERS, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import {
+  appTaskHandle,
+  listApps,
+  listRunners,
+  noticeApp,
+  registerApp,
+  removeApp,
+  type AppIdentity,
+} from "./apps";
 import { configureSdk, sdkConfig } from "./config";
 import { serveDashboard } from "./dashboard/serve";
 import { resolveEnvInfo } from "./env";
@@ -272,7 +283,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         return json(
           {
             error:
-              'scope must be one of "run:<id>", "tag:<tag>", "trigger:<taskId>", "waitpoint:<id>"',
+              'scope must be one of "run:<id>", "tag:<tag>", "trigger:<taskId>", "waitpoint:<id>", "runner:<app>"',
           },
           400
         );
@@ -296,11 +307,31 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ token });
     }
 
+    // An app names itself on every call, and the registry follows it: a
+    // deployment the engine has not seen has its manifest fetched before the
+    // call is answered. Only a caller holding the API key may do this.
+    const identity: AppIdentity = {
+      app: req.headers.get(HEADERS.app) ?? undefined,
+      appUrl: req.headers.get(HEADERS.appUrl) ?? undefined,
+      deploymentId: req.headers.get(HEADERS.appDeployment) ?? undefined,
+      bypass: req.headers.get(HEADERS.appBypass) ?? undefined,
+    };
+    if (isAdmin && identity.appUrl && rest.startsWith("/api/")) {
+      try {
+        await noticeApp(vars, identity);
+      } catch (err) {
+        console.warn("[runmill] app registration on request failed", err);
+      }
+    }
+    // A task the Worker registers, or one an app serves.
+    const findTask = async (taskId: string) =>
+      getRegisteredTask(taskId) ?? (await appTaskHandle(vars, taskId, isAdmin ? identity : {}));
+
     // POST /api/tasks/:id/trigger
     if ((m = /^\/api\/tasks\/([^/]+)\/trigger$/.exec(rest)) && req.method === "POST") {
       const taskId = decodeURIComponent(m[1]!);
       if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
-      const task = getRegisteredTask(taskId);
+      const task = await findTask(taskId);
       if (!task) return json({ error: `unknown task "${m[1]}"` }, 404);
       // Return 400 for malformed JSON instead of treating it as an empty payload.
       let body: {
@@ -314,6 +345,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         queue?: string;
         publicTokenExpiresIn?: string;
         force?: boolean;
+        /** Parentage, sent by a task body running in an app. Admin only. */
+        parentRunId?: string;
+        rootRunId?: string;
       };
       try {
         const text = await req.text();
@@ -333,6 +367,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           queue: body.queue,
           publicTokenExpiresIn: body.publicTokenExpiresIn,
           force: body.force,
+          parentRunId: isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined,
+          rootRunId: isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined,
         });
         // Exchange a trigger token for a run token with the same expiry so
         // the browser can subscribe to the run it started. Admin and open-mode
@@ -362,7 +398,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if ((m = /^\/api\/tasks\/([^/]+)\/batch-trigger$/.exec(rest)) && req.method === "POST") {
       const taskId = decodeURIComponent(m[1]!);
       if (!allow(`trigger:${taskId}`)) return json({ error: "unauthorized" }, 401);
-      const task = getRegisteredTask(taskId);
+      const task = await findTask(taskId);
       if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
       // A disabled task refuses a batch for the same reason it refuses a single
       // trigger, and refuses it before any member reaches the batch object.
@@ -594,10 +630,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if ((m = /^\/api\/waitpoints\/([^/]+)\/complete$/.exec(rest)) && req.method === "POST") {
       const key = decodeURIComponent(m[1]!);
       if (!allow(`waitpoint:${key}`)) return json({ error: "unauthorized" }, 401);
-      let payload: unknown;
+      let resultJson: string;
       try {
         const text = await req.text();
-        payload = text.trim() === "" ? {} : JSON.parse(text);
+        // The SDK sends SuperJSON so a Date or Map survives the hop; a plain
+        // JSON body is what a webhook or a curl sends.
+        resultJson =
+          req.headers.get("x-runmill-superjson") === "1"
+            ? (superjson.parse(text), text)
+            : superjson.stringify(text.trim() === "" ? {} : JSON.parse(text));
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
@@ -605,11 +646,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         const dir = ns.get(ns.idFromName(tokenDOName(envInfo.name, key))) as unknown as {
           completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
         };
-        return dir.completeTokenById({
-          env: envInfo.name,
-          key,
-          resultJson: superjson.stringify(payload),
-        });
+        return dir.completeTokenById({ env: envInfo.name, key, resultJson });
       });
       return json({ completed }, completed ? 200 : 404);
     }
@@ -896,19 +933,207 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ channels: sdkConfig().alertChannels });
     }
 
-    // GET /api/tasks lists the deployed task registry.
+    // GET /api/tasks lists the deployed task registry: the tasks this Worker
+    // registers and the tasks every registered app serves.
     if (rest === "/api/tasks" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
-      const tasks = allRegisteredTasks().map((handle) => ({
-        id: handle.id,
-        queue: queueNameOf(handle.def.queue, handle.id),
-        kind: handle instanceof ScheduleHandle ? "schedule" : "task",
-        // Whether a trigger validates its payload is a property of the
-        // deployed task, so the registry answers it rather than the caller
-        // discovering it from a 400.
-        hasSchema: handle.def.schema !== undefined,
-      }));
+      const tasks: Array<{ id: string; queue: string; kind: string; hasSchema: boolean; app?: string }> =
+        allRegisteredTasks().map((handle) => ({
+          id: handle.id,
+          queue: queueNameOf(handle.def.queue, handle.id),
+          kind: handle instanceof ScheduleHandle ? "schedule" : "task",
+          // Whether a trigger validates its payload is a property of the
+          // deployed task, so the registry answers it rather than the caller
+          // discovering it from a 400.
+          hasSchema: handle.def.schema !== undefined,
+        }));
+      for (const app of await listApps(vars)) {
+        for (const task of app.tasks) {
+          tasks.push({ id: task.id, queue: task.queue, kind: task.kind, hasSchema: task.hasSchema, app: app.app });
+        }
+      }
       return json({ tasks });
+    }
+
+    // Apps: processes that serve task code over HTTP. PUT registers a
+    // manifest, which is what `serve()` sends on start and what the route's
+    // own PUT does; GET lists; DELETE forgets an app whose tasks then park as
+    // pending-version until something serves them again.
+    if (rest === "/api/apps" && req.method === "PUT") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      let body: { manifest?: AppManifest; bypassSecret?: string };
+      try {
+        body = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const manifest = body.manifest;
+      if (!manifest || manifest.version !== 1 || !Array.isArray(manifest.tasks) || !manifest.app || !manifest.url) {
+        return json({ error: "body must carry a version 1 app manifest with an app name, url, and tasks" }, 400);
+      }
+      try {
+        const result = await registerApp(vars, manifest, body.bypassSecret);
+        return json({ registered: true, changed: result.changed, app: manifest.app, tasks: manifest.tasks.length });
+      } catch (err) {
+        return json({ error: err instanceof Error ? err.message : String(err) }, 409);
+      }
+    }
+    if (rest === "/api/apps" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      return json({ apps: await listApps(vars) });
+    }
+    if ((m = /^\/api\/apps\/([^/]+)$/.exec(rest)) && req.method === "DELETE") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const removed = await removeApp(vars, decodeURIComponent(m[1]!));
+      return json({ removed }, removed ? 200 : 404);
+    }
+
+    // Connected runners. A runner opens one control socket here, scoped to
+    // its app, and the pool hands it passes. Each pass then runs over a
+    // socket straight to the run object, opened with the pass's own ticket.
+    if (rest === "/api/connect" && req.method === "GET") {
+      const app = url.searchParams.get("app") ?? "";
+      if (!allow(`runner:${app}`)) return json({ error: "unauthorized" }, 401);
+      if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return json({ error: "expected a websocket upgrade" }, 426);
+      }
+      const target = new URL(req.url);
+      target.searchParams.set("env", envInfo.name);
+      target.searchParams.set("pool", "1");
+      const stub = ns.get(ns.idFromName(poolDOName(envInfo.name))) as unknown as RunStub;
+      return stub.fetch(new Request(target, req));
+    }
+    if ((m = /^\/api\/runs\/([^/]+)\/execute$/.exec(rest)) && req.method === "GET") {
+      const runId = decodeURIComponent(m[1]!);
+      if (!isRunId(runId)) return json({ error: "run not found" }, 404);
+      if (!url.searchParams.get("ticket")) return json({ error: "missing pass ticket" }, 401);
+      if (req.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+        return json({ error: "expected a websocket upgrade" }, 426);
+      }
+      const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as RunStub;
+      return stub.fetch(req); // The run object checks the ticket.
+    }
+    if (rest === "/api/runners" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      return json({ runners: await listRunners(vars) });
+    }
+
+    // Pass routes: what an app pass needs an answer for, authenticated by
+    // the per-pass ticket the engine issued. A ticket from a pass the engine
+    // has replaced is refused with 409, which tells the app to stop.
+    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/(children|batches)$/.exec(rest)) && req.method === "POST") {
+      const runId = decodeURIComponent(m[1]!);
+      const pass = Number(m[2]);
+      const ticket = req.headers.get(HEADERS.ticket);
+      if (!ticket) return json({ error: "missing pass ticket" }, 401);
+      if (!isRunId(runId)) return json({ error: "run not found" }, 404);
+      let body: { items?: unknown[]; batchId?: string; members?: BatchMemberSpec[]; waitToken?: string };
+      try {
+        body = JSON.parse(await req.text());
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as {
+        passSpawnChildren(args: { pass: number; ticket: string; items: unknown[] }): Promise<void>;
+        passCreateBatch(args: {
+          pass: number;
+          ticket: string;
+          batchId: string;
+          members: BatchMemberSpec[];
+          waitToken?: string;
+        }): Promise<void>;
+      };
+      try {
+        if (m[3] === "children") {
+          await retryDOCall(() => stub.passSpawnChildren({ pass, ticket, items: body.items ?? [] }));
+        } else {
+          if (!isBatchId(body.batchId ?? "")) return json({ error: "malformed batch id" }, 400);
+          await retryDOCall(() =>
+            stub.passCreateBatch({
+              pass,
+              ticket,
+              batchId: body.batchId!,
+              members: body.members ?? [],
+              waitToken: body.waitToken,
+            })
+          );
+        }
+        return json({ ok: true });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("stale pass ticket")) return json({ error: message }, 409);
+        throw err;
+      }
+    }
+    // A resident pass polling for a wait. The engine holds the call until the
+    // token completes or the timeout passes, so the app neither spins nor
+    // misses a completion by more than the time it takes to poll again.
+    if ((m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/wait\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      const runId = decodeURIComponent(m[1]!);
+      const pass = Number(m[2]);
+      const key = decodeURIComponent(m[3]!);
+      const ticket = req.headers.get(HEADERS.ticket);
+      if (!ticket) return json({ error: "missing pass ticket" }, 401);
+      if (!isRunId(runId)) return json({ error: "run not found" }, 404);
+      const timeout = Number(url.searchParams.get("timeout"));
+      const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as {
+        passAwaitWait(args: { pass: number; ticket: string; key: string; timeoutMs?: number }): Promise<unknown>;
+      };
+      try {
+        return json(
+          await retryDOCall(() =>
+            stub.passAwaitWait({
+              pass,
+              ticket,
+              key,
+              timeoutMs: Number.isFinite(timeout) && timeout > 0 ? timeout : undefined,
+            })
+          )
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("stale pass ticket")) return json({ state: "detach", error: message }, 409);
+        throw err;
+      }
+    }
+    if (
+      (m = /^\/api\/runs\/([^/]+)\/passes\/(\d+)\/batches\/([^/]+)\/outcomes$/.exec(rest)) &&
+      req.method === "GET"
+    ) {
+      const runId = decodeURIComponent(m[1]!);
+      const pass = Number(m[2]);
+      const batchId = decodeURIComponent(m[3]!);
+      const ticket = req.headers.get(HEADERS.ticket);
+      if (!ticket) return json({ error: "missing pass ticket" }, 401);
+      if (!isRunId(runId) || !isBatchId(batchId)) return json({ error: "not found" }, 404);
+      const stub = ns.get(ns.idFromName(runDOName(envInfo.name, runId))) as unknown as {
+        passBatchOutcomes(args: {
+          pass: number;
+          ticket: string;
+          batchId: string;
+          cursor?: number;
+          limit?: number;
+        }): Promise<unknown>;
+      };
+      const cursor = url.searchParams.get("cursor");
+      const limit = url.searchParams.get("limit");
+      try {
+        return json(
+          await retryDOCall(() =>
+            stub.passBatchOutcomes({
+              pass,
+              ticket,
+              batchId,
+              cursor: cursor === null ? undefined : Number(cursor),
+              limit: limit === null ? undefined : Number(limit),
+            })
+          )
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        if (message.includes("stale pass ticket")) return json({ error: message }, 409);
+        throw err;
+      }
     }
 
     // GET /api/environment names the environment this deployment serves. One

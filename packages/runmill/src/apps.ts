@@ -1,0 +1,226 @@
+/**
+ * Worker-side view of the apps that serve task code over HTTP: registering a
+ * manifest, pushing the queue limits and schedules it declares, and finding
+ * the app behind a task id the Worker itself does not register.
+ */
+import {
+  appsDOName,
+  poolDOName,
+  queueShardDOName,
+  queueShardKey,
+  retryDOCall,
+  scheduleDOName,
+  VERCEL_BYPASS_HEADER,
+  type AppManifest,
+  type AppRecord,
+  type AppTaskRoute,
+  type QueueConfig,
+  type RunnerInstance,
+  type ScheduleState,
+} from "@runmill/engine";
+import { configureSdk, sdkConfig } from "./config";
+import { resolveTarget } from "./env";
+import { TaskHandle } from "./task";
+
+interface AppsHubStub {
+  registerApp(args: { env: string; manifest: AppManifest; bypass?: string }): Promise<{ changed: boolean }>;
+  listApps(args: { env: string }): Promise<AppRecord[]>;
+  resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined>;
+  removeApp(args: { env: string; app: string }): Promise<boolean>;
+}
+
+interface QueueConfigStub {
+  configureQueue(args: { env: string; queue: string; config: QueueConfig }): Promise<void>;
+}
+
+interface ScheduleStub {
+  configureSchedule(args: {
+    env: string;
+    key: string;
+    taskId: string;
+    queue: string;
+    cron?: string;
+    everyMs?: number;
+    timezone?: string;
+    active: boolean;
+  }): Promise<ScheduleState>;
+}
+
+const hub = (ns: DurableObjectNamespace, envName: string): AppsHubStub =>
+  ns.get(ns.idFromName(appsDOName(envName))) as unknown as AppsHubStub;
+
+/**
+ * Deployments this isolate has already seen register, by app URL, so an
+ * app-originated trigger costs no registry read while nothing changed.
+ */
+const seenDeployments = new Map<string, string>();
+
+/** Make the app's queues known to trigger-time overrides and shard routing. */
+function adoptQueues(queues: Record<string, QueueConfig>): void {
+  const current = sdkConfig();
+  const names = new Set(current.queues);
+  for (const name of Object.keys(queues)) names.add(name);
+  configureSdk({
+    queues: [...names],
+    queueConfigs: { ...queues, ...current.queueConfigs },
+  });
+}
+
+/**
+ * Register an app: store its manifest, push the queue limits it declared to
+ * every shard of those queues, and arm its schedules. Idempotent, and cheap
+ * when the manifest did not change.
+ */
+export async function registerApp(
+  env: unknown,
+  manifest: AppManifest,
+  bypass?: string
+): Promise<{ changed: boolean }> {
+  const { envName, ns } = resolveTarget(env, "registerApp");
+  const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
+  adoptQueues(manifest.queues);
+  if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+  if (!result.changed) return result;
+  for (const [name, config] of Object.entries(manifest.queues)) {
+    const shards = config.shards ?? 1;
+    for (let shard = 0; shard < shards; shard++) {
+      await retryDOCall(() => {
+        const stub = ns.get(ns.idFromName(queueShardDOName(envName, name, shard))) as unknown as QueueConfigStub;
+        return stub.configureQueue({ env: envName, queue: queueShardKey(name, shard), config });
+      });
+    }
+  }
+  for (const task of manifest.tasks) {
+    if (task.kind !== "schedule" || !task.schedule) continue;
+    await retryDOCall(() => {
+      const stub = ns.get(ns.idFromName(scheduleDOName(envName, task.id))) as unknown as ScheduleStub;
+      return stub.configureSchedule({
+        env: envName,
+        key: task.id,
+        taskId: task.id,
+        queue: task.queue,
+        cron: task.schedule!.cron,
+        everyMs: task.schedule!.everyMs,
+        timezone: task.schedule!.timezone,
+        active: true,
+      });
+    });
+  }
+  return result;
+}
+
+/** Runners connected to the environment's pool, with what each one holds. */
+export async function listRunners(env: unknown): Promise<RunnerInstance[]> {
+  const { envName, ns } = resolveTarget(env, "listRunners");
+  const pool = ns.get(ns.idFromName(poolDOName(envName))) as unknown as {
+    listRunners(args: { env: string }): Promise<RunnerInstance[]>;
+  };
+  return retryDOCall(() => pool.listRunners({ env: envName }));
+}
+
+export async function listApps(env: unknown): Promise<AppRecord[]> {
+  const { envName, ns } = resolveTarget(env, "listApps");
+  return retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
+}
+
+export async function removeApp(env: unknown, app: string): Promise<boolean> {
+  const { envName, ns } = resolveTarget(env, "removeApp");
+  return retryDOCall(() => hub(ns, envName).removeApp({ env: envName, app }));
+}
+
+/** Fetch an app's manifest from its route and register it. */
+export async function refreshApp(
+  env: unknown,
+  appUrl: string,
+  bypass?: string
+): Promise<{ changed: boolean } | undefined> {
+  const headers: Record<string, string> = { accept: "application/json" };
+  if (bypass) headers[VERCEL_BYPASS_HEADER] = bypass;
+  let res: Response;
+  try {
+    res = await (sdkConfig().appsFetch ?? fetch)(appUrl, { method: "GET", headers });
+  } catch (err) {
+    console.warn(`[runmill] could not reach app at ${appUrl}`, err);
+    return undefined;
+  }
+  if (!res.ok) {
+    console.warn(`[runmill] app at ${appUrl} answered ${res.status} to a manifest request`);
+    return undefined;
+  }
+  const manifest = (await res.json()) as AppManifest;
+  if (manifest.version !== 1 || !Array.isArray(manifest.tasks)) {
+    console.warn(`[runmill] app at ${appUrl} did not return a manifest`);
+    return undefined;
+  }
+  return registerApp(env, manifest, bypass);
+}
+
+/** What an app-originated request says about the app it came from. */
+export interface AppIdentity {
+  app?: string;
+  appUrl?: string;
+  deploymentId?: string;
+  bypass?: string;
+}
+
+/**
+ * Keep the registry current with the app a request came from. A deployment
+ * this isolate has not seen registers itself by having its manifest fetched,
+ * which is how a fresh deploy, a preview, or a local `next dev` shows up
+ * without a step of its own.
+ */
+export async function noticeApp(env: unknown, identity: AppIdentity): Promise<void> {
+  if (!identity.appUrl) return;
+  const deployment = identity.deploymentId ?? "";
+  if (seenDeployments.get(identity.appUrl) === deployment) return;
+  const { envName, ns } = resolveTarget(env, "noticeApp");
+  const apps = await retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
+  const known = apps.find((a) => a.url === identity.appUrl);
+  if (known && (known.deploymentId ?? "") === deployment) {
+    seenDeployments.set(identity.appUrl, deployment);
+    adoptQueues(Object.fromEntries(known.tasks.filter((t) => t.queueConfig).map((t) => [t.queue, t.queueConfig!])));
+    return;
+  }
+  const result = await refreshApp(env, identity.appUrl, identity.bypass);
+  if (result) seenDeployments.set(identity.appUrl, deployment);
+}
+
+/**
+ * A handle for a task an app serves, so the trigger routes can start it the
+ * way they start a registered task. Its body throws: nothing in the Worker
+ * ever runs it, because the engine dispatches the run to the app.
+ */
+export async function appTaskHandle(
+  env: unknown,
+  taskId: string,
+  identity: AppIdentity = {}
+): Promise<TaskHandle<unknown, unknown> | undefined> {
+  const { envName, ns } = resolveTarget(env, "appTaskHandle");
+  let route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
+  if (!route && identity.appUrl) {
+    // The app that asked may be newer than what the registry holds.
+    await refreshApp(env, identity.appUrl, identity.bypass);
+    route = await retryDOCall(() => hub(ns, envName).resolveAppTask({ env: envName, taskId }));
+  }
+  if (!route) return undefined;
+  if (route.task.queueConfig) adoptQueues({ [route.task.queue]: route.task.queueConfig });
+  const queue = route.task.queueConfig
+    ? { name: route.task.queue, ...queueSettingsFromConfig(route.task.queueConfig) }
+    : route.task.queue;
+  return new TaskHandle<unknown, unknown>({
+    id: taskId,
+    queue,
+    retry: route.task.retry,
+    run: () => {
+      throw new Error(`task "${taskId}" is served by app "${route!.app}" and runs there`);
+    },
+  });
+}
+
+function queueSettingsFromConfig(config: QueueConfig) {
+  return {
+    concurrency: config.concurrency,
+    shards: config.shards,
+    rateLimit: config.rateLimit === undefined ? undefined : { max: config.rateLimit.max, per: config.rateLimit.per },
+  };
+}

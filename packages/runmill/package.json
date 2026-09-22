@@ -12,6 +12,10 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./worker": "./src/worker.ts",
+    "./serve": "./src/serve/index.ts",
+    "./next": "./src/next.ts",
+    "./node": "./src/node.ts",
     "./alerts": "./src/alerts.ts",
     "./client": "./src/client/index.ts",
     "./react": "./src/react/index.ts",

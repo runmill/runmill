@@ -391,6 +391,10 @@ The `logs` array contains `LogLine` objects:
 An unknown run id returns `404 { "error": "run not found" }`. An
 authentication failure returns `401`.
 
+A run of an app-served task also carries `session`: the latest pass sent to the
+app, with `app`, `deploymentId`, `region`, `state` (`dispatching`, `attached`,
+`ended`, `lost`, or `failed`), and its timestamps.
+
 ## GET /api/runs/:id/trace
 
 Returns the waterfall view of one run: lifecycle stamps, a flat span list, log
@@ -480,6 +484,9 @@ plain trigger from the task body:
 
 An unknown run id returns `404 { "error": "run not found" }`, and an id that is
 not a run id returns `400`. An authentication failure returns `401`.
+
+A run of an app-served task has one `dispatch` span per pass, from the engine's
+request to the app's first frame, under the attempt it belongs to.
 
 ## POST /api/runs/:id/cancel
 
@@ -846,6 +853,56 @@ credentials.
 | `queue` | string | Queue used for dispatch. Defaults to the task id |
 | `kind` | string | `task` \| `schedule` |
 | `hasSchema` | boolean | Whether the deployed task declares a payload schema. A trigger for a task with one is validated and answers `400` with issues when it fails |
+
+A task an app serves carries its `app` name; a task the Worker registers does not.
+
+## Apps
+
+Apps are processes that serve task code over HTTP. See
+[Run tasks in your app](/docs/guides/apps).
+
+### PUT /api/apps
+
+Registers an app from its manifest. Admin key. The body is
+`{ "manifest": <manifest>, "bypassSecret"?: string }`, where the manifest is
+what the app's route answers to `GET`. Queue limits and schedules in the
+manifest take effect. Responds `{ registered: true, changed, app, tasks }`, or
+`409` when a task id belongs to another app or to the Worker.
+
+### GET /api/apps
+
+Lists registered apps: name, route URL, deployment, tasks, and whether a
+protection bypass secret is on file. Admin key.
+
+### DELETE /api/apps/:name
+
+Forgets an app. Runs of its tasks park as `pending-version` until something
+serves them again.
+
+### GET /api/connect
+
+WebSocket upgrade for a connected runner, authenticated with a `runner:<app>`
+scoped token from `POST /api/tokens`. The runner sends a `register` message
+naming its instance, capacity, and tasks, and receives `assign` messages.
+
+### GET /api/runs/:id/execute
+
+WebSocket upgrade for one pass, opened by a connected runner with the pass
+ticket from its assignment in the query string. The run object sends the
+pass, the runner streams frames back, and a stale ticket answers `409`.
+
+### GET /api/runners
+
+Lists connected runners: instance, app, capacity, passes in flight, and
+tasks. Admin key.
+
+### Pass routes
+
+`POST /api/runs/:id/passes/:n/children`, `POST /api/runs/:id/passes/:n/batches`,
+and `GET /api/runs/:id/passes/:n/batches/:batchId/outcomes` are what a pass
+running in an app calls for `triggerAndWait` and batches. They authenticate
+with the `x-runmill-ticket` header the engine issued for that pass, and answer
+`409` for a pass the engine has replaced.
 
 ## GET /api/environment
 

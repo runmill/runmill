@@ -1,6 +1,7 @@
 import type { RunId } from "../id";
 import type { SerializedError } from "../serialize";
 import type { LogLine, RunStatus } from "./runmill";
+import type { RunSessionInfo } from "../protocol";
 
 /**
  * Normalized view of one run for a waterfall. The engine keeps the shape flat
@@ -16,6 +17,8 @@ export type TraceSpanKind =
   | "attempt"
   /** Backoff between one attempt ending and the next starting. */
   | "retry-gap"
+  /** Time between the engine asking an app for a pass and the app answering. */
+  | "dispatch"
   | "step"
   | "wait"
   | "child";
@@ -56,6 +59,8 @@ export interface RunTraceHeader {
   startedAt?: number;
   /** First time the run reached a terminal status. */
   finishedAt?: number;
+  /** App that serves the task, when one does. */
+  app?: string;
 }
 
 /** A run started by this run, awaited or not. */
@@ -153,6 +158,8 @@ export function buildTrace(input: {
   children: RunChildRef[];
   /** Left unset by a caller that never trims span rows. */
   truncated?: boolean;
+  /** App passes of the run, oldest first. Absent for a run executed in the Worker. */
+  sessions?: RunSessionInfo[];
 }): RunTrace {
   const { run } = input;
   const spans: TraceSpan[] = [];
@@ -211,6 +218,43 @@ export function buildTrace(input: {
       endedAt: run.finishedAt,
       attempt: 1,
       status: runStatusAsSpan(run.status),
+    });
+  }
+
+  // One dispatch span per app pass, from the request leaving the engine to
+  // the app's first frame. It is where a cold start shows, and where a pass
+  // that never attached shows what went wrong.
+  for (const session of input.sessions ?? []) {
+    const attached = session.attachedAt !== undefined;
+    const status: TraceSpanStatus =
+      session.state === "dispatching"
+        ? "running"
+        : attached || session.state === "ended"
+          ? "completed"
+          : "failed";
+    const meta: Record<string, string | number | boolean> = {
+      app: session.app,
+      pass: session.pass,
+      session: session.state,
+    };
+    if (session.deploymentId !== undefined) meta.deploymentId = session.deploymentId;
+    if (session.region !== undefined) meta.region = session.region;
+    spans.push({
+      id: `dispatch:${session.pass}`,
+      parentId: attemptIds.has(attemptSpanId(session.attempt))
+        ? attemptSpanId(session.attempt)
+        : fallbackAttemptId,
+      kind: "dispatch",
+      name: `dispatch to ${session.app}`,
+      startedAt: session.dispatchedAt,
+      endedAt: session.attachedAt ?? session.endedAt,
+      attempt: session.attempt,
+      status,
+      error:
+        status === "failed" && session.error !== undefined
+          ? { name: "DispatchFailed", message: session.error }
+          : undefined,
+      meta,
     });
   }
 

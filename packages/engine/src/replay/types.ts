@@ -196,6 +196,12 @@ export interface TaskContext<Env = unknown> {
   environment: EnvironmentInfo;
   /** Writes to the stored run log, Workers Logs, and `wrangler tail`. */
   logger: LoggerApi;
+  /**
+   * Fires when the run is canceled while the body is executing. A step that
+   * drives an external process can stop it here; the engine never kills the
+   * body itself.
+   */
+  signal?: AbortSignal;
   /** Small key-value records exposed in run snapshots and live updates. */
   metadata: MetadataApi;
   /**
@@ -231,7 +237,18 @@ export interface TaskContext<Env = unknown> {
   ): Promise<BatchTriggerResult>;
 }
 
-export type SuspendReason = "sleep" | "retry" | "token" | "run-retry";
+/**
+ * `detach` is a zero-length suspension: the host asked the pass to stop before
+ * a step, usually because its invocation is about to be killed, and the engine
+ * starts another pass at once.
+ */
+export type SuspendReason = "sleep" | "retry" | "token" | "run-retry" | "detach";
+
+/** What a host reports at the end of a resident wait. */
+export type ResidentWaitResult =
+  | { type: "completed"; result?: string }
+  | { type: "failed"; error: SerializedError }
+  | { type: "detach" };
 
 export type ReplayOutcome =
   | { type: "completed"; output: string; runAttempts: number }
@@ -354,4 +371,21 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
    * attempt as if the step callback threw it.
    */
   injectStepFailure?: (stepId: string, attempt: number) => Error | undefined;
+  /**
+   * Host hook asked before a step that is about to execute. `detach` ends
+   * the pass with a zero-length suspension instead of starting the step, for
+   * a host whose invocation cannot hold the step to completion.
+   */
+  beforeStep?: (stepId: string) => "run" | "detach";
+  /**
+   * Host hook asked when the body reaches a sleep or a token wait. A host
+   * that returns a promise keeps the pass alive: the promise settles when the
+   * sleep elapses or the token completes, and the body continues in the same
+   * process, which is what keeps a browser open through a wait. `detach`
+   * parks the wait the ordinary way, ending the pass. A host that returns
+   * undefined parks every wait.
+   */
+  residentWait?: (entry: MemoEntry) => Promise<ResidentWaitResult> | undefined;
+  /** Surfaced to the task body as `ctx.signal`. */
+  signal?: AbortSignal;
 }

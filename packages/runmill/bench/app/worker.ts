@@ -20,7 +20,7 @@
  * must fail closed, and running the bench against the locked configuration is
  * the only way its numbers describe a deployment anyone would actually ship.
  */
-import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill";
+import { createRunmill, createRunmillHandler, reconcileSchedules, withRunmill } from "runmill/worker";
 import { benchConfig, treeParent } from "./tasks";
 
 export const Runmill = createRunmill(benchConfig({ spillTo: "SPILL" }));

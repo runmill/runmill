@@ -20,6 +20,7 @@ import {
   type TaskContext,
 } from "@runmill/engine";
 import superjson from "superjson";
+import { engineError, engineFetch, resolveAppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
 import { sdkConfig } from "./config";
 import { startBatch } from "./batches";
@@ -164,13 +165,15 @@ export const wait: AmbientWait = {
   forToken: async (opts) => requireCtx("wait.forToken").wait.forToken(opts),
   createToken: async (opts = {}) => {
     const ctx = currentTaskContext();
-    const vars = (ctx ? ctx.env : (opts.env ?? ambientContext()?.env)) as
+    const vars = (ctx
+      ? ctx.env
+      : (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars)) as
       | Record<string, unknown>
       | undefined;
     if (!vars) {
       throw new Error(
         "wait.createToken: call it inside a running task, inside withRunmill(env, ctx, ...), " +
-          "or pass { env }"
+          "pass { env }, or set RUNMILL_URL in an app"
       );
     }
     // Inside a run, memoize the ID so replay uses the same waitpoint. Outside
@@ -189,10 +192,15 @@ export const wait: AmbientWait = {
         expiresIn: opts.expiresIn ?? opts.timeout ?? "24h",
       }
     );
+    // In a Worker the URL is the handler's own mount, made absolute by
+    // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
+    const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
     const base =
       typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
-    const path = `${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
-    const url = `${base}${path}?token=${publicAccessToken}`;
+    const path = app
+      ? `${app.url}/api/waitpoints/${encodeURIComponent(id)}/complete`
+      : `${base}${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
+    const url = `${path}?token=${publicAccessToken}`;
     await registerWaitpoint(vars, {
       tokenId: id,
       runId: ctx?.run.id as RunId | undefined,
@@ -202,12 +210,29 @@ export const wait: AmbientWait = {
     return { id, publicAccessToken, url, timeout: opts.timeout };
   },
   complete: async (tokenId, payload, opts = {}) => {
-    const vars = (opts.env ?? ambientContext()?.env) as Record<string, unknown> | undefined;
-    if (!vars) throw new Error("wait.complete: no ambient runmill context and no { env } option");
+    const vars = (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars) as
+      | Record<string, unknown>
+      | undefined;
+    if (!vars) {
+      throw new Error(
+        "wait.complete: no ambient runmill context, no { env } option, and no RUNMILL_URL"
+      );
+    }
     const envInfo = resolveEnvInfo(vars);
     const binding = sdkConfig().binding;
     const ns = vars[binding] as DurableObjectNamespace | undefined;
-    if (!ns) throw new Error(`missing DO namespace binding "${binding}"`);
+    if (!ns) {
+      const app = resolveAppConfig(vars);
+      if (!app) throw new Error(`missing DO namespace binding "${binding}"`);
+      const res = await engineFetch(app, `/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {
+        method: "POST",
+        headers: { "x-runmill-superjson": "1" },
+        body: superjson.stringify(payload),
+      });
+      if (res.status === 404) return false;
+      if (!res.ok) throw await engineError(res, `completing waitpoint ${tokenId}`);
+      return true;
+    }
     return retryDOCall(() => {
       const dir = ns.get(ns.idFromName(tokenDOName(envInfo.name, tokenId))) as unknown as {
         completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;

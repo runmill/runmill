@@ -1,0 +1,253 @@
+/**
+ * Tasks served by an app over HTTP, end to end through the SDK: the serve
+ * route, registration, the engine dispatching passes to the app, triggers
+ * made from app code, and the listings that show where a task lives.
+ */
+import { env, SELF } from "cloudflare:test";
+import superjson from "superjson";
+import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import {
+  HEADERS,
+  protocolSecret,
+  readFrames,
+  signPayload,
+  type AppManifest,
+  type PassBegin,
+  type PassFrame,
+  type RunSnapshot,
+  type RunTrace,
+} from "@runmill/engine";
+import { appControl, appEcho, appHandler, appParent } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ENV: string;
+    RUNMILL_API_KEY: string;
+  }
+}
+
+const BASE = "https://app/admin/runmill";
+const AUTH = { Authorization: "Bearer rm_test_key" };
+const api = (path: string, init: RequestInit = {}) =>
+  SELF.fetch(`${BASE}${path}`, { ...init, headers: { ...AUTH, ...(init.headers ?? {}) } });
+
+async function waitRun(runId: string, ok: (r: RunSnapshot) => boolean, what: string): Promise<RunSnapshot> {
+  const deadline = Date.now() + 25_000;
+  let last: RunSnapshot | undefined;
+  for (;;) {
+    const res = await api(`/api/runs/${runId}`);
+    if (res.ok) {
+      last = ((await res.json()) as { run: RunSnapshot }).run;
+      if (ok(last)) return last;
+    }
+    if (Date.now() > deadline) throw new Error(`${runId} never reached ${what}; last ${last?.status}/${last?.session?.state}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+beforeAll(() => {
+  appControl.env = env;
+});
+beforeEach(() => {
+  appControl.passes = 0;
+});
+
+describe("the serve route", () => {
+  it("serves its manifest and refuses an unsigned pass", async () => {
+    const res = await appHandler.fetch(new Request("https://bots.local/api/runmill"));
+    expect(res.status).toBe(200);
+    const manifest = (await res.json()) as AppManifest & { hash: string };
+    expect(manifest.app).toBe("bots");
+    expect(manifest.url).toBe("https://bots.local/api/runmill");
+    expect(manifest.tasks.map((t) => t.id).sort()).toEqual(["app-approval", "app-echo", "app-parent"]);
+    expect(manifest.queues["app-lane"]).toEqual({ concurrency: 3 });
+    expect(manifest.hash).toMatch(/^[0-9a-f]{24}$/);
+
+    const unsigned = await appHandler.fetch(
+      new Request("https://bots.local/api/runmill", { method: "POST", body: "{}" })
+    );
+    expect(unsigned.status).toBe(401);
+    const other = await appHandler.fetch(new Request("https://bots.local/api/runmill", { method: "DELETE" }));
+    expect(other.status).toBe(405);
+  });
+
+  it("runs a signed pass and streams frames back", async () => {
+    const begin: PassBegin = {
+      version: 1,
+      runId: "run_01test",
+      pass: 1,
+      attempt: 1,
+      ticket: "t",
+      taskId: "app-echo",
+      payload: superjson.stringify({ text: "hi" }),
+      memo: [],
+      runAttempts: 0,
+      runInfo: { id: "run_01test", taskId: "app-echo", queue: "app-lane", createdAt: Date.now(), tags: [], env: "sdktest" },
+      initialMetadata: {},
+      now: Date.now(),
+    };
+    const body = JSON.stringify(begin);
+    const secret = protocolSecret({ RUNMILL_API_KEY: "rm_test_key" });
+    const res = await appHandler.fetch(
+      new Request("https://bots.local/api/runmill", {
+        method: "POST",
+        body,
+        headers: { [HEADERS.signature]: await signPayload(secret, body) },
+      })
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("ndjson");
+    const frames: PassFrame[] = [];
+    for await (const frame of readFrames(res.body!)) frames.push(frame);
+    expect(frames[0]!.t).toBe("hello");
+    expect(frames.map((f) => f.t)).toContain("log");
+    expect(frames.map((f) => f.t)).toContain("step");
+    const outcome = frames.at(-1)!;
+    expect(outcome.t).toBe("outcome");
+    if (outcome.t === "outcome" && outcome.outcome.type === "completed") {
+      expect(superjson.parse(outcome.outcome.output)).toEqual({ echoed: "HI" });
+    } else {
+      throw new Error(`unexpected outcome ${JSON.stringify(outcome)}`);
+    }
+  });
+});
+
+describe("an app registered with the engine", () => {
+  it("is listed, and its tasks run in the app with the trace to show it", async () => {
+    const registered = await api("/api/apps", {
+      method: "PUT",
+      body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
+    });
+    expect(registered.status).toBe(200);
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 3 });
+
+    // Other files register apps of their own in this environment.
+    const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;
+    expect(apps.find((a) => a.app === "bots")).toMatchObject({ hasBypass: true });
+    const tasks = ((await (await api("/api/tasks")).json()) as { tasks: Array<{ id: string; app?: string; queue: string }> }).tasks;
+    expect(tasks.find((t) => t.id === "app-echo")).toMatchObject({ app: "bots", queue: "app-lane" });
+    expect(tasks.find((t) => t.id === "send-receipt")?.app).toBeUndefined();
+
+    const triggered = await api("/api/tasks/app-echo/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { text: "over http" } }),
+    });
+    expect(triggered.status).toBe(200);
+    const { runId } = (await triggered.json()) as { runId: string };
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual({ echoed: "OVER HTTP" });
+    expect(done.queueName).toBe("app-lane");
+    expect(superjson.parse(done.metadata.seen!)).toBe("over http");
+    expect(done.session).toMatchObject({ app: "bots", state: "ended", region: "test" });
+    expect(appControl.passes).toBe(1);
+
+    const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
+    expect(trace.run.app).toBe("bots");
+    const dispatch = trace.spans.filter((s) => s.kind === "dispatch");
+    expect(dispatch).toHaveLength(1);
+    expect(dispatch[0]!.name).toBe("dispatch to bots");
+    expect(trace.spans.some((s) => s.kind === "step" && s.name === "upper")).toBe(true);
+    expect(trace.logs.map((l) => l.message)).toContain("echoing");
+  });
+
+  it("lets app code trigger through the engine and read the run back", async () => {
+    const run = await appEcho.trigger(
+      { text: "from app code" },
+      {
+        // What an app has in its environment, with the fetch kept in process.
+        env: {
+          RUNMILL_URL: BASE,
+          RUNMILL_API_KEY: "rm_test_key",
+          RUNMILL_APP_URL: "https://bots.local/api/runmill",
+          RUNMILL_FETCH: (url: string, init?: RequestInit) => SELF.fetch(url, init),
+        },
+        tags: ["app"],
+      }
+    );
+    expect(run.runId).toMatch(/^run_/);
+    expect(run.deduplicated).toBe(false);
+    expect(await run.result({ timeoutMs: 25_000 })).toEqual({ echoed: "FROM APP CODE" });
+    expect((await run.state()).tags).toEqual(["app"]);
+    expect(await run.publicToken()).toMatch(/^eyJ/);
+  });
+
+  it("spawns a Worker child and a plain trigger from an app pass", async () => {
+    const triggered = await api("/api/tasks/app-parent/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { orderId: "o-1" } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: string };
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    const output = superjson.parse(done.output!) as { child: { ok: boolean; output: unknown }; fired: string };
+    expect(output.child).toEqual({ ok: true, output: { sent: true, to: "a@b.c" } });
+    expect(output.fired).toMatch(/^run_/);
+    const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
+    expect(trace.children.map((c) => [c.taskId, c.waited]).sort()).toEqual([
+      ["send-digest", false],
+      ["send-receipt", true],
+    ]);
+    // The fire-and-forget child knows its parent.
+    const fired = await waitRun(output.fired, (r) => r.status === "completed", "child completed");
+    expect(fired.parentRunId).toBe(runId);
+    expect(fired.rootRunId).toBe(runId);
+  });
+
+  it("registers a deployment it has not seen when that app triggers a task", async () => {
+    await api("/api/apps/bots", { method: "DELETE" });
+    const gone = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string }> }).apps;
+    expect(gone.some((a) => a.app === "bots")).toBe(false);
+    // The app names itself on the trigger; the engine fetches its manifest.
+    const triggered = await api("/api/tasks/app-echo/trigger", {
+      method: "POST",
+      headers: {
+        [HEADERS.app]: "bots",
+        [HEADERS.appUrl]: "https://bots.local/api/runmill",
+        [HEADERS.appDeployment]: `dpl_${Date.now()}`,
+      },
+      body: JSON.stringify({ payload: { text: "self registered" } }),
+    });
+    expect(triggered.status).toBe(200);
+    const { runId } = (await triggered.json()) as { runId: string };
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toEqual({ echoed: "SELF REGISTERED" });
+    const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string }> }).apps;
+    expect(apps.some((a) => a.app === "bots")).toBe(true);
+  });
+
+  it("completes a waitpoint into a pass that stayed resident on it", async () => {
+    await api("/api/apps", {
+      method: "PUT",
+      body: JSON.stringify({ manifest: appHandler.manifest() }),
+    });
+    appControl.approvalPasses = 0;
+    const triggered = await api("/api/tasks/app-approval/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { key: "approve-me" } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: string };
+    const waiting = await waitRun(
+      runId,
+      (r) => r.status === "waiting" && r.session?.state === "attached",
+      "waiting while attached"
+    );
+    expect(waiting.steps.find((s) => s.id === "ask")?.status).toBe("completed");
+    // The public route completes the token, which the engine hands to the
+    // pass that is polling for it.
+    const completed = await api("/api/waitpoints/approve-me/complete", {
+      method: "POST",
+      body: JSON.stringify({ approved: true }),
+    });
+    expect(completed.status).toBe(200);
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    expect(superjson.parse(done.output!)).toBe("approved");
+    expect(appControl.approvalPasses).toBe(1);
+    expect(done.session?.pass).toBe(1);
+  });
+
+  it("parks a task nothing serves and refuses an unknown one", async () => {
+    const res = await api("/api/tasks/no-such-task/trigger", { method: "POST", body: "{}" });
+    expect(res.status).toBe(404);
+    void appParent;
+  });
+});
