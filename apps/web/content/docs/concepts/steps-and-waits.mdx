@@ -340,9 +340,11 @@ the new code's new steps, and records what it saw as **drift**:
 - **`reordered`**: a pass reached recorded steps in a different order than the
   pass that recorded them. Their stored results were still used.
 - **`missing`**: a pass moved on to new work, or finished, without reaching
-  steps or waits an earlier pass recorded. The new code no longer calls them,
-  so their results were never read and whatever followed them in the old code
-  did not run.
+  steps or waits an earlier pass recorded. Usually the new code no longer calls
+  them, so their results were never read and whatever followed them in the old
+  code did not run. A step inserted ahead of recorded work that parks or
+  retries reads the same way on that pass; the next pass reaches the recorded
+  steps and reports them as `reordered`.
 
 Drift does not change how the run executes or fail it. It is a finding:
 Runmill stores each one on the run with its kind, the step ids involved (at
@@ -354,11 +356,11 @@ each new finding.
 
 Some passes are not judged, so drift is not reported where nothing changed:
 
-- A pass that failed, or that parked on a wait before reaching new work, says
-  nothing about steps it never got to. It is checked only when it records a new
-  step, sleep, or wait, or when the run finishes.
-- Per-step retries, polling loops, concurrent steps under `Promise.all`, and a
-  step raced against a sleep replay the same keys and do not drift.
+- A pass that failed or parked on a wait before reaching new work says nothing
+  about steps it never got to. It is checked only when it records a new step,
+  sleep, or wait, or when the run finishes.
+- Per-step retries, polling loops, waits awaited together under `Promise.all`,
+  and a step raced against a sleep replay the same keys and do not drift.
 - The waits that `triggerAndWait` and `batch.triggerAndWait` create before the
   run reaches them are represented by the step that spawned them, so a pass
   that has not reached them yet is not reported.

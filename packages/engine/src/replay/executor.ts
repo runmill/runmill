@@ -926,10 +926,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * - A pass that parks on, or retries, a wait or step it already recorded is
    *   still behind the frontier. Whatever it has not reached yet, it reaches
    *   on a later pass.
-   * - A failed pass, and a body retry with no new work, ended early because
+   * - A failed pass or a body retry that did no new work ended early because
    *   something threw. A transient error outside a step is not a change of
    *   shape, and a run that fails on its last attempt must not read as
-   *   drifted because of it.
+   *   drifted because of it. One that did new work first is judged like any
+   *   other: it was already past the frontier when it threw, and a run that
+   *   dies on its first pass over changed code has no later pass to report it.
    * - A detach is a host asking the pass to stop, not the body deciding to.
    *
    * Child-completion and batch tokens are left out. They are created as a
@@ -939,7 +941,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * started them, and it is judged like any other step.
    */
   function missingEntries(o: ReplayOutcome): MemoEntry[] {
-    if (o.type === "failed") return [];
     if (o.type === "suspended" && o.reason === "detach") return [];
     if (o.type !== "completed" && !progressed) return [];
     const out: MemoEntry[] = [];

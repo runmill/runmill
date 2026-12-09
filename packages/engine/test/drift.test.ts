@@ -153,6 +153,28 @@ describe("drift a deploy causes", () => {
     expect(outcome.drift).toEqual([{ kind: "missing", stepIds: ["$token:approval"], count: 1 }]);
   });
 
+  it("reports a removed waitpoint when the pass does new work and then fails for good", async () => {
+    // The run's only pass over the new code is its last one. A failed pass is
+    // judged once it did new work, or this run would die without the finding.
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("prepare", () => "ready");
+        await wait.forToken({ id: "approval" });
+        return "v1";
+      },
+      { payload: null, retry: { maxAttempts: 1 } }
+    );
+    expect((await h.pass()).type).toBe("suspended");
+    h.setRun(async (_p: null, { step }: TaskContext) => {
+      await step.do("prepare", () => "ready");
+      await step.do("charge", () => "charged");
+      throw new Error("boom");
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("failed");
+    expect(outcome.drift).toEqual([{ kind: "missing", stepIds: ["$token:approval"], count: 1 }]);
+  });
+
   it("reports swapped steps as reordered, and nothing as missing", async () => {
     const h = createHarness(
       async (_p: null, { step, wait }: TaskContext) => {
