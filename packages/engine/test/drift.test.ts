@@ -1,0 +1,553 @@
+/**
+ * Replay drift: what a pass reports when the task's code changed shape under
+ * a run that was already in flight, and, just as much, what it must not
+ * report on a run whose code did not change.
+ *
+ * A drift finding never changes execution. Every test here that finds drift
+ * also checks the run still proceeds the way it always has: results matched
+ * by id, the outcome unchanged.
+ */
+import superjson from "superjson";
+import { describe, expect, it } from "vitest";
+import {
+  completeToken,
+  executeReplay,
+  hashStepId,
+  MemoryMemoStore,
+  newBatchId,
+  newRunId,
+  type BatchId,
+  type BatchOutcomePageRaw,
+  type MemoEntry,
+  type MemoStore,
+  type ReplayOptions,
+  type ReplayOutcome,
+  type RunId,
+  type TaskContext,
+} from "../src/index";
+import { createHarness } from "./harness";
+
+type Body = (payload: null, ctx: TaskContext) => unknown;
+
+const kinds = (outcome: ReplayOutcome) => (outcome.drift ?? []).map((d) => d.kind).sort();
+const finding = (outcome: ReplayOutcome, kind: "missing" | "reordered") =>
+  outcome.drift?.find((d) => d.kind === kind);
+
+/**
+ * A memo store with SQLite's write semantics: an upsert never rewrites `seq`,
+ * so a pre-created entry keeps -1 for good. The in-memory store rewrites it,
+ * which hides a whole class of false positive the Durable Object would hit.
+ */
+class StickySeqStore implements MemoStore {
+  #rows = new Map<string, MemoEntry>();
+  all(): MemoEntry[] {
+    return [...this.#rows.values()].sort((a, b) => a.seq - b.seq).map((e) => ({ ...e }));
+  }
+  put(entry: MemoEntry): void {
+    const prior = this.#rows.get(entry.key);
+    this.#rows.set(entry.key, { ...entry, seq: prior?.seq ?? entry.seq });
+  }
+}
+
+/**
+ * Drive one body to a stop against any store, with the child and batch hooks
+ * the Durable Object would supply, collecting every pass's outcome.
+ */
+function driver(store: MemoStore, run: Body, extra: Partial<ReplayOptions<null, undefined>> = {}) {
+  let clock = 1_000_000;
+  let runAttempts = 0;
+  let body = run;
+  const spawned: RunId[] = [];
+  const batches: BatchId[] = [];
+  const outcomes: ReplayOutcome[] = [];
+  async function pass(): Promise<ReplayOutcome> {
+    const outcome = await executeReplay<null, undefined>({
+      run: body,
+      payload: superjson.stringify(null),
+      store,
+      now: () => clock,
+      runAttempts,
+      runInfo: {
+        id: "run_drift",
+        taskId: "drift",
+        queue: "drift",
+        createdAt: 0,
+        tags: [],
+        env: "test",
+      },
+      spawnChildren: async (items) => {
+        for (const item of items) spawned.push(item.childRunId);
+      },
+      createBatch: async (args) => {
+        batches.push(args.batchId);
+      },
+      readBatchOutcomes: async (): Promise<BatchOutcomePageRaw> => ({ outcomes: [] }),
+      ...extra,
+    });
+    runAttempts = outcome.runAttempts;
+    outcomes.push(outcome);
+    return outcome;
+  }
+  return {
+    pass,
+    outcomes,
+    spawned,
+    batches,
+    advance: (ms: number) => (clock += ms),
+    setRun: (next: Body) => (body = next),
+    complete: (tokenId: string, value: unknown) =>
+      completeToken(store, tokenId, superjson.stringify(value)),
+    /** Every finding across every pass so far. */
+    drift: () => outcomes.flatMap((o) => o.drift ?? []),
+  };
+}
+
+describe("drift a deploy causes", () => {
+  it("reports a removed step as missing once the run moves past it", async () => {
+    const calls = { a: 0, c: 0 };
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => calls.a++);
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null }
+    );
+    const first = await h.pass();
+    expect(first.type).toBe("suspended");
+    expect(first.drift).toBeUndefined();
+
+    // The new code dropped "a" and does "c" after the sleep instead.
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await wait.for("1h");
+      await step.do("c", () => calls.c++);
+      return "v2";
+    });
+    h.advance("1h");
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(h.output(outcome)).toBe("v2");
+    expect(calls).toEqual({ a: 1, c: 1 });
+    expect(finding(outcome, "missing")).toEqual({ kind: "missing", stepIds: ["a"], count: 1 });
+    // The sleep moved from position 1 to 0 when "a" went away.
+    expect(finding(outcome, "reordered")).toEqual({ kind: "reordered", stepIds: ["$sleep"], count: 1 });
+    expect(h.warnings.some((w) => w.includes("replay drift"))).toBe(true);
+  });
+
+  it("reports a removed pending waitpoint when the run finishes without it", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("prepare", () => "ready");
+        await wait.forToken({ id: "approval" });
+        return "v1";
+      },
+      { payload: null }
+    );
+    expect((await h.pass()).type).toBe("suspended");
+    h.setRun(async (_p: null, { step }: TaskContext) => {
+      await step.do("prepare", () => "ready");
+      return "v2";
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(outcome.drift).toEqual([{ kind: "missing", stepIds: ["$token:approval"], count: 1 }]);
+  });
+
+  it("reports swapped steps as reordered, and nothing as missing", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => 1);
+        await step.do("b", () => 2);
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      const b = await step.do("b", () => 20);
+      const a = await step.do("a", () => 10);
+      await wait.for("1h");
+      return a + b;
+    });
+    h.advance("1h");
+    const outcome = await h.pass();
+    // Results are still matched by id: the swap returns the recorded values.
+    expect(h.output(outcome)).toBe(3);
+    expect(kinds(outcome)).toEqual(["reordered"]);
+    expect(finding(outcome, "reordered")?.stepIds).toEqual(["b", "a"]);
+  });
+
+  it("reports a step inserted ahead of recorded work as a reorder", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => 1);
+        await wait.for("2 days");
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await step.do("a", () => 1);
+      await step.do("b", () => 2);
+      await wait.for("2 days");
+      return "v2";
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("suspended");
+    expect(outcome.drift).toEqual([{ kind: "reordered", stepIds: ["$sleep"], count: 1 }]);
+  });
+
+  it("does not report missing steps on a pass that is still behind the frontier", async () => {
+    // The new code removed "b", but the pass parks on the recorded sleep
+    // before it could reach anything new. Nothing can be said yet.
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await wait.for("1h");
+        await step.do("b", () => 1);
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass(); // parks on the first sleep
+    h.advance("1h");
+    await h.pass(); // runs "b", parks on the second sleep
+    h.setRun(async (_p: null, { wait }: TaskContext) => {
+      await wait.for("1h");
+      await wait.for("1h");
+      return "v2";
+    });
+    // The second sleep is reached as occurrence 1 of `$sleep`, recorded
+    // at position 2 and now at 1: a reorder, but "b" is not judged yet.
+    const parked = await h.pass();
+    expect(parked.type).toBe("suspended");
+    expect(finding(parked, "missing")).toBeUndefined();
+    h.advance("1h");
+    const done = await h.pass();
+    expect(done.type).toBe("completed");
+    expect(finding(done, "missing")?.stepIds).toEqual(["b"]);
+  });
+
+  it("caps the step ids a finding names but keeps the count", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        for (let i = 0; i < 30; i++) await step.do(`s${i}`, () => i);
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.setRun(async (_p: null, { wait }: TaskContext) => {
+      await wait.for("1h");
+      return "v2";
+    });
+    h.advance("1h");
+    const outcome = await h.pass();
+    const missing = finding(outcome, "missing");
+    expect(missing?.count).toBe(30);
+    expect(missing?.stepIds).toHaveLength(20);
+    expect(missing?.stepIds[0]).toBe("s0");
+  });
+});
+
+describe("runs whose code did not change report no drift", () => {
+  it("a poll loop with sleeps across many passes", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        for (let i = 0; i < 5; i++) {
+          const done = await step.do("poll", () => i === 4);
+          if (done) break;
+          await wait.for("1m");
+        }
+        return "done";
+      },
+      { payload: null }
+    );
+    const outcomes: ReplayOutcome[] = [];
+    let outcome = await h.pass();
+    outcomes.push(outcome);
+    while (outcome.type === "suspended") {
+      h.advance("1m");
+      outcome = await h.pass();
+      outcomes.push(outcome);
+    }
+    expect(outcome.type).toBe("completed");
+    expect(outcomes.length).toBe(5);
+    expect(outcomes.every((o) => o.drift === undefined)).toBe(true);
+    expect(h.warnings).toEqual([]);
+  });
+
+  it("per-step retries, including a retry that parks on an earlier step", async () => {
+    let tries = 0;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("first", () => "ok");
+        await step.do("flaky", () => {
+          if (++tries < 3) throw new Error("not yet");
+          return "ok";
+        });
+        await wait.for("1m");
+        await step.do("last", () => "ok");
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 5, minDelay: "1s" } }
+    );
+    const outcome = await h.settle();
+    expect(outcome.type).toBe("completed");
+    expect(tries).toBe(3);
+    expect(h.warnings.filter((w) => w.includes("drift"))).toEqual([]);
+  });
+
+  it("a body that fails outside a step before reaching recorded work, through its last attempt", async () => {
+    // A bare fetch that starts failing after the run already recorded steps:
+    // every later pass stops early. That is a failing run, not a changed one.
+    let failing = false;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        if (failing) throw new Error("upstream 503");
+        await step.do("a", () => 1);
+        await step.do("b", () => 2);
+        await wait.for("1h");
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    expect((await h.pass()).type).toBe("suspended");
+    failing = true;
+    h.advance("1h");
+    const outcomes: ReplayOutcome[] = [];
+    let outcome = await h.pass();
+    outcomes.push(outcome);
+    while (outcome.type === "suspended") {
+      h.advance("1h");
+      outcome = await h.pass();
+      outcomes.push(outcome);
+    }
+    expect(outcome.type).toBe("failed");
+    expect(outcomes.every((o) => o.drift === undefined)).toBe(true);
+  });
+
+  it("a timed-out waitpoint caught by a compensating step", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        try {
+          await wait.forToken({ id: "approve", timeout: "1h" });
+          return "approved";
+        } catch {
+          await step.do("expire", () => "expired");
+          return "expired";
+        }
+      },
+      { payload: null }
+    );
+    const outcome = await h.settle();
+    expect(h.output(outcome)).toBe("expired");
+    expect(h.warnings.filter((w) => w.includes("drift"))).toEqual([]);
+  });
+
+  it("two waitpoints awaited together, completed in either order", async () => {
+    const h = createHarness(
+      async (_p: null, { wait }: TaskContext) => {
+        const [a, b] = await Promise.all([
+          wait.forToken<number>({ id: "x" }),
+          wait.forToken<number>({ id: "y" }),
+        ]);
+        return a + b;
+      },
+      { payload: null }
+    );
+    expect((await h.pass()).type).toBe("suspended"); // parks on x; y is never reached
+    expect(h.completeToken("x", 1)).toBe(true);
+    const second = await h.pass(); // x resolves, y is new
+    expect(second.type).toBe("suspended");
+    expect(second.drift).toBeUndefined();
+    expect(h.completeToken("y", 2)).toBe(true);
+    const done = await h.pass();
+    expect(h.output(done)).toBe(3);
+    expect(done.drift).toBeUndefined();
+  });
+
+  it("a step raced against a sleep, whose result the suspension discards", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await Promise.all([step.do("x", async () => 1), wait.for("1h")]);
+        await step.do("after", () => 2);
+        return "done";
+      },
+      { payload: null }
+    );
+    const outcome = await h.settle();
+    expect(outcome.type).toBe("completed");
+    expect(h.warnings.filter((w) => w.includes("drift"))).toEqual([]);
+  });
+
+  it("a child run's tokens, under both store semantics", async () => {
+    for (const store of [new MemoryMemoStore(), new StickySeqStore()]) {
+      const d = driver(store, async (_p, ctx) => {
+        const child = await ctx.triggerAndWait("leaf", { n: 1 });
+        await ctx.step.do("after", () => child.ok);
+        await ctx.wait.for("1m");
+        return "done";
+      });
+      expect((await d.pass()).type).toBe("suspended"); // parked on the child
+      expect(d.complete(`$child:${d.spawned[0]}`, { ok: true, output: 2 })).toBe(true);
+      expect((await d.pass()).type).toBe("suspended"); // "after", then the sleep
+      d.advance(60_000);
+      expect((await d.pass()).type).toBe("completed");
+      expect(d.drift()).toEqual([]);
+    }
+  });
+
+  it("a batch the run waits on, and one it fires and forgets", async () => {
+    for (const store of [new MemoryMemoStore(), new StickySeqStore()]) {
+      const d = driver(store, async (_p, ctx) => {
+        await ctx.batchTrigger([{ taskId: "leaf", payload: 1 }]);
+        const result = await ctx.batchTriggerAndWait([
+          { taskId: "leaf", payload: 1 },
+          { taskId: "leaf", payload: 2 },
+        ]);
+        await result.outcomes({ limit: 10 });
+        await ctx.step.do("after", () => result.total);
+        await ctx.wait.for("1m");
+        return "done";
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      expect(d.batches).toHaveLength(2);
+      const waited = d.batches[1]!;
+      expect(d.complete(`$batch:${waited}`, { total: 2, succeeded: 2, failed: 0, canceled: 0 })).toBe(true);
+      expect((await d.pass()).type).toBe("suspended");
+      d.advance(60_000);
+      expect((await d.pass()).type).toBe("completed");
+      expect(d.drift()).toEqual([]);
+    }
+  });
+
+  it("a legacy batch whose child tokens are awaited one at a time", async () => {
+    for (const store of [new MemoryMemoStore(), new StickySeqStore()]) {
+      const runIds = [newRunId(), newRunId(), newRunId()] as RunId[];
+      // The `$spawn` result an engine before storage v15 memoized.
+      store.put({
+        key: `${hashStepId("$spawn")}#0`,
+        id: "$spawn",
+        kind: "step",
+        seq: 0,
+        status: "completed",
+        attempts: 1,
+        result: superjson.stringify({ batchId: newBatchId(), runIds }),
+        createdAt: 1_000_000,
+      });
+      const d = driver(store, async (_p, ctx) => {
+        await ctx.batchTriggerAndWait([
+          { taskId: "leaf", payload: 1 },
+          { taskId: "leaf", payload: 2 },
+          { taskId: "leaf", payload: 3 },
+        ]);
+        await ctx.step.do("after", () => 1);
+        return "done";
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      for (const id of runIds) {
+        expect(d.complete(`$child:${id}`, { ok: true, output: 1 })).toBe(true);
+        await d.pass();
+      }
+      expect(d.outcomes[d.outcomes.length - 1]?.type).toBe("completed");
+      expect(d.drift()).toEqual([]);
+    }
+  });
+
+  it("a pass a host detaches before a step", async () => {
+    const store = new MemoryMemoStore();
+    let detach = false;
+    const d = driver(
+      store,
+      async (_p, ctx) => {
+        await ctx.step.do("a", () => 1);
+        await ctx.wait.for("1m");
+        await ctx.step.do("b", () => 2);
+        return "done";
+      },
+      { beforeStep: () => (detach ? "detach" : "run") }
+    );
+    await d.pass();
+    d.advance(60_000);
+    detach = true;
+    const detached = await d.pass();
+    expect(detached.type).toBe("suspended");
+    detach = false;
+    expect((await d.pass()).type).toBe("completed");
+    expect(d.drift()).toEqual([]);
+  });
+});
+
+describe("drift that is not a deploy", () => {
+  it("is reported for a step whose id changes every pass, with the same code", async () => {
+    // Not a deploy, but the same hazard: the step re-runs on every pass. The
+    // run's version history is what tells this case apart from a deploy.
+    let n = 0;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do(`fetch-${n++}`, () => 1);
+        await wait.for("1h");
+        return "done";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.advance("1h");
+    const outcome = await h.pass();
+    expect(finding(outcome, "missing")?.stepIds).toEqual(["fetch-0"]);
+  });
+});
+
+describe("app passes", () => {
+  it("carries drift in the outcome frame", async () => {
+    const { runPass } = await import("../src/index");
+    const memo: MemoEntry[] = [
+      {
+        key: `${hashStepId("gone")}#0`,
+        id: "gone",
+        kind: "step",
+        seq: 0,
+        status: "completed",
+        attempts: 1,
+        result: superjson.stringify(1),
+        createdAt: 1,
+      },
+    ];
+    const running = runPass({
+      begin: {
+        version: 1,
+        runId: "run_app",
+        pass: 2,
+        attempt: 1,
+        ticket: "t",
+        taskId: "app-task",
+        payload: superjson.stringify(null),
+        memo,
+        runAttempts: 0,
+        runInfo: { id: "run_app", taskId: "app-task", queue: "q", createdAt: 0, tags: [], env: "test" },
+        initialMetadata: {},
+        now: Date.now(),
+      },
+      run: async (_p, ctx) => {
+        await ctx.step.do("new", () => 2);
+        return "v2";
+      },
+      env: {},
+      hello: { deploymentId: "dpl_2" },
+      warn: () => {},
+    });
+    const text = await new Response(running.body).text();
+    const frames = text
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { t: string; deploymentId?: string; outcome?: ReplayOutcome });
+    expect(frames[0]).toMatchObject({ t: "hello", deploymentId: "dpl_2" });
+    const last = frames[frames.length - 1]!;
+    expect(last.t).toBe("outcome");
+    expect(last.outcome?.drift).toEqual([{ kind: "missing", stepIds: ["gone"], count: 1 }]);
+  });
+});

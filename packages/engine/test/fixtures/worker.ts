@@ -66,7 +66,34 @@ export const passHold: {
  */
 export const slotHold: { release: (() => void) | undefined } = { release: undefined };
 
+/**
+ * Which shape of `drift-shape` (and `app-shape`) is "deployed" for a run, by
+ * the `key` in its payload. Flipping a key between passes is a deploy that
+ * changed the task under an in-flight run. Keyed so tests never share state.
+ */
+export const deployedShape = new Map<string, "v1" | "v2">();
+
+/**
+ * `v1` records "a" and parks; `v2` dropped "a", and after the same sleep does
+ * "c", parks again, and does "d". Any test can tell the two apart.
+ */
+const shapedBody = async (payload: { key: string }, { step, wait }: TaskContext) => {
+  if ((deployedShape.get(payload.key) ?? "v1") === "v1") {
+    await step.do("a", () => "a");
+    await wait.for("1h");
+    await step.do("b", () => "b");
+    return "v1";
+  }
+  await wait.for("1h");
+  await step.do("c", () => "c");
+  await wait.for("1h");
+  await step.do("d", () => "d");
+  return "v2";
+};
+
 export const registry: TaskRegistry = {
+  "drift-shape": { id: "drift-shape", run: shapedBody },
+
   simple: {
     id: "simple",
     run: async (payload: { n: number }) => payload.n * 2,
@@ -915,6 +942,7 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "queue.depth", channels: ["ops"], queue: "depth-shards", threshold: 4 },
       { on: "queue.depth", channels: ["flaky"], queue: "outboxq", threshold: 1 },
       { on: "queue.depth", channels: ["broken"], queue: "deadq", threshold: 1 },
+      { on: "run.drifted", channels: ["ops"], throttle: "400ms" },
     ],
   },
 });
@@ -948,7 +976,9 @@ export const appControl: {
   ns?: DurableObjectNamespace;
   /** Every pass request the fake app received. */
   calls: PassBegin[];
-} = { mode: "normal", calls: [], residentMs: 5_000 };
+  /** Deployment id the fake app reports in its first frame. */
+  deploymentId?: string;
+} = { mode: "normal", calls: [], residentMs: 5_000, deploymentId: "dpl_test" };
 
 /** Latch for `app-hang`, which stays inside its body until released. */
 export const appHold: { release: (() => void) | undefined; reached: (() => void) | undefined } = {
@@ -961,6 +991,7 @@ const appBump = (k: string) => (appCounters[k] = (appCounters[k] ?? 0) + 1);
 
 /** Tasks the fake app serves. The apps class below registers none of these. */
 export const appRegistry: TaskRegistry = {
+  "app-shape": { id: "app-shape", run: shapedBody },
   "app-observant": {
     id: "app-observant",
     run: async (payload: { n: number }, { step, logger, metadata, stream }: TaskContext) => {
@@ -1109,7 +1140,7 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
     run: task.run,
     retry: task.retry,
     env: {},
-    hello: { region: "test", deploymentId: "dpl_test" },
+    hello: { region: "test", deploymentId: appControl.deploymentId },
     deadline,
     heartbeatMs: 200,
     signal: init.signal ?? undefined,

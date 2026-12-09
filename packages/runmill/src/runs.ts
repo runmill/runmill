@@ -59,6 +59,17 @@ export interface RunsListOptions {
    * v14 carry no batch on their index row and never match.
    */
   batchKey?: BatchId;
+  /**
+   * Keep only runs a replay pass recorded drift on: the task's code changed
+   * shape while the run was in flight. Runs recorded before storage v23 never
+   * match.
+   */
+  drifted?: boolean;
+  /**
+   * Exact code version of the run's most recent pass: a Worker version id, or
+   * an app's deployment id. Runs recorded before storage v23 never match.
+   */
+  codeVersion?: string;
   limit?: number;
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
@@ -74,6 +85,8 @@ interface TagQueryStub {
     concurrencyKey?: string;
     scheduleKey?: string;
     batchKey?: BatchId;
+    drifted?: boolean;
+    codeVersion?: string;
     limit?: number;
   }): Promise<IndexRow[]>;
 }
@@ -132,6 +145,8 @@ export const runs = {
             concurrencyKey: opts.concurrencyKey,
             scheduleKey: opts.scheduleKey,
             batchKey: opts.batchKey,
+            drifted: opts.drifted,
+            codeVersion: opts.codeVersion,
             limit,
           });
         });
@@ -155,6 +170,8 @@ export const runs = {
       concurrencyKey: opts.concurrencyKey,
       scheduleKey: opts.scheduleKey,
       batchKey: opts.batchKey,
+      drifted: opts.drifted,
+      codeVersion: opts.codeVersion,
       limit,
     });
   },

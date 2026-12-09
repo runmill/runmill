@@ -43,10 +43,14 @@ The command looks for `wrangler.jsonc`, then `wrangler.json`.
   [[migrations]]
   tag = "runmill-v1"
   new_sqlite_classes = ["Runmill"]
+
+  # Lets each run record which deployed version of the Worker it ran on.
+  [version_metadata]
+  binding = "CF_VERSION_METADATA"
   ```
 
 - **No config.** The CLI creates `wrangler.jsonc` with the three required
-  entries.
+  entries and the version metadata binding.
 
 - **JSON config found.** The CLI accepts comments and trailing commas, then
   adds only the missing entries:
@@ -56,6 +60,11 @@ The command looks for `wrangler.jsonc`, then `wrangler.json`.
      Runmill matches an existing binding by its `name`.
   3. A migration lists `Runmill` in `new_sqlite_classes` or `new_classes`.
      Otherwise, the CLI appends `{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }`.
+  4. `version_metadata` is `{ "binding": "CF_VERSION_METADATA" }`. Runs use it to
+     record which deployed version each pass ran on. A Worker has one version
+     metadata binding at most, so if yours already uses another name the CLI
+     leaves it and prints a note: runs record no version until it is named
+     `CF_VERSION_METADATA`.
 
   If nothing is missing it reports `already wired` and leaves the file alone.
 

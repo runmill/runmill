@@ -45,9 +45,10 @@ export interface RunmillConfig {
    */
   retention?: RunmillOptions["retention"];
   /**
-   * Named channels and rules for `run.failed`, `schedule.missed`, and
-   * `queue.depth` events. Runmill emits `run.failed` only after the final
-   * attempt. A throttled rule combines repeated events into a digest.
+   * Named channels and rules for `run.failed`, `schedule.missed`,
+   * `queue.depth`, and `run.drifted` events. Runmill emits `run.failed` only
+   * after the final attempt, and `run.drifted` once per new drift finding on a
+   * run. A throttled rule combines repeated events into a digest.
    */
   alerts?: RunmillOptions["alerts"];
   /**

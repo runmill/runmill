@@ -14,17 +14,19 @@ import {
   type BatchRunResult,
   type BatchTriggerResult,
 } from "../batch";
-import type {
-  ChildResult,
-  MemoEntry,
-  ReplayOptions,
-  ReplayOutcome,
-  ResolvedRetry,
-  RetryOptions,
-  SpanEvent,
-  StepOptions,
-  TaskContext,
-  TokenOptions,
+import {
+  MAX_DRIFT_STEP_IDS,
+  type ChildResult,
+  type MemoEntry,
+  type ReplayDrift,
+  type ReplayOptions,
+  type ReplayOutcome,
+  type ResolvedRetry,
+  type RetryOptions,
+  type SpanEvent,
+  type StepOptions,
+  type TaskContext,
+  type TokenOptions,
 } from "./types";
 
 export const DEFAULT_RETRY: ResolvedRetry = {
@@ -68,6 +70,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   const entries = new Map<string, MemoEntry>();
   for (const e of store.all()) entries.set(e.key, e);
+  // What earlier passes recorded, as this pass found it. Drift is judged
+  // against this set only: an entry this pass creates is the frontier, never
+  // evidence that the code changed.
+  const recorded = new Set(entries.keys());
 
   const counters = new Map<string, number>();
   const encountered = new Set<string>();
@@ -76,6 +82,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   let done = false; // the pass returned (any outcome)
   let driftWarned = false;
   let executing: string | null = null;
+  /**
+   * True once the body did something no earlier pass recorded: started a step
+   * for the first time, or parked on (or passed) a sleep or token wait it had
+   * never reached. Only a pass that got this far can say anything about the
+   * recorded entries it skipped, because only then is it past them.
+   */
+  let progressed = false;
+  const reordered = { ids: [] as string[], keys: new Set<string>() };
 
   let onSuspend!: (o: ReplayOutcome) => void;
   const suspensionP = new Promise<ReplayOutcome>((r) => (onSuspend = r));
@@ -141,17 +155,27 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (entry.seq < 0) {
       // Pre-created entry (batch child token) meeting its await for the
       // first time. Assign its real position without reporting order drift.
+      // SQLite storage never rewrites `seq`, so this branch runs on every
+      // pass for such an entry, and every pass skips the comparison.
       entry.seq = mySeq;
       persist(entry);
       return;
     }
-    if (!driftWarned && entry.seq !== mySeq) {
-      driftWarned = true;
-      warn(
-        `step order drift: "${entry.id}" was recorded at position ${entry.seq}, ` +
-          `now encountered at ${mySeq}. Memoized results are matched by id, not ` +
-          `position, so the cached result is still valid. Review the deploy if the reorder was unexpected.`
-      );
+    if (entry.seq !== mySeq) {
+      if (!reordered.keys.has(entry.key)) {
+        reordered.keys.add(entry.key);
+        if (!reordered.ids.includes(entry.id) && reordered.ids.length < MAX_DRIFT_STEP_IDS) {
+          reordered.ids.push(entry.id);
+        }
+      }
+      if (!driftWarned) {
+        driftWarned = true;
+        warn(
+          `step order drift: "${entry.id}" was recorded at position ${entry.seq}, ` +
+            `now encountered at ${mySeq}. Memoized results are matched by id, not ` +
+            `position, so the cached result is still valid. Review the deploy if the reorder was unexpected.`
+        );
+      }
     }
   }
 
@@ -309,6 +333,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     };
     encountered.add(key);
     entries.set(key, entry);
+    progressed = true;
     return attemptStep(entry, stepOpts, fn);
   }
 
@@ -370,6 +395,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       createdAt: now(),
     };
     encountered.add(key);
+    progressed = true;
     if (resumeAt <= now()) {
       entry.status = "completed";
       persist(entry);
@@ -422,6 +448,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       createdAt: now(),
     };
     encountered.add(key);
+    progressed = true;
     persist(entry);
     emitSpan(waitSpan(entry, {}));
     return stay(entry, () =>
@@ -865,5 +892,71 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     }
   }
 
-  return outcome;
+  const drift: ReplayDrift[] = [];
+  if (reordered.keys.size > 0) {
+    drift.push({ kind: "reordered", stepIds: reordered.ids, count: reordered.keys.size });
+  }
+  const missing = missingEntries(outcome);
+  if (missing.length > 0) {
+    const ids: string[] = [];
+    for (const e of missing) {
+      if (!ids.includes(e.id) && ids.length < MAX_DRIFT_STEP_IDS) ids.push(e.id);
+    }
+    warn(
+      `replay drift: this pass moved on without reaching ${missing.length} recorded ` +
+        `step(s) or wait(s) (${ids.map((id) => `"${id}"`).join(", ")}). The task's code ` +
+        `no longer reaches them, usually because a deploy changed it under this run.`
+    );
+    drift.push({ kind: "missing", stepIds: ids, count: missing.length });
+  }
+  return drift.length > 0 ? { ...outcome, drift } : outcome;
+
+  /**
+   * Recorded entries this pass skipped, when the pass is in a position to
+   * know it skipped them.
+   *
+   * Replay is deterministic, so a pass reaches every recorded entry before it
+   * reaches the frontier: nothing new happens until the body has walked back
+   * through everything earlier passes did. A pass that got past the frontier,
+   * by doing new work or by completing, and still left recorded entries
+   * behind took a path the recorded passes did not. That is the only
+   * judgement made here, and it is withheld from every pass that stopped
+   * short for its own reasons:
+   *
+   * - A pass that parks on, or retries, a wait or step it already recorded is
+   *   still behind the frontier. Whatever it has not reached yet, it reaches
+   *   on a later pass.
+   * - A failed pass, and a body retry with no new work, ended early because
+   *   something threw. A transient error outside a step is not a change of
+   *   shape, and a run that fails on its last attempt must not read as
+   *   drifted because of it.
+   * - A detach is a host asking the pass to stop, not the body deciding to.
+   *
+   * Child-completion and batch tokens are left out. They are created as a
+   * side effect of the `$spawn` step that starts the children, not by a call
+   * in the body, and they are awaited later or never (a legacy batch awaits
+   * them one by one). The `$spawn` entry is what records that the code
+   * started them, and it is judged like any other step.
+   */
+  function missingEntries(o: ReplayOutcome): MemoEntry[] {
+    if (o.type === "failed") return [];
+    if (o.type === "suspended" && o.reason === "detach") return [];
+    if (o.type !== "completed" && !progressed) return [];
+    const out: MemoEntry[] = [];
+    for (const key of recorded) {
+      if (encountered.has(key)) continue;
+      const e = entries.get(key);
+      if (e === undefined || isSpawnedWait(e)) continue;
+      out.push(e);
+    }
+    return out;
+  }
+}
+
+/** A token the engine creates for a child run or a batch, rather than one the body awaited by name. */
+function isSpawnedWait(entry: MemoEntry): boolean {
+  return (
+    entry.kind === "token" &&
+    (entry.id.startsWith("$token:$child:") || entry.id.startsWith("$token:$batch:"))
+  );
 }

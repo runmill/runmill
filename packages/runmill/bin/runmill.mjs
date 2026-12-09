@@ -123,6 +123,10 @@ function initWranglerConfig() {
         `[[migrations]]`,
         `tag = "runmill-v1"`,
         `new_sqlite_classes = ["Runmill"]`,
+        ``,
+        `# Lets each run record which deployed version of the Worker it ran on.`,
+        `[version_metadata]`,
+        `binding = "CF_VERSION_METADATA"`,
       ].join("\n")
     );
     return { changed: false };
@@ -157,9 +161,22 @@ function initWranglerConfig() {
     config.migrations.push({ tag: "runmill-v1", new_sqlite_classes: ["Runmill"] });
     changed = true;
   }
+  // The version metadata binding is how a run records which deployed version
+  // of the Worker each pass ran on. A Worker has at most one such binding, so
+  // one that already exists under another name is left alone and reported:
+  // renaming it could break code that reads it.
+  if (config.version_metadata === undefined) {
+    config.version_metadata = { binding: "CF_VERSION_METADATA" };
+    changed = true;
+  } else if (config.version_metadata.binding !== "CF_VERSION_METADATA") {
+    console.log(
+      `${file} binds version metadata as "${config.version_metadata.binding}". Runmill reads ` +
+        `CF_VERSION_METADATA, so runs will not record the Worker version until the binding uses that name.`
+    );
+  }
 
   if (!changed) {
-    console.log(`${file} already has the RUNMILL binding, migration, and nodejs_compat`);
+    console.log(`${file} already has the RUNMILL binding, migration, version metadata, and nodejs_compat`);
     return { changed: false };
   }
 
@@ -173,7 +190,9 @@ function initWranglerConfig() {
     return { changed: false };
   }
   writeFileSync(file, output);
-  console.log(`${found ? "updated" : "created"} ${file} with the RUNMILL binding, migration, and nodejs_compat`);
+  console.log(
+    `${found ? "updated" : "created"} ${file} with the RUNMILL binding, migration, version metadata, and nodejs_compat`
+  );
   return { changed: true };
 }
 

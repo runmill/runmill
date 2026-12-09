@@ -155,6 +155,8 @@ export type {
   MetadataApi,
   StreamSource,
   SuspendReason,
+  ReplayDrift,
+  ReplayDriftKind,
   ResidentWaitResult,
   ReplayOutcome,
   ReplayOptions,
@@ -178,6 +180,7 @@ export type {
   QueueConfig,
   RunmillOptions,
   RunSnapshot,
+  RunDriftRecord,
   RunCancelResult,
   RunDestroyResult,
   ReplaySource,
@@ -271,6 +274,16 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./do/schema";
+export { MAX_DRIFT_STEP_IDS } from "./replay/types";
+export {
+  appCodeVersion,
+  sameCodeVersion,
+  workerCodeVersion,
+  VERSION_METADATA_BINDING,
+  type CodeVersion,
+  type RunCodeVersions,
+  type RunVersionChange,
+} from "./version";
 export {
   spillPrefix,
   DEFAULT_SPILL_THRESHOLD,

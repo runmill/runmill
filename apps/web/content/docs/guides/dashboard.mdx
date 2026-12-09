@@ -56,10 +56,14 @@ window by 100 rows at a time, to a ceiling of 1000.
 
 The filter bar carries status (multi-select), task, queue, tag, and a time
 range of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
-another run triggered.
+another run triggered and a **Drifted** toggle that keeps only runs with
+[replay drift](/docs/concepts/steps-and-waits#replay-drift). A drifted run
+also carries a **Drift** badge next to its task name, so a deploy that changed
+a task under parked runs shows up in the list without opening each one.
 
 Filters the run index can answer travel with the request: one status, task,
-tag, root-only, concurrency key, schedule origin, and batch. Two or more
+tag, root-only, drifted, code version, concurrency key, schedule origin, and
+batch. Two or more
 statuses and the queue name are matched over the fetched page instead, and
 those controls carry a `client` marker that explains the narrower scope. A tag
 query reads the tag object, which is not bucketed by time, so the range does
@@ -73,6 +77,11 @@ not narrow it.
   you type as a batch id and only a whole one reaches the query, so a
   half-pasted id narrows nothing and says why.
 - **Concurrency key.** Exact match on the fairness lane.
+- **Code version.** Exact match on the version the run's latest pass ran on:
+  a Worker version id, or an app's deployment id. Runs record a version only
+  when the Worker has the version metadata binding (see
+  [Deploying](/docs/guides/deploy#deploying-under-running-runs)) or the app
+  names its deployment.
 - **Idempotency key.** Disabled, because the key is stored on the run rather
   than on the index row. Open the run by id to read it.
 
@@ -99,8 +108,8 @@ ceiling at all.
 
 The affordance is honest about its scope. A bulk action resolves its targets by
 walking the run index, so it answers exactly the filters the index is keyed by:
-one status, task, root-only, concurrency key, schedule, batch, and the time
-range as a `since`. The queue name, the tag, the run id box, more than one
+one status, task, root-only, drifted, code version, concurrency key, schedule,
+batch, and the time range as a `since`. The queue name, the tag, the run id box, more than one
 status, and the idempotency key narrow this page but cannot be sent, and the bar
 replaces the two buttons with an **unavailable** marker naming them rather than
 quietly sweeping wider than the screen shows.
@@ -135,6 +144,16 @@ The rows, in the order they nest:
 - Log lines, interleaved under the span that was covering them, each with a
   tick on the axis. The `logs` / `errors` / `off` control decides how many.
 
+### Replay drift
+
+A run with replay drift gets an amber banner above the trace. It says that a
+later pass took a different path through the run's recorded steps and that the
+run kept going on the new path. Expanding it lists each finding: whether steps
+were reordered or skipped, the step ids, the pass that first saw it (and the
+last pass that saw it again), and the code version on either side of that pass.
+A finding whose two versions match is flagged as code that is not
+deterministic rather than a deploy.
+
 ### The inspector
 
 Clicking a row selects that span; the run itself is the default selection, and
@@ -144,9 +163,11 @@ a span can be cleared back to it. The three tabs bind to keys `1`, `2`, and
 - **Overview.** For the run: status, attempts, wall clock, billed compute, the
   lifecycle strip, the error, one line per failed attempt, and payload and
   output panels. For a span: start and end offsets, duration, the attempt it
-  ran under, the parked note, a link to the child run, and its result and
-  properties.
-- **Detail.** Run id, task, queue, concurrency and idempotency keys, tags,
+  ran under, the code version of its pass, the parked note, a link to the
+  child run, and its result and properties.
+- **Detail.** Run id, task, queue, code version (the first pass's, the latest
+  pass's when a deploy landed in between, and each change by pass),
+  concurrency and idempotency keys, tags,
   retry policy, parent and root run, replay origin, environment, and trigger
   time.
 - **Context.** The run as one JSON document: metadata, steps, stream names, and
@@ -373,7 +394,7 @@ checkboxes and a page window stays out of the URL.
 | Screen | Keys |
 | --- | --- |
 | Shell | `env` |
-| Runs list | `status`, `task`, `queue`, `tag`, `range`, `root`, `morefilters`, `colpicker`, `hide`, `runid`, `schedule`, `batch`, `ckey`, `ikey` |
+| Runs list | `status`, `task`, `queue`, `tag`, `range`, `root`, `drifted`, `version`, `morefilters`, `colpicker`, `hide`, `runid`, `schedule`, `batch`, `ckey`, `ikey` |
 | Run detail | `tab`, `span`, `logs`, `expand`, `replay` |
 | Metrics | `mrange` |
 | Batches | `status` |

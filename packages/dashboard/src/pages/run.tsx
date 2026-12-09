@@ -22,6 +22,7 @@ import {
   ChevronRight,
   Copy,
   ExternalLink,
+  GitCompareArrows,
   RotateCcw,
   X,
 } from "lucide-react";
@@ -36,6 +37,7 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
+import type { CodeVersion, RunCodeVersions, RunDriftRecord } from "@runmill/engine";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { isRunId, RunSubscription, type RunSubscriptionState } from "runmill/client";
 import { PageHeader, PageTitle } from "@/components/layout/shell";
@@ -329,6 +331,9 @@ function fallbackTrace(run: RunDetail, logs: LogLine[]): RunTrace {
     spans,
     logs,
     children: [],
+    // The snapshot carries the same history; the trace copy only labels spans,
+    // and this framing has no spans of its own worth labelling.
+    versions: run.version?.history ?? [],
     // Framing drawn from the snapshot drops no rows, because it holds none.
     truncated: false,
   };
@@ -760,6 +765,10 @@ export function RunPage() {
         <div className="shrink-0 border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive sm:px-6">
           {actionError}
         </div>
+      )}
+
+      {detail?.drift !== undefined && detail.drift.length > 0 && (
+        <DriftBanner drift={detail.drift} />
       )}
 
       {/*
@@ -1511,6 +1520,11 @@ function SpanInspector({
         <InfoRow label="Attempt">
           {attempt === undefined ? <Absent label="not attempt scoped" /> : <Mono>{attempt}</Mono>}
         </InfoRow>
+        {typeof span.meta?.version === "string" && (
+          <InfoRow label="Code version">
+            <Mono>{span.meta.version}</Mono>
+          </InfoRow>
+        )}
         {parked && (
           <InfoRow label="Billed">
             <span className="font-mono text-xs tabular-nums text-status-success">
@@ -1656,6 +1670,153 @@ function CopyButton({ value }: { value: string }) {
   );
 }
 
+/** A version as one short label: its tag when the deploy set one, else its id. */
+function versionLabel(version: CodeVersion | undefined): string {
+  if (version === undefined) return "unknown";
+  return version.tag === undefined ? version.id : `${version.tag} (${version.id})`;
+}
+
+function VersionText({ version }: { version: CodeVersion | undefined }) {
+  if (version === undefined) {
+    return <span className="text-muted-foreground">unknown</span>;
+  }
+  return (
+    <span className="font-mono" title={versionLabel(version)}>
+      {version.tag ?? version.id}
+    </span>
+  );
+}
+
+/**
+ * Where the run's code came from: the version its first pass ran on and, when
+ * a deploy landed under it, the version its latest pass ran on. Every change
+ * is listed under that, because a run parked across two deploys can have run
+ * on three.
+ */
+function CodeVersionSummary({ versions }: { versions: RunCodeVersions | undefined }) {
+  if (versions === undefined) {
+    // Nothing reported: the Worker has no version metadata binding, the app
+    // set no deployment id, or the run predates engine storage v23.
+    return <Absent label="not reported" />;
+  }
+  const changed = versions.history.length > 1;
+  return (
+    <span className="flex flex-col gap-0.5 text-xs">
+      <span className="flex flex-wrap items-center gap-1">
+        <VersionText version={versions.started} />
+        {changed && (
+          <>
+            <span className="text-muted-foreground">→</span>
+            <VersionText version={versions.latest} />
+          </>
+        )}
+        {versions.latest?.source === "app" && (
+          <Badge variant="outline" className="h-4 px-1 text-[9px] uppercase">
+            app
+          </Badge>
+        )}
+      </span>
+      {changed && (
+        <span className="flex flex-col font-mono text-[10px] text-muted-foreground">
+          {versions.history.map((change) => (
+            <span key={change.pass} title={formatAbsoluteTime(change.at)}>
+              pass {change.pass}: {versionLabel(change.version)}
+            </span>
+          ))}
+        </span>
+      )}
+    </span>
+  );
+}
+
+const DRIFT_LABEL: Record<RunDriftRecord["kind"], string> = {
+  reordered: "Steps reordered",
+  missing: "Recorded steps skipped",
+};
+
+const DRIFT_EXPLAIN: Record<RunDriftRecord["kind"], string> = {
+  reordered:
+    "The code reached recorded steps in a different order than the pass that recorded them. Their results were replayed as stored, in the new order.",
+  missing:
+    "The code moved on to new work, or finished, without reaching steps or waits an earlier pass recorded. Their results were never read, and whatever came after them in the old code did not run.",
+};
+
+/**
+ * Replay drift, above the trace where it cannot be missed. Drift does not fail
+ * the run, which is exactly why it needs to be loud here: a run that replayed
+ * against different code can look green while having skipped work.
+ */
+function DriftBanner({ drift }: { drift: RunDriftRecord[] }) {
+  const deploys = drift.filter(
+    (d) => d.version !== undefined && d.previousVersion !== undefined && d.version.id !== d.previousVersion.id
+  ).length;
+  return (
+    <div className="shrink-0 border-b border-status-warning/40 bg-status-warning/10 px-3 py-2 text-xs sm:px-6">
+      <details>
+        <summary className="flex cursor-pointer list-none items-start gap-2">
+          <GitCompareArrows className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-warning" />
+          <span className="min-w-0">
+            <span className="font-medium text-status-warning">Replay drift.</span>{" "}
+            <span className="text-foreground">
+              A later pass of this run took a different path through its recorded steps
+              {deploys > 0 ? ", across a code version change" : ""}. The run kept going on the
+              new path; check that nothing it skipped mattered.
+            </span>{" "}
+            <span className="text-muted-foreground underline underline-offset-2">
+              {drift.length === 1 ? "1 finding" : `${drift.length} findings`}
+            </span>
+          </span>
+        </summary>
+        <div className="mt-2 flex flex-col gap-2 pl-5">
+          {drift.map((finding) => {
+            // Same code only when both sides reported one and they match; an
+            // unknown side says nothing either way.
+            const same =
+              finding.version !== undefined && finding.version.id === finding.previousVersion?.id;
+            return (
+            <div key={`${finding.kind}:${finding.pass}:${finding.stepIds.join(",")}`}>
+              <div className="flex flex-wrap items-baseline gap-x-2">
+                <span className="font-medium">{DRIFT_LABEL[finding.kind]}</span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  pass {finding.pass}
+                  {finding.lastPass !== finding.pass ? `, again through pass ${finding.lastPass}` : ""}
+                </span>
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  {same ? (
+                    <>same code version: {versionLabel(finding.version)}</>
+                  ) : (
+                    <>
+                      {versionLabel(finding.previousVersion)} → {versionLabel(finding.version)}
+                    </>
+                  )}
+                </span>
+              </div>
+              <div className="mt-0.5 flex flex-wrap gap-1">
+                {finding.stepIds.map((id) => (
+                  <Badge key={id} variant="outline" className="h-4 px-1 font-mono text-[10px]">
+                    {id}
+                  </Badge>
+                ))}
+                {finding.count > finding.stepIds.length && (
+                  <span className="text-[10px] text-muted-foreground">
+                    and {finding.count - finding.stepIds.length} more
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-[11px] text-muted-foreground">
+                {DRIFT_EXPLAIN[finding.kind]}
+                {same &&
+                  " The code version did not change, so look for a step id or branch that depends on time, randomness, or an outside read."}
+              </p>
+            </div>
+            );
+          })}
+        </div>
+      </details>
+    </div>
+  );
+}
+
 function InspectorDetail({
   trace,
   detail,
@@ -1730,6 +1891,9 @@ function InspectorDetail({
           </span>
         </InfoRow>
       )}
+      <InfoRow label="Code version">
+        <CodeVersionSummary versions={detail?.version} />
+      </InfoRow>
       <InfoRow label="Concurrency key">
         {detail?.concurrencyKey === undefined ? (
           <Absent label="none" />

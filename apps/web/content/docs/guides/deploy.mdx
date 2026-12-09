@@ -11,7 +11,8 @@ wrangler deploy
 ```
 
 The Wrangler configuration requires one Durable Object binding and its SQLite
-migration:
+migration. The version metadata binding is optional; see
+[Deploying under running runs](#deploying-under-running-runs).
 
 ```jsonc
 {
@@ -19,7 +20,9 @@ migration:
   "durable_objects": {
     "bindings": [{ "name": "RUNMILL", "class_name": "Runmill" }]
   },
-  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }]
+  "migrations": [{ "tag": "runmill-v1", "new_sqlite_classes": ["Runmill"] }],
+  // Optional: records which deployed version each run pass ran on.
+  "version_metadata": { "binding": "CF_VERSION_METADATA" }
 }
 ```
 
@@ -96,8 +99,48 @@ Do not roll back to code that predates a storage migration. Older code refuses
 to access newer storage and reports the supported and stored versions. Deploy
 the newer package again to restore access.
 
-Each run keeps the replay version it started with. Deploying new code does not
-change the replay rules for an existing run.
+Runs are not pinned to the code they started on. A run parked on a wait when
+you deploy resumes on the new code. See the next section.
+
+## Deploying under running runs
+
+Every pass of a run replays the task's code from the top against the results
+it has stored, and it uses the code deployed when that pass starts. Durable
+Objects run one version of your Worker at a time, so a deploy takes effect for
+a parked run at its next pass. If the new code reaches the same steps by the
+same ids, the run continues as if nothing changed. If it does not, Runmill
+records [replay drift](/docs/concepts/steps-and-waits#replay-drift) on the run
+and keeps going on the new path.
+
+To tell which code a run ran on, each run records the deployed version of each
+pass. Add the Worker's version metadata binding under the name
+`CF_VERSION_METADATA`:
+
+```jsonc
+{
+  "version_metadata": { "binding": "CF_VERSION_METADATA" }
+}
+```
+
+`npx runmill init` adds this binding. If your config already binds version
+metadata under another name, `init` leaves it alone and tells you; Runmill reads
+only `CF_VERSION_METADATA`.
+
+With the binding in place, the run snapshot carries `version.started` (the
+first pass), `version.latest` (the most recent pass), and `version.history`
+(each pass where the version changed). The version is the Worker version id
+from `wrangler deploy` or `wrangler versions upload`, with its tag when you set
+one (`--tag`). Trace spans carry the version of their pass as `meta.version`,
+and the runs list can filter by the latest version.
+
+Without the binding, runs carry no version: the fields are absent and nothing
+else changes. Under `wrangler dev`, Wrangler gives the binding a new random id
+each time it starts, so a local run that spans a restart records a version
+change. Runs started before engine storage v23 record versions from their
+first pass after the upgrade; their earlier passes read as unknown.
+
+Tasks that run in an [app](/docs/guides/apps) record the app's deployment id
+instead, with `source: "app"`.
 
 ## Local development
 

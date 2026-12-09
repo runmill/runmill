@@ -4,11 +4,14 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 22;
+export const ENGINE_FORMAT_VERSION = 23;
 
 /**
- * Run behavior version stored when a run is created. A run keeps that behavior
- * until it finishes, and the engine dispatches according to this value.
+ * Run behavior version stored when a run is created. Only one value has ever
+ * existed and nothing dispatches on it yet: it is room for a future engine to
+ * tell runs apart, not a pin. A run's task code is never pinned either; every
+ * pass runs the code that is deployed when it starts, which the run records
+ * per pass (see `run_version`).
  */
 export const RUN_FORMAT = 1;
 
@@ -62,6 +65,7 @@ export const MIGRATIONS: Migration[] = [
   },
   { to: 21, describe: "app-hosted passes: run sessions and the app registry", up: () => {} },
   { to: 22, describe: "connected runners: the pool and the instance on a session", up: () => {} },
+  { to: 23, describe: "code versions per pass and replay drift findings", up: () => {} },
 ];
 
 /**

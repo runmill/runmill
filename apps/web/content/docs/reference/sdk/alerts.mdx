@@ -21,6 +21,7 @@ export const Runmill = createRunmill({
       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
       { on: "schedule.missed", channels: ["ops", "team"] },
       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+      { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
     ],
   },
 });
@@ -112,6 +113,8 @@ can use it to produce the same text.
 - `schedule.missed`: `[runmill:production] schedule "nightly-report" missed 2 tick(s). Last missed <ISO time>`
 - `schedule.missed` from the watchdog adds ` and is 45m overdue` after the tick count.
 - `queue.depth`: `[runmill:production] queue "emails" has 512 pending run(s), at or above 500`
+- `run.drifted`: `[runmill:production] replay drift: "checkout" no longer reaches "charge" after the code changed from <old> to <new>. Pass 3 of run <id>.`
+- `run.drifted` digest: `[runmill:production] 4 more "checkout" run(s) drifted (missing) in the last 1h (latest: run <id>)`
 - `test`: `[runmill:production] test alert. This channel is configured correctly.`
 
 ## Writing a custom channel
@@ -162,16 +165,16 @@ channels and the rules that route events to them.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, or `"queue.depth"`. |
+| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, or `"run.drifted"`. |
 | `channels` | `string[]` | required | Names into `AlertsConfig.channels`. |
-| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name into one digest. `queue.depth` ignores it. |
+| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind) into one digest. `queue.depth` ignores it. |
 | `queue` | `string` | every queue | `queue.depth` only. Queue to watch, without a shard suffix. |
 | `threshold` | `number` | required for `queue.depth` | Pending items that fire the rule. A whole number of at least 1, or `createRunmill` throws `EngineError`. A queue with `shards: N` applies `ceil(threshold / N)` per shard. |
 
 ### AlertEventType
 
 ```ts
-type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "run.drifted";
 ```
 
 ### AlertEvent
@@ -207,6 +210,20 @@ type AlertEvent =
       depth: number;
       /** Depth this shard had to reach. Shards divide the rule's threshold. */
       threshold: number;
+      at: number;
+    }
+  | {
+      type: "run.drifted";
+      taskId: string;
+      runId: string;
+      kind: "reordered" | "missing";
+      /** Step and wait ids involved, at most 20. */
+      stepIds: string[];
+      /** Pass that saw the drift. */
+      pass: number;
+      /** Code version id of that pass and of the pass before it, when recorded. */
+      version?: string;
+      previousVersion?: string;
       at: number;
     }
   | { type: "test"; at: number };

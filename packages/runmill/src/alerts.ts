@@ -11,6 +11,7 @@
  *       { on: "run.failed",      channels: ["ops"], throttle: "1h" },
  *       { on: "schedule.missed", channels: ["ops", "team"] },
  *       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
+ *       { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
  *     ],
  *   }
  *
@@ -82,6 +83,26 @@ export function formatAlertText(delivery: AlertDelivery): string {
         );
       }
       return `${prefix} queue "${e.queue}" has ${e.depth} pending run(s), at or above ${e.threshold}`;
+    }
+    case "run.drifted": {
+      const what =
+        e.kind === "missing"
+          ? `no longer reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")}`
+          : `reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")} in a different order`;
+      const versions =
+        e.version !== undefined && e.previousVersion !== undefined && e.version !== e.previousVersion
+          ? ` after the code changed from ${e.previousVersion} to ${e.version}`
+          : e.version !== undefined
+            ? ` on version ${e.version}`
+            : "";
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} ${delivery.count} more "${e.taskId}" run(s) drifted (${e.kind}) in the last ${window} ` +
+          `(latest: run ${e.runId})`
+        );
+      }
+      return `${prefix} replay drift: "${e.taskId}" ${what}${versions}. Pass ${e.pass} of run ${e.runId}.`;
     }
     case "test":
       return `${prefix} test alert. Delivery succeeded.`;

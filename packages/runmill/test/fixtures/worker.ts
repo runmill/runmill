@@ -372,6 +372,28 @@ export const awaitToken = task({
   },
 });
 
+/**
+ * The code "deployed" for each `drift-shape` run, keyed by its payload key. A
+ * test flips an entry between passes to stand in for a deploy that changed the
+ * task's shape under a parked run: v1 records `a` and parks on a token, v2
+ * goes straight to `c`, leaving both recorded entries unreached.
+ */
+export const driftShapes = new Map<string, "v1" | "v2">();
+
+export const driftShape = task({
+  id: "drift-shape",
+  run: async (payload: { key: string }, { step, wait }) => {
+    if ((driftShapes.get(payload.key) ?? "v1") === "v1") {
+      await step.do("a", () => "a");
+      await wait.forToken({ id: payload.key });
+      await step.do("b", () => "b");
+      return "v1";
+    }
+    await step.do("c", () => "c");
+    return "v2";
+  },
+});
+
 /** Capture alerts in memory because tests and Durable Objects share an isolate. */
 export const alertCaptures: Array<{ channel: string; delivery: AlertDelivery }> = [];
 const captureChannel = (name: string): AlertChannel => ({
@@ -492,6 +514,7 @@ export const Runmill = createRunmill({
     stubbornStep,
     approvals,
     awaitToken,
+    driftShape,
   ],
   queues: {
     emails: { concurrency: 10 },
@@ -516,6 +539,7 @@ export const Runmill = createRunmill({
       // A throttled rule keeps a group the ack and snooze routes can act on.
       { on: "run.failed", channels: ["oncall"], throttle: "1h" },
       { on: "queue.depth", channels: ["ops"], queue: "metered", threshold: 100 },
+      { on: "run.drifted", channels: ["ops"] },
     ],
   },
 });

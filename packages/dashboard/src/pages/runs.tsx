@@ -29,6 +29,7 @@ import {
   ChevronDown,
   Columns3,
   FileText,
+  GitCompareArrows,
   ListFilter,
   Loader2,
   Play,
@@ -141,6 +142,8 @@ interface RunsFilters {
   from: string;
   to: string;
   root: boolean;
+  drifted: boolean;
+  version: string;
   runid: string;
   schedule: string;
   batch: string;
@@ -170,7 +173,8 @@ interface FilterPlan {
  * The names differ on purpose and the ingress rejects unknown fields, so the
  * mapping is spelled out rather than spread: `task` becomes `taskId`, `ckey`
  * becomes `concurrencyKey`, `schedule` becomes `scheduleKey`, `batch` becomes
- * `batchKey`, `root` becomes `rootOnly`, and the created window becomes a
+ * `batchKey`, `root` becomes `rootOnly`, `version` becomes `codeVersion`,
+ * `drifted` keeps its name, and the created window becomes a
  * `since` timestamp plus, when the window has a closed end, an `until`. An
  * open end is left off, so the action sweeps up to a little past now, which is
  * where a run on a virtual clock ahead of ours writes its index row.
@@ -197,6 +201,15 @@ function buildBulkFilter(filters: RunsFilters): FilterPlan {
   }
   if (filters.root) {
     filter.rootOnly = true;
+    active = true;
+  }
+  if (filters.drifted) {
+    filter.drifted = true;
+    active = true;
+  }
+  const version = filters.version.trim();
+  if (version !== "") {
+    filter.codeVersion = version;
     active = true;
   }
   const ckey = filters.ckey.trim();
@@ -274,6 +287,25 @@ function ClientFilterHint({ reason }: { reason: string }) {
   );
 }
 
+/**
+ * The drift marker. Drift is the one finding on a run worth seeing without
+ * opening it: a run that took a different path through its recorded steps on a
+ * later pass may have skipped work or repeated it, and an operator looking at
+ * a deploy wants every such run in view at once.
+ */
+function DriftMark() {
+  return (
+    <Badge
+      variant="outline"
+      className="h-4 gap-0.5 border-status-warning/50 px-1 text-[9px] uppercase text-status-warning"
+      title="A later pass of this run took a different path through its recorded steps, usually after a deploy changed the code. Open the run for the steps involved."
+    >
+      <GitCompareArrows className="h-2.5 w-2.5" />
+      Drift
+    </Badge>
+  );
+}
+
 /** Schedule-triggered tasks get the calendar mark, everything else the play mark. */
 function KindIcon({ kind }: { kind: "task" | "schedule" | undefined }) {
   return kind === "schedule" ? (
@@ -303,6 +335,7 @@ export function RunsPage() {
   const serverTag = filters.tag !== ANY && filters.tag !== "" ? filters.tag : undefined;
   const serverCkey = filters.ckey.trim() === "" ? undefined : filters.ckey.trim();
   const serverSchedule = filters.schedule === "" ? undefined : filters.schedule;
+  const serverVersion = filters.version.trim() === "" ? undefined : filters.version.trim();
   // A malformed batch id is answered with a 400, so only a well-formed one
   // reaches the request and the panel explains the rest.
   const serverBatch = isBatchId(filters.batch.trim()) ? filters.batch.trim() : undefined;
@@ -322,6 +355,8 @@ export function RunsPage() {
           task: serverTask,
           tag: serverTag,
           root: filters.root ? true : undefined,
+          drifted: filters.drifted ? true : undefined,
+          version: serverVersion,
           concurrencyKey: serverCkey,
           scheduleKey: serverSchedule,
           batch: serverBatch,
@@ -335,6 +370,8 @@ export function RunsPage() {
       serverTask,
       serverTag,
       filters.root,
+      filters.drifted,
+      serverVersion,
       serverCkey,
       serverSchedule,
       serverBatch,
@@ -354,6 +391,8 @@ export function RunsPage() {
     serverTask,
     serverTag,
     filters.root,
+    filters.drifted,
+    serverVersion,
     serverCkey,
     serverSchedule,
     serverBatch,
@@ -437,6 +476,8 @@ export function RunsPage() {
     filters.queue !== ANY ||
     (filters.tag !== ANY && filters.tag !== "") ||
     filters.root ||
+    filters.drifted ||
+    filters.version.trim() !== "" ||
     filters.runid.trim() !== "" ||
     filters.schedule !== "" ||
     filters.batch.trim() !== "" ||
@@ -453,6 +494,8 @@ export function RunsPage() {
       queue: ANY,
       tag: ANY,
       root: false,
+      drifted: false,
+      version: "",
       runid: "",
       schedule: "",
       batch: "",
@@ -571,6 +614,29 @@ export function RunsPage() {
             </TooltipContent>
           </Tooltip>
 
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span>
+                <Button
+                  variant={filters.drifted ? "secondary" : "outline"}
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  aria-pressed={filters.drifted}
+                  onClick={() => void setFilters({ drifted: !filters.drifted })}
+                >
+                  <GitCompareArrows className="h-3.5 w-3.5" />
+                  Drifted
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <span className="text-xs">
+                Runs whose code took a different path through its recorded steps on a later
+                pass, usually after a deploy. Drift is tracked from engine storage v23.
+              </span>
+            </TooltipContent>
+          </Tooltip>
+
           <Button
             variant="ghost"
             size="sm"
@@ -600,12 +666,14 @@ export function RunsPage() {
             schedule={filters.schedule}
             batch={filters.batch}
             concurrencyKey={filters.ckey}
+            version={filters.version}
             idempotencyKey={filters.ikey}
             schedules={schedulesState.data ?? []}
             onRunIdChange={(runid) => void setFilters({ runid })}
             onScheduleChange={(schedule) => void setFilters({ schedule })}
             onBatchChange={(batch) => void setFilters({ batch })}
             onConcurrencyKeyChange={(ckey) => void setFilters({ ckey })}
+            onVersionChange={(version) => void setFilters({ version })}
             onJump={(id) => navigate(`/runs/${id}`)}
           />
         )}
@@ -895,6 +963,7 @@ export function RunsPage() {
                         <span className="flex items-center gap-1.5">
                           <KindIcon kind={taskKind.get(run.taskId)} />
                           <span className="text-xs font-medium">{run.taskId}</span>
+                          {run.drifted === true && <DriftMark />}
                           {run.parentRunId === undefined ? (
                             <Badge
                               variant="outline"
@@ -1140,6 +1209,7 @@ function RunCard({
         <span className="flex items-center gap-1.5">
           <KindIcon kind={kind} />
           <span className="truncate text-sm font-medium">{run.taskId}</span>
+          {run.drifted === true && <DriftMark />}
         </span>
       }
       trailing={<StatusChip status={run.status} live={LIVE_STATUSES.includes(run.status)} />}
@@ -1252,24 +1322,28 @@ function MoreFilters({
   schedule,
   batch,
   concurrencyKey,
+  version,
   idempotencyKey,
   schedules,
   onRunIdChange,
   onScheduleChange,
   onBatchChange,
   onConcurrencyKeyChange,
+  onVersionChange,
   onJump,
 }: {
   runId: string;
   schedule: string;
   batch: string;
   concurrencyKey: string;
+  version: string;
   idempotencyKey: string;
   schedules: { id: string; taskId?: string }[];
   onRunIdChange: (next: string) => void;
   onScheduleChange: (next: string) => void;
   onBatchChange: (next: string) => void;
   onConcurrencyKeyChange: (next: string) => void;
+  onVersionChange: (next: string) => void;
   onJump: (runId: string) => void;
 }) {
   const trimmed = runId.trim();
@@ -1339,6 +1413,13 @@ function MoreFilters({
         placeholder="acct_8812"
         caption="Exact lane, matched on the index row. Runs from before engine storage v11 carry no lane there."
         onChange={onConcurrencyKeyChange}
+      />
+      <KeyFilter
+        label="Code version"
+        value={version}
+        placeholder="Worker version or deployment id"
+        caption="Exact id the run's latest pass ran on. Runs from before engine storage v23, or without version metadata, carry none."
+        onChange={onVersionChange}
       />
       <UnavailableFilter
         label="Idempotency key"
@@ -1496,6 +1577,8 @@ function describeFilter(filter: BulkFilter): string[] {
   if (filter.status !== undefined) parts.push(`status is ${filter.status}`);
   if (filter.taskId !== undefined) parts.push(`task is ${filter.taskId}`);
   if (filter.rootOnly === true) parts.push("no other run triggered it");
+  if (filter.drifted === true) parts.push("its replay drifted");
+  if (filter.codeVersion !== undefined) parts.push(`latest pass ran on ${filter.codeVersion}`);
   if (filter.concurrencyKey !== undefined) parts.push(`lane is ${filter.concurrencyKey}`);
   if (filter.scheduleKey !== undefined) parts.push(`schedule is ${filter.scheduleKey}`);
   if (filter.batchKey !== undefined) parts.push(`batch is ${filter.batchKey}`);

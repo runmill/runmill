@@ -89,6 +89,12 @@ export const createdToParser = parseAsString.withDefault("");
 /** `root`: hide runs that were triggered by another run. */
 export const rootOnlyParser = parseAsBoolean.withDefault(false);
 
+/** `drifted`: only runs whose replay was seen to drift from their history. */
+export const driftedOnlyParser = parseAsBoolean.withDefault(false);
+
+/** `version`: code version (Worker version id or app deployment id) of the latest pass. */
+export const codeVersionFilterParser = parseAsString.withDefault("");
+
 /** `morefilters`: the secondary filter row is open. */
 export const moreFiltersParser = parseAsBoolean.withDefault(false);
 
@@ -125,6 +131,8 @@ export const runsListParsers = {
   from: createdFromParser,
   to: createdToParser,
   root: rootOnlyParser,
+  drifted: driftedOnlyParser,
+  version: codeVersionFilterParser,
   morefilters: moreFiltersParser,
   colpicker: columnPickerParser,
   hide: hiddenColumnsParser,

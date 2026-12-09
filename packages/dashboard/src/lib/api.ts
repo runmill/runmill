@@ -3,7 +3,7 @@
  * from localStorage. A 401 response updates the store used by the key prompt.
  */
 import superjson from "superjson";
-import type { RunSessionInfo } from "@runmill/engine";
+import type { RunCodeVersions, RunDriftRecord, RunSessionInfo } from "@runmill/engine";
 import type {
   BatchDirectoryRow,
   BatchProgress,
@@ -127,6 +127,16 @@ export interface RunListRow {
    * run recorded before the index carried it (engine storage v12).
    */
   attempts?: number;
+  /**
+   * True once a replay pass recorded drift on the run. Absent otherwise, and
+   * for any run recorded before the index carried it (engine storage v23).
+   */
+  drifted?: boolean;
+  /**
+   * Code version of the run's most recent pass. Absent when that pass reported
+   * none, and for any run recorded before storage v23.
+   */
+  codeVersion?: string;
 }
 
 export interface SerializedError {
@@ -218,6 +228,10 @@ export interface RunDetail {
   attempts: RunAttemptRecord[];
   /** Latest app pass, for a task an app serves. Absent for a Worker task. */
   session?: RunSessionInfo;
+  /** Code the run's passes ran on. Absent when no pass reported a version. */
+  version?: RunCodeVersions;
+  /** Replay drift the run's passes recorded, oldest first. Absent when none. */
+  drift?: RunDriftRecord[];
 }
 
 export interface LogLine {
@@ -275,7 +289,7 @@ export interface QueueInfo {
   shards: number;
 }
 
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "test";
+export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "run.drifted" | "test";
 
 /** Latest occurrence stored on an alert group. Fields vary by `type`. */
 export interface AlertEvent {
@@ -289,6 +303,12 @@ export interface AlertEvent {
   queue?: string;
   depth?: number;
   threshold?: number;
+  /** `run.drifted` only. */
+  kind?: "reordered" | "missing";
+  stepIds?: string[];
+  pass?: number;
+  version?: string;
+  previousVersion?: string;
 }
 
 /** One open throttle, ack, or snooze group from `GET /api/alerts/groups`. */
@@ -459,6 +479,10 @@ export interface RunsListParams {
   scheduleKey?: string;
   /** Exact batch id. The wire key matches the field, so it needs no mapping. */
   batch?: string;
+  /** Keep only runs a pass recorded replay drift on. Sent as `drifted=1`. */
+  drifted?: boolean;
+  /** Exact code version of the run's most recent pass. Sent as `version`. */
+  version?: string;
   limit?: number;
 }
 
@@ -483,11 +507,12 @@ export const api = {
       const params = new URLSearchParams();
       // `root` is a flag the API reads as the literal "1", and the two key
       // filters have shorter names on the wire than in this client.
-      const { root, concurrencyKey, scheduleKey, ...rest } = opts;
+      const { root, drifted, concurrencyKey, scheduleKey, ...rest } = opts;
       for (const [k, v] of Object.entries(rest)) {
         if (v !== undefined) params.set(k, String(v));
       }
       if (root === true) params.set("root", "1");
+      if (drifted === true) params.set("drifted", "1");
       if (concurrencyKey !== undefined) params.set("ckey", concurrencyKey);
       if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
       const qs = params.size > 0 ? `?${params}` : "";

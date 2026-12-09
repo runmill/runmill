@@ -772,6 +772,73 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE run_session ADD COLUMN instance TEXT`);
     },
   },
+  {
+    to: 23,
+    describe: "code versions per pass and replay drift findings",
+    up: (sql) => {
+      // 1. Which deployed code each pass ran on. Runs are not pinned to the
+      //    code they started with, so a run that lives across deploys runs on
+      //    several versions, and an operator asking "what code did this run
+      //    on" needs the whole answer. A row per pass would grow with every
+      //    wait a long poll loop takes, so a row is written only where the
+      //    version changes: `pass` is the first pass that ran on it, and it
+      //    holds until the next row. That keeps the table as long as the
+      //    number of deploys the run lived through, which is short.
+      //
+      //    `version` NULL is a pass that reported no version: a Worker without
+      //    the version metadata binding, or an app with no deployment id.
+      //    Writing it down rather than skipping it is what keeps "the version
+      //    of the latest pass" honest when the binding goes away, and what
+      //    lets the first row say whether the first pass was known.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS run_version (
+          pass INTEGER PRIMARY KEY,
+          version TEXT,
+          tag TEXT,
+          source TEXT,
+          app TEXT,
+          at INTEGER NOT NULL
+        )`);
+      //    A run that already took passes before this rung has no record of
+      //    what they ran on, and its first recorded row would otherwise claim
+      //    to be the version it started on. One unknown row from pass 1 says
+      //    what is true instead: the early passes are not known. `pass_count`
+      //    exists exactly when a run object has opened a pass, so every other
+      //    object (and a run still waiting for its first pass) gets nothing.
+      sql.exec(`
+        INSERT OR IGNORE INTO run_version (pass, version, tag, source, app, at)
+          SELECT 1, NULL, NULL, NULL, NULL, COALESCE(run.started_at, run.created_at)
+            FROM run
+           WHERE EXISTS (SELECT 1 FROM _rm_meta WHERE key = 'pass_count')`);
+      // 2. What drift a replay pass observed: the task's code changing shape
+      //    under a run that was already in flight. A finding is recorded once,
+      //    on the pass that first saw it, with the version that pass ran on
+      //    and the version the pass before it ran on, so a deploy between them
+      //    reads as the cause and identical versions read as code that is not
+      //    deterministic. Later passes that see the same finding again only
+      //    move `last_pass`. The engine stops adding findings past a small cap,
+      //    so a run whose code keeps changing cannot grow this without bound.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS run_drift (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          step_ids TEXT NOT NULL,
+          count INTEGER NOT NULL,
+          pass INTEGER NOT NULL,
+          last_pass INTEGER NOT NULL,
+          version TEXT,
+          previous_version TEXT,
+          at INTEGER NOT NULL
+        )`);
+      // 3. Carried on the index row so the runs list can mark and filter
+      //    drifted runs, and filter by the code a run last ran on, without
+      //    opening one run object per row. Rows written before v23 hold NULL
+      //    in both and drop out of either filter, which for `drifted` is also
+      //    the truth: no engine before this one recorded drift.
+      sql.exec(`ALTER TABLE index_run ADD COLUMN drifted INTEGER`);
+      sql.exec(`ALTER TABLE index_run ADD COLUMN code_version TEXT`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

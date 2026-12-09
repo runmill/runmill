@@ -1,13 +1,14 @@
 import type { RunId } from "./id";
 import type { DurationInput } from "./duration";
 import { EngineError } from "./errors";
+import type { ReplayDriftKind } from "./replay/types";
 
 /**
  * The engine emits alert events, groups or throttles them, and records each
  * delivery attempt. Alert channels are `{ send }` objects created by the SDK.
  * The alert Durable Object calls those channels directly.
  */
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth";
+export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "run.drifted";
 
 export type AlertEvent =
   | {
@@ -39,6 +40,22 @@ export type AlertEvent =
       depth: number;
       /** Depth this shard had to reach. Shards divide the rule's threshold. */
       threshold: number;
+      at: number;
+    }
+  | {
+      type: "run.drifted";
+      taskId: string;
+      runId: RunId;
+      /** What the pass saw. See `ReplayDriftKind`. */
+      kind: ReplayDriftKind;
+      /** Step ids involved, capped like the run's own record. */
+      stepIds: string[];
+      /** Replay pass that first saw it. */
+      pass: number;
+      /** Code version that pass ran on, when it reported one. */
+      version?: string;
+      /** Code version of the pass before it, when it reported one. */
+      previousVersion?: string;
       at: number;
     }
   | { type: "test"; at: number };
@@ -73,6 +90,7 @@ export interface AlertRule {
    * Grouping window for a task id and error fingerprint. The first occurrence
    * sends an alert immediately. Later occurrences are combined into one digest
    * when the window closes. Omit this field to send every occurrence.
+   * `run.drifted` groups by task id and drift kind instead.
    *
    * `queue.depth` ignores this field: it fires on the crossing itself and
    * stays quiet until the depth falls back below the threshold.
@@ -131,6 +149,11 @@ export function alertGroupKey(event: AlertEvent): string {
       return event.scheduleId;
     case "queue.depth":
       return `queue.depth:${event.queue}`;
+    // One deploy that removes a step drifts every parked run of that task at
+    // once, as each one wakes. Grouping by task and kind is what lets a
+    // throttle turn that into one alert and one digest.
+    case "run.drifted":
+      return `${event.taskId}:${event.kind}`;
     case "test":
       return "test";
   }

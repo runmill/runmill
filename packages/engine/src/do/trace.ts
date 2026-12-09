@@ -2,6 +2,7 @@ import type { RunId } from "../id";
 import type { SerializedError } from "../serialize";
 import type { LogLine, RunStatus } from "./runmill";
 import type { RunSessionInfo } from "../protocol";
+import type { RunVersionChange } from "../version";
 
 /**
  * Normalized view of one run for a waterfall. The engine keeps the shape flat
@@ -42,7 +43,10 @@ export interface TraceSpan {
   /** SuperJSON-encoded result of a completed step, resolved from any spill. */
   resultJson?: string;
   childRunId?: RunId;
-  /** Facts that only some kinds carry: memo key, replay pass, wait target. */
+  /**
+   * Facts that only some kinds carry: memo key, replay pass, wait target, and
+   * `version`, the code version the span's pass ran on when it reported one.
+   */
   meta?: Record<string, string | number | boolean>;
 }
 
@@ -90,6 +94,12 @@ export interface RunTrace {
    * only at its right edge.
    */
   truncated: boolean;
+  /**
+   * Where the run's code changed between passes, oldest first, as the run
+   * snapshot's `version.history` reports it. Empty for a run with no record,
+   * which is any run whose engine predates storage v23 and had no pass since.
+   */
+  versions: RunVersionChange[];
 }
 
 /** One task body attempt of a run. Step retries stay inside one attempt. */
@@ -160,9 +170,21 @@ export function buildTrace(input: {
   truncated?: boolean;
   /** App passes of the run, oldest first. Absent for a run executed in the Worker. */
   sessions?: RunSessionInfo[];
+  /** Version changes, oldest first. Absent for a caller with no record. */
+  versions?: RunVersionChange[];
 }): RunTrace {
   const { run } = input;
   const spans: TraceSpan[] = [];
+  const versions = [...(input.versions ?? [])].sort((a, b) => a.pass - b.pass);
+  /** Version id in effect at `pass`: the newest change at or before it. */
+  const versionAt = (pass: number): string | undefined => {
+    let found: string | undefined;
+    for (const change of versions) {
+      if (change.pass > pass) break;
+      found = change.version?.id;
+    }
+    return found;
+  };
 
   if (run.dequeuedAt !== undefined) {
     spans.push({
@@ -239,6 +261,8 @@ export function buildTrace(input: {
     };
     if (session.deploymentId !== undefined) meta.deploymentId = session.deploymentId;
     if (session.region !== undefined) meta.region = session.region;
+    const sessionVersion = versionAt(session.pass);
+    if (sessionVersion !== undefined && session.attachedAt !== undefined) meta.version = sessionVersion;
     spans.push({
       id: `dispatch:${session.pass}`,
       parentId: attemptIds.has(attemptSpanId(session.attempt))
@@ -269,6 +293,8 @@ export function buildTrace(input: {
     };
     if (row.resumeAt !== undefined) meta.resumeAt = row.resumeAt;
     if (row.tokenId !== undefined) meta.tokenId = row.tokenId;
+    const version = versionAt(row.pass);
+    if (version !== undefined) meta.version = version;
     if (isInternal(row.name)) meta.internal = true;
     spans.push({
       id: `span:${row.seq}`,
@@ -297,5 +323,6 @@ export function buildTrace(input: {
     logs: input.logs,
     children: input.children,
     truncated: input.truncated === true,
+    versions,
   };
 }

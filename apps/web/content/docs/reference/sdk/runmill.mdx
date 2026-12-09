@@ -456,7 +456,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
 | `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
 | `destroy` | `{ tickCalls?: number }` | `{ tickCalls: 100 }` | Durable Object calls one environment-destroy tick may make, counting index reads and object wipes alike. Lowering it makes a destroy take more ticks rather than less work. A value that is not a whole number of at least 1 throws `EngineError`. |
-| `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, and `queue.depth` events. A throttled rule combines repeat events into a digest. |
+| `alerts` | `AlertsConfig` | none | Named channels and rules for `run.failed`, `schedule.missed`, `queue.depth`, and `run.drifted` events. A throttled rule combines repeat events into a digest. |
 | `payloads` | `{ spillTo: string; threshold?: number }` | none | R2 binding that stores trigger payloads, run outputs, and step results larger than `threshold` serialized bytes, which defaults to `131_072` (128 KiB). `createRunmill` throws `EngineError` for an empty `spillTo` or a `threshold` that is not a whole number of at least 1. |
 | `logs` | `{ keep?: number }` | `{ keep: 2_000 }` | Newest log lines each run keeps; older lines drop as new ones arrive. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `streams` | `{ keep?: number }` | `{ keep: 10_000 }` | Chunks each stream keeps, counted from the first. Live delivery is never capped. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
@@ -470,6 +470,7 @@ Alert rules take one of these shapes:
 { on: "run.failed",      channels: ["ops"], throttle?: "1h" }
 { on: "schedule.missed", channels: ["ops"], throttle?: "1h" }
 { on: "queue.depth",     channels: ["ops"], queue?: "emails", threshold: 500 }
+{ on: "run.drifted",     channels: ["ops"], throttle?: "1h" }
 ```
 
 A `queue.depth` rule needs a whole `threshold` of at least 1, or
@@ -530,7 +531,7 @@ The handler serves these routes relative to its mount path:
 | Method and path | Auth scope | Description |
 | --- | --- | --- |
 | `POST /api/tasks/:id/trigger` | key or `trigger:<taskId>` | Accepts `{ payload?, payloadSuperjson?, idempotencyKey?, delay?, tags?, concurrencyKey?, queue?, publicTokenExpiresIn?, force? }` and returns `{ runId, deduplicated, token? }`. Disabled tasks return `403`. Invalid payloads, unknown queue overrides, and malformed JSON return `400`. Schema failures include `issues`. |
-| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule`, and `limit` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
+| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule`, `batch`, `drifted=1`, `version`, and `limit` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100. Returns `{ runs: IndexRow[] }`. |
 | `GET /api/runs/:id` | key or `run:<id>` | Returns `{ run: RunSnapshot, logs? }`. Set `logs=1` to include log lines. An unknown run returns `404`. |
 | `GET /api/runs/:id/trace` | key or `run:<id>` | Returns `{ trace: RunTrace }`: lifecycle stamps, a flat span list, log lines, and child runs. `logs` caps the log lines and defaults to 500. An unknown run returns `404` and a malformed run id returns `400`. |
 | `POST /api/runs/:id/cancel` | key only | Stops a queued, running, or waiting run and returns `{ canceled }`. A run that already settled returns `{ canceled: false }`. |
@@ -913,13 +914,16 @@ tag. A tag with no runs returns an empty list.
 | `concurrencyKey` | `string` | none | Exact fairness lane the run dispatched through. |
 | `scheduleKey` | `string` | none | Exact id of the schedule that produced the run. |
 | `batchKey` | `BatchId` | none | Members of one batch: the runs a single `batch.triggerAndWait` call started. |
+| `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
+| `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. |
 | `limit` | `number` | `100` | Max rows. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
 `rootOnly`, `concurrencyKey`, and `scheduleKey` read index columns that arrived
 with storage format v11, so a run recorded before that format matches none of
 the three. `batchKey` reads a column that arrived with v14 and behaves the same
-way. All four narrow a tag query as well as an index query.
+way. `drifted` and `codeVersion` read columns that arrived with v23. All of
+them narrow a tag query as well as an index query.
 
 ### RunId
 
@@ -1532,6 +1536,8 @@ interface BulkFilter {
   concurrencyKey?: string;
   scheduleKey?: string;
   batchKey?: BatchId;
+  drifted?: boolean;
+  codeVersion?: string;
 }
 ```
 
@@ -2124,6 +2130,10 @@ interface IndexRow {
   finishedAt?: number;
   /** Batch that started the run. Absent for a run no batch trigger started. */
   batchKey?: BatchId;
+  /** True when the run has recorded replay drift. */
+  drifted?: boolean;
+  /** Code version id of the run's latest pass, when it reported one. */
+  codeVersion?: string;
 }
 ```
 
@@ -2131,6 +2141,7 @@ interface IndexRow {
 duration percentiles in `metrics.runs`. Rows an older engine wrote leave both
 unset. `batchKey` arrived with v14 and backs `runs.list({ batchKey })` and the
 `batches` namespace, so a row an older engine wrote belongs to no batch.
+`drifted` and `codeVersion` arrived with v23.
 
 ### RunStatus
 
@@ -2172,8 +2183,52 @@ interface RunSnapshot {
   replayOf?: string;
   /** Batch that started this run, set by a `batch.triggerAndWait` call. */
   batchId?: BatchId;
+  /**
+   * Code each pass ran on: the Worker version (with the version metadata
+   * binding) or an app's deployment id. Absent when no pass reported one.
+   */
+  version?: {
+    started?: CodeVersion; // first pass
+    latest?: CodeVersion;  // most recent pass
+    /** Each pass where the version changed, oldest first. */
+    history: { pass: number; at: number; version?: CodeVersion }[];
+  };
+  /** Replay drift findings, oldest first. Absent when no pass drifted. */
+  drift?: RunDriftRecord[];
 }
 ```
+
+```ts
+interface CodeVersion {
+  /** Worker version id, or the app's deployment id. */
+  id: string;
+  /** Version tag from `wrangler deploy --tag`, when one was set. */
+  tag?: string;
+  source: "worker" | "app";
+  /** App name, for `source: "app"`. */
+  app?: string;
+}
+
+interface RunDriftRecord {
+  kind: "reordered" | "missing";
+  /** Step and wait ids involved, at most 20. */
+  stepIds: string[];
+  /** How many there were in all. */
+  count: number;
+  /** Pass that first saw it, and the latest pass that saw it again. */
+  pass: number;
+  lastPass: number;
+  at: number;
+  /** Code version of that pass and of the pass before it. */
+  version?: CodeVersion;
+  previousVersion?: CodeVersion;
+}
+```
+
+See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) for what each
+kind means, and [Deploying](/docs/guides/deploy#deploying-under-running-runs)
+for the binding that records versions. A run keeps at most 20 drift findings
+and 50 version changes.
 
 At this level, `output` and `metadata` values are SuperJSON strings.
 `RunHandle.result()`, `decodeRun` from `runmill/client`, and the React hooks

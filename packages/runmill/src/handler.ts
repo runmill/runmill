@@ -151,6 +151,8 @@ const BULK_FILTER_FIELDS = [
   "concurrencyKey",
   "scheduleKey",
   "batchKey",
+  "drifted",
+  "codeVersion",
 ] as const;
 
 /**
@@ -190,7 +192,7 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
     }
     filter.status = input.status as RunStatus;
   }
-  for (const key of ["taskId", "concurrencyKey", "scheduleKey"] as const) {
+  for (const key of ["taskId", "concurrencyKey", "scheduleKey", "codeVersion"] as const) {
     const value = input[key];
     if (value === undefined) continue;
     if (typeof value !== "string" || value === "") {
@@ -201,6 +203,10 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
   if (input.rootOnly !== undefined) {
     if (typeof input.rootOnly !== "boolean") return { error: "filter.rootOnly must be a boolean" };
     filter.rootOnly = input.rootOnly;
+  }
+  if (input.drifted !== undefined) {
+    if (typeof input.drifted !== "boolean") return { error: "filter.drifted must be a boolean" };
+    filter.drifted = input.drifted;
   }
   if (input.batchKey !== undefined) {
     if (typeof input.batchKey !== "string" || !isBatchId(input.batchKey)) {
@@ -462,7 +468,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
     }
 
-    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&limit=
+    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&version=&limit=
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -474,6 +480,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // three index columns behind these filters arrived in storage v11, so
       // runs recorded before it match none of them.
       const rootOnly = url.searchParams.get("root") === "1" ? true : undefined;
+      // `drifted` is a flag the same way. It reads `1` from the dashboard and
+      // `true` from the typed client, which sends booleans as text. The drift
+      // and version columns arrived in storage v23.
+      const driftedParam = url.searchParams.get("drifted");
+      const drifted = driftedParam === "1" || driftedParam === "true" ? true : undefined;
       // A malformed batch id is rejected rather than passed down as a key
       // nothing can match, which would read as "this batch is empty".
       const batchParam = url.searchParams.get("batch") ?? undefined;
@@ -495,6 +506,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         concurrencyKey: url.searchParams.get("ckey") ?? undefined,
         scheduleKey: url.searchParams.get("schedule") ?? undefined,
         batchKey: batchParam,
+        drifted,
+        codeVersion: url.searchParams.get("version") ?? undefined,
         limit: Number(url.searchParams.get("limit") ?? 100),
       });
       return json({ runs: rows });

@@ -250,20 +250,59 @@ export type ResidentWaitResult =
   | { type: "failed"; error: SerializedError }
   | { type: "detach" };
 
-export type ReplayOutcome =
-  | { type: "completed"; output: string; runAttempts: number }
-  | { type: "failed"; error: SerializedError; aborted: boolean; runAttempts: number }
-  | {
-      type: "suspended";
-      reason: SuspendReason;
-      /** Memo key for the parked operation. Run retries omit it. */
-      key?: string;
-      /** Replay time. Tokens without a timeout omit it and require an external wake. */
-      resumeAt?: number;
-      runAttempts: number;
-      /** Task body error that ended this attempt. Only `run-retry` carries one. */
-      error?: SerializedError;
-    };
+/**
+ * How a pass showed that the task's code changed shape under the run.
+ *
+ * - `reordered`: a recorded step or wait was reached at a different position
+ *   than the pass that recorded it reached it at. A step inserted ahead of
+ *   recorded work shows up this way too, because everything after it moves.
+ * - `missing`: the pass moved on to new work, or finished, without reaching
+ *   steps or waits that earlier passes recorded. The code no longer contains
+ *   them, or no longer takes the path to them.
+ */
+export type ReplayDriftKind = "reordered" | "missing";
+
+/** Most step ids one drift finding names. `count` keeps the true total. */
+export const MAX_DRIFT_STEP_IDS = 20;
+
+/**
+ * One kind of drift a pass observed. Results are still matched by id and the
+ * run still proceeds; this is a report, never a decision.
+ */
+export interface ReplayDrift {
+  kind: ReplayDriftKind;
+  /** Distinct step ids involved, in the order the pass met them, capped at `MAX_DRIFT_STEP_IDS`. */
+  stepIds: string[];
+  /** Memo entries involved, which can exceed `stepIds` when an id repeats or the list is capped. */
+  count: number;
+}
+
+/** What every outcome may carry besides its own fields. */
+interface OutcomeReport {
+  /**
+   * Drift this pass observed, at most one finding per kind. Absent on a pass
+   * that replayed the memo the way it was recorded. An app pass carries it in
+   * its outcome frame, so an engine that predates the field ignores it.
+   */
+  drift?: ReplayDrift[];
+}
+
+export type ReplayOutcome = OutcomeReport &
+  (
+    | { type: "completed"; output: string; runAttempts: number }
+    | { type: "failed"; error: SerializedError; aborted: boolean; runAttempts: number }
+    | {
+        type: "suspended";
+        reason: SuspendReason;
+        /** Memo key for the parked operation. Run retries omit it. */
+        key?: string;
+        /** Replay time. Tokens without a timeout omit it and require an external wake. */
+        resumeAt?: number;
+        runAttempts: number;
+        /** Task body error that ended this attempt. Only `run-retry` carries one. */
+        error?: SerializedError;
+      }
+  );
 
 export interface ReplayOptions<P = unknown, Env = unknown> {
   run: (payload: P, ctx: TaskContext<Env>) => unknown | Promise<unknown>;

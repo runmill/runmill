@@ -63,6 +63,18 @@ export interface IndexRow {
    * for rows an engine older than storage v14 wrote.
    */
   batchKey?: BatchId;
+  /**
+   * True once a replay pass recorded drift: the task's code changed shape
+   * under the run. Absent for a run with no drift and for rows an engine
+   * older than storage v23 wrote.
+   */
+  drifted?: boolean;
+  /**
+   * Code version the run's most recent pass ran on: the Worker version id, or
+   * the app's deployment id for a task an app serves. Absent when that pass
+   * reported none and for rows an engine older than storage v23 wrote.
+   */
+  codeVersion?: string;
 }
 
 export interface IndexConfig {
@@ -91,6 +103,16 @@ export interface RunsQuery {
    * wrote carry no batch and never match.
    */
   batchKey?: BatchId;
+  /**
+   * Keep only runs a pass recorded drift on. Rows an engine older than storage
+   * v23 wrote never match.
+   */
+  drifted?: boolean;
+  /**
+   * Exact code version of the run's most recent pass. Rows an engine older
+   * than storage v23 wrote never match.
+   */
+  codeVersion?: string;
   limit?: number;
 }
 
@@ -143,6 +165,8 @@ interface IndexQueryStub {
     concurrencyKey?: string;
     scheduleKey?: string;
     batchKey?: BatchId;
+    drifted?: boolean;
+    codeVersion?: string;
     limit: number;
   }): Promise<IndexRow[]>;
 }
@@ -181,6 +205,8 @@ export async function queryRuns(
           concurrencyKey: query.concurrencyKey,
           scheduleKey: query.scheduleKey,
           batchKey: query.batchKey,
+          drifted: query.drifted,
+          codeVersion: query.codeVersion,
           limit,
         });
       })

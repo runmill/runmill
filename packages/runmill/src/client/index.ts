@@ -158,6 +158,10 @@ export interface ClientRunsListOptions {
   tag?: string;
   /** Runs started by one batch trigger. Sent as `batch=`. */
   batch?: BatchId;
+  /** Only runs a replay pass recorded drift on. Sent as `drifted=`. */
+  drifted?: boolean;
+  /** Only runs whose most recent pass ran on this code version. Sent as `version=`. */
+  version?: string;
   limit?: number;
 }
 
