@@ -31,6 +31,7 @@ interface AppsHubStub {
 
 interface QueueConfigStub {
   configureQueue(args: { env: string; queue: string; config: QueueConfig }): Promise<void>;
+  wakePendingVersion(args: { env: string; queue: string; taskIds: string[] }): Promise<number>;
 }
 
 interface ScheduleStub {
@@ -68,8 +69,9 @@ function adoptQueues(queues: Record<string, QueueConfig>): void {
 
 /**
  * Register an app: store its manifest, push the queue limits it declared to
- * every shard of those queues, and arm its schedules. Idempotent, and cheap
- * when the manifest did not change.
+ * every shard of those queues, arm its schedules, and put back in line the
+ * runs that parked as `pending-version` because nothing served its tasks.
+ * Idempotent, and cheap when the manifest did not change.
  */
 export async function registerApp(
   env: unknown,
@@ -106,7 +108,47 @@ export async function registerApp(
       });
     });
   }
+  await wakeServedTasks(ns, envName, manifest);
   return result;
+}
+
+/**
+ * Wake the runs of the manifest's tasks that parked as `pending-version`, on
+ * every shard of the queue each task dispatches through. The queue puts them
+ * back in line rather than starting them, so a lane's concurrency holds
+ * however many come back at once.
+ *
+ * Only a registration that changed anything gets here, which is also the only
+ * kind that can bring a task back: one that changed nothing served the same
+ * tasks a moment ago. A run that was triggered on a queue other than its
+ * task's default is not reached here; its own recheck alarm finds the task.
+ */
+async function wakeServedTasks(
+  ns: DurableObjectNamespace,
+  envName: string,
+  manifest: AppManifest
+): Promise<void> {
+  const byQueue = new Map<string, { shards: number; taskIds: string[] }>();
+  for (const task of manifest.tasks) {
+    const shards = manifest.queues[task.queue]?.shards ?? task.queueConfig?.shards ?? 1;
+    const entry = byQueue.get(task.queue) ?? { shards, taskIds: [] };
+    entry.taskIds.push(task.id);
+    byQueue.set(task.queue, entry);
+  }
+  for (const [name, { shards, taskIds }] of byQueue) {
+    for (let shard = 0; shard < shards; shard++) {
+      try {
+        await retryDOCall(() => {
+          const stub = ns.get(ns.idFromName(queueShardDOName(envName, name, shard))) as unknown as QueueConfigStub;
+          return stub.wakePendingVersion({ env: envName, queue: queueShardKey(name, shard), taskIds });
+        });
+      } catch (err) {
+        // The registration itself landed. A run this misses is found by its
+        // own recheck alarm, so a failed wake is late rather than lost.
+        console.error(`[runmill] waking pending-version runs on queue "${name}" failed`, err);
+      }
+    }
+  }
 }
 
 /** Runners connected to the environment's pool, with what each one holds. */

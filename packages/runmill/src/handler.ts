@@ -60,6 +60,7 @@ import {
 import { batches, batchOutcomesRaw, startBatch } from "./batches";
 import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
+import { preflight } from "./preflight";
 import { queues } from "./queues";
 import { runs } from "./runs";
 import { waitpoints } from "./waitpoints";
@@ -1157,6 +1158,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     if (rest === "/api/environment" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       return json({ name: envInfo.name, isProduction: envInfo.isProduction });
+    }
+
+    // GET /api/preflight?task=a&task=b reports the runs in flight per task,
+    // the ones a change to a task's body can break, before a deploy ships it.
+    // `task` may repeat or hold a comma-separated list. Environment wide, so
+    // it takes the admin key.
+    if (rest === "/api/preflight" && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const tasks = url.searchParams
+        .getAll("task")
+        .flatMap((value) => value.split(","))
+        .map((value) => value.trim())
+        .filter((value) => value !== "");
+      return json(await preflight({ env: vars, tasks: tasks.length > 0 ? tasks : undefined }));
     }
 
     // GET /api/queues lists every known queue with its depth and limits.

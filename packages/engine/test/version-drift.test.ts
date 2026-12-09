@@ -15,6 +15,7 @@ import {
   appsDOName,
   bootstrapMeta,
   DO_MIGRATIONS,
+  ENGINE_FORMAT_VERSION,
   ensureFormat,
   parseDuration,
   queryRuns,
@@ -347,6 +348,12 @@ describe("upgrading a run stored at v22", () => {
       sql.exec(`DROP TABLE run_drift`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN drifted`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN code_version`);
+      // And none of v24's, which the ladder adds again on the way up.
+      sql.exec(`DROP INDEX index_run_live`);
+      sql.exec(`ALTER TABLE index_run DROP COLUMN resume_at`);
+      sql.exec(`DROP INDEX queue_item_pending_version`);
+      sql.exec(`ALTER TABLE queue_item DROP COLUMN pending_version`);
+      sql.exec(`DROP TABLE live_index`);
       sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
@@ -386,7 +393,7 @@ describe("upgrading a run stored at v22", () => {
       async (_instance, state) =>
         state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
     );
-    expect(format).toBe("23");
+    expect(format).toBe(String(ENGINE_FORMAT_VERSION));
   });
 
   it("the v23 rung builds what it promises on a v22 object holding a started run", async () => {

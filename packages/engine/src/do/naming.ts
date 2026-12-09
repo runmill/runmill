@@ -20,7 +20,8 @@ export type DORole =
   | "bulkdir"
   | "destroyer"
   | "apps"
-  | "pool";
+  | "pool"
+  | "livedir";
 
 export interface ParsedDOName {
   env: string;
@@ -155,6 +156,14 @@ export const appsDOName = (env: string) => `${env}:apps:hub`;
  * per environment, because placement needs to see every runner at once.
  */
 export const poolDOName = (env: string) => `${env}:pool:hub`;
+/**
+ * Name the environment's live-run directory: which index objects hold at least
+ * one run that has not settled. The index is bucketed by when a run last
+ * changed, so the runs still in flight can sit in any bucket back to the
+ * oldest parked run; this is what lets a reader find them without reading
+ * every bucket in between. `livedir` shares no prefix with another role.
+ */
+export const liveDirDOName = (env: string) => `${env}:livedir:hub`;
 
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
@@ -166,7 +175,7 @@ export function parseDOName(name: string): ParsedDOName {
   // role is a prefix of another, so the rest of the alternation may stay in any
   // order.
   const m =
-    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
+    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|livedir):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

@@ -90,6 +90,13 @@ export interface RunmillConfig {
    * engine reaches them, and it exists so tests can run an app in process.
    */
   apps?: RunmillOptions["apps"];
+  /**
+   * How a run parked as `pending-version` rechecks for its task: a minute
+   * after it parks, doubling to once an hour, and no checks of its own after
+   * 30 days. A deploy its queue sees and an app registration that serves the
+   * task wake it sooner, whatever this says.
+   */
+  pendingVersion?: RunmillOptions["pendingVersion"];
 }
 
 /**
@@ -188,5 +195,6 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     batch: config.batch,
     bulk: config.bulk,
     apps: config.apps,
+    pendingVersion: config.pendingVersion,
   });
 }

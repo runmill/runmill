@@ -142,6 +142,153 @@ first pass after the upgrade; their earlier passes read as unknown.
 Tasks that run in an [app](/docs/guides/apps) record the app's deployment id
 instead, with `source: "app"`.
 
+## Checking runs in flight before a deploy
+
+Before you deploy a change to a task's body, find out which runs the change
+will reach. The workflow:
+
+1. Record versions with the `CF_VERSION_METADATA` binding above, so each run
+   says which code it last ran on.
+2. Run `npx runmill preflight` against the environment you are about to deploy
+   to, usually with `--task` for the tasks you changed.
+3. If it shows runs in flight, decide whether the new body replays cleanly for
+   them. If it might not, ship the change under a new task id (see below).
+4. After the deploy, watch for [replay drift](/docs/concepts/steps-and-waits#replay-drift)
+   on the runs it listed.
+
+```bash
+npx runmill preflight --task send-receipt
+```
+
+```text
+task          in flight  waiting  running  pending-version  drifted  longest wait
+send-receipt  3          2        1        0                0        2d4h
+
+task          last ran on  runs  drifted
+send-receipt  8f3c1a2e     2     0
+send-receipt  51b07d9c     1     0
+
+checked 3 index objects in production
+```
+
+A run is in flight when it has run at least one pass and has not finished.
+Its next pass replays the deployed code against the steps it has stored, so
+these are the runs a change to the body can break. Runs that are queued but
+never started are left out and counted on a separate line: with nothing
+recorded, any version of the task is safe for them. Finished runs are left out.
+
+"Last ran on" is the code version of each run's most recent pass. "Drifted"
+counts runs that already recorded drift; a run that drifted once is likely to
+drift again under further changes. "Longest wait" is how far away the latest
+timed wait among those runs is, which is how long the runs could stay in
+flight if nothing else wakes them. Waits with no timeout, such as a token with
+no expiry, cannot be timed and are counted as untimed.
+
+When drift shows up after a deploy, the run did not stop: it used every stored
+result it could match and took the new path. Read the finding on the run. A
+`missing` step means the old code did work after that point which the new code
+skipped. A step that now has a new id runs again, with its side effect. Decide
+per run whether that is acceptable, and cancel or replay the runs where it is
+not.
+
+`--fail-on-runs` exits with status 2 when any run is in flight, which lets a
+deploy script stop and ask:
+
+```bash
+npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
+```
+
+The check reads only the run index and never wakes a run. Its cost is one call
+to the environment's live-run directory plus one call per index object that
+holds a run in flight, so it stays cheap however many finished runs you have.
+The first check in an environment also starts a one-time background sweep that
+finds runs which parked before this check existed and have not been touched
+since. Until that sweep finishes the report says so, and `--fail-on-runs` exits
+with status 2. See [`runmill preflight`](/docs/reference/cli#runmill-preflight).
+
+## How `pending-version` runs recover
+
+A run parks as `pending-version` when a pass is due and this deployment does
+not serve its task: the task was removed from `createRunmill`, or its
+[app](/docs/guides/apps) was deleted or stopped serving it. The run keeps
+everything it has stored and gives its queue slot back, so other runs on the
+queue keep moving.
+
+When a deploy or an app registration brings the task back, the run resumes on
+its own. Three things wake it:
+
+- **A deploy.** Every Durable Object restarts on a new deploy. The first time
+  the run's queue dispatches anything after that, it puts back in line each
+  parked run whose task the new code registers. That costs nothing extra: it
+  happens on the queue's own next dispatch.
+- **An app registration.** `PUT /api/apps` with a changed manifest wakes the
+  parked runs of every task the app serves.
+- **The run's own checks.** Each parked run checks for its task on a timer:
+  first after a minute, then at doubling intervals up to once an hour. This
+  covers a quiet Worker where nothing dispatches on the queue.
+
+Every wake goes through the queue like a new pass, so concurrency limits hold
+and a run woken several ways at once runs once. The pass that resumes the run
+sets it back to `running`.
+
+A task that never comes back does not cost forever. After 30 days of checks a
+run stops checking and waits; a deploy that brings the task back, followed by
+any dispatch on its queue, or an app registration, still wakes it. Until then
+an orphaned run costs about 24 cheap checks a day. To change the timings, pass
+`pendingVersion` to `createRunmill`:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [sendReceipt],
+  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 3_600_000, giveUpMs: 30 * 86_400_000 },
+});
+```
+
+The run snapshot shows the parking under `pendingVersion`: when it began, how
+many checks it has made, and `nextCheckAt` while it is still checking. Cancel
+works on a parked run as on any other; it ends the run, and a later deploy
+does not wake it.
+
+## Shipping a changed body under a new task id
+
+When a change could break runs in flight, do not change the task in place.
+Ship the new body under a new task id, move new work to it, and keep the old
+task until its runs finish:
+
+```ts
+// The old body, unchanged, so its runs replay exactly what they recorded.
+export const sendReceipt = task({
+  id: "send-receipt",
+  run: async (payload: { orderId: string; to: string }, { step }) => {
+    await step.do("send", () => sendEmail(payload.to, payload.orderId));
+  },
+});
+
+// The new body. New triggers and schedules point here.
+export const sendReceiptV2 = task({
+  id: "send-receipt-v2",
+  run: async (payload: { orderId: string; to: string }, { step, wait }) => {
+    const receipt = await step.do("render", () => renderReceipt(payload.orderId));
+    await wait.for("1m");
+    await step.do("send", () => sendEmail(payload.to, receipt));
+  },
+});
+
+export const Runmill = createRunmill({ tasks: [sendReceipt, sendReceiptV2] });
+```
+
+Change your trigger sites and schedules to use `sendReceiptV2` and deploy. Then
+check when the old task has drained:
+
+```bash
+npx runmill preflight --task send-receipt --fail-on-runs
+```
+
+When it exits 0 and the report lists no runs waiting for their first pass,
+nothing is left on `send-receipt` and you can remove it in a later deploy. If
+you remove it earlier, its runs park as `pending-version` until you bring it
+back.
+
 ## Local development
 
 `wrangler dev` runs the engine and dashboard locally. Set `RUNMILL_ENV` in

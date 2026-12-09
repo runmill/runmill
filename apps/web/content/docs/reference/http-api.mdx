@@ -368,6 +368,7 @@ The `run` object has these `RunSnapshot` fields:
 | `replayOf` | string? | Source run id, present when the run was started by `POST /api/runs/:id/replay` |
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `pendingVersion` | object? | Present while the run is `pending-version`: `{ since, checks, nextCheckAt? }`. `since` is when it parked, `checks` how many times it has looked for its task, and `nextCheckAt` when it looks next. `nextCheckAt` is absent once the run has stopped checking. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
 
 The `steps` array contains `MemoEntry` objects:
 
@@ -878,8 +879,10 @@ Apps are processes that serve task code over HTTP. See
 Registers an app from its manifest. Admin key. The body is
 `{ "manifest": <manifest>, "bypassSecret"?: string }`, where the manifest is
 what the app's route answers to `GET`. Queue limits and schedules in the
-manifest take effect. Responds `{ registered: true, changed, app, tasks }`, or
-`409` when a task id belongs to another app or to the Worker.
+manifest take effect. When the manifest changed, runs of its tasks that parked
+as `pending-version` go back in line on their queues. Responds
+`{ registered: true, changed, app, tasks }`, or `409` when a task id belongs to
+another app or to the Worker.
 
 ### GET /api/apps
 
@@ -889,7 +892,9 @@ protection bypass secret is on file. Admin key.
 ### DELETE /api/apps/:name
 
 Forgets an app. Runs of its tasks park as `pending-version` until something
-serves them again.
+serves them again: registering the app again wakes them, and each one also
+checks on a timer. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### GET /api/connect
 
@@ -941,6 +946,86 @@ Response `200`:
 | `name` | string | Resolved environment name. Runmill checks `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, then uses `"production"` |
 | `isProduction` | boolean | `true` when `name` is `"production"` |
 
+## GET /api/preflight
+
+Reports the runs in flight per task: runs that have run at least one pass and
+have not finished. Their next pass replays the deployed code, so these are the
+runs a change to a task's body can reach. Run it before a deploy; `runmill
+preflight` prints the same report. Authentication requires admin credentials.
+
+| Param | Type | Required | Description |
+|---|---|---|---|
+| `task` | string | No | Only these task ids. Repeat the param or pass a comma-separated list |
+
+```bash
+curl "https://example.com/admin/runmill/api/preflight?task=send-receipt" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200`:
+
+```json
+{
+  "env": "production",
+  "checkedAt": 1756229100000,
+  "tasks": [
+    {
+      "taskId": "send-receipt",
+      "inFlight": 3,
+      "running": 1,
+      "waiting": 2,
+      "pendingVersion": 0,
+      "drifted": 0,
+      "versions": [
+        { "version": "8f3c1a2e", "runs": 2, "drifted": 0 },
+        { "version": "51b07d9c", "runs": 1, "drifted": 0 }
+      ],
+      "lastResumeAt": 1756416300000,
+      "openWaits": 1,
+      "oldestUpdatedAt": 1756140000000,
+      "notStarted": 1
+    }
+  ],
+  "totals": { "inFlight": 3, "drifted": 0, "notStarted": 1 },
+  "objects": 3,
+  "coverage": { "complete": true, "since": 1753637100000 }
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `env` | string | Environment checked |
+| `checkedAt` | number | Epoch ms of the check |
+| `tasks` | object[] | One entry per task with live runs, most runs in flight first |
+| `tasks[].inFlight` | number | Runs that started and have not finished: `running + waiting + pendingVersion` |
+| `tasks[].running` | number | Runs mid-pass or between passes |
+| `tasks[].waiting` | number | Runs parked on a wait |
+| `tasks[].pendingVersion` | number | Runs parked because no deployed code serves the task |
+| `tasks[].drifted` | number | Runs in flight that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `tasks[].versions` | object[] | Runs in flight by the code version of their latest pass: `{ version?, runs, drifted }`, most runs first. `version` is absent for runs with no recorded version |
+| `tasks[].lastResumeAt` | number? | Epoch ms when the latest timed wait among the task's waiting runs resumes |
+| `tasks[].openWaits` | number | Waiting runs with no resume time, such as a token with no timeout |
+| `tasks[].oldestUpdatedAt` | number? | Epoch ms of the least recently changed run in flight |
+| `tasks[].notStarted` | number | Runs queued or parked before their first pass. Not counted in `inFlight`: they have nothing recorded, so any version of the task is safe for them |
+| `totals` | object | `inFlight`, `drifted`, and `notStarted` summed over `tasks` |
+| `objects` | number | Index objects read, which is the cost of the check |
+| `coverage.complete` | boolean | `false` while the environment's one-time sweep for older runs is still going. Counts may be low until it finishes |
+| `coverage.since` | number | Epoch ms; runs that last changed before this and are not otherwise listed are not seen |
+
+The check reads only the run index and never wakes a run. It costs one call to
+the environment's live-run directory plus one call per index object that holds
+a live run, at most 1,024, so it stays cheap however many finished runs the
+environment holds. Above that cap it fails with an error rather than return a
+partial count. Each index object is one time bucket and shard of the run index,
+so the number grows with how long runs stay in flight, not with how many
+finish.
+
+The first check in an environment starts a one-time background sweep over the
+last `index.liveBackfillMs` (30 days by default) of the index, to find runs
+that parked before the directory existed and have not changed since. The sweep
+reads each index object in that window once, 64 per alarm, and creates
+nothing. `coverage.complete` is `false` until it finishes.
+
 ## GET /api/queues
 
 Returns every known queue: those a registered task dispatches through, plus
@@ -973,7 +1058,7 @@ A sharded queue is one row whose counts are summed over its shards.
 | `name` | string | Queue name |
 | `pending` | number | Items admitted to the queue but not started, including delayed ones |
 | `executing` | number | Runs holding a concurrency slot |
-| `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, or child runs |
+| `parked` | number | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
 | `lanes` | number | Distinct lanes holding items, summed over shards. Runs without a key form one lane per shard |
 | `paused` | boolean | Whether the queue admits work. True only when every shard is paused |
 | `concurrency` | number | Configured concurrency limit for the whole queue, `100` by default |
