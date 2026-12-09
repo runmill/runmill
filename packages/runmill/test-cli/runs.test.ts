@@ -14,6 +14,13 @@ describe("runmill runs", () => {
     expect(Object.fromEntries(qs)).toEqual({ task: "sync", version: "8d2c-ver", limit: "5" });
   });
 
+  it("uses the last value of a repeated --task or --tag", () => {
+    // The flag parser collects these two into arrays for `preflight` and
+    // `trigger`. The list filters on one of each.
+    const qs = new URLSearchParams(runsQuery({ task: ["sync", "billing"], tag: ["a", "b"] }));
+    expect(Object.fromEntries(qs)).toEqual({ task: "billing", tag: "b" });
+  });
+
   it("refuses --code-version without an id", () => {
     expect(() => runsQuery({ "code-version": true })).toThrow("--code-version needs a version id");
   });

@@ -275,8 +275,11 @@ export const MAX_DRIFT_STEP_IDS = 20;
  * Offset added to `MemoEntry.seq` for an entry created while the body ran
  * operations concurrently. The position is kept under the offset so entries
  * still sort in the order they were created. No run reaches this many
- * operations, and an engine that predates the marker reads it as a position
- * that does not match, which it only ever reported as a warning.
+ * operations. The marker needs no storage format step of its own: it shipped
+ * together with v24, so an engine that predates it refuses the object before
+ * it reads a row. An app host built on an SDK older than the marker would
+ * read it as a position that does not match and report order drift, which is
+ * why the marker and drift reporting were released together.
  */
 export const UNORDERED_SEQ = 2 ** 30;
 

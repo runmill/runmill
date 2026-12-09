@@ -375,9 +375,11 @@ Some passes are not judged, so drift is not reported where nothing changed:
   wait finished first, so nothing from there to the end of that pass is
   checked for order, and neither is anything a pass recorded in that state.
   A deploy that reorders steps after a concurrent section is not reported.
-  `missing` is still checked, except on a pass that stopped while one of its
-  branches was still on its way to its next step: that pass parked, or threw,
-  before the branch got there, and the pass that completes judges it.
+  `missing` is still checked, with one exception: a step or wait recorded
+  while the body was running operations concurrently is checked only by the
+  pass that completes the run. A pass that parks or throws can stop while
+  another branch is still on its way to that step, so it cannot tell a branch
+  that is late from one that is gone.
 - The waits that `triggerAndWait` and `batch.triggerAndWait` create when the
   children start are represented by the step that spawned them. A pass that
   reaches that step and then does not wait, because the code now calls
@@ -388,7 +390,7 @@ Some passes are not judged, so drift is not reported where nothing changed:
 Runmill only sees branches through the operations they call. Two branches that
 reach the engine only after awaiting something else, such as a `fetch` outside
 a step, can interleave differently on every pass without either looking
-concurrent, and can read as `reordered`. Code like that also risks matching the
+concurrent, and can read as `reordered` or `missing`. Code like that also risks matching the
 wrong stored result, because `wait.for` and unnamed tokens take their keys in
 call order, so keep engine calls in concurrent branches behind other engine
 calls or give them stable ids.

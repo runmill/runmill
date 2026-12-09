@@ -159,7 +159,7 @@ when the result is empty.
 | `run` | First 8 characters of the run id |
 | `task` | Task id |
 | `status` | Run status, followed by `(drifted)` when a pass recorded drift |
-| `version` | Code version of the latest pass: its tag when the deploy set one, otherwise the first 8 characters of the id. Blank when the pass reported none. |
+| `version` | Code version of the latest pass: its tag when the deploy set one, otherwise the first 8 characters of the id, or the whole id when it has 12 characters or fewer. Blank when the pass reported none. |
 | `error` | Error name of the final failure, blank otherwise |
 | `updated` | Last activity as an ISO-8601 timestamp |
 

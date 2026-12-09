@@ -1026,10 +1026,18 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    *   The run object drops that finding again when no deploy happened.
    * - A detach is a host asking the pass to stop, not the body deciding to.
    * - Concurrent branches do not reach the frontier together. A pass that
-   *   parked while the engine turned away another branch's next operation,
-   *   or that threw while branches were still running, may have left that
-   *   branch short of entries it records on every pass. The pass that
-   *   completes judges them.
+   *   parked while the engine turned away another branch's next operation
+   *   may have left that branch short of entries it records on every pass.
+   * - An entry recorded while the body ran operations concurrently belongs
+   *   to a branch, and a pass that parks or throws can end while that branch
+   *   is still on its way there. The branch may be inside something the
+   *   engine cannot see, such as a `fetch` outside a step, so there is no
+   *   call to turn away and the pass can look sequential. Only the pass that
+   *   completes has seen every branch through, so only it judges those
+   *   entries. Entries recorded one at a time, ahead of any concurrent
+   *   section, are judged on every pass that got past the frontier, which is
+   *   how a run that dies inside a concurrent section still reports a step a
+   *   deploy removed before it.
    *
    * Child-completion and batch tokens are created as a side effect of the
    * `$spawn` step that starts the children, not by a call in the body, and a
@@ -1042,14 +1050,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (o.type === "suspended" && o.reason === "detach") return [];
     if (o.type !== "completed" && !progressed) return [];
     if (o.type === "suspended" && o.reason !== "run-retry" && cutOff) return [];
-    if ((o.type === "failed" || (o.type === "suspended" && o.reason === "run-retry")) && concurrent) {
-      return [];
-    }
     const out: MemoEntry[] = [];
     for (const key of recorded) {
       if (encountered.has(key)) continue;
       const e = entries.get(key);
       if (e === undefined) continue;
+      if (o.type !== "completed" && e.seq >= UNORDERED_SEQ) continue;
       if (isSpawnedWait(e) && (concurrent || cutOff || !spawnedWaits.has(key))) continue;
       out.push(e);
     }

@@ -585,6 +585,7 @@ function permutations<T>(items: T[]): T[][] {
 }
 
 const macrotask = () => new Promise<void>((r) => setTimeout(r, 0));
+const delay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
  * Drive a body with concurrent waits to completion, completing its tokens in
@@ -861,6 +862,111 @@ describe("missing judged around concurrent branches", () => {
     // a2 is new and parks first, and b2's call arrives after the pass ended.
     const { outcomes } = await driveConcurrent(twoBranches, ["b1", "a1", "a2", "b2"], (n) => n === 1, 1);
     expect(outcomes.flatMap((o) => o.drift ?? [])).toEqual([]);
+  });
+
+  it("is withheld from a pass that parked while a sibling branch was inside a non-engine await", async () => {
+    // The slow step lets the second branch record its sleep on the first
+    // pass. On the second pass the step is memoized, so the first branch
+    // records t2 and parks while the second is still inside its delay: it
+    // makes no engine call this pass, so nothing is turned away and the pass
+    // looks sequential.
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await Promise.all([
+          (async () => {
+            await step.do("s1", async () => {
+              await delay(30);
+              return 1;
+            });
+            await wait.forToken({ id: "t1" });
+            await wait.forToken({ id: "t2" });
+          })(),
+          (async () => {
+            await delay(5); // a fetch outside a step
+            await wait.for("0s");
+          })(),
+        ]);
+        return "done";
+      },
+      { payload: null }
+    );
+    expect((await h.pass()).drift).toBeUndefined();
+    h.completeToken("t1", 1);
+    const parked = await h.pass();
+    expect(parked.type).toBe("suspended");
+    expect(parked.drift).toBeUndefined();
+    await delay(20); // let the abandoned branch finish before the next test
+  });
+
+  it("is withheld from a pass that threw while a sibling branch was short of its recorded wait", async () => {
+    let flaky = false;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await Promise.all([
+          (async () => {
+            await wait.forToken({ id: "a1" });
+            await delay(10);
+            await wait.forToken({ id: "a2" });
+          })(),
+          (async () => {
+            await wait.forToken({ id: "b1" });
+            if (flaky) {
+              await step.do("compensate", () => 1);
+              throw new Error("transient");
+            }
+          })(),
+        ]);
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 1 } }
+    );
+    // A parked pass records one new wait: a1, then b1, then a2.
+    await h.pass();
+    h.completeToken("a1", 1);
+    await h.pass();
+    h.completeToken("b1", 1);
+    const third = await h.pass();
+    expect(third.type).toBe("suspended");
+    expect(h.store.all().map((e) => e.id)).toContain("$token:a2");
+    await delay(20);
+    // The last pass throws in the second branch while the first is still
+    // inside its delay, short of a2.
+    flaky = true;
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("failed");
+    expect(outcome.drift).toBeUndefined();
+    await delay(20);
+  });
+
+  it("still reports a step removed ahead of a concurrent section when the run dies inside it", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("prepare", () => 1);
+        await step.do("audit", () => 2);
+        await Promise.all([wait.forToken({ id: "x" }), wait.forToken({ id: "y" })]);
+        return "v1";
+      },
+      { payload: null, retry: { maxAttempts: 1 } }
+    );
+    await h.pass();
+    h.completeToken("x", 1);
+    await h.pass(); // records y
+    h.completeToken("y", 1);
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await step.do("prepare", () => 1);
+      await Promise.all([
+        wait.forToken({ id: "x" }),
+        (async () => {
+          await wait.forToken({ id: "y" });
+          await step.do("charge", () => 3);
+          throw new Error("boom");
+        })(),
+      ]);
+      return "v2";
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("failed");
+    expect(finding(outcome, "missing")?.stepIds).toEqual(["audit"]);
   });
 
   it("is still judged when the run completes", async () => {

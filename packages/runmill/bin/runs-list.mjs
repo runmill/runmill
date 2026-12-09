@@ -12,7 +12,12 @@
 export function runsQuery(flags) {
   const params = new URLSearchParams();
   for (const key of ["task", "status", "since", "tag", "limit"]) {
-    if (flags[key] !== undefined) params.set(key, String(flags[key]));
+    if (flags[key] === undefined) continue;
+    // The list filters on one task and one tag. The flag parser collects a
+    // repeated `--task` or `--tag` for the commands that take several, so the
+    // last one wins here, as it does for every other repeated flag.
+    const value = Array.isArray(flags[key]) ? flags[key][flags[key].length - 1] : flags[key];
+    params.set(key, String(value));
   }
   if (flags["code-version"] !== undefined) {
     if (flags["code-version"] === true) throw new Error("--code-version needs a version id");

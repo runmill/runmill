@@ -114,9 +114,13 @@ export class TestRun<O = unknown> {
 
   /** Return a step's attempts, status, decoded output, and error. */
   step(id: string): StepView {
+    // The first occurrence is the key ending `#0`. Positions do not say
+    // which came first: an entry recorded while the body ran operations
+    // concurrently sorts after every entry recorded sequentially.
+    const occurrence = (key: string) => Number(key.slice(key.lastIndexOf("#") + 1));
     const matches = (this.#snapshot?.steps ?? [])
       .filter((e) => e.id === id && e.seq >= 0)
-      .sort((a, b) => a.seq - b.seq);
+      .sort((a, b) => occurrence(a.key) - occurrence(b.key));
     const entry = matches[0];
     if (!entry) {
       throw new Error(`no step "${id}" recorded on run ${this.runId} yet (status: ${this.status})`);
