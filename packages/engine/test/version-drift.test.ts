@@ -440,11 +440,11 @@ describe("upgrading a run stored at v22", () => {
       sql.exec(`ALTER TABLE index_run DROP COLUMN code_version`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN code_tag`);
       // And none of v24's, which the ladder adds again on the way up.
-      sql.exec(`DROP INDEX index_run_live`);
-      sql.exec(`ALTER TABLE index_run DROP COLUMN resume_at`);
       sql.exec(`DROP INDEX queue_item_pending_version`);
-      sql.exec(`ALTER TABLE queue_item DROP COLUMN pending_version`);
-      sql.exec(`DROP TABLE live_index`);
+      for (const column of ["pending_version", "code_version", "code_tag", "drifted", "opened", "parked_at"]) {
+        sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
+      }
+      sql.exec(`DROP TABLE queue_dir`);
       sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {

@@ -1,6 +1,7 @@
 /**
- * Text rendering for `runmill preflight`. Kept apart from the command so the
- * formatting can be tested without a server, the same way `trace-tree.mjs` is.
+ * Text rendering for `runmill preflight`, and the merge of its pages. Kept
+ * apart from the command so both can be tested without a server, the same way
+ * `trace-tree.mjs` is.
  */
 
 /** A wait as days, hours, and minutes: `3d4h`, `5h12m`, `40m`. */
@@ -26,18 +27,91 @@ function table(headers, rows) {
   return [line(headers), ...rows.map(line)];
 }
 
-/** How long the longest timed wait among a task's runs in flight has to go. */
+/**
+ * How long the longest wait among a task's runs in flight has to go: the
+ * latest timed wait, and the untimed ones with how long the oldest has
+ * already waited, since nothing says when they end.
+ */
 function longestWait(task, checkedAt) {
   const timed = task.lastResumeAt === undefined ? undefined : formatWait(task.lastResumeAt - checkedAt);
-  const open = task.openWaits > 0 ? `${task.openWaits} untimed` : undefined;
+  let open;
+  if (task.openWaits > 0) {
+    open = `${task.openWaits} untimed`;
+    if (task.oldestOpenWaitAt !== undefined) open += `, oldest ${formatWait(checkedAt - task.oldestOpenWaitAt)} in`;
+  }
   if (timed && open) return `${timed} (+${open})`;
   return timed ?? open ?? "-";
 }
 
+function versionLabel(v) {
+  if (v.version === undefined) return "(not reported)";
+  return v.tag ? `${v.version} (${v.tag})` : v.version;
+}
+
+/**
+ * Combine the pages of one check into one report. Mirrors
+ * `mergePreflightReports` in the engine: every count is a sum and every time
+ * an extreme, so the result does not depend on how the shards were paged.
+ */
+export function mergePreflightPages(pages) {
+  const byTask = new Map();
+  for (const page of pages) {
+    for (const t of page.tasks) {
+      let task = byTask.get(t.taskId);
+      if (!task) {
+        task = {
+          taskId: t.taskId,
+          inFlight: 0,
+          running: 0,
+          waiting: 0,
+          pendingVersion: 0,
+          drifted: 0,
+          versions: [],
+          openWaits: 0,
+          notStarted: 0,
+        };
+        byTask.set(t.taskId, task);
+      }
+      for (const key of ["inFlight", "running", "waiting", "pendingVersion", "drifted", "openWaits", "notStarted"]) {
+        task[key] += t[key];
+      }
+      if (t.lastResumeAt !== undefined) task.lastResumeAt = Math.max(task.lastResumeAt ?? t.lastResumeAt, t.lastResumeAt);
+      if (t.oldestOpenWaitAt !== undefined) {
+        task.oldestOpenWaitAt = Math.min(task.oldestOpenWaitAt ?? t.oldestOpenWaitAt, t.oldestOpenWaitAt);
+      }
+      for (const v of t.versions) {
+        const same = task.versions.find((e) => e.version === v.version && e.tag === v.tag);
+        if (same) {
+          same.runs += v.runs;
+          same.drifted += v.drifted;
+        } else {
+          task.versions.push({ ...v });
+        }
+      }
+    }
+  }
+  const tasks = [...byTask.values()];
+  for (const task of tasks) {
+    task.versions.sort((a, b) => b.runs - a.runs || (a.version ?? "").localeCompare(b.version ?? ""));
+  }
+  tasks.sort((a, b) => b.inFlight - a.inFlight || b.notStarted - a.notStarted || a.taskId.localeCompare(b.taskId));
+  const sum = (key) => tasks.reduce((n, t) => n + t[key], 0);
+  const last = pages[pages.length - 1];
+  const merged = {
+    env: last.env,
+    checkedAt: Math.min(...pages.map((p) => p.checkedAt)),
+    tasks,
+    totals: { inFlight: sum("inFlight"), drifted: sum("drifted"), notStarted: sum("notStarted") },
+    shards: pages.reduce((n, p) => n + p.shards, 0),
+  };
+  if (last.next !== undefined) merged.next = last.next;
+  return merged;
+}
+
 /**
  * Render a `PreflightReport` for a terminal: one row per task with runs in
- * flight, then the code versions those runs last ran on, then what the check
- * left out and what it cost.
+ * flight, then the code versions those runs last ran on, then the runs that
+ * have not started and what the check read.
  */
 export function formatPreflight(report, opts = {}) {
   const lines = [];
@@ -64,28 +138,22 @@ export function formatPreflight(report, opts = {}) {
     lines.push(
       ...table(
         ["task", "last ran on", "runs", "drifted"],
-        tasks.flatMap((t) =>
-          t.versions.map((v) => [t.taskId, v.version ?? "(no version recorded)", String(v.runs), String(v.drifted)])
-        )
+        tasks.flatMap((t) => t.versions.map((v) => [t.taskId, versionLabel(v), String(v.runs), String(v.drifted)]))
       )
     );
   }
-  const notStarted = report.totals.notStarted;
-  if (notStarted > 0) {
+  const waiting = report.tasks.filter((t) => t.notStarted > 0);
+  if (waiting.length > 0) {
     lines.push("");
     lines.push(
-      `${plural(notStarted, "run")} parked before their first pass ${notStarted === 1 ? "is" : "are"} not ` +
-        `counted: with nothing recorded, any version of the task is safe for them.`
-    );
-  }
-  if (!report.coverage.complete) {
-    lines.push("");
-    lines.push(
-      `The index is still looking for runs that parked before ${new Date(report.coverage.since).toISOString()} ` +
-        `and have not changed since. Counts may be low; check again in a minute.`
+      `not started (nothing recorded yet; they run on whatever is deployed when they start): ` +
+        waiting.map((t) => `${t.taskId} ${t.notStarted}`).join(", ")
     );
   }
   lines.push("");
-  lines.push(`checked ${plural(report.objects, "index object")} in ${report.env}`);
+  lines.push(`checked ${plural(report.shards, "queue shard")} in ${report.env}`);
+  if (report.next !== undefined) {
+    lines.push(`more queue shards remain after ${report.next}; this is not the whole environment`);
+  }
   return lines.join("\n");
 }

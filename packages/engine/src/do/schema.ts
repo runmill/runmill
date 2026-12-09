@@ -841,52 +841,43 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 24,
-    describe: "the code version tag, pending-version recovery and the live-run directory",
+    describe: "the code version tag, pending-version recovery and the queue directory",
     up: (sql) => {
       // 1. The tag a Worker deploy set with `--tag`, next to the version id
       //    the row already carries, so the runs list can name a run's code the
       //    way people named it. Filtering stays on the id. Rows written before
       //    v24 hold NULL and show the id alone.
       sql.exec(`ALTER TABLE index_run ADD COLUMN code_tag TEXT`);
-      // 2. When the run's current wait resumes, in the run's clock: a sleep's
-      //    wake time, a token wait's timeout, a retry backoff's end. Carried on
-      //    the index row so a pre-deploy check can say how long the longest
-      //    parked run still has to go without opening one run object per row.
-      //    NULL for a run that is not waiting, a token wait with no timeout,
-      //    and every row an engine before v24 wrote.
-      sql.exec(`ALTER TABLE index_run ADD COLUMN resume_at INTEGER`);
-      //    Live rows are a small minority of an index object, which mostly
-      //    holds finished runs until retention takes them. The pre-deploy
-      //    check reads only live rows, and this keeps it from reading the rest.
-      //    The predicate must match the query's word for word for SQLite to
-      //    use it.
-      sql.exec(
-        `CREATE INDEX IF NOT EXISTS index_run_live ON index_run (task_id)
-           WHERE status IN ('running', 'waiting', 'pending-version')`
-      );
-      // 3. A parked queue item whose run is waiting for its task to be
+      // 2. A parked queue item whose run is waiting for its task to be
       //    deployed again rather than for a time or a token. The queue wakes
       //    these itself when it starts on code that registers the task, and
-      //    when an app that serves the task registers.
+      //    when an app that serves the task registers, and it holds back the
+      //    task's other items while one is parked. The index serves both: the
+      //    admission check looks a task up in it on every dispatch.
       sql.exec(`ALTER TABLE queue_item ADD COLUMN pending_version INTEGER`);
       sql.exec(
         `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
            WHERE pending_version = 1`
       );
-      // 4. The environment's live-run directory: the index objects that hold
-      //    at least one run that has not settled. The index is bucketed by the
-      //    time a run last changed, so a run parked for a month sits in a
-      //    bucket a month old, and no time window short enough to read cheaply
-      //    is guaranteed to reach it. This lists exactly the objects worth
-      //    reading. Index objects add themselves when their first live row
-      //    lands and remove themselves once their bucket is over and no live
-      //    row is left.
+      // 3. What a run last told its queue about its own passes, carried on
+      //    the item when the run parks, so a pre-deploy check can count the
+      //    runs in flight by the code they last ran on without opening one
+      //    run object per item: the version id and tag of the latest pass,
+      //    whether the run has recorded drift, whether it has opened a pass at
+      //    all, and when it parked. All NULL on an item that has not parked
+      //    since v24, which the check reports as an unknown version.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN code_version TEXT`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN code_tag TEXT`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN drifted INTEGER`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN opened INTEGER`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN parked_at INTEGER`);
+      // 4. The environment's queue directory: every queue shard that has
+      //    admitted work, so a reader can reach a queue that configuration no
+      //    longer names. A shard adds itself once, before its first item.
       sql.exec(`
-        CREATE TABLE IF NOT EXISTS live_index (
-          bucket INTEGER NOT NULL,
-          shard INTEGER NOT NULL,
-          added_at INTEGER NOT NULL,
-          PRIMARY KEY (bucket, shard)
+        CREATE TABLE IF NOT EXISTS queue_dir (
+          shard_key TEXT PRIMARY KEY,
+          added_at INTEGER NOT NULL
         )`);
     },
   },

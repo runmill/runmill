@@ -23,7 +23,12 @@ import { resolveTarget } from "./env";
 import { TaskHandle } from "./task";
 
 interface AppsHubStub {
-  registerApp(args: { env: string; manifest: AppManifest; bypass?: string }): Promise<{ changed: boolean }>;
+  registerApp(args: {
+    env: string;
+    manifest: AppManifest;
+    bypass?: string;
+  }): Promise<{ changed: boolean; owed?: string }>;
+  settleApp(args: { env: string; app: string; owed: string }): Promise<void>;
   listApps(args: { env: string }): Promise<AppRecord[]>;
   resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined>;
   removeApp(args: { env: string; app: string }): Promise<boolean>;
@@ -72,6 +77,11 @@ function adoptQueues(queues: Record<string, QueueConfig>): void {
  * every shard of those queues, arm its schedules, and put back in line the
  * runs that parked as `pending-version` because nothing served its tasks.
  * Idempotent, and cheap when the manifest did not change.
+ *
+ * The hub stores the manifest first and remembers that the steps after it are
+ * owed until this function confirms them. A registration whose later steps
+ * threw is therefore done again in full by the next one, even though the
+ * manifest it sends is no longer a change.
  */
 export async function registerApp(
   env: unknown,
@@ -81,8 +91,10 @@ export async function registerApp(
   const { envName, ns } = resolveTarget(env, "registerApp");
   const result = await retryDOCall(() => hub(ns, envName).registerApp({ env: envName, manifest, bypass }));
   adoptQueues(manifest.queues);
-  if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
-  if (!result.changed) return result;
+  if (!result.owed) {
+    if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+    return { changed: result.changed };
+  }
   for (const [name, config] of Object.entries(manifest.queues)) {
     const shards = config.shards ?? 1;
     for (let shard = 0; shard < shards; shard++) {
@@ -109,19 +121,27 @@ export async function registerApp(
     });
   }
   await wakeServedTasks(ns, envName, manifest);
-  return result;
+  const owed = result.owed;
+  await retryDOCall(() => hub(ns, envName).settleApp({ env: envName, app: manifest.app, owed }));
+  if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+  return { changed: result.changed };
 }
 
 /**
  * Wake the runs of the manifest's tasks that parked as `pending-version`, on
  * every shard of the queue each task dispatches through. The queue puts them
- * back in line rather than starting them, so a lane's concurrency holds
- * however many come back at once.
+ * back in line rather than starting them, so a lane's concurrency, the rate
+ * limit, and a pause hold however many come back at once.
  *
- * Only a registration that changed anything gets here, which is also the only
- * kind that can bring a task back: one that changed nothing served the same
- * tasks a moment ago. A run that was triggered on a queue other than its
- * task's default is not reached here; its own recheck alarm finds the task.
+ * Only a registration that changed the manifest, or one after it that has not
+ * finished, gets here, which is also the only kind that can bring a task back:
+ * a task is missing only while no stored manifest lists it. A shard that never
+ * held anything answers without creating storage. A run that was triggered on
+ * a queue other than its task's default is not reached here; its own check
+ * finds the task.
+ *
+ * A wake that fails is thrown, so the registration stays owed and its retry
+ * wakes again.
  */
 async function wakeServedTasks(
   ns: DurableObjectNamespace,
@@ -137,16 +157,10 @@ async function wakeServedTasks(
   }
   for (const [name, { shards, taskIds }] of byQueue) {
     for (let shard = 0; shard < shards; shard++) {
-      try {
-        await retryDOCall(() => {
-          const stub = ns.get(ns.idFromName(queueShardDOName(envName, name, shard))) as unknown as QueueConfigStub;
-          return stub.wakePendingVersion({ env: envName, queue: queueShardKey(name, shard), taskIds });
-        });
-      } catch (err) {
-        // The registration itself landed. A run this misses is found by its
-        // own recheck alarm, so a failed wake is late rather than lost.
-        console.error(`[runmill] waking pending-version runs on queue "${name}" failed`, err);
-      }
+      await retryDOCall(() => {
+        const stub = ns.get(ns.idFromName(queueShardDOName(envName, name, shard))) as unknown as QueueConfigStub;
+        return stub.wakePendingVersion({ env: envName, queue: queueShardKey(name, shard), taskIds });
+      });
     }
   }
 }
@@ -218,7 +232,9 @@ export async function noticeApp(env: unknown, identity: AppIdentity): Promise<vo
   const { envName, ns } = resolveTarget(env, "noticeApp");
   const apps = await retryDOCall(() => hub(ns, envName).listApps({ env: envName }));
   const known = apps.find((a) => a.url === identity.appUrl);
-  if (known && (known.deploymentId ?? "") === deployment) {
+  // A registration still settling is redone below, so a step that failed on
+  // the first try is not skipped because the deployment looks familiar.
+  if (known && (known.deploymentId ?? "") === deployment && !known.settling) {
     seenDeployments.set(identity.appUrl, deployment);
     adoptQueues(Object.fromEntries(known.tasks.filter((t) => t.queueConfig).map((t) => [t.queue, t.queueConfig!])));
     return;

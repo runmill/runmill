@@ -80,6 +80,13 @@ export interface AppRecord {
   updatedAt: number;
   /** True when a Vercel protection bypass secret is on file for the app. */
   hasBypass: boolean;
+  /**
+   * True while a registration that changed the manifest has not confirmed
+   * the steps that follow it: pushing queue limits, arming schedules, and
+   * waking the runs parked for its tasks. The next registration of the app
+   * does them again.
+   */
+  settling?: boolean;
 }
 
 /** Where a task lives, resolved from the registry. */

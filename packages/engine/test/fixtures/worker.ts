@@ -920,18 +920,17 @@ export const TestRunmillDestroy = defineRunmill(registry, {
 
 /**
  * Pending-version recovery and the pre-deploy check, in a namespace of their
- * own. The recheck ladder starts at 300ms, tops out at 600ms, and gives up
- * after three seconds, so a test can watch a run climb it and stop. Index
- * buckets are two seconds wide, so a bucket closes, and leaves the live-run
- * directory, inside a test; the directory's one-time sweep looks back ten
- * seconds rather than 30 days.
+ * own. The check ladder is on the run's clock and minutes long, so no check
+ * fires by itself during a test: a test steps it with `advanceClock`, one
+ * check per step, and can count exactly how many a run makes before it stops
+ * at the 15-minute horizon. `solo` admits one run at a time; `keyed` admits
+ * one per concurrency key.
  */
 export const TestRunmillPending = defineRunmill(registry, {
   binding: "RUNMILL_PENDING",
   leaseTimeoutMs: 1_000,
-  queues: { solo: { concurrency: 1 } },
-  index: { bucketMs: 2_000, liveBackfillMs: 10_000 },
-  pendingVersion: { firstCheckMs: 300, maxCheckMs: 600, giveUpMs: 3_000 },
+  queues: { solo: { concurrency: 1 }, keyed: { concurrency: 1 }, spare: { concurrency: 4 } },
+  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 240_000, giveUpMs: 900_000 },
 });
 
 /**

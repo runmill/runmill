@@ -2,9 +2,10 @@
  * The pre-deploy check over HTTP, and an app registration bringing back the
  * runs that parked because nothing served their task.
  *
- * The engine suite covers the grouping, the live-run directory, and the wake
- * paths on the objects themselves; these cover the route, its filter and
- * auth, and the Worker's half of an app registration.
+ * The engine suite covers the grouping and the wake paths on the objects
+ * themselves; these cover the route, its paging, filter and auth, the queue
+ * directory reaching a queue no configuration names, and the Worker's half of
+ * an app registration, end to end through `PUT /api/apps`.
  */
 import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
@@ -45,11 +46,40 @@ const runState = async (runId: string): Promise<RunSnapshot> => {
   return ((await res.json()) as { run: RunSnapshot }).run;
 };
 
-const preflight = async (query = ""): Promise<PreflightReport> => {
+const page = async (query = ""): Promise<PreflightReport> => {
   const res = await api(`/api/preflight${query}`);
   expect(res.status).toBe(200);
   return (await res.json()) as PreflightReport;
 };
+
+/** Every page of one check, the way the CLI reads them. */
+const preflight = async (tasks: string[] = []): Promise<PreflightReport[]> => {
+  const pages: PreflightReport[] = [];
+  let cursor: string | undefined;
+  do {
+    const params = new URLSearchParams();
+    for (const task of tasks) params.append("task", task);
+    if (cursor !== undefined) params.set("cursor", cursor);
+    params.set("limit", "3");
+    pages.push(await page(`?${params}`));
+    cursor = pages.at(-1)!.next;
+  } while (cursor !== undefined);
+  return pages;
+};
+
+const taskIn = (pages: PreflightReport[], taskId: string) =>
+  pages.flatMap((p) => p.tasks).filter((t) => t.taskId === taskId);
+
+/** Enqueue straight onto a queue shard, the way a run queued earlier sits there. */
+const enqueue = (shardKey: string, taskId: string, payload: unknown) =>
+  retryDOCall(() => {
+    // A fresh stub per attempt: the pool may swap the object's module between
+    // files, which invalidates a stub taken before.
+    const queue = env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(env.RUNMILL_ENV, shardKey))) as unknown as {
+      enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
+    };
+    return queue.enqueue({ env: env.RUNMILL_ENV, queue: shardKey, taskId, payload: superjson.stringify(payload) });
+  });
 
 describe("GET /api/preflight", () => {
   it("needs the admin key", async () => {
@@ -57,7 +87,13 @@ describe("GET /api/preflight", () => {
     expect(res.status).toBe(401);
   });
 
-  it("counts a parked run on its task, filtered by task", async () => {
+  it("refuses a page size out of range", async () => {
+    expect((await api("/api/preflight?limit=0")).status).toBe(400);
+    expect((await api("/api/preflight?limit=1001")).status).toBe(400);
+    expect((await api("/api/preflight?limit=two")).status).toBe(400);
+  });
+
+  it("counts a parked run on its task, filtered by task, across pages", async () => {
     const triggered = await api("/api/tasks/onboarding-drip/trigger", {
       method: "POST",
       body: JSON.stringify({ payload: { userId: "preflight" } }),
@@ -65,60 +101,69 @@ describe("GET /api/preflight", () => {
     const { runId } = (await triggered.json()) as { runId: string };
     await until(() => runState(runId), (r) => r.status === "waiting", "the drip to park");
 
-    const report = await preflight("?task=onboarding-drip");
-    expect(report.env).toBe(env.RUNMILL_ENV);
-    expect(report.tasks.map((t) => t.taskId)).toEqual(["onboarding-drip"]);
-    const drip = report.tasks[0]!;
+    const pages = await preflight(["onboarding-drip"]);
+    // Three shards a page over every configured queue: more than one page.
+    expect(pages.length).toBeGreaterThan(1);
+    for (const p of pages.slice(0, -1)) expect(p.shards).toBe(3);
+    expect(pages.at(-1)!.next).toBeUndefined();
+    const found = taskIn(pages, "onboarding-drip");
+    expect(found).toHaveLength(1);
+    const drip = found[0]!;
+    expect(pages[0]!.env).toBe(env.RUNMILL_ENV);
     expect(drip.inFlight).toBeGreaterThanOrEqual(1);
     expect(drip.waiting).toBeGreaterThanOrEqual(1);
     // The two-day sleep is the longest wait the task has to go.
-    expect(drip.lastResumeAt! - report.checkedAt).toBeGreaterThan(47 * 3_600_000);
-    expect(report.objects).toBeGreaterThanOrEqual(1);
+    expect(drip.lastResumeAt! - pages[0]!.checkedAt).toBeGreaterThan(47 * 3_600_000);
 
     // Repeated and comma-separated filters both narrow the same way.
-    const both = await preflight("?task=onboarding-drip,no-such-task&task=also-missing");
-    expect(both.tasks.map((t) => t.taskId)).toEqual(["onboarding-drip"]);
-    const none = await preflight("?task=no-such-task");
-    expect(none.tasks).toEqual([]);
-    expect(none.totals.inFlight).toBe(0);
+    const both = await preflight(["onboarding-drip,no-such-task", "also-missing"]);
+    expect(both.flatMap((p) => p.tasks).map((t) => t.taskId)).toEqual(["onboarding-drip"]);
+    const none = await preflight(["no-such-task"]);
+    expect(none.flatMap((p) => p.tasks)).toEqual([]);
+  });
+
+  it("reaches runs on a queue no configuration names, through the queue directory", async () => {
+    // A task this deployment removed, on its own default queue: neither is in
+    // the Worker's config any more, which is where its runs wait.
+    const { runId } = await enqueue("retired-lane", "retired-task", { n: 1 });
+    await until(() => runState(runId), (r) => r.status === "pending-version", "pending-version");
+    const found = taskIn(await preflight(["retired-task"]), "retired-task");
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ inFlight: 0, notStarted: 1, pendingVersion: 0 });
+    await api(`/api/runs/${runId}/cancel`, { method: "POST" });
   });
 });
 
 describe("an app registration", () => {
-  it("puts the runs of the tasks it serves back in line", async () => {
-    // Nothing serves app-echo once the app is gone. The trigger route refuses
-    // an unknown task, so the run is enqueued the way a run already queued
-    // before the app went away would be.
+  it("puts the runs of the tasks it serves back in line, on the shard that holds them", async () => {
+    // Nothing serves the app's tasks once the app is gone. The trigger route
+    // refuses an unknown task, so the runs are enqueued the way runs already
+    // queued before the app went away would be: one on a plain queue, and
+    // one on the second shard of a sharded queue.
     await api("/api/apps/bots", { method: "DELETE" });
-    // A fresh stub per attempt: the pool may swap the object's module between
-    // files, which invalidates a stub taken before.
-    const { runId } = await retryDOCall(() => {
-      const queue = env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(env.RUNMILL_ENV, "app-lane"))) as unknown as {
-        enqueue(item: { env: string; queue: string; taskId: string; payload: string }): Promise<{ runId: RunId }>;
-      };
-      return queue.enqueue({
-        env: env.RUNMILL_ENV,
-        queue: "app-lane",
-        taskId: "app-echo",
-        payload: superjson.stringify({ text: "came back" }),
-      });
-    });
-    const parked = await until(() => runState(runId), (r) => r.status === "pending-version", "pending-version");
-    expect(parked.pendingVersion?.nextCheckAt).toBeGreaterThan(Date.now());
+    const echo = await enqueue("app-lane", "app-echo", { text: "came back" });
+    const fan = await enqueue("app-fan#1", "app-fanout", { n: 21 });
+    for (const { runId } of [echo, fan]) {
+      const parked = await until(() => runState(runId), (r) => r.status === "pending-version", "pending-version");
+      expect(parked.pendingVersion?.nextCheckAt).toBeGreaterThan(Date.now());
+    }
 
-    // It never ran, so the check leaves it out of the runs in flight.
-    const before = await preflight("?task=app-echo");
-    expect(before.tasks[0]).toMatchObject({ taskId: "app-echo", inFlight: 0, notStarted: 1 });
+    // They never ran, so the check leaves them out of the runs in flight.
+    const before = await preflight(["app-echo", "app-fanout"]);
+    expect(taskIn(before, "app-echo")[0]).toMatchObject({ inFlight: 0, notStarted: 1 });
+    expect(taskIn(before, "app-fanout")[0]).toMatchObject({ inFlight: 0, notStarted: 1 });
 
-    // The run's own first check is a minute out, so only the registration
-    // can bring it back inside this test.
+    // The runs' own first check is a minute out, so only the registration
+    // can bring them back inside this test.
     const registered = await api("/api/apps", {
       method: "PUT",
       body: JSON.stringify({ manifest: appHandler.manifest() }),
     });
     expect(registered.status).toBe(200);
-    const done = await until(() => runState(runId), (r) => r.status === "completed", "completed");
-    expect(superjson.parse(done.output!)).toEqual({ echoed: "CAME BACK" });
-    expect(done.pendingVersion).toBeUndefined();
+    const echoed = await until(() => runState(echo.runId), (r) => r.status === "completed", "echo completed");
+    expect(superjson.parse(echoed.output!)).toEqual({ echoed: "CAME BACK" });
+    expect(echoed.pendingVersion).toBeUndefined();
+    const fanned = await until(() => runState(fan.runId), (r) => r.status === "completed", "fanout completed");
+    expect(superjson.parse(fanned.output!)).toEqual({ doubled: 42 });
   });
 });

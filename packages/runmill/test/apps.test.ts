@@ -60,7 +60,12 @@ describe("the serve route", () => {
     const manifest = (await res.json()) as AppManifest & { hash: string };
     expect(manifest.app).toBe("bots");
     expect(manifest.url).toBe("https://bots.local/api/runmill");
-    expect(manifest.tasks.map((t) => t.id).sort()).toEqual(["app-approval", "app-echo", "app-parent"]);
+    expect(manifest.tasks.map((t) => t.id).sort()).toEqual([
+      "app-approval",
+      "app-echo",
+      "app-fanout",
+      "app-parent",
+    ]);
     expect(manifest.queues["app-lane"]).toEqual({ concurrency: 3 });
     expect(manifest.hash).toMatch(/^[0-9a-f]{24}$/);
 
@@ -120,7 +125,7 @@ describe("an app registered with the engine", () => {
       body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
     });
     expect(registered.status).toBe(200);
-    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 3 });
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 4 });
 
     // Other files register apps of their own in this environment.
     const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;

@@ -35,7 +35,7 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
-import { HEADERS, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import { HEADERS, PREFLIGHT_PAGE_MAX, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
 import {
   appTaskHandle,
   listApps,
@@ -1160,10 +1160,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ name: envInfo.name, isProduction: envInfo.isProduction });
     }
 
-    // GET /api/preflight?task=a&task=b reports the runs in flight per task,
-    // the ones a change to a task's body can break, before a deploy ships it.
-    // `task` may repeat or hold a comma-separated list. Environment wide, so
-    // it takes the admin key.
+    // GET /api/preflight?task=a&task=b&cursor=&limit= reports, per task, the
+    // runs that have not settled, and of those the ones a change to the
+    // task's body can break, before a deploy ships it. `task` may repeat or
+    // hold a comma-separated list. One response reads one page of queue
+    // shards; `next` in the body is the cursor for the rest. Environment
+    // wide, so it takes the admin key.
     if (rest === "/api/preflight" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       const tasks = url.searchParams
@@ -1171,7 +1173,19 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         .flatMap((value) => value.split(","))
         .map((value) => value.trim())
         .filter((value) => value !== "");
-      return json(await preflight({ env: vars, tasks: tasks.length > 0 ? tasks : undefined }));
+      const rawLimit = url.searchParams.get("limit");
+      const limit = rawLimit === null ? undefined : Number(rawLimit);
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > PREFLIGHT_PAGE_MAX)) {
+        return json({ error: `limit must be a whole number from 1 to ${PREFLIGHT_PAGE_MAX}` }, 400);
+      }
+      return json(
+        await preflight({
+          env: vars,
+          tasks: tasks.length > 0 ? tasks : undefined,
+          cursor: url.searchParams.get("cursor") ?? undefined,
+          limit,
+        })
+      );
     }
 
     // GET /api/queues lists every known queue with its depth and limits.

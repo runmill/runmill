@@ -1,24 +1,25 @@
 /**
- * The pre-deploy check and the live-run directory behind it.
+ * The pre-deploy check, read from the queue shards.
  *
- * The engine class here has two-second index buckets, so a bucket closes and
- * leaves the directory while a test watches, and a ten-second one-time sweep
- * for index objects written before the directory existed.
+ * Every run that has not settled holds an item on its queue shard, and the
+ * run tells the queue the code it last ran on whenever it parks. These tests
+ * check that every kind of unsettled run is counted where it belongs, that
+ * the queue directory reaches a queue nothing configures any more, and that a
+ * check reads nothing it should not.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  indexDOName,
-  liveDirDOName,
+  mergePreflightReports,
   newRunId,
-  preflightRuns,
+  preflightQueues,
+  queueDirDOName,
   queueDOName,
   runDOName,
   setTestEnvOverride,
-  type IndexRow,
-  type LiveDirectoryState,
   type PreflightReport,
+  type QueueStats,
   type RunId,
   type RunSnapshot,
   type TaskContext,
@@ -43,18 +44,15 @@ interface QueueStub {
     taskId: string;
     payload: string;
     runId?: RunId;
+    delay?: number;
   }): Promise<{ runId: RunId }>;
+  pauseQueue(): Promise<QueueStats>;
 }
 
-interface LiveDirStub {
-  liveIndexTargets(args: { env: string }): Promise<LiveDirectoryState>;
+interface QueueDirStub {
+  queueDirList(args: { env: string }): Promise<string[]>;
 }
 
-interface IndexStub {
-  upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
-}
-
-const BUCKET_MS = 2_000;
 const HOUR = 3_600_000;
 let uniq = 0;
 let testEnv = "";
@@ -68,21 +66,26 @@ beforeEach(() => {
 const ns = () => env.RUNMILL_PENDING;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
-const directory = () => stub<LiveDirStub>(liveDirDOName(testEnv));
+const queue = (name: string) => stub<QueueStub>(queueDOName(testEnv, name));
 
 /** "Deploy" a Worker version: every pass after this reads it. */
-const version = (id: string) => {
-  vars.CF_VERSION_METADATA = { id, tag: "", timestamp: "" };
+const version = (id: string, tag = "") => {
+  vars.CF_VERSION_METADATA = { id, tag, timestamp: "" };
 };
 
-async function trigger(taskId: string, payload: unknown = null, runId?: RunId): Promise<RunId> {
-  const queue = "pf";
-  const res = await stub<QueueStub>(queueDOName(testEnv, queue)).enqueue({
+async function trigger(
+  taskId: string,
+  payload: unknown = null,
+  opts: { queue?: string; runId?: RunId; delay?: number } = {}
+): Promise<RunId> {
+  const name = opts.queue ?? "pf";
+  const res = await queue(name).enqueue({
     env: testEnv,
-    queue,
+    queue: name,
     taskId,
     payload: superjson.stringify(payload),
-    runId,
+    runId: opts.runId,
+    delay: opts.delay,
   });
   return res.runId;
 }
@@ -102,19 +105,19 @@ async function waitFor(runId: RunId, ok: (s: RunSnapshot) => boolean, what: stri
   }
 }
 
-async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string, timeoutMs = 15_000) {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const v = await read();
-    if (ok(v)) return v;
-    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(v)}`);
-    await new Promise((r) => setTimeout(r, 50));
-  }
-}
+/** Every shard the environment's queue directory lists. */
+const listed = () => stub<QueueDirStub>(queueDirDOName(testEnv)).queueDirList({ env: testEnv });
 
-/** Check until the one-time sweep has finished, so the counts are whole. */
-const check = (taskIds?: string[]): Promise<PreflightReport> =>
-  until(() => preflightRuns(ns(), { env: testEnv, taskIds }), (r) => r.coverage.complete, "a complete check");
+/** One check over every listed shard, the way the SDK pages it, one shard a page. */
+async function check(taskIds?: string[]): Promise<PreflightReport> {
+  const shards = await listed();
+  const pages = await Promise.all(
+    shards.map((key) => preflightQueues(ns(), { env: testEnv, shardKeys: [key], taskIds }))
+  );
+  return pages.length === 0
+    ? preflightQueues(ns(), { env: testEnv, shardKeys: [], taskIds })
+    : mergePreflightReports(pages);
+}
 
 // Tasks are registered under unique ids and never removed: the registry is
 // shared, and a leftover id with a fresh number harms nobody.
@@ -137,8 +140,8 @@ registry[tokenId] = {
 };
 
 describe("the pre-deploy check", () => {
-  it("groups runs in flight by task and version, counts drift, and leaves out what has nothing recorded", async () => {
-    version("v1");
+  it("groups unsettled runs by task, state and version, counts drift, and counts what has not started apart", async () => {
+    version("v1", "release-1");
     const sleepers = [await trigger(sleeperId), await trigger(sleeperId)];
     for (const id of sleepers) await waitFor(id, (s) => s.status === "waiting", "waiting");
 
@@ -147,7 +150,7 @@ describe("the pre-deploy check", () => {
     const driftRun = newRunId();
     const key = `${testEnv}:${driftRun}`;
     deployedShape.set(key, "v1");
-    await trigger("drift-shape", { key }, driftRun);
+    await trigger("drift-shape", { key }, { runId: driftRun });
     await waitFor(driftRun, (s) => s.status === "waiting", "waiting");
     version("v2");
     deployedShape.set(key, "v2");
@@ -160,8 +163,10 @@ describe("the pre-deploy check", () => {
     // Parked before its first pass: nothing recorded, so safe under any change.
     const ghost = await trigger(`pf-ghost-${uniq}`);
     await waitFor(ghost, (s) => s.status === "pending-version", "pending-version");
+    // Queued with a delay, so never dispatched: no run object, still a run.
+    await trigger(sleeperId, null, { delay: HOUR });
 
-    // Settled runs are not in flight at all.
+    // Settled runs are not counted at all.
     const finished = await trigger("simple", { n: 1 });
     await waitFor(finished, (s) => s.status === "completed", "completed");
 
@@ -169,131 +174,105 @@ describe("the pre-deploy check", () => {
     const byTask = new Map(report.tasks.map((t) => [t.taskId, t]));
 
     const sleeping = byTask.get(sleeperId)!;
-    expect(sleeping.inFlight).toBe(2);
-    expect(sleeping.waiting).toBe(2);
-    expect(sleeping.drifted).toBe(0);
-    expect(sleeping.versions).toEqual([{ version: "v1", runs: 2, drifted: 0 }]);
-    expect(sleeping.openWaits).toBe(0);
+    expect(sleeping).toMatchObject({ inFlight: 2, waiting: 2, running: 0, drifted: 0, openWaits: 0, notStarted: 1 });
+    expect(sleeping.versions).toEqual([{ version: "v1", tag: "release-1", runs: 2, drifted: 0 }]);
     // An hour out, give or take the time the test took.
     expect(sleeping.lastResumeAt! - report.checkedAt).toBeGreaterThan(HOUR - 60_000);
     expect(sleeping.lastResumeAt! - report.checkedAt).toBeLessThanOrEqual(HOUR);
 
     const drifted = byTask.get("drift-shape")!;
-    expect(drifted.inFlight).toBe(1);
-    expect(drifted.drifted).toBe(1);
+    expect(drifted).toMatchObject({ inFlight: 1, drifted: 1 });
     expect(drifted.versions).toEqual([{ version: "v2", runs: 1, drifted: 1 }]);
 
+    // A token with no timeout has no end, so it is reported by how long it
+    // has already waited.
     const tokens = byTask.get(tokenId)!;
-    expect(tokens.inFlight).toBe(1);
-    expect(tokens.openWaits).toBe(1);
+    expect(tokens).toMatchObject({ inFlight: 1, openWaits: 1 });
     expect(tokens.lastResumeAt).toBeUndefined();
+    expect(report.checkedAt - tokens.oldestOpenWaitAt!).toBeGreaterThanOrEqual(0);
+    expect(report.checkedAt - tokens.oldestOpenWaitAt!).toBeLessThan(60_000);
     expect(tokens.versions).toEqual([{ version: "v2", runs: 1, drifted: 0 }]);
 
     const ghosts = byTask.get(`pf-ghost-${uniq}`)!;
-    expect(ghosts.inFlight).toBe(0);
-    expect(ghosts.notStarted).toBe(1);
+    expect(ghosts).toMatchObject({ inFlight: 0, notStarted: 1, pendingVersion: 0 });
     expect(byTask.has("simple")).toBe(false);
 
-    expect(report.totals).toEqual({ inFlight: 4, drifted: 1, notStarted: 1 });
-    // One read per index object that holds a live run, and the directory says
-    // which those are.
-    const listed = await directory().liveIndexTargets({ env: testEnv });
-    expect(report.objects).toBeGreaterThanOrEqual(1);
-    expect(report.objects).toBeLessThanOrEqual(listed.targets.length + 4);
+    expect(report.totals).toEqual({ inFlight: 4, drifted: 1, notStarted: 2 });
 
     // The filter a pipeline passes when it knows which tasks a change touched.
-    const filtered = await preflightRuns(ns(), { env: testEnv, taskIds: [sleeperId, "drift-shape"] });
+    const filtered = await check([sleeperId, "drift-shape"]);
     expect(filtered.tasks.map((t) => t.taskId).sort()).toEqual(["drift-shape", sleeperId].sort());
     expect(filtered.totals.inFlight).toBe(3);
-    const none = await preflightRuns(ns(), { env: testEnv, taskIds: ["nothing-here"] });
+    const none = await check(["nothing-here"]);
     expect(none.tasks).toEqual([]);
     expect(none.totals.inFlight).toBe(0);
   });
 
-  it("reports a pending-version run that ran before as in flight", async () => {
-    const id = `pf-gone-${uniq}`;
+  it("counts a run queued on a paused queue, and reports it in flight once it has run and parked for a removed task", async () => {
+    // The reviewer's case: a run behind a pause has no run object yet. It
+    // still counts, under its task, until the task is gone and it has parked.
+    const id = `pf-paused-${uniq}`;
     registry[id] = registry[sleeperId]!;
-    const runId = await trigger(id);
-    await waitFor(runId, (s) => s.status === "waiting", "waiting");
-    delete registry[id];
-    await run(runId).advanceClock(HOUR + 1_000);
-    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await queue("held").pauseQueue();
+    await trigger(id, null, { queue: "held" });
     const report = await check([id]);
-    expect(report.tasks).toHaveLength(1);
-    expect(report.tasks[0]).toMatchObject({ taskId: id, inFlight: 1, pendingVersion: 1, notStarted: 0 });
+    expect(report.tasks).toEqual([expect.objectContaining({ taskId: id, inFlight: 0, notStarted: 1 })]);
+
+    // A run that ran, then found its task removed: in flight, pending-version.
+    const ran = await trigger(id);
+    await waitFor(ran, (s) => s.status === "waiting", "waiting");
+    delete registry[id];
+    await run(ran).advanceClock(HOUR + 1_000);
+    await waitFor(ran, (s) => s.status === "pending-version", "pending-version");
+    const after = await check([id]);
+    expect(after.tasks[0]).toMatchObject({ taskId: id, inFlight: 1, pendingVersion: 1, notStarted: 1 });
     // A run parked for its task is not waiting on time, so it adds no wait.
-    expect(report.tasks[0]!.lastResumeAt).toBeUndefined();
-  });
-});
-
-describe("the live-run directory", () => {
-  it("drops a bucket once it closes with nothing live, and keeps one that still holds a parked run", async () => {
-    const done = await trigger("simple", { n: 2 });
-    await waitFor(done, (s) => s.status === "completed", "completed");
-    const parked = await trigger(sleeperId);
-    await waitFor(parked, (s) => s.status === "waiting", "waiting");
-    // Every bucket but the parked run's closes empty and leaves on its own
-    // alarm; the parked run's bucket stays listed past its close.
-    const left = await until(
-      () => directory().liveIndexTargets({ env: testEnv }),
-      (d) => d.targets.length === 1 && Date.now() > (d.targets[0]!.bucket + 3) * BUCKET_MS,
-      "only the parked run's bucket, closed",
-      20_000
-    );
-    // Read where the row lives only now: a write that lands after the run
-    // reports waiting can still move it to the next bucket, which on a loaded
-    // machine is often only a moment away with buckets this narrow.
-    const parkedBucket = await runInDurableObject(
-      run(parked) as unknown as DurableObjectStub,
-      async (_instance, state) =>
-        String(
-          state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'index_at'`).one().value
-        )
-    );
-    expect(indexDOName(testEnv, left.targets[0]!.bucket, left.targets[0]!.shard)).toBe(parkedBucket);
-    const report = await check([sleeperId]);
-    expect(report.totals.inFlight).toBe(1);
-    expect(report.objects).toBe(1);
-
-    // When the run moves on, its old bucket loses its last live row and
-    // leaves at once, because it is already closed.
-    await run(parked).advanceClock(HOUR + 1_000);
-    await waitFor(parked, (s) => s.status === "completed", "completed");
-    const after = await directory().liveIndexTargets({ env: testEnv });
-    expect(after.targets.map((t) => indexDOName(testEnv, t.bucket, t.shard))).not.toContain(parkedBucket);
+    expect(after.tasks[0]!.lastResumeAt).toBeUndefined();
+    expect(after.tasks[0]!.openWaits).toBe(0);
   });
 
-  it("finds runs indexed before it existed with a one-time sweep", async () => {
-    // An index object written by an engine with no directory: a live row,
-    // and no record of ever having listed itself.
-    const bucket = Math.floor(Date.now() / BUCKET_MS) - 2;
-    const name = indexDOName(testEnv, bucket, 0);
-    const index = stub<IndexStub>(name);
-    const runId = newRunId();
-    const row: IndexRow = {
-      runId,
-      taskId: "pf-legacy",
-      status: "completed",
-      createdAt: Date.now() - 5_000,
-      updatedAt: bucket * BUCKET_MS,
-      startedAt: Date.now() - 5_000,
-    };
-    await index.upsertIndexRun({ env: testEnv, key: `${bucket}:0`, row });
-    await runInDurableObject(index as unknown as DurableObjectStub, async (_instance, state) => {
-      state.storage.sql.exec(`UPDATE index_run SET status = 'waiting', finished_at = NULL`);
-      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'live_listed'`);
+  it("lists every shard that ever admitted work, whatever configuration says now", async () => {
+    await trigger("simple", { n: 1 }, { queue: "a" });
+    await trigger("simple", { n: 1 }, { queue: "b#1" });
+    await trigger(`pf-gone-${uniq}`, null, { queue: `pf-gone-${uniq}` });
+    expect(await listed()).toEqual(["a", "b#1", `pf-gone-${uniq}`].sort());
+  });
+
+  it("reports an item that has not parked since the upgrade under an unknown version, in flight", async () => {
+    const runId = await trigger(sleeperId);
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // What an item written before v24 looks like: no report from its run.
+    await runInDurableObject(queue("pf") as unknown as DurableObjectStub, async (_instance, state) => {
+      state.storage.sql.exec(
+        `UPDATE queue_item SET code_version = NULL, code_tag = NULL, drifted = NULL, opened = NULL, parked_at = NULL`
+      );
     });
+    const report = await check([sleeperId]);
+    expect(report.tasks[0]).toMatchObject({ inFlight: 1, waiting: 1, notStarted: 0 });
+    expect(report.tasks[0]!.versions).toEqual([{ runs: 1, drifted: 0 }]);
+  });
 
-    const first = await preflightRuns(ns(), { env: testEnv });
-    const report = first.coverage.complete ? first : await check();
-    expect(report.coverage.since).toBeLessThanOrEqual(Date.now() - 10_000 + BUCKET_MS);
-    expect(report.tasks.find((t) => t.taskId === "pf-legacy")).toMatchObject({ inFlight: 1, waiting: 1 });
-
-    // The sweep asked buckets that never held a run without creating them.
-    const empty = stub<IndexStub>(indexDOName(testEnv, bucket - 1, 1));
-    const created = await runInDurableObject(empty as unknown as DurableObjectStub, async (_instance, state) =>
-      state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE name = '_rm_meta'`).toArray().length
+  it("reads a shard that never held work without creating it, and merges pages in any order", async () => {
+    for (const name of ["x", "y"]) {
+      const runId = await trigger(sleeperId, null, { queue: name });
+      await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    }
+    const untouched = "z#7";
+    const pages = await Promise.all(
+      ["x", "y", untouched].map((key) => preflightQueues(ns(), { env: testEnv, shardKeys: [key] }))
+    );
+    const created = await runInDurableObject(
+      queue(untouched) as unknown as DurableObjectStub,
+      async (_instance, state) => state.storage.sql.exec(`SELECT name FROM sqlite_master`).toArray().length
     );
     expect(created).toBe(0);
+    expect(pages[2]!.tasks).toEqual([]);
+    const forward = mergePreflightReports(pages);
+    const backward = mergePreflightReports([...pages].reverse());
+    expect(backward.tasks).toEqual(forward.tasks);
+    expect(forward.shards).toBe(3);
+    // Both reads as one call give the same counts as two pages.
+    const whole = await preflightQueues(ns(), { env: testEnv, shardKeys: ["x", "y", untouched] });
+    expect(whole.tasks).toEqual(forward.tasks);
   });
 });

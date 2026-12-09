@@ -314,8 +314,7 @@ describe("Durable Object migration ladder", () => {
     expect(ensureFormat(meta, sql, DO_MIGRATIONS)).toBe(ENGINE_FORMAT_VERSION);
     // v9 builds the span tables, v10 stamps the index rows, v11 adds the
     // parentage and origin columns, v12 the tags and attempt count, v14 the
-    // batch key, v23 the drift flag and code version, v24 the version tag and
-    // the resume time.
+    // batch key, v23 the drift flag and code version, v24 the version tag.
     // Order matters: each alters a table v1 created and an earlier step
     // extended.
     const alters = statements.filter((s) => s.startsWith("ALTER TABLE index_run ADD COLUMN"));
@@ -331,7 +330,6 @@ describe("Durable Object migration ladder", () => {
       "ALTER TABLE index_run ADD COLUMN drifted INTEGER",
       "ALTER TABLE index_run ADD COLUMN code_version TEXT",
       "ALTER TABLE index_run ADD COLUMN code_tag TEXT",
-      "ALTER TABLE index_run ADD COLUMN resume_at INTEGER",
     ]);
     expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
   });

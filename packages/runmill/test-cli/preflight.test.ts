@@ -1,16 +1,17 @@
 /**
- * `runmill preflight` under Bun. The formatter is a pure function; the command
- * itself runs as a child process against a small server that records what it
- * was asked and answers with a canned report, so the exit codes a deploy
- * pipeline gates on are checked for real. The child is spawned without
- * blocking, because the server answers from this same process.
+ * `runmill preflight` under Bun. The formatter and the page merge are pure
+ * functions; the command itself runs as a child process against a small
+ * server that records what it was asked and answers with canned pages, so the
+ * paging and the exit codes a deploy pipeline gates on are checked for real.
+ * The child is spawned without blocking, because the server answers from this
+ * same process.
  */
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
-import { formatPreflight, formatWait } from "../bin/preflight-report.mjs";
+import { formatPreflight, formatWait, mergePreflightPages } from "../bin/preflight-report.mjs";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
 const checkedAt = Date.parse("2026-12-01T10:00:00.000Z");
@@ -27,13 +28,13 @@ const parked = {
       pendingVersion: 1,
       drifted: 2,
       versions: [
-        { version: "8f2a1c0e", runs: 10, drifted: 2 },
+        { version: "8f2a1c0e", tag: "v41", runs: 10, drifted: 2 },
         { runs: 2, drifted: 0 },
       ],
       lastResumeAt: checkedAt + (3 * 24 + 4) * 3_600_000,
       openWaits: 1,
-      oldestUpdatedAt: checkedAt - 86_400_000,
-      notStarted: 0,
+      oldestOpenWaitAt: checkedAt - 2 * 86_400_000,
+      notStarted: 4,
     },
     {
       taskId: "import-csv",
@@ -47,9 +48,8 @@ const parked = {
       notStarted: 3,
     },
   ],
-  totals: { inFlight: 12, drifted: 2, notStarted: 3 },
-  objects: 6,
-  coverage: { complete: true, since: checkedAt - 30 * 86_400_000 },
+  totals: { inFlight: 12, drifted: 2, notStarted: 7 },
+  shards: 6,
 };
 
 const empty = {
@@ -57,8 +57,7 @@ const empty = {
   checkedAt,
   tasks: [],
   totals: { inFlight: 0, drifted: 0, notStarted: 0 },
-  objects: 0,
-  coverage: { complete: true, since: checkedAt },
+  shards: 0,
 };
 
 describe("formatWait", () => {
@@ -74,19 +73,18 @@ describe("formatWait", () => {
 });
 
 describe("formatPreflight", () => {
-  it("prints runs in flight per task, then the versions they last ran on", () => {
+  it("prints runs in flight per task, then the versions they last ran on, then what has not started", () => {
     const lines = formatPreflight(parked).split("\n");
     expect(lines[0]).toMatch(/^task\s+in flight\s+waiting\s+running\s+pending-version\s+drifted\s+longest wait$/);
-    expect(lines[1]).toMatch(/^send-receipt\s+12\s+11\s+0\s+1\s+2\s+3d4h \(\+1 untimed\)$/);
+    expect(lines[1]).toMatch(/^send-receipt\s+12\s+11\s+0\s+1\s+2\s+3d4h \(\+1 untimed, oldest 2d in\)$/);
     // A task with nothing in flight is not a row: its runs never started.
-    expect(lines.some((l) => l.startsWith("import-csv"))).toBe(false);
-    expect(lines).toContain("");
+    expect(lines.some((l) => l.startsWith("import-csv "))).toBe(false);
     const versions = lines.indexOf("") + 1;
     expect(lines[versions]).toMatch(/^task\s+last ran on\s+runs\s+drifted$/);
-    expect(lines[versions + 1]).toMatch(/^send-receipt\s+8f2a1c0e\s+10\s+2$/);
-    expect(lines[versions + 2]).toMatch(/^send-receipt\s+\(no version recorded\)\s+2\s+0$/);
-    expect(lines.join("\n")).toContain("3 runs parked before their first pass are not counted");
-    expect(lines.at(-1)).toBe("checked 6 index objects in production");
+    expect(lines[versions + 1]).toMatch(/^send-receipt\s+8f2a1c0e \(v41\)\s+10\s+2$/);
+    expect(lines[versions + 2]).toMatch(/^send-receipt\s+\(not reported\)\s+2\s+0$/);
+    expect(lines.join("\n")).toContain("not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 4, import-csv 3");
+    expect(lines.at(-1)).toBe("checked 6 queue shards in production");
   });
 
   it("says when nothing is in flight, and names the filter", () => {
@@ -95,15 +93,99 @@ describe("formatPreflight", () => {
     );
   });
 
-  it("warns while the one-time sweep for older runs is still going", () => {
-    const text = formatPreflight({ ...empty, coverage: { complete: false, since: checkedAt - 1_000 } });
-    expect(text).toContain("still looking for runs that parked before");
+  it("says when a report is only one page", () => {
+    expect(formatPreflight({ ...empty, next: "orders#3" })).toContain(
+      "more queue shards remain after orders#3; this is not the whole environment"
+    );
+  });
+});
+
+describe("mergePreflightPages", () => {
+  it("adds counts, keeps the extremes, and merges versions, whatever the paging", () => {
+    const task = (over: Record<string, unknown>) => ({
+      taskId: "t",
+      inFlight: 0,
+      running: 0,
+      waiting: 0,
+      pendingVersion: 0,
+      drifted: 0,
+      versions: [],
+      openWaits: 0,
+      notStarted: 0,
+      ...over,
+    });
+    const a = {
+      env: "e",
+      checkedAt: 10,
+      shards: 2,
+      next: "q#1",
+      totals: { inFlight: 3, drifted: 1, notStarted: 1 },
+      tasks: [
+        task({
+          inFlight: 3,
+          waiting: 2,
+          running: 1,
+          drifted: 1,
+          notStarted: 1,
+          versions: [{ version: "v1", runs: 3, drifted: 1 }],
+          lastResumeAt: 100,
+          openWaits: 1,
+          oldestOpenWaitAt: 5,
+        }),
+      ],
+    };
+    const b = {
+      env: "e",
+      checkedAt: 12,
+      shards: 1,
+      totals: { inFlight: 2, drifted: 0, notStarted: 0 },
+      tasks: [
+        task({
+          inFlight: 2,
+          pendingVersion: 2,
+          versions: [
+            { version: "v2", runs: 1, drifted: 0 },
+            { version: "v1", runs: 1, drifted: 0 },
+          ],
+          lastResumeAt: 50,
+          openWaits: 0,
+        }),
+        task({ taskId: "u", notStarted: 4 }),
+      ],
+    };
+    const merged = mergePreflightPages([a, b]);
+    const reversed = mergePreflightPages([b, { ...a, next: undefined }]);
+    expect(reversed.tasks).toEqual(merged.tasks);
+    expect(reversed.totals).toEqual(merged.totals);
+    expect(merged.shards).toBe(3);
+    expect(merged.checkedAt).toBe(10);
+    expect(merged.next).toBeUndefined();
+    expect(merged.totals).toEqual({ inFlight: 5, drifted: 1, notStarted: 5 });
+    expect(merged.tasks[0]).toEqual({
+      taskId: "t",
+      inFlight: 5,
+      running: 1,
+      waiting: 2,
+      pendingVersion: 2,
+      drifted: 1,
+      versions: [
+        { version: "v1", runs: 4, drifted: 1 },
+        { version: "v2", runs: 1, drifted: 0 },
+      ],
+      lastResumeAt: 100,
+      openWaits: 1,
+      oldestOpenWaitAt: 5,
+      notStarted: 1,
+    });
+    expect(merged.tasks[1]).toMatchObject({ taskId: "u", notStarted: 4, inFlight: 0 });
   });
 });
 
 describe("runmill preflight", () => {
   let server: ReturnType<typeof Bun.serve>;
-  let answer: unknown = empty;
+  /** Pages by the cursor that asks for them; "" is the first. */
+  let pages: Record<string, unknown> = { "": empty };
+  let failCursor: string | undefined;
   const seen: string[] = [];
   const cwd = mkdtempSync(join(tmpdir(), "runmill-preflight-"));
 
@@ -116,7 +198,9 @@ describe("runmill preflight", () => {
         if (req.headers.get("authorization") !== "Bearer k") {
           return Response.json({ error: "unauthorized" }, { status: 401 });
         }
-        return Response.json(answer);
+        const cursor = url.searchParams.get("cursor") ?? "";
+        if (cursor === failCursor) return Response.json({ error: "queue shard unreachable" }, { status: 500 });
+        return Response.json(pages[cursor]);
       },
     });
   });
@@ -136,41 +220,78 @@ describe("runmill preflight", () => {
     return { code, stdout, stderr };
   }
   const authed = (...args: string[]) => cli("--key", "k", ...args);
+  const answer = (report: unknown) => {
+    pages = { "": report };
+    failCursor = undefined;
+  };
 
   it("sends each task filter, repeated or comma-separated", async () => {
-    answer = empty;
+    answer(empty);
     seen.length = 0;
     expect((await authed("--task", "send-receipt", "--task", "import-csv,charge")).code).toBe(0);
     expect(seen).toEqual(["/api/preflight?task=send-receipt&task=import-csv&task=charge"]);
   });
 
+  it("reads every page and reports them as one", async () => {
+    const half = (over: Record<string, unknown>) => ({ ...parked, ...over });
+    pages = {
+      "": half({ next: "billing#2", shards: 40 }),
+      "billing#2": half({ next: "orders", shards: 40 }),
+      orders: half({ shards: 3 }),
+    };
+    failCursor = undefined;
+    seen.length = 0;
+    const out = await authed("--task", "send-receipt", "--json");
+    expect(out.code).toBe(0);
+    expect(seen).toEqual([
+      "/api/preflight?task=send-receipt",
+      "/api/preflight?task=send-receipt&cursor=billing%232",
+      "/api/preflight?task=send-receipt&cursor=orders",
+    ]);
+    const report = JSON.parse(out.stdout);
+    expect(report.shards).toBe(83);
+    expect(report.totals).toEqual({ inFlight: 36, drifted: 6, notStarted: 21 });
+    expect(report.next).toBeUndefined();
+  });
+
+  it("exits 1, printing no report, when a later page fails", async () => {
+    pages = { "": { ...parked, next: "orders" } };
+    failCursor = "orders";
+    const out = await authed("--fail-on-runs", "--json");
+    expect(out.code).toBe(1);
+    expect(out.stdout).toBe("");
+    expect(out.stderr).toContain("500");
+  });
+
   it("exits 0 without --fail-on-runs whatever it finds", async () => {
-    answer = parked;
+    answer(parked);
     const out = await authed();
     expect(out.code).toBe(0);
     expect(out.stdout).toContain("send-receipt");
   });
 
   it("gates a deploy: exit 2 when runs are in flight, 0 when none are", async () => {
-    answer = parked;
+    answer(parked);
     const blocked = await authed("--fail-on-runs");
     expect(blocked.code).toBe(2);
     expect(blocked.stderr).toContain("12 run(s) in flight");
-    answer = empty;
+    // Runs that have not started have nothing to break.
+    answer({ ...parked, tasks: [parked.tasks[1]], totals: { inFlight: 0, drifted: 0, notStarted: 3 } });
+    expect((await authed("--fail-on-runs")).code).toBe(0);
+    answer(empty);
     expect((await authed("--fail-on-runs")).code).toBe(0);
   });
 
-  it("fails closed while the check cannot yet see every parked run", async () => {
-    answer = { ...empty, coverage: { complete: false, since: checkedAt } };
-    expect((await authed("--fail-on-runs")).code).toBe(2);
-    expect((await authed()).code).toBe(0);
-  });
-
-  it("prints the report as JSON with --json, and still gates", async () => {
-    answer = parked;
+  it("prints the whole report as JSON with --json, and still gates", async () => {
+    // Large enough that a process that exited straight after writing would
+    // cut a pipe short.
+    const many = Array.from({ length: 4_000 }, (_, i) => ({ ...parked.tasks[0], taskId: `task-${i}` }));
+    answer({ ...parked, tasks: many, totals: { inFlight: 12 * 4_000, drifted: 8_000, notStarted: 16_000 } });
     const out = await authed("--json", "--fail-on-runs");
     expect(out.code).toBe(2);
-    expect(JSON.parse(out.stdout)).toEqual(parked);
+    const report = JSON.parse(out.stdout);
+    expect(report.tasks).toHaveLength(4_000);
+    expect(report.totals.inFlight).toBe(48_000);
   });
 
   it("exits 1 on an API error", async () => {

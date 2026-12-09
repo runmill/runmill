@@ -18,7 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
-import { formatPreflight } from "./preflight-report.mjs";
+import { formatPreflight, mergePreflightPages } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
 
@@ -455,9 +455,11 @@ async function replayCommand(rest) {
 
 /**
  * Before a deploy: which tasks have runs in flight with recorded steps, the
- * runs a change to the task's body replays against. `--fail-on-runs` makes it
- * a gate, exiting 2 when any matching run is in flight, or when the check
- * cannot yet see every parked run. Errors still exit 1.
+ * runs a change to the task's body replays against. The check reads the queue
+ * shards a page at a time and merges the pages, so the counts always cover
+ * the whole environment. `--fail-on-runs` makes it a gate, exiting 2 when any
+ * matching run is in flight. Any error, including a page that could not be
+ * read, exits 1, so a gate never passes on a partial count.
  */
 async function preflightCommand(rest) {
   const { flags } = parseFlags(rest);
@@ -470,11 +472,20 @@ async function preflightCommand(rest) {
   if (flags.task !== undefined && tasks.length === 0) {
     fail("usage: runmill preflight [--task <id>]... [--json] [--fail-on-runs]");
   }
-  const params = new URLSearchParams();
-  for (const task of tasks) params.append("task", task);
-  const qs = params.size > 0 ? `?${params}` : "";
   const conn = connection(flags);
-  const report = await api(conn, `/api/preflight${qs}`);
+  const pages = [];
+  let cursor;
+  do {
+    const params = new URLSearchParams();
+    for (const task of tasks) params.append("task", task);
+    if (cursor !== undefined) params.set("cursor", cursor);
+    const qs = params.size > 0 ? `?${params}` : "";
+    const page = await api(conn, `/api/preflight${qs}`);
+    if (page.next !== undefined && page.next === cursor) fail(`preflight paging did not advance past ${cursor}`);
+    pages.push(page);
+    cursor = page.next;
+  } while (cursor !== undefined);
+  const report = mergePreflightPages(pages);
   if (flags.json) console.log(JSON.stringify(report, null, 2));
   else console.log(formatPreflight(report, { tasks }));
   if (!flags["fail-on-runs"]) return;
@@ -484,11 +495,9 @@ async function preflightCommand(rest) {
         `runmill: ${report.totals.inFlight} run(s) in flight would replay against the new code`
       );
     }
-    process.exit(2);
-  }
-  if (!report.coverage.complete) {
-    if (!flags.json) console.error("runmill: the check is still sweeping older index buckets; try again shortly");
-    process.exit(2);
+    // Set rather than exit, so output still buffered for a pipe is written
+    // before the process ends.
+    process.exitCode = 2;
   }
 }
 

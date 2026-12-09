@@ -41,9 +41,11 @@ export {
 export { runs, type RunsListOptions } from "./runs";
 export {
   preflight,
+  mergePreflightReports,
   type PreflightOptions,
   type PreflightReport,
   type PreflightTask,
+  type PreflightVersion,
 } from "./preflight";
 export {
   batches,

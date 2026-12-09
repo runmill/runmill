@@ -21,7 +21,7 @@ export type DORole =
   | "destroyer"
   | "apps"
   | "pool"
-  | "livedir";
+  | "queuedir";
 
 export interface ParsedDOName {
   env: string;
@@ -157,25 +157,29 @@ export const appsDOName = (env: string) => `${env}:apps:hub`;
  */
 export const poolDOName = (env: string) => `${env}:pool:hub`;
 /**
- * Name the environment's live-run directory: which index objects hold at least
- * one run that has not settled. The index is bucketed by when a run last
- * changed, so the runs still in flight can sit in any bucket back to the
- * oldest parked run; this is what lets a reader find them without reading
- * every bucket in between. `livedir` shares no prefix with another role.
+ * Name the environment's queue directory: every queue shard that has admitted
+ * work. Configuration names the queues a deploy dispatches through, but a run
+ * outlives the deploy that queued it, and a queue whose task was removed or
+ * renamed still holds that task's runs. This is what still names that queue.
+ * It only grows, by one row the first time a shard admits an item, so it is a
+ * listing of a few rows per queue that nothing has to keep in step.
+ *
+ * `queuedir` starts with `queue`, so the parse tries it first, the same way it
+ * tries `tokendir` before `token`.
  */
-export const liveDirDOName = (env: string) => `${env}:livedir:hub`;
+export const queueDirDOName = (env: string) => `${env}:queuedir:hub`;
 
 export function parseDOName(name: string): ParsedDOName {
   // The role segment marks the end of the environment name. The key runs to
   // the end of the string, so a sharded queue key such as `emails#2` parses
   // whole and rebuilds the same name.
-  // `tokendir` precedes `token`, `batchdir` precedes `batch`, and `bulkdir`
-  // precedes `bulk` in the alternation, so in each pair the longer role wins
-  // without relying on backtracking. Those are the only three pairs where one
-  // role is a prefix of another, so the rest of the alternation may stay in any
-  // order.
+  // `queuedir` precedes `queue`, `tokendir` precedes `token`, `batchdir`
+  // precedes `batch`, and `bulkdir` precedes `bulk` in the alternation, so in
+  // each pair the longer role wins without relying on backtracking. Those are
+  // the only four pairs where one role is a prefix of another, so the rest of
+  // the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool|livedir):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

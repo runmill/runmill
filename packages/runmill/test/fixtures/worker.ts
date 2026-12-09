@@ -425,6 +425,16 @@ export const appEcho = task({
   },
 });
 
+/** An app task on a queue of two shards, so a registration has to find the right one. */
+export const appFanout = task({
+  id: "app-fanout",
+  queue: { name: "app-fan", concurrency: 2, shards: 2 },
+  run: async (payload: { n: number }, { step }) => {
+    const doubled = await step.do("double", () => payload.n * 2);
+    return { doubled };
+  },
+});
+
 export const appApproval = task({
   id: "app-approval",
   run: async (payload: { key: string }, { step, wait }) => {
@@ -468,7 +478,7 @@ const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Re
 };
 
 export const appHandler = createServeHandler({
-  tasks: { appEcho, appParent, appApproval },
+  tasks: { appEcho, appParent, appApproval, appFanout },
   url: ENGINE_URL,
   apiKey: "rm_test_key",
   app: "bots",
@@ -523,10 +533,6 @@ export const Runmill = createRunmill({
     metered: { concurrency: 5, rateLimit: { max: 2, per: "1m" } },
   },
   leaseTimeoutMs: 1_000, // Keep lease recovery short during test reloads.
-  // The pre-deploy check's one-time sweep for runs indexed before the
-  // live-run directory existed looks back a minute, not 30 days: nothing in
-  // this suite predates it, and the full window is thousands of reads.
-  index: { liveBackfillMs: 60_000 },
   // Batch pacing turned right down, so every batch in these tests streams
   // through several append calls and drains over several alarm ticks without
   // needing thousands of runs to reach the real chunk sizes.
