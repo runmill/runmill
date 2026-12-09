@@ -142,18 +142,18 @@ describe("code versions and replay drift", () => {
     );
     expect(drifted.every((r) => r.drifted === true)).toBe(true);
     const byVersion = await until(
-      () => client.runs.list({ version: metadata.id, since: "1h" }),
+      () => client.runs.list({ codeVersion: metadata.id, since: "1h" }),
       (rows) => rows.some((r) => r.runId === runId),
       "version filter"
     );
     expect(byVersion.map((r) => r.runId)).toEqual([runId]);
     expect(byVersion[0]!.codeVersion).toBe(metadata.id);
     // The first version is not the latest, so it matches nothing.
-    expect(await client.runs.list({ version: first, since: "1h" })).toEqual([]);
+    expect(await client.runs.list({ codeVersion: first, since: "1h" })).toEqual([]);
 
     // The raw query string, for anyone not using the typed client.
     const res = await SELF.fetch(
-      `https://app/admin/runmill/api/runs?drifted=1&version=${encodeURIComponent(metadata.id)}&since=1h`,
+      `https://app/admin/runmill/api/runs?drifted=1&codeVersion=${encodeURIComponent(metadata.id)}&since=1h`,
       { headers: { Authorization: "Bearer rm_test_key" } }
     );
     expect(res.status).toBe(200);
@@ -175,8 +175,8 @@ describe("code versions and replay drift", () => {
       taskId: "drift-shape",
       kind: "missing",
       pass: 2,
-      version: metadata.id,
-      previousVersion: first,
+      codeVersion: metadata.id,
+      previousCodeVersion: first,
     });
   });
 
@@ -191,8 +191,8 @@ describe("code versions and replay drift", () => {
         kind: "missing",
         stepIds: ["charge", "$token:approve"],
         pass: 3,
-        version: "ver-2",
-        previousVersion: "ver-1",
+        codeVersion: "ver-2",
+        previousCodeVersion: "ver-1",
         at: 0,
       },
     });
@@ -210,12 +210,14 @@ describe("code versions and replay drift", () => {
         kind: "reordered",
         stepIds: ["a", "b"],
         pass: 2,
-        version: "ver-2",
-        previousVersion: "ver-2",
+        codeVersion: "ver-2",
+        previousCodeVersion: "ver-2",
         at: 0,
       },
     });
-    expect(same).toContain('reaches "a", "b" in a different order on version ver-2');
+    expect(same).toContain(
+      'reaches "a", "b" in a different order on version ver-2, the only code this run had run on'
+    );
 
     const digest = formatAlertText({
       kind: "digest",
@@ -234,6 +236,23 @@ describe("code versions and replay drift", () => {
     });
     expect(digest).toBe(
       '[runmill:prod] 4 more "checkout" run(s) drifted (missing) in the last 1h (latest: run run_9)'
+    );
+  });
+
+  it("formats the task.missing alert and its digest", () => {
+    const event = {
+      type: "task.missing" as const,
+      taskId: "send-receipt",
+      queue: "emails",
+      runId: "run_1" as RunId,
+      at: 0,
+    };
+    expect(formatAlertText({ kind: "alert", env: "prod", event })).toBe(
+      '[runmill:prod] runs of "send-receipt" on queue "emails" are parked as pending-version: ' +
+        "nothing deployed serves the task. They resume when a deploy or an app serves it again."
+    );
+    expect(formatAlertText({ kind: "digest", env: "prod", count: 2, windowMs: 3_600_000, event })).toBe(
+      '[runmill:prod] "send-receipt" went missing on 2 more queue shard(s) in the last 1h (latest: queue "emails")'
     );
   });
 

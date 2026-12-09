@@ -79,10 +79,17 @@ function adoptQueues(queues: Record<string, QueueConfig>): void {
  * runs that parked as `pending-version` because nothing served its tasks.
  * Idempotent, and cheap when the manifest did not change.
  *
- * The hub stores the manifest first and remembers that the steps after it are
- * owed until this function confirms them. A registration whose later steps
- * threw is therefore done again in full by the next one, even though the
- * manifest it sends is no longer a change.
+ * The hub stores the manifest first and remembers that the queue limits and
+ * schedules are owed until this function confirms them. A registration whose
+ * later steps threw is therefore done again in full by the next one, even
+ * though the manifest it sends is no longer a change: nothing else would ever
+ * push those limits or arm those schedules.
+ *
+ * Waking parked runs is not part of that debt. Only a changed manifest can
+ * bring a task back, so only a changed registration wakes, once, and a wake
+ * that fails is logged rather than thrown: each queue shard holding such runs
+ * checks for their tasks on its own ladder, which finds them within the hour
+ * at the latest.
  */
 export async function registerApp(
   env: unknown,
@@ -121,10 +128,18 @@ export async function registerApp(
       });
     });
   }
-  await wakeServedTasks(ns, envName, manifest);
   const owed = result.owed;
   await retryDOCall(() => hub(ns, envName).settleApp({ env: envName, app: manifest.app, owed }));
   if (manifest.deploymentId) seenDeployments.set(manifest.url, manifest.deploymentId);
+  if (result.changed) {
+    await wakeServedTasks(ns, envName, manifest).catch((err) =>
+      console.warn(
+        `[runmill] app "${manifest.app}": waking its parked runs failed; ` +
+          `their queue shards' own checks will find the tasks`,
+        err
+      )
+    );
+  }
   return { changed: result.changed };
 }
 
@@ -139,9 +154,9 @@ export async function registerApp(
  * manifest's queues before calling this, so a queue configured in the Worker
  * rather than the manifest is woken on every shard it really has.
  *
- * Only a registration that changed the manifest, or one after it that has not
- * finished, gets here, which is also the only kind that can bring a task back:
- * a task is missing only while no stored manifest lists it. A shard that never
+ * Only a registration that changed the manifest gets here, which is also the
+ * only kind that can bring a task back: a task is missing only while no
+ * stored manifest lists it. A shard that never
  * held anything answers without creating storage. A run that was triggered on
  * a queue other than its task's default is not reached here; its shard's own
  * check finds the task within that shard's ladder, an hour at most.
@@ -153,8 +168,8 @@ export async function registerApp(
  * Workers Free plan's 50; past that, the registration needs a paid plan, and
  * a run it could not wake is still found by its shard's check.
  *
- * A wake that fails is thrown, so the registration stays owed and its retry
- * wakes again.
+ * A wake that fails stops here and is not repeated by a later registration;
+ * the shards' checks cover what it did not reach.
  */
 async function wakeServedTasks(
   ns: DurableObjectNamespace,

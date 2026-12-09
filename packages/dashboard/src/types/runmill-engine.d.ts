@@ -53,6 +53,8 @@ export interface MemoEntry {
   tokenId?: string;
   aborted: boolean;
   createdAt: number;
+  /** Body attempt count when the entry was created. Absent reads as 0. */
+  bodyAttempt?: number;
 }
 
 /** One task body attempt of a run. Step retries stay inside one attempt. */
@@ -121,6 +123,14 @@ export interface RunSnapshot {
   version?: RunCodeVersions;
   /** Replay drift findings, oldest first. Absent for a run with none. */
   drift?: RunDriftRecord[];
+  /** Where a `pending-version` run stands. Absent for every other status. */
+  pendingVersion?: RunPendingVersionInfo;
+}
+
+/** Where a `pending-version` run stands. */
+export interface RunPendingVersionInfo {
+  /** When the run first found its task missing, in epoch milliseconds. */
+  since: number;
 }
 
 /** Which deployed code a pass ran on: the Worker's version, or an app's deployment. */

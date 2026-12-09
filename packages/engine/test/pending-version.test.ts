@@ -15,7 +15,7 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   appsDOName,
   bulkDOName,
@@ -432,6 +432,90 @@ describe("a run whose task nothing serves", () => {
     deploy(onePassTask(id));
     await queue("spare").advanceClock(FIRST_CHECK);
     expect(counters[`${id}.body`]).toBeUndefined();
+  });
+});
+
+/**
+ * A gradual deployment that adds a task back, seen from one queue shard: the
+ * shard runs the new version and finds the task, while the run objects still
+ * run the old one and do not. The registry is shared by every object in this
+ * isolate, so the split is made by answering for the task only when the
+ * shard's check asks.
+ */
+function splitDeploy(id: string) {
+  const def = onePassTask(id);
+  Object.defineProperty(registry, id, {
+    configurable: true,
+    enumerable: true,
+    get: () => (new Error().stack?.includes("checkPendingVersion") ? def : undefined),
+  });
+  deployed.push(id);
+}
+
+describe("a split between a shard that serves a task and runs that do not", () => {
+  it("keeps the check ladder climbing instead of requeueing every minute", async () => {
+    const id = `split-${uniq}`;
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    });
+    try {
+      const runId = await trigger(id, null, "spare");
+      await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+      await until(() => items(id, "spare"), (q) => q.parked === 1, "the marked item");
+      expect((await ladder("spare")).rung).toBe(0);
+      splitDeploy(id);
+      const seen: Array<{ rung?: number; gap: number }> = [];
+      for (let i = 0; i < 3; i++) {
+        const before = await ladder("spare");
+        await queue("spare").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
+        // The check requeues the run, the run parks again on code without the
+        // task, and the shard picks the ladder up where the requeue left it.
+        const after = await until(
+          () => ladder("spare"),
+          (l) => l.at !== undefined && l.rung !== before.rung,
+          "the ladder re-armed"
+        );
+        await until(() => items(id, "spare"), (q) => q.parked === 1, "the item marked again");
+        seen.push({ rung: after.rung, gap: Math.round((after.at! - after.offset - Date.now()) / FIRST_CHECK) });
+      }
+      expect(seen).toEqual([
+        { rung: 1, gap: 2 },
+        { rung: 2, gap: 4 },
+        { rung: 3, gap: 4 },
+      ]);
+      // The task went missing on this shard once, and that is all it said.
+      expect(warned.filter((w) => w.includes(`"${id}"`))).toHaveLength(1);
+      expect((await run(runId).getState()).status).toBe("pending-version");
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("spends no rate token putting back in line a run that was dispatched before", async () => {
+    const id = `metered-${uniq}`;
+    const runId = await trigger(id, null, "metered");
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id, "metered"), (q) => q.parked === 1, "the marked item");
+    // The run's first admission took the hour's only token, so new work waits.
+    const fresh = await trigger("simple", { n: 1 }, "metered");
+    expect(await items("simple", "metered")).toMatchObject({ pending: 1 });
+
+    splitDeploy(id);
+    const before = await ladder("metered");
+    await queue("metered").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
+    // The requeued run is dispatched again inside the same window and parks
+    // again, without a token: the new run is still the one waiting for one.
+    await until(() => ladder("metered"), (l) => l.rung === 1 && l.at !== undefined, "the run parked again");
+    await until(() => items(id, "metered"), (q) => q.parked === 1, "the item marked again");
+    expect(await items("simple", "metered")).toMatchObject({ pending: 1 });
+    expect((await run(fresh).getState().catch(() => undefined))?.status).toBeUndefined();
+    const window = await runInDurableObject(
+      ns().get(ns().idFromName(queueDOName(testEnv, "metered"))),
+      async (_instance, state) =>
+        JSON.parse(String(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'rate_admits'`).one().value))
+    );
+    expect(window).toHaveLength(1);
   });
 });
 

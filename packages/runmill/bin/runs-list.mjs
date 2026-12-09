@@ -6,7 +6,7 @@
 /**
  * Query string for `GET /api/runs` from the command's flags. `--code-version`
  * is the exact id the run's latest pass ran on (a Worker version id or an
- * app's deployment id), sent as `version`; `--drifted` keeps only runs a
+ * app's deployment id), sent as `codeVersion`; `--drifted` keeps only runs a
  * replay pass recorded drift on.
  */
 export function runsQuery(flags) {
@@ -21,7 +21,7 @@ export function runsQuery(flags) {
   }
   if (flags["code-version"] !== undefined) {
     if (flags["code-version"] === true) throw new Error("--code-version needs a version id");
-    params.set("version", String(flags["code-version"]));
+    params.set("codeVersion", String(flags["code-version"]));
   }
   if (flags.drifted !== undefined && flags.drifted !== false && flags.drifted !== "false") {
     params.set("drifted", "1");

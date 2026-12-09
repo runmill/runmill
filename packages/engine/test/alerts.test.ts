@@ -7,7 +7,7 @@
  */
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { type RunId,
   alertDOName,
   parseDuration,
@@ -99,6 +99,44 @@ describe("alerting", () => {
     expect(event.error.name).toBe("StepError");
     expect(event.error.message).toContain("permanent outage");
     expect(failures[0]!.delivery.kind).toBe("alert");
+  });
+
+  it("task.missing fires once when a queue shard first parks runs of a task nothing serves", async () => {
+    const envName = "alert-missing";
+    const taskId = "never-deployed";
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    });
+    try {
+      const first = await queueStub(envName, "gone").enqueue({
+        env: envName,
+        queue: "gone",
+        taskId,
+        payload: superjson.stringify(null),
+      });
+      const got = await until(
+        () => forEnv(envName),
+        (d) => d.some((x) => x.delivery.event.type === "task.missing")
+      );
+      expect(got.map((x) => x.delivery.event)).toEqual([
+        { type: "task.missing", taskId, queue: "gone", runId: first.runId, at: expect.any(Number) },
+      ]);
+      // A second run of the same task on the same shard is not news.
+      await queueStub(envName, "gone").enqueue({
+        env: envName,
+        queue: "gone",
+        taskId,
+        payload: superjson.stringify(null),
+      });
+      await new Promise((r) => setTimeout(r, 600));
+      expect(forEnv(envName).filter((x) => x.delivery.event.type === "task.missing")).toHaveLength(1);
+      const warnings = warned.filter((w) => w.includes(`"${taskId}"`) && w.includes("pending-version"));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toContain("gone");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("delivers the first event immediately and later events in one digest", async () => {

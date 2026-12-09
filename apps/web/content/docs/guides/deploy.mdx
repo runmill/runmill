@@ -138,7 +138,7 @@ With the binding in place, the run snapshot carries `version.started` (the
 first pass), `version.latest` (the most recent pass), and `version.history`
 (each pass where the version changed). The version is the Worker version id
 from `wrangler deploy` or `wrangler versions upload`, with its tag when you set
-one (`--tag`). Trace spans carry the version of their pass as `meta.version`,
+one (`--tag`). Trace spans carry the version id of their pass as `meta.codeVersion`,
 and the runs list shows the latest version (its tag when it has one) and can
 filter by it. A run keeps at most 50 version changes; past that, the oldest
 ones after the first collapse into one stretch that reads as unknown, so a
@@ -153,6 +153,16 @@ first pass after the upgrade; their earlier passes read as unknown.
 
 Tasks that run in an [app](/docs/guides/apps) record the app's deployment id
 instead, with `source: "app"`.
+
+### What drift cannot see
+
+Drift compares the step ids a pass reaches, and the order it reaches them in,
+with what earlier passes recorded. It does not look inside a step. A deploy
+that changes a step's body, its arguments, or the task a `triggerAndWait`
+starts, while keeping the step id, is not drift: a run that already recorded
+that step reads the stored result, and one that has not runs the new body.
+Neither is reported. Give a step a new id when its result from the old code
+should not be reused.
 
 ## Checking runs in flight before a deploy
 
@@ -176,9 +186,9 @@ npx runmill preflight --task send-receipt
 task          in flight  waiting  running  pending-version  drifted  longest wait
 send-receipt  3          2        1        0                0        2d4h (+1 untimed, oldest 3h in)
 
-task          last ran on        runs  drifted
-send-receipt  8f3c1a2e (v41)     2     0
-send-receipt  (not reported)     1     0
+task          last ran on      runs  drifted
+send-receipt  v41             2     0
+send-receipt  (not reported)  1     0
 
 not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 12
 
@@ -199,8 +209,9 @@ break them, but they will run, on whatever code is deployed when they start.
 Finished runs are left out.
 
 "Last ran on" is the code version of each run's most recent pass, as the run
-last reported it to its queue, with the tag when the deploy set one. A run
-reports it each time it parks. A run still in its first pass, or one that has
+last reported it to its queue, shown the way `runmill runs` shows it: the tag
+when the deploy set one, otherwise the first 8 characters of the version id.
+`--json` carries the full id. A run reports it each time it parks. A run still in its first pass, or one that has
 not parked since you upgraded to a Runmill version with this check, shows as
 "(not reported)". "Drifted" counts runs that already recorded drift; a run that
 drifted once is likely to drift again under further changes. "Longest wait" is
@@ -218,7 +229,10 @@ not.
 
 `--fail-on-runs` exits with status 2 when any run is in flight, which lets a
 deploy script stop and ask. Any error exits 1, so a gate never passes on a
-check that could not finish:
+check that could not finish. A `--task` id that no deployed task or registered
+app serves, and that no run holds, is almost always a typo: the command warns
+about it, and with `--fail-on-runs` exits 1 for it. A task you removed whose
+runs are still draining has runs, so it is checked as usual:
 
 ```bash
 npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
@@ -241,7 +255,10 @@ What the count covers, and where it can fall short:
 - A shard joins the directory on the dispatch that follows its first run,
   not before admitting it, so a trigger never fails because the directory is
   unavailable. If the join fails, the shard retries every 10 seconds until it
-  lands. In that window, the runs on that shard are missed if nothing in your
+  lands. A shard that held runs before you upgraded to a Runmill version with
+  this check joins on its next dispatch, or when a check reads it, whichever
+  comes first, so run the check once after upgrading, while every queue is
+  still in your configuration. In that window, the runs on that shard are missed if nothing in your
   configuration names its queue: a queue you removed, a queue override passed
   at trigger time, or an app's queue this Worker has not seen. Shards of
   configured queues are always read.
@@ -269,16 +286,17 @@ Three things put it there:
 - **A deploy, once the queue runs the new code.** A queue's Durable Object
   picks up new code when a fresh instance starts: after a plain
   `wrangler deploy` that is its next event, and under a gradual deployment it
-  is when the object is moved to the new version. The first time the queue
-  dispatches anything on new code, it puts back in line each parked run whose
-  task that code registers. A queue with no traffic gets no event, so on a
-  quiet queue this can come late; the shard's own check covers that.
+  is when the object is moved to the new version. The first time a fresh
+  instance dispatches anything, it runs the shard's check (below) at once. A
+  queue with no traffic gets no event, so on a quiet queue this can come
+  late; the check's own timer covers that.
 - **An app registration.** `PUT /api/apps` with a changed manifest wakes the
   parked runs of every task the app serves, on every shard of each task's own
-  queue. A run that was triggered on a different queue (a queue override at
-  trigger time) is not reached this way; its shard's own check finds it. If
-  any step of a registration fails, the next registration of the app does
-  them all again.
+  queue, once. A run that was triggered on a different queue (a queue override
+  at trigger time) is not reached this way, and neither is one whose wake
+  failed; its shard's own check finds it within the hour at the latest. If
+  pushing the app's queue limits or arming its schedules fails, the next
+  registration of the app does those again.
 - **The queue shard's own check.** A shard that holds parked runs checks for
   their tasks on a timer: first a minute after a task's first run parks
   there, then at doubling intervals up to once an hour, and hourly from then
@@ -286,14 +304,25 @@ Three things put it there:
   the shard: it looks the tasks up in the Worker's registry and makes one
   read of the app registry for the rest. The timer starts again at one
   minute whenever a task that was not missing on the shard goes missing, so a
-  fresh break is noticed quickly once it is fixed. If the app registry cannot
-  be read, the check changes nothing and tries again at the next interval.
+  fresh break is noticed quickly once it is fixed. A task the shard itself put
+  back in line within its current interval does not count as newly missing:
+  under a gradual deployment the shard can run code that serves the task
+  while its runs still land on code that does not, and they park again. The
+  timer then keeps doubling rather than starting over, and runs put back in
+  line this way do not spend the queue's rate limit again. If the app
+  registry cannot be read, the check changes nothing and tries again at the
+  next interval.
 
 So after the fix is deployed or registered, a parked run is back in line
 within the hour at the latest, whether or not its queue sees any traffic.
 Under a gradual deployment, the check runs on whichever version the shard is
 on: a shard on the old version still finds the task missing, and the first
 check after the shard moves to the new version finds it.
+
+When a task goes missing on a queue shard, that shard logs one warning naming
+the task and the queue, and emits a [`task.missing` alert](/docs/guides/alerting#missing-tasks).
+The dashboard's run page shows a parked run's status, since when it has been
+parked, and that it resumes when a deploy or an app serves the task again.
 
 Every wake puts the run back in line on its queue. It starts like a newly
 queued run: concurrency limits, the rate limit, and a paused queue all apply,
@@ -321,7 +350,7 @@ To change the check's timings, pass `pendingVersion` to `createRunmill`:
 ```ts
 export const Runmill = createRunmill({
   tasks: [sendReceipt],
-  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 3_600_000 },
+  pendingVersion: { firstCheck: "1m", maxCheck: "1h" },
 });
 ```
 

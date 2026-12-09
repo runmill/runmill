@@ -348,25 +348,34 @@ the new code's new steps, and records what it saw as **drift**:
 
 Drift does not change how the run executes or fail it. It is a finding:
 Runmill stores each one on the run with its kind, the step ids involved (at
-most 20, with a total count), the pass that first saw it, and the code version
-on either side of that pass. A later finding of the same kind that names no
+most 20, with a total count), the pass that first saw it, the code version that
+pass ran on, and the code version before the run's latest version change up to
+that pass. A finding can surface a pass or more after the deploy that caused
+it, so it names that deploy rather than the pass just before it. A later finding of the same kind that names no
 step id already reported counts as the same drift seen again: it moves the
 record's last pass and sends nothing. The [dashboard](/docs/guides/dashboard)
 marks drifted runs and can filter to them, the run snapshot carries them under
 `drift`, and a [`run.drifted` alert rule](/docs/guides/alerting) can deliver
 each new finding.
 
-Some passes are not judged, so drift is not reported where nothing changed:
+Some passes and some entries are not judged, so drift is not reported where
+nothing changed:
 
 - A pass that parked on a wait before reaching new work says nothing about
-  steps it never got to. It is checked only when it records a new step, sleep,
-  or wait, or when the run finishes.
-- A pass that failed, or threw and was retried, is checked once it did new
-  work, so a run that dies on its first pass over changed code still reports
-  it. If every pass of the run so far ran on the same code version, no deploy
-  happened, and a body that caught an error, recorded a new step about it, and
-  threw is not reported as `missing`. Without a version binding the run cannot
-  rule a deploy out, and the finding stands.
+  steps it never got to. It is checked for `missing` only when it records a
+  new step, sleep, or wait, or when the run finishes.
+- A pass that ended because the body threw, whether Runmill retries the body
+  or fails the run, is never checked for `missing`. The body stopped where the
+  error took it, and code that catches an error and records a step about it
+  before rethrowing is not a change of shape. A step a deploy removed ahead of
+  recorded work still shows on such a pass, as `reordered`.
+- Only steps and waits recorded by the current attempt of the body are
+  judged, for order and for `missing`. An attempt ends when the body throws
+  outside a step, and the retry may take another path on purpose: it can
+  branch on `ctx.run.attempt`, or never reach the error handling the attempt
+  before it ran. Entries an earlier attempt recorded keep their results but
+  say nothing about the code. So a step a deploy removed that only an earlier
+  attempt reached is not reported.
 - Per-step retries, polling loops, and a step raced against a sleep replay the
   same keys and do not drift.
 - Order is only judged while the body runs one operation at a time. Once it
@@ -377,9 +386,9 @@ Some passes are not judged, so drift is not reported where nothing changed:
   A deploy that reorders steps after a concurrent section is not reported.
   `missing` is still checked, with one exception: a step or wait recorded
   while the body was running operations concurrently is checked only by the
-  pass that completes the run. A pass that parks or throws can stop while
-  another branch is still on its way to that step, so it cannot tell a branch
-  that is late from one that is gone.
+  pass that completes the run. A pass that parks can stop while another
+  branch is still on its way to that step, so it cannot tell a branch that is
+  late from one that is gone.
 - The waits that `triggerAndWait` and `batch.triggerAndWait` create when the
   children start are represented by the step that spawned them. A pass that
   reaches that step and then does not wait, because the code now calls
@@ -397,8 +406,14 @@ calls or give them stable ids.
 
 Drift without a deploy points at code that is not deterministic between
 steps: a step id built from `Date.now()` or a random value, or a branch that
-depends on the time, randomness, or a read outside a step. When a finding's two
-versions are the same, look there first.
+depends on the time, randomness, or a read outside a step. A finding's two
+versions are the same only when the run had run on that one version by then;
+look there first.
+
+Drift compares step ids and the order they are reached in, nothing else. A
+deploy that changes what a step does, or which task a `triggerAndWait` starts,
+under the same step id is not drift: the run reads the stored result and moves
+on. See [what drift cannot see](/docs/guides/deploy#what-drift-cannot-see).
 
 See [Deploying](/docs/guides/deploy#deploying-under-running-runs) for how runs
 record the code version each pass ran on.

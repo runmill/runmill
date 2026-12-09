@@ -469,7 +469,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
     }
 
-    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&version=&limit=
+    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&codeVersion=&limit=
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -508,7 +508,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         scheduleKey: url.searchParams.get("schedule") ?? undefined,
         batchKey: batchParam,
         drifted,
-        codeVersion: url.searchParams.get("version") ?? undefined,
+        codeVersion: url.searchParams.get("codeVersion") ?? undefined,
         limit: Number(url.searchParams.get("limit") ?? 100),
       });
       return json({ runs: rows });

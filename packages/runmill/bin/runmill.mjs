@@ -18,7 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
-import { formatPreflight, mergePreflightPages } from "./preflight-report.mjs";
+import { formatPreflight, mergePreflightPages, unknownTasks } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
 
@@ -459,7 +459,8 @@ async function replayCommand(rest) {
  * shards a page at a time and merges the pages, so the counts always cover
  * the whole environment. `--fail-on-runs` makes it a gate, exiting 2 when any
  * matching run is in flight. Any error, including a page that could not be
- * read, exits 1, so a gate never passes on a partial count.
+ * read, exits 1, so a gate never passes on a partial count, and so does a
+ * `--task` id that nothing deployed serves and no run holds.
  */
 async function preflightCommand(rest) {
   const { flags } = parseFlags(rest);
@@ -488,7 +489,17 @@ async function preflightCommand(rest) {
   const report = mergePreflightPages(pages);
   if (flags.json) console.log(JSON.stringify(report, null, 2));
   else console.log(formatPreflight(report, { tasks }));
+  // A task id nothing serves and no run holds is a typo far more often than
+  // a task: a gate that passes on it checked nothing.
+  const unknown = unknownTasks(report, tasks);
+  for (const id of unknown) {
+    console.error(`runmill: no deployed task or app serves "${id}", and it has no runs; check the task id`);
+  }
   if (!flags["fail-on-runs"]) return;
+  if (unknown.length > 0) {
+    process.exitCode = 1;
+    return;
+  }
   if (report.totals.inFlight > 0) {
     if (!flags.json) {
       console.error(

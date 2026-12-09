@@ -200,6 +200,9 @@ function groupSummary(group: AlertGroupRow): string {
       .filter(Boolean)
       .join(" ");
   }
+  if (event?.type === "task.missing" && event.taskId !== undefined) {
+    return `${event.taskId} not served`;
+  }
   return group.key.slice(group.key.indexOf(":") + 1);
 }
 

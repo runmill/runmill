@@ -3,7 +3,12 @@
  * from localStorage. A 401 response updates the store used by the key prompt.
  */
 import superjson from "superjson";
-import type { RunCodeVersions, RunDriftRecord, RunSessionInfo } from "@runmill/engine";
+import type {
+  RunCodeVersions,
+  RunDriftRecord,
+  RunPendingVersionInfo,
+  RunSessionInfo,
+} from "@runmill/engine";
 import type {
   BatchDirectoryRow,
   BatchProgress,
@@ -238,6 +243,8 @@ export interface RunDetail {
   version?: RunCodeVersions;
   /** Replay drift the run's passes recorded, oldest first. Absent when none. */
   drift?: RunDriftRecord[];
+  /** Since when a `pending-version` run has waited for its task. Absent for every other status. */
+  pendingVersion?: RunPendingVersionInfo;
 }
 
 export interface LogLine {
@@ -295,7 +302,13 @@ export interface QueueInfo {
   shards: number;
 }
 
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "run.drifted" | "test";
+export type AlertEventType =
+  | "run.failed"
+  | "schedule.missed"
+  | "queue.depth"
+  | "run.drifted"
+  | "task.missing"
+  | "test";
 
 /** Latest occurrence stored on an alert group. Fields vary by `type`. */
 export interface AlertEvent {
@@ -313,8 +326,8 @@ export interface AlertEvent {
   kind?: "reordered" | "missing";
   stepIds?: string[];
   pass?: number;
-  version?: string;
-  previousVersion?: string;
+  codeVersion?: string;
+  previousCodeVersion?: string;
 }
 
 /** One open throttle, ack, or snooze group from `GET /api/alerts/groups`. */
@@ -487,8 +500,8 @@ export interface RunsListParams {
   batch?: string;
   /** Keep only runs a pass recorded replay drift on. Sent as `drifted=1`. */
   drifted?: boolean;
-  /** Exact code version of the run's most recent pass. Sent as `version`. */
-  version?: string;
+  /** Exact code version id of the run's most recent pass. Sent as `codeVersion`. */
+  codeVersion?: string;
   limit?: number;
 }
 

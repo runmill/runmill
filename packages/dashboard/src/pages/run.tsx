@@ -20,6 +20,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Copy,
   ExternalLink,
   GitCompareArrows,
@@ -44,6 +45,7 @@ import { PageHeader, PageTitle } from "@/components/layout/shell";
 import { EmptyState } from "@/components/shared/empty-state";
 import { JsonEditor } from "@/components/shared/json-editor";
 import { JsonPanel } from "@/components/shared/json-panel";
+import { RelativeTime } from "@/components/shared/relative-time";
 import { RunId } from "@/components/shared/run-id";
 import { Kbd } from "@/components/shared/kbd";
 import { LifecycleStrip } from "@/components/shared/lifecycle-strip";
@@ -765,6 +767,10 @@ export function RunPage() {
         <div className="shrink-0 border-b border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive sm:px-6">
           {actionError}
         </div>
+      )}
+
+      {detail?.status === "pending-version" && (
+        <PendingVersionBanner taskId={detail.taskId} since={detail.pendingVersion?.since} />
       )}
 
       {detail?.drift !== undefined && detail.drift.length > 0 && (
@@ -1520,9 +1526,9 @@ function SpanInspector({
         <InfoRow label="Attempt">
           {attempt === undefined ? <Absent label="not attempt scoped" /> : <Mono>{attempt}</Mono>}
         </InfoRow>
-        {typeof span.meta?.version === "string" && (
+        {typeof span.meta?.codeVersion === "string" && (
           <InfoRow label="Code version">
-            <Mono>{span.meta.version}</Mono>
+            <Mono>{span.meta.codeVersion}</Mono>
           </InfoRow>
         )}
         {parked && (
@@ -1729,6 +1735,39 @@ function CodeVersionSummary({ versions }: { versions: RunCodeVersions | undefine
   );
 }
 
+/**
+ * A run parked because nothing deployed serves its task. It is not failed and
+ * not stuck on anything it can do itself, so the banner says what it waits
+ * for: its queue checks for the task on its own, and a deploy or an app that
+ * serves the task again puts it back in line.
+ */
+function PendingVersionBanner({ taskId, since }: { taskId: string; since: number | undefined }) {
+  return (
+    <div className="shrink-0 border-b border-status-pending/40 bg-status-pending/10 px-3 py-2 text-xs sm:px-6">
+      <div className="flex items-start gap-2">
+        <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-status-pending" />
+        <span className="min-w-0">
+          <span className="font-medium text-status-pending">Waiting for its task.</span>{" "}
+          <span className="text-foreground">
+            Nothing deployed serves <span className="font-mono">{taskId}</span>, so this run is
+            parked
+            {since !== undefined && (
+              <>
+                {" "}
+                since <RelativeTime timestamp={since} />
+              </>
+            )}
+            . It resumes when a deploy or an app serves the task again.
+          </span>
+        </span>
+      </div>
+    </div>
+  );
+}
+
+/** Most step ids one finding names, as the engine caps them (`MAX_DRIFT_STEP_IDS`). */
+const DRIFT_STEP_ID_CAP = 20;
+
 const DRIFT_LABEL: Record<RunDriftRecord["kind"], string> = {
   reordered: "Steps reordered",
   missing: "Recorded steps skipped",
@@ -1769,8 +1808,10 @@ function DriftBanner({ drift }: { drift: RunDriftRecord[] }) {
         </summary>
         <div className="mt-2 flex flex-col gap-2 pl-5">
           {drift.map((finding) => {
-            // Same code only when both sides reported one and they match; an
-            // unknown side says nothing either way.
+            // The engine attributes a finding to the run's latest version
+            // change up to its pass, so both sides match only when the run
+            // had seen a single version by then. An unknown side says
+            // nothing either way.
             const same =
               finding.version !== undefined && finding.version.id === finding.previousVersion?.id;
             return (
@@ -1798,15 +1839,20 @@ function DriftBanner({ drift }: { drift: RunDriftRecord[] }) {
                   </Badge>
                 ))}
                 {finding.count > finding.stepIds.length && (
+                  // `count` is memo entries and `stepIds` distinct ids, so
+                  // five sleeps are one id and five entries.
                   <span className="text-[10px] text-muted-foreground">
-                    and {finding.count - finding.stepIds.length} more
+                    {finding.count} entries
+                    {finding.stepIds.length >= DRIFT_STEP_ID_CAP
+                      ? `, first ${DRIFT_STEP_ID_CAP} step ids shown`
+                      : ""}
                   </span>
                 )}
               </div>
               <p className="mt-0.5 text-[11px] text-muted-foreground">
                 {DRIFT_EXPLAIN[finding.kind]}
                 {same &&
-                  " The code version did not change, so look for a step id or branch that depends on time, randomness, or an outside read."}
+                  " This run had run on no other code version by this pass, so look for a step id or branch that depends on time, randomness, or an outside read."}
               </p>
             </div>
             );

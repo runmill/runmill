@@ -8,7 +8,12 @@ import type { ReplayDriftKind } from "./replay/types";
  * delivery attempt. Alert channels are `{ send }` objects created by the SDK.
  * The alert Durable Object calls those channels directly.
  */
-export type AlertEventType = "run.failed" | "schedule.missed" | "queue.depth" | "run.drifted";
+export type AlertEventType =
+  | "run.failed"
+  | "schedule.missed"
+  | "queue.depth"
+  | "run.drifted"
+  | "task.missing";
 
 export type AlertEvent =
   | {
@@ -52,10 +57,24 @@ export type AlertEvent =
       stepIds: string[];
       /** Replay pass that first saw it. */
       pass: number;
-      /** Code version that pass ran on, when it reported one. */
-      version?: string;
-      /** Code version of the pass before it, when it reported one. */
-      previousVersion?: string;
+      /** Code version id that pass ran on, when it reported one. */
+      codeVersion?: string;
+      /**
+       * Code version id the run ran on before its latest version change up
+       * to that pass, when known. Equal to `codeVersion` when the run had
+       * seen only that version.
+       */
+      previousCodeVersion?: string;
+      at: number;
+    }
+  | {
+      type: "task.missing";
+      /** Task whose runs park because nothing deployed serves it. */
+      taskId: string;
+      /** Queue the runs park on, without a shard suffix. */
+      queue: string;
+      /** The run whose park marked the task on that queue shard. */
+      runId: RunId;
       at: number;
     }
   | { type: "test"; at: number };
@@ -90,7 +109,8 @@ export interface AlertRule {
    * Grouping window for a task id and error fingerprint. The first occurrence
    * sends an alert immediately. Later occurrences are combined into one digest
    * when the window closes. Omit this field to send every occurrence.
-   * `run.drifted` groups by task id and drift kind instead.
+   * `run.drifted` groups by task id and drift kind instead, and
+   * `task.missing` by task id.
    *
    * `queue.depth` ignores this field: it fires on the crossing itself and
    * stays quiet until the depth falls back below the threshold.
@@ -154,6 +174,11 @@ export function alertGroupKey(event: AlertEvent): string {
     // throttle turn that into one alert and one digest.
     case "run.drifted":
       return `${event.taskId}:${event.kind}`;
+    // Each queue shard that holds runs of the task says so once, and a task
+    // on a sharded queue, or on several queues, would otherwise alert once
+    // per shard.
+    case "task.missing":
+      return `task.missing:${event.taskId}`;
     case "test":
       return "test";
   }

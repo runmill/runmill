@@ -48,6 +48,14 @@ export interface MemoEntry {
   /** Whether `AbortRunError` stopped retries for this entry. */
   aborted?: boolean;
   createdAt: number;
+  /**
+   * The run's body attempt count when the entry was created: how many times
+   * the body had thrown outside a step by then. A body retry may take a
+   * different path than the attempt before it, so drift is judged only
+   * between entries of the attempt that is running. Absent reads as 0, which
+   * is what every entry an older engine or app wrote was.
+   */
+  bodyAttempt?: number;
 }
 
 /**

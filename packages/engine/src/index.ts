@@ -181,6 +181,7 @@ export type {
   RunmillOptions,
   RunSnapshot,
   RunDriftRecord,
+  RunPendingVersionInfo,
   RunCancelResult,
   RunDestroyResult,
   ReplaySource,
@@ -256,7 +257,6 @@ export {
 export {
   preflightQueues,
   mergePreflightReports,
-  emptyPreflightReport,
   PREFLIGHT_PAGE_DEFAULT,
   PREFLIGHT_PAGE_MAX,
   type PreflightGroup,

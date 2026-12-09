@@ -272,7 +272,7 @@ An app pass reports the app's deployment id when it attaches, and the run
 records it as the code version of that pass, the same way a Worker pass records
 its Worker version. A version from an app has `source: "app"` and names the
 app. The run snapshot's `version.started` and `version.latest`, the trace's
-`meta.version`, and the runs list's version filter all use it.
+`meta.codeVersion`, and the runs list's `codeVersion` filter all use it.
 
 On Vercel the deployment id is `VERCEL_DEPLOYMENT_ID`. Any other host names its
 own build with `RUNMILL_DEPLOYMENT_ID`, such as a git SHA or an image tag. It

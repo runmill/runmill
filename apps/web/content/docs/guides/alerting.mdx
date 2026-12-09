@@ -23,6 +23,7 @@ export const Runmill = createRunmill({
       { on: "schedule.missed", channels: ["ops", "team"] },
       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
       { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
+      { on: "task.missing",    channels: ["ops"], throttle: "1h" },
     ],
   },
 });
@@ -30,7 +31,7 @@ export const Runmill = createRunmill({
 
 ## Events
 
-Four event types exist:
+Five event types exist:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
@@ -44,6 +45,9 @@ Four event types exist:
   through its recorded steps than the pass that recorded them, usually because
   a deploy changed the task under a parked run. See
   [Replay drift](#replay-drift).
+- **`task.missing`.** Fires when runs of a task start parking as
+  `pending-version` on a queue because nothing deployed serves the task. See
+  [Missing tasks](#missing-tasks).
 
 ## Replay drift
 
@@ -52,8 +56,13 @@ Four event types exist:
 ```
 
 The event carries `taskId`, `runId`, `kind` (`"reordered"` or `"missing"`),
-`stepIds` (at most 20), `pass`, and the code version ids on either side of that
-pass as `version` and `previousVersion` when the run recorded them. See
+`stepIds` (at most 20), `pass`, and, when the run recorded them, the code
+version id that pass ran on as `codeVersion` and the one the run ran on before
+its latest version change as `previousCodeVersion`. A finding first seen a few
+passes after a deploy is still blamed on that deploy. The two are equal when
+the run had run on only one version by that pass; then the code did not
+change under it, and the step ids depend on something else, such as the time,
+randomness or an outside read. See
 [Replay drift](/docs/concepts/steps-and-waits#replay-drift) for what each kind
 means and when a pass is not judged.
 
@@ -65,6 +74,26 @@ runs of one task sends one alert and then a digest.
 Delivery is best effort: the finding is stored on the run first, and the
 event is handed to the alert hub without holding the run back. If that handoff
 fails, the run still shows the finding, but no alert is sent for it.
+
+## Missing tasks
+
+```ts
+{ on: "task.missing", channels: ["ops"], throttle: "1h" }
+```
+
+A run whose task the deployed code does not register parks as
+`pending-version` on its queue shard (see
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover)).
+The first time a shard parks a run of a given task, it logs a warning naming
+the task and the queue and emits this event with `taskId`, `queue` (without a
+shard suffix), and the `runId` that parked. Later runs of the same task on
+that shard do not emit it again until the task has been served and goes
+missing once more. A sharded queue emits it once per shard, so throttling
+groups it by task id.
+
+The usual cause is a deploy that removed or renamed a task while runs of it
+were queued or parked, or an app that stopped registering a task. The runs
+resume on their own once a deploy or an app serves the task again.
 
 ## Queue depth
 
@@ -94,7 +123,7 @@ backlog.
 Without `throttle`, Runmill sends every occurrence. With it, Runmill groups
 `run.failed` events by task id and error name, so different error names for the
 same task use separate groups. `run.drifted` events group by task id and drift
-kind.
+kind, and `task.missing` events by task id.
 
 - The first occurrence in a window sends immediately.
 - Later occurrences are combined into one digest when the window closes. The

@@ -155,28 +155,6 @@ describe("drift a deploy causes", () => {
     expect(outcome.drift).toEqual([{ kind: "missing", stepIds: ["$token:approval"], count: 1 }]);
   });
 
-  it("reports a removed waitpoint when the pass does new work and then fails for good", async () => {
-    // The run's only pass over the new code is its last one. A failed pass is
-    // judged once it did new work, or this run would die without the finding.
-    const h = createHarness(
-      async (_p: null, { step, wait }: TaskContext) => {
-        await step.do("prepare", () => "ready");
-        await wait.forToken({ id: "approval" });
-        return "v1";
-      },
-      { payload: null, retry: { maxAttempts: 1 } }
-    );
-    expect((await h.pass()).type).toBe("suspended");
-    h.setRun(async (_p: null, { step }: TaskContext) => {
-      await step.do("prepare", () => "ready");
-      await step.do("charge", () => "charged");
-      throw new Error("boom");
-    });
-    const outcome = await h.pass();
-    expect(outcome.type).toBe("failed");
-    expect(outcome.drift).toEqual([{ kind: "missing", stepIds: ["$token:approval"], count: 1 }]);
-  });
-
   it("reports swapped steps as reordered, and nothing as missing", async () => {
     const h = createHarness(
       async (_p: null, { step, wait }: TaskContext) => {
@@ -354,6 +332,95 @@ describe("runs whose code did not change report no drift", () => {
     expect(outcomes.every((o) => o.drift === undefined)).toBe(true);
   });
 
+  it("a body retry that succeeds without reaching the compensation the failed attempt ran", async () => {
+    let failing = false;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => "a");
+        await wait.for("1h");
+        try {
+          if (failing) throw new Error("upstream 503");
+          await step.do("b", () => "b");
+          await wait.for("1h");
+        } catch (err) {
+          await step.do("compensate", () => "undone");
+          throw err;
+        }
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    await h.pass(); // a, first sleep
+    h.advance("1h");
+    await h.pass(); // b, second sleep
+    failing = true;
+    h.advance("1h");
+    const threw = await h.pass();
+    expect(threw).toMatchObject({ type: "suspended", reason: "run-retry" });
+    expect(h.store.all().map((e) => e.id)).toContain("compensate");
+    failing = false;
+    h.advance("1m");
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect([threw, outcome].flatMap((o) => o.drift ?? [])).toEqual([]);
+  });
+
+  it("a body that branches on ctx.run.attempt on its retry", async () => {
+    let failing = true;
+    const h = createHarness(
+      async (_p: null, { step, wait, run }: TaskContext) => {
+        if (run.attempt > 1) await step.do("cleanup", () => "cleaned");
+        await step.do("a", () => "a");
+        if (failing) {
+          failing = false;
+          throw new Error("transient");
+        }
+        await step.do("b", () => "b");
+        await wait.for("1h");
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    const outcomes: ReplayOutcome[] = [await h.pass()]; // a, then throws
+    expect(outcomes[0]).toMatchObject({ type: "suspended", reason: "run-retry" });
+    h.advance("1m");
+    outcomes.push(await h.pass()); // cleanup, a moves to position 1, b, sleep
+    h.advance("1h");
+    outcomes.push(await h.pass());
+    expect(outcomes[2]?.type).toBe("completed");
+    expect(outcomes.flatMap((o) => o.drift ?? [])).toEqual([]);
+  });
+
+  it("a transient failure with compensation, through its last attempt", async () => {
+    let failing = false;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => "a");
+        await wait.for("1h");
+        try {
+          if (failing) throw new Error("upstream 503");
+          await step.do("b", () => "b");
+          await wait.for("1h");
+        } catch (err) {
+          await step.do("compensate", () => "undone");
+          throw err;
+        }
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 2, minDelay: "1s" } }
+    );
+    await h.pass();
+    h.advance("1h");
+    await h.pass(); // b, second sleep
+    failing = true;
+    h.advance("1h");
+    const outcomes: ReplayOutcome[] = [await h.pass()]; // compensate, throws, retries
+    h.advance("1m");
+    outcomes.push(await h.pass()); // throws again, fails
+    expect(outcomes.map((o) => o.type)).toEqual(["suspended", "failed"]);
+    expect(outcomes.flatMap((o) => o.drift ?? [])).toEqual([]);
+  });
+
   it("a timed-out waitpoint caught by a compensating step", async () => {
     const h = createHarness(
       async (_p: null, { step, wait }: TaskContext) => {
@@ -503,6 +570,107 @@ describe("runs whose code did not change report no drift", () => {
     detach = false;
     expect((await d.pass()).type).toBe("completed");
     expect(d.drift()).toEqual([]);
+  });
+});
+
+describe("drift across body attempts", () => {
+  it("is reported for a removal within one attempt", async () => {
+    let failing = true;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        if (failing) {
+          failing = false;
+          throw new Error("transient");
+        }
+        await step.do("x", () => "x");
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    expect((await h.pass()).type).toBe("suspended"); // throws, retries
+    h.advance("1m");
+    expect((await h.pass()).type).toBe("suspended"); // attempt 2 records x and the sleep
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await wait.for("1h");
+      await step.do("y", () => "y");
+      return "v2";
+    });
+    h.advance("1h");
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(finding(outcome, "missing")?.stepIds).toEqual(["x"]);
+  });
+
+  it("is not reported for a removal only an earlier attempt's entries could reveal", async () => {
+    // The accepted blind spot: entries an earlier body attempt recorded are
+    // never judged, because a retry may take another path on purpose. A step
+    // a deploy removed that only the first attempt reached goes unreported.
+    let failing = false;
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => "a");
+        await wait.for("1h");
+        if (failing) throw new Error("transient");
+        return "v1";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    await h.pass(); // a, sleep
+    failing = true;
+    h.advance("1h");
+    expect((await h.pass())).toMatchObject({ type: "suspended", reason: "run-retry" });
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await wait.for("1h");
+      await step.do("c", () => "c");
+      return "v2";
+    });
+    h.advance("1m");
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(h.output(outcome)).toBe("v2");
+    expect(outcome.drift).toBeUndefined();
+  });
+
+  it("records the body attempt on every entry", async () => {
+    let failing = true;
+    const h = createHarness(
+      async (_p: null, { step }: TaskContext) => {
+        await step.do("first", () => 1);
+        if (failing) {
+          failing = false;
+          throw new Error("transient");
+        }
+        await step.do("second", () => 2);
+        return "done";
+      },
+      { payload: null, retry: { maxAttempts: 3, minDelay: "1s" } }
+    );
+    await h.settle();
+    const byId = Object.fromEntries(h.store.all().map((e) => [e.id, e.bodyAttempt]));
+    expect(byId).toEqual({ first: 0, second: 1 });
+  });
+
+  it("is not reported on a pass that fails for good, even after new work", async () => {
+    // A pass that ended because the body threw is never judged for skipped
+    // entries. A removed waitpoint the run dies on goes unreported.
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("prepare", () => "ready");
+        await wait.forToken({ id: "approval" });
+        return "v1";
+      },
+      { payload: null, retry: { maxAttempts: 1 } }
+    );
+    expect((await h.pass()).type).toBe("suspended");
+    h.setRun(async (_p: null, { step }: TaskContext) => {
+      await step.do("prepare", () => "ready");
+      await step.do("charge", () => "charged");
+      throw new Error("boom");
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("failed");
+    expect(outcome.drift).toBeUndefined();
   });
 });
 
@@ -938,7 +1106,10 @@ describe("missing judged around concurrent branches", () => {
     await delay(20);
   });
 
-  it("still reports a step removed ahead of a concurrent section when the run dies inside it", async () => {
+  it("reports a step removed ahead of a concurrent section as a reorder when the run dies inside it", async () => {
+    // The pass that fails is not judged for skipped entries, but order is
+    // judged entry by entry as the pass meets them, so the removal of
+    // "audit" still shows: "x" moved up a position.
     const h = createHarness(
       async (_p: null, { step, wait }: TaskContext) => {
         await step.do("prepare", () => 1);
@@ -966,7 +1137,8 @@ describe("missing judged around concurrent branches", () => {
     });
     const outcome = await h.pass();
     expect(outcome.type).toBe("failed");
-    expect(finding(outcome, "missing")?.stepIds).toEqual(["audit"]);
+    expect(finding(outcome, "missing")).toBeUndefined();
+    expect(finding(outcome, "reordered")?.stepIds).toEqual(["$token:x"]);
   });
 
   it("is still judged when the run completes", async () => {

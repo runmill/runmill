@@ -12,6 +12,7 @@ import type {
   MemoEntry,
   RunCodeVersions,
   RunDriftRecord,
+  RunPendingVersionInfo,
   RunStatus,
   SerializedError,
 } from "@runmill/engine";
@@ -36,6 +37,11 @@ export interface PublicRun<O = unknown> {
   version?: RunCodeVersions;
   /** Replay drift findings, oldest first. Absent when no pass drifted. */
   drift?: RunDriftRecord[];
+  /**
+   * Since when a `pending-version` run has waited for its task to be served
+   * again. Absent for every other status.
+   */
+  pendingVersion?: RunPendingVersionInfo;
 }
 
 export interface RunSubscriptionState<O = unknown> {
@@ -111,6 +117,7 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     replayOf?: RunId;
     version?: RunCodeVersions;
     drift?: RunDriftRecord[];
+    pendingVersion?: RunPendingVersionInfo;
   };
   const metadata: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(snap.metadata ?? {})) metadata[k] = tryParse(v);
@@ -127,6 +134,7 @@ export function decodeRun<O>(raw: unknown): PublicRun<O> {
     // Plain JSON on the wire, so they pass through as they are.
     ...(snap.version === undefined ? {} : { version: snap.version }),
     ...(snap.drift === undefined ? {} : { drift: snap.drift }),
+    ...(snap.pendingVersion === undefined ? {} : { pendingVersion: snap.pendingVersion }),
   };
 }
 

@@ -813,8 +813,10 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       // 2. What drift a replay pass observed: the task's code changing shape
       //    under a run that was already in flight. A finding is recorded once,
       //    on the pass that first saw it, with the version that pass ran on
-      //    and the version the pass before it ran on, so a deploy between them
-      //    reads as the cause and identical versions read as code that is not
+      //    and the version in effect before the run's latest version change
+      //    up to that pass, so a deploy reads as the cause even when the
+      //    finding surfaced a few passes after it, and identical versions
+      //    (a run that had seen one version) read as code that is not
       //    deterministic. Later passes that see the same finding again only
       //    move `last_pass`. The engine stops adding findings past a small cap,
       //    so a run whose code keeps changing cannot grow this without bound.
@@ -841,7 +843,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 24,
-    describe: "the code version tag, pending-version recovery and the queue directory",
+    describe: "the code version tag, pending-version recovery, the queue directory and memo body attempts",
     up: (sql) => {
       // 1. The tag a Worker deploy set with `--tag`, next to the version id
       //    the row already carries, so the runs list can name a run's code the
@@ -879,6 +881,11 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
           shard_key TEXT PRIMARY KEY,
           added_at INTEGER NOT NULL
         )`);
+      // 5. The body attempt each memo entry was created on. A body retry may
+      //    take another path than the attempt before it, so drift compares
+      //    only entries of the attempt that is running. Entries written
+      //    before v24 hold NULL, which reads as the first attempt.
+      sql.exec(`ALTER TABLE memo ADD COLUMN body_attempt INTEGER`);
     },
   },
 ];
@@ -923,8 +930,8 @@ export class SqliteMemoStore implements MemoStore {
 
   put(e: MemoEntry): void {
     this.sql.exec(
-      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          status = excluded.status,
          attempts = excluded.attempts,
@@ -943,7 +950,8 @@ export class SqliteMemoStore implements MemoStore {
       e.resumeAt ?? null,
       e.tokenId ?? null,
       e.aborted ? 1 : 0,
-      e.createdAt
+      e.createdAt,
+      e.bodyAttempt ?? null
     );
   }
 }
@@ -962,5 +970,8 @@ function rowToEntry(row: Record<string, unknown>): MemoEntry {
     tokenId: row.token_id === null ? undefined : String(row.token_id),
     aborted: !!row.aborted,
     createdAt: Number(row.created_at),
+    ...(row.body_attempt === null || row.body_attempt === undefined
+      ? {}
+      : { bodyAttempt: Number(row.body_attempt) }),
   };
 }

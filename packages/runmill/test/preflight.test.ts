@@ -122,6 +122,13 @@ describe("GET /api/preflight", () => {
     expect(none.flatMap((p) => p.tasks)).toEqual([]);
   });
 
+  it("says which requested task ids the deployment serves, so a typo is not read as no runs", async () => {
+    const pages = await preflight(["onboarding-drip", "onboarding-dirp"]);
+    for (const p of pages) expect(p.knownTasks).toEqual(["onboarding-drip"]);
+    // Without a filter there is nothing to look up.
+    expect((await page("?limit=3")).knownTasks).toBeUndefined();
+  });
+
   it("reaches runs on a queue no configuration names, through the queue directory", async () => {
     // A task this deployment removed, on its own default queue: neither is in
     // the Worker's config any more, which is where its runs wait.
@@ -131,6 +138,8 @@ describe("GET /api/preflight", () => {
     expect(found).toHaveLength(1);
     // It was dispatched, so it is in flight, though it never ran a step.
     expect(found[0]).toMatchObject({ inFlight: 1, notStarted: 0, pendingVersion: 1 });
+    // Nothing serves it any more, and it still has runs: a task draining.
+    expect((await preflight(["retired-task"]))[0]!.knownTasks).toEqual([]);
     await api(`/api/runs/${runId}/cancel`, { method: "POST" });
   });
 });

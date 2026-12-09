@@ -4,6 +4,8 @@
  * `trace-tree.mjs` is.
  */
 
+import { versionCell } from "./runs-list.mjs";
+
 /** A wait as days, hours, and minutes: `3d4h`, `5h12m`, `40m`. */
 export function formatWait(ms) {
   if (!Number.isFinite(ms)) return "-";
@@ -43,9 +45,10 @@ function longestWait(task, checkedAt) {
   return timed ?? open ?? "-";
 }
 
+/** A version the way `runmill runs` shows one: the tag, else a short id. `--json` has the full id. */
 function versionLabel(v) {
-  if (v.version === undefined) return "(not reported)";
-  return v.tag ? `${v.version} (${v.tag})` : v.version;
+  if (v.codeVersion === undefined) return "(not reported)";
+  return versionCell(v);
 }
 
 /**
@@ -86,7 +89,7 @@ export function mergePreflightPages(pages) {
         task.oldestOpenWaitAt = Math.min(task.oldestOpenWaitAt ?? t.oldestOpenWaitAt, t.oldestOpenWaitAt);
       }
       for (const v of t.versions) {
-        const same = task.versions.find((e) => e.version === v.version && e.tag === v.tag);
+        const same = task.versions.find((e) => e.codeVersion === v.codeVersion && e.codeTag === v.codeTag);
         if (same) {
           same.runs += v.runs;
           same.drifted += v.drifted;
@@ -98,7 +101,7 @@ export function mergePreflightPages(pages) {
   }
   const tasks = [...byTask.values()];
   for (const task of tasks) {
-    task.versions.sort((a, b) => b.runs - a.runs || (a.version ?? "").localeCompare(b.version ?? ""));
+    task.versions.sort((a, b) => b.runs - a.runs || (a.codeVersion ?? "").localeCompare(b.codeVersion ?? ""));
   }
   tasks.sort((a, b) => b.inFlight - a.inFlight || b.notStarted - a.notStarted || a.taskId.localeCompare(b.taskId));
   const sum = (key) => tasks.reduce((n, t) => n + t[key], 0);
@@ -110,8 +113,23 @@ export function mergePreflightPages(pages) {
     totals: { inFlight: sum("inFlight"), drifted: sum("drifted"), notStarted: sum("notStarted") },
     shards: pages.reduce((n, p) => n + p.shards, 0),
   };
+  const known = pages.filter((p) => p.knownTasks !== undefined);
+  if (known.length > 0) merged.knownTasks = [...new Set(known.flatMap((p) => p.knownTasks))].sort();
   if (last.next !== undefined) merged.next = last.next;
   return merged;
+}
+
+/**
+ * Requested task ids the deployment does not serve and that have no runs:
+ * almost always a misspelled id, for which the check counted nothing. A task
+ * that was removed but still has runs is not here; that is a task draining.
+ * Empty when the server did not say which tasks it knows.
+ */
+export function unknownTasks(report, requested) {
+  if (report.knownTasks === undefined) return [];
+  const known = new Set(report.knownTasks);
+  const withRuns = new Set(report.tasks.filter((t) => t.inFlight + t.notStarted > 0).map((t) => t.taskId));
+  return [...new Set(requested)].filter((id) => !known.has(id) && !withRuns.has(id));
 }
 
 /**

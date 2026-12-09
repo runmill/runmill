@@ -161,6 +161,11 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return concurrent ? UNORDERED_SEQ + mySeq : mySeq;
   }
 
+  /** Whether the body attempt this pass runs recorded `entry`. */
+  function ofThisAttempt(entry: MemoEntry): boolean {
+    return (entry.bodyAttempt ?? 0) === runAttempts;
+  }
+
   /** Count an operation as outstanding until its promise settles. */
   function track<T>(p: Promise<T>): Promise<T> {
     outstanding += 1;
@@ -213,6 +218,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       persist(entry);
       return;
     }
+    // An earlier body attempt may have taken another path to this entry,
+    // so its position says nothing about this attempt's code.
+    if (!ofThisAttempt(entry)) return;
     // Order is only a property of the code along one chain of operations:
     // this pass's, up to its first concurrent operation, and the recording
     // pass's, which marked the entry if it was past its own.
@@ -391,6 +399,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       status: "pending",
       attempts: 0,
       createdAt: now(),
+      bodyAttempt: runAttempts,
     };
     encountered.add(key);
     entries.set(key, entry);
@@ -458,6 +467,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       attempts: 0,
       resumeAt,
       createdAt: now(),
+      bodyAttempt: runAttempts,
     };
     encountered.add(key);
     progressed = true;
@@ -515,6 +525,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       tokenId: tokenOpts.id ?? key,
       resumeAt: tokenOpts.timeout !== undefined ? now() + parseDuration(tokenOpts.timeout) : undefined,
       createdAt: now(),
+      bodyAttempt: runAttempts,
     };
     encountered.add(key);
     progressed = true;
@@ -543,6 +554,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       attempts: 0,
       tokenId: `$child:${childRunId}`,
       createdAt: now(),
+      bodyAttempt: runAttempts,
     };
     encountered.add(key);
     persist(entry);
@@ -570,6 +582,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       attempts: 0,
       tokenId: `$batch:${batchId}`,
       createdAt: now(),
+      bodyAttempt: runAttempts,
     };
     encountered.add(key);
     persist(entry);
@@ -1011,33 +1024,35 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * through everything earlier passes did. A pass that got past the frontier,
    * by doing new work or by completing, and still left recorded entries
    * behind took a path the recorded passes did not. That is the only
-   * judgement made here, and it is withheld from every pass that stopped
-   * short for its own reasons:
+   * judgement made here, and these rules decide which passes and which
+   * entries it covers:
    *
+   * - Only entries the running body attempt recorded are judged, here and
+   *   for order. A body attempt ends when the body throws outside a step,
+   *   and the retry may take another path on purpose: it can branch on
+   *   `ctx.run.attempt`, or skip the error handling the attempt before it
+   *   ran. Entries an earlier attempt recorded keep their results, and are
+   *   never evidence that the code changed. The cost is a blind spot: a step
+   *   a deploy removed that only an earlier attempt recorded is not reported.
+   * - A pass that ended because the body threw, whether it retries the body
+   *   or fails the run, is not judged. The body stopped where the error took
+   *   it, and code that catches an error and does something new about it
+   *   before rethrowing is not a change of shape. A step a deploy removed
+   *   ahead of recorded work still shows on such a pass, as a reorder: order
+   *   is judged entry by entry as the pass meets them.
    * - A pass that parks on, or retries, a wait or step it already recorded is
    *   still behind the frontier. Whatever it has not reached yet, it reaches
    *   on a later pass.
-   * - A failed pass or a body retry that did no new work ended early because
-   *   something threw. A transient error outside a step is not a change of
-   *   shape, and a run that fails on its last attempt must not read as
-   *   drifted because of it. One that did new work first is judged like any
-   *   other: it was already past the frontier when it threw, and a run that
-   *   dies on its first pass over changed code has no later pass to report it.
-   *   The run object drops that finding again when no deploy happened.
    * - A detach is a host asking the pass to stop, not the body deciding to.
    * - Concurrent branches do not reach the frontier together. A pass that
    *   parked while the engine turned away another branch's next operation
    *   may have left that branch short of entries it records on every pass.
    * - An entry recorded while the body ran operations concurrently belongs
-   *   to a branch, and a pass that parks or throws can end while that branch
-   *   is still on its way there. The branch may be inside something the
-   *   engine cannot see, such as a `fetch` outside a step, so there is no
-   *   call to turn away and the pass can look sequential. Only the pass that
-   *   completes has seen every branch through, so only it judges those
-   *   entries. Entries recorded one at a time, ahead of any concurrent
-   *   section, are judged on every pass that got past the frontier, which is
-   *   how a run that dies inside a concurrent section still reports a step a
-   *   deploy removed before it.
+   *   to a branch, and a pass that parks can end while that branch is still
+   *   on its way there. The branch may be inside something the engine cannot
+   *   see, such as a `fetch` outside a step, so there is no call to turn
+   *   away and the pass can look sequential. Only the pass that completes has
+   *   seen every branch through, so only it judges those entries.
    *
    * Child-completion and batch tokens are created as a side effect of the
    * `$spawn` step that starts the children, not by a call in the body, and a
@@ -1047,14 +1062,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * operations. Otherwise the `$spawn` entry stands for them.
    */
   function missingEntries(o: ReplayOutcome): MemoEntry[] {
-    if (o.type === "suspended" && o.reason === "detach") return [];
-    if (o.type !== "completed" && !progressed) return [];
-    if (o.type === "suspended" && o.reason !== "run-retry" && cutOff) return [];
+    if (o.type === "failed") return [];
+    if (o.type === "suspended" && (o.reason === "run-retry" || o.reason === "detach")) return [];
+    if (o.type === "suspended" && (!progressed || cutOff)) return [];
     const out: MemoEntry[] = [];
     for (const key of recorded) {
       if (encountered.has(key)) continue;
       const e = entries.get(key);
-      if (e === undefined) continue;
+      if (e === undefined || !ofThisAttempt(e)) continue;
       if (o.type !== "completed" && e.seq >= UNORDERED_SEQ) continue;
       if (isSpawnedWait(e) && (concurrent || cutOff || !spawnedWaits.has(key))) continue;
       out.push(e);

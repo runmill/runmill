@@ -12,6 +12,7 @@
  *       { on: "schedule.missed", channels: ["ops", "team"] },
  *       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
  *       { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
+ *       { on: "task.missing",    channels: ["ops"], throttle: "1h" },
  *     ],
  *   }
  *
@@ -89,12 +90,16 @@ export function formatAlertText(delivery: AlertDelivery): string {
         e.kind === "missing"
           ? `no longer reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")}`
           : `reaches ${e.stepIds.map((id) => `"${id}"`).join(", ")} in a different order`;
+      // The engine names the version before the run's latest change up to
+      // this pass, so the two match only when the run had seen one version.
       const versions =
-        e.version !== undefined && e.previousVersion !== undefined && e.version !== e.previousVersion
-          ? ` after the code changed from ${e.previousVersion} to ${e.version}`
-          : e.version !== undefined
-            ? ` on version ${e.version}`
-            : "";
+        e.codeVersion !== undefined && e.previousCodeVersion !== undefined && e.codeVersion !== e.previousCodeVersion
+          ? ` after the code changed from ${e.previousCodeVersion} to ${e.codeVersion}`
+          : e.codeVersion !== undefined && e.codeVersion === e.previousCodeVersion
+            ? ` on version ${e.codeVersion}, the only code this run had run on: look for a step id or branch that depends on time, randomness, or an outside read`
+            : e.codeVersion !== undefined
+              ? ` on version ${e.codeVersion}`
+              : "";
       if (delivery.kind === "digest") {
         const window = humanDuration(delivery.windowMs ?? 0);
         return (
@@ -103,6 +108,19 @@ export function formatAlertText(delivery: AlertDelivery): string {
         );
       }
       return `${prefix} replay drift: "${e.taskId}" ${what}${versions}. Pass ${e.pass} of run ${e.runId}.`;
+    }
+    case "task.missing": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} "${e.taskId}" went missing on ${delivery.count} more queue shard(s) in the last ${window} ` +
+          `(latest: queue "${e.queue}")`
+        );
+      }
+      return (
+        `${prefix} runs of "${e.taskId}" on queue "${e.queue}" are parked as pending-version: ` +
+        `nothing deployed serves the task. They resume when a deploy or an app serves it again.`
+      );
     }
     case "test":
       return `${prefix} test alert. Delivery succeeded.`;

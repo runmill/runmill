@@ -198,14 +198,14 @@ describe("the pre-deploy check", () => {
 
     const sleeping = byTask.get(sleeperId)!;
     expect(sleeping).toMatchObject({ inFlight: 2, waiting: 2, running: 0, drifted: 0, openWaits: 0, notStarted: 1 });
-    expect(sleeping.versions).toEqual([{ version: "v1", tag: "release-1", runs: 2, drifted: 0 }]);
+    expect(sleeping.versions).toEqual([{ codeVersion: "v1", codeTag: "release-1", runs: 2, drifted: 0 }]);
     // An hour out, give or take the time the test took.
     expect(sleeping.lastResumeAt! - report.checkedAt).toBeGreaterThan(HOUR - 60_000);
     expect(sleeping.lastResumeAt! - report.checkedAt).toBeLessThanOrEqual(HOUR);
 
     const drifted = byTask.get("drift-shape")!;
     expect(drifted).toMatchObject({ inFlight: 1, drifted: 1 });
-    expect(drifted.versions).toEqual([{ version: "v2", runs: 1, drifted: 1 }]);
+    expect(drifted.versions).toEqual([{ codeVersion: "v2", runs: 1, drifted: 1 }]);
 
     // A token with no timeout has no end, so it is reported by how long it
     // has already waited.
@@ -214,7 +214,7 @@ describe("the pre-deploy check", () => {
     expect(tokens.lastResumeAt).toBeUndefined();
     expect(report.checkedAt - tokens.oldestOpenWaitAt!).toBeGreaterThanOrEqual(0);
     expect(report.checkedAt - tokens.oldestOpenWaitAt!).toBeLessThan(60_000);
-    expect(tokens.versions).toEqual([{ version: "v2", runs: 1, drifted: 0 }]);
+    expect(tokens.versions).toEqual([{ codeVersion: "v2", runs: 1, drifted: 0 }]);
 
     const ghosts = byTask.get(`pf-ghost-${uniq}`)!;
     expect(ghosts).toMatchObject({ inFlight: 1, notStarted: 0, pendingVersion: 1 });
@@ -314,6 +314,33 @@ describe("the pre-deploy check", () => {
     // Its next dispatch, here its alarm, joins it. No enqueue is involved.
     await queue("legacy").advanceClock(0);
     expect(await listed()).toContain("legacy");
+  });
+
+  it("enrols a shard that held only untimed waits through the upgrade when a check reads it", async () => {
+    const runId = await trigger(tokenId, { token: `pf-wait-${uniq}` }, { queue: "untimed" });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // The release that parks the item dispatches too; let it land first.
+    await until(
+      () =>
+        runInDurableObject(queue("untimed") as unknown as DurableObjectStub, async (_instance, state) =>
+          state.storage.sql.exec(`SELECT state FROM queue_item`).toArray().map((r) => String(r.state))
+        ),
+      (states) => states.length === 1 && states[0] === "parked",
+      "the item parked"
+    );
+    // Upgraded from v22 with nothing timed to wake it: no dispatch is coming.
+    await runInDurableObject(queue("untimed") as unknown as DurableObjectStub, async (_instance, state) => {
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'queue_dir'`);
+    });
+    await runInDurableObject(stub<DurableObjectStub>(queueDirDOName(testEnv)), async (_instance, state) => {
+      state.storage.sql.exec(`DELETE FROM queue_dir WHERE shard_key = 'untimed'`);
+    });
+    expect(await listed()).not.toContain("untimed");
+    // The first check reads it because its queue is configured, and it joins
+    // then, so a later check still finds it once the queue is not.
+    const report = await preflightQueues(ns(), { env: testEnv, shardKeys: ["untimed"] });
+    expect(report.tasks[0]).toMatchObject({ taskId: tokenId, inFlight: 1 });
+    expect(await listed()).toContain("untimed");
   });
 
   it("admits a trigger while the queue directory is down, and joins once it answers", async () => {

@@ -11,7 +11,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
-import { formatPreflight, formatWait, mergePreflightPages } from "../bin/preflight-report.mjs";
+import { formatPreflight, formatWait, mergePreflightPages, unknownTasks } from "../bin/preflight-report.mjs";
 // Bun runs the engine's TypeScript directly; the module imports nothing that
 // needs a Worker.
 import { mergePreflightReports, type PreflightReport } from "../../engine/src/read/preflight";
@@ -31,7 +31,8 @@ const parked = {
       pendingVersion: 1,
       drifted: 2,
       versions: [
-        { version: "8f2a1c0e", tag: "v41", runs: 10, drifted: 2 },
+        { codeVersion: "8f2a1c0e-4b7d-4c1e-9a3b-2d6f1e0c5a7b", codeTag: "v41", runs: 7, drifted: 2 },
+        { codeVersion: "3c9d2b1a-0e4f-4a5b-8c6d-7e8f9a0b1c2d", runs: 3, drifted: 0 },
         { runs: 2, drifted: 0 },
       ],
       lastResumeAt: checkedAt + (3 * 24 + 4) * 3_600_000,
@@ -84,8 +85,11 @@ describe("formatPreflight", () => {
     expect(lines.some((l) => l.startsWith("import-csv "))).toBe(false);
     const versions = lines.indexOf("") + 1;
     expect(lines[versions]).toMatch(/^task\s+last ran on\s+runs\s+drifted$/);
-    expect(lines[versions + 1]).toMatch(/^send-receipt\s+8f2a1c0e \(v41\)\s+10\s+2$/);
-    expect(lines[versions + 2]).toMatch(/^send-receipt\s+\(not reported\)\s+2\s+0$/);
+    // A version reads the way `runmill runs` shows it: the tag, else a short
+    // id. `--json` carries the full id.
+    expect(lines[versions + 1]).toMatch(/^send-receipt\s+v41\s+7\s+2$/);
+    expect(lines[versions + 2]).toMatch(/^send-receipt\s+3c9d2b1a\s+3\s+0$/);
+    expect(lines[versions + 3]).toMatch(/^send-receipt\s+\(not reported\)\s+2\s+0$/);
     expect(lines.join("\n")).toContain("not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 4, import-csv 3");
     expect(lines.at(-1)).toBe("checked 6 queue shards in production");
   });
@@ -130,7 +134,7 @@ describe("mergePreflightPages", () => {
           running: 1,
           drifted: 1,
           notStarted: 1,
-          versions: [{ version: "v1", runs: 3, drifted: 1 }],
+          versions: [{ codeVersion: "v1", runs: 3, drifted: 1 }],
           lastResumeAt: 100,
           openWaits: 1,
           oldestOpenWaitAt: 5,
@@ -147,8 +151,8 @@ describe("mergePreflightPages", () => {
           inFlight: 2,
           pendingVersion: 2,
           versions: [
-            { version: "v2", runs: 1, drifted: 0 },
-            { version: "v1", runs: 1, drifted: 0 },
+            { codeVersion: "v2", runs: 1, drifted: 0 },
+            { codeVersion: "v1", runs: 1, drifted: 0 },
           ],
           lastResumeAt: 50,
           openWaits: 0,
@@ -172,8 +176,8 @@ describe("mergePreflightPages", () => {
       pendingVersion: 2,
       drifted: 1,
       versions: [
-        { version: "v1", runs: 4, drifted: 1 },
-        { version: "v2", runs: 1, drifted: 0 },
+        { codeVersion: "v1", runs: 4, drifted: 1 },
+        { codeVersion: "v2", runs: 1, drifted: 0 },
       ],
       lastResumeAt: 100,
       openWaits: 1,
@@ -200,13 +204,14 @@ describe("mergePreflightPages", () => {
       notStarted: 0,
       ...over,
     });
-    const report = (checkedAt: number, shards: number, tasks: unknown[], next?: string) => ({
+    const report = (checkedAt: number, shards: number, tasks: unknown[], next?: string, knownTasks?: string[]) => ({
       env: "production",
       checkedAt,
       shards,
       tasks,
       totals: { inFlight: 0, drifted: 0, notStarted: 0 },
       ...(next === undefined ? {} : { next }),
+      ...(knownTasks === undefined ? {} : { knownTasks }),
     });
     const pages = [
       report(30, 40, [
@@ -216,7 +221,7 @@ describe("mergePreflightPages", () => {
           pendingVersion: 1,
           drifted: 1,
           versions: [
-            { version: "v1", tag: "r1", runs: 3, drifted: 1 },
+            { codeVersion: "v1", codeTag: "r1", runs: 3, drifted: 1 },
             { runs: 1, drifted: 0 },
           ],
           lastResumeAt: 500,
@@ -225,24 +230,24 @@ describe("mergePreflightPages", () => {
           notStarted: 2,
         }),
         task("import-csv", { notStarted: 7 }),
-      ], "orders#3"),
+      ], "orders#3", ["send-receipt", "import-csv"]),
       report(10, 40, [
         task("send-receipt", {
           inFlight: 2,
           running: 2,
           versions: [
-            { version: "v1", runs: 1, drifted: 0 },
-            { version: "v1", tag: "r1", runs: 1, drifted: 0 },
+            { codeVersion: "v1", runs: 1, drifted: 0 },
+            { codeVersion: "v1", codeTag: "r1", runs: 1, drifted: 0 },
           ],
           lastResumeAt: 900,
         }),
-        task("nightly", { inFlight: 4, waiting: 4, versions: [{ version: "v2", runs: 4, drifted: 0 }], openWaits: 1, oldestOpenWaitAt: 3 }),
-      ], "orders#7"),
+        task("nightly", { inFlight: 4, waiting: 4, versions: [{ codeVersion: "v2", runs: 4, drifted: 0 }], openWaits: 1, oldestOpenWaitAt: 3 }),
+      ], "orders#7", ["import-csv", "send-receipt"]),
       report(20, 5, [
         task("import-csv", { inFlight: 1, pendingVersion: 1, versions: [{ runs: 1, drifted: 0 }] }),
         // Ties import-csv on runs in flight, so the order falls to the runs
         // not started and then to the id.
-        task("digest", { inFlight: 1, waiting: 1, versions: [{ version: "v2", runs: 1, drifted: 0 }], notStarted: 3 }),
+        task("digest", { inFlight: 1, waiting: 1, versions: [{ codeVersion: "v2", runs: 1, drifted: 0 }], notStarted: 3 }),
       ]),
       report(25, 0, []),
     ];
@@ -258,6 +263,23 @@ describe("mergePreflightPages", () => {
       const engine = mergePreflightReports(structuredClone(ordered) as PreflightReport[]);
       expect(cli).toEqual(engine);
     }
+  });
+});
+
+describe("unknownTasks", () => {
+  const known = (knownTasks: string[] | undefined, tasks = parked.tasks) => ({
+    ...parked,
+    tasks,
+    ...(knownTasks === undefined ? {} : { knownTasks }),
+  });
+  it("names a requested id nothing serves and no run holds", () => {
+    expect(unknownTasks(known(["send-receipt"]), ["send-receipt", "send-reciept"])).toEqual(["send-reciept"]);
+  });
+  it("leaves out a removed task whose runs are draining", () => {
+    expect(unknownTasks(known([]), ["send-receipt", "import-csv"])).toEqual([]);
+  });
+  it("says nothing when the server did not report what it knows", () => {
+    expect(unknownTasks(known(undefined), ["send-reciept"])).toEqual([]);
   });
 });
 
@@ -360,6 +382,28 @@ describe("runmill preflight", () => {
     expect((await authed("--fail-on-runs")).code).toBe(0);
     answer(empty);
     expect((await authed("--fail-on-runs")).code).toBe(0);
+  });
+
+  it("warns about a misspelled task id, and fails the gate on it", async () => {
+    answer({ ...empty, knownTasks: [] });
+    const warned = await authed("--task", "send-reciept");
+    expect(warned.code).toBe(0);
+    expect(warned.stdout).toContain("no runs in flight for send-reciept");
+    expect(warned.stderr).toContain('no deployed task or app serves "send-reciept"');
+    const gated = await authed("--task", "send-reciept", "--fail-on-runs");
+    expect(gated.code).toBe(1);
+    // A known task with no runs passes, as before.
+    answer({ ...empty, knownTasks: ["send-receipt"] });
+    const fine = await authed("--task", "send-receipt", "--fail-on-runs");
+    expect(fine.code).toBe(0);
+    expect(fine.stderr).toBe("");
+  });
+
+  it("treats a removed task that still has runs as draining, not as a typo", async () => {
+    answer({ ...parked, knownTasks: [] });
+    const out = await authed("--task", "send-receipt", "--fail-on-runs");
+    expect(out.code).toBe(2);
+    expect(out.stderr).not.toContain("no deployed task");
   });
 
   it("prints the whole report as JSON with --json, and still gates", async () => {

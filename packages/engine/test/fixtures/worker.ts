@@ -117,6 +117,22 @@ const compensatingBody = async (payload: { key: string }, { step, wait }: TaskCo
 };
 
 /**
+ * `v1` records "a", "b" and "c", and "c" needs three tries, so the run sits in
+ * "c"'s retry backoff for two passes. `v2` dropped "a". The first pass on
+ * `v2` retries "c" without getting past it, so it can only see the reorder;
+ * the pass after it is the first to see "a" is gone.
+ */
+const lateBody = async (payload: { key: string }, { step }: TaskContext) => {
+  if ((deployedShape.get(payload.key) ?? "v1") === "v1") await step.do("a", () => "a");
+  await step.do("b", () => "b");
+  await step.do("c", { retry: { maxAttempts: 5, minDelay: "1s", backoff: "fixed" } }, ({ attempt }) => {
+    if (attempt < 3) throw new Error(`c attempt ${attempt}`);
+    return "c";
+  });
+  return "done";
+};
+
+/**
  * Which of three shapes `drift-overlap` runs, by payload key. Shape 2 drops
  * "a" and "b"; shape 3 brings "b" back, so it skips a subset of what shape 2
  * skipped.
@@ -142,6 +158,7 @@ const overlapBody = async (payload: { key: string }, { step, wait }: TaskContext
 export const registry: TaskRegistry = {
   "drift-shape": { id: "drift-shape", run: shapedBody },
   "drift-overlap": { id: "drift-overlap", run: overlapBody },
+  "drift-late": { id: "drift-late", run: lateBody },
   "compensate-fail": { id: "compensate-fail", retry: { maxAttempts: 1 }, run: compensatingBody },
   "compensate-retry": {
     id: "compensate-retry",
@@ -923,13 +940,19 @@ export const TestRunmillDestroy = defineRunmill(registry, {
  * own. The queue shard's check ladder is on the queue's clock and minutes
  * long, so no check fires by itself during a test: a test steps it with
  * `advanceClock` on the queue. `solo` admits one run at a time; `keyed`
- * admits one per concurrency key.
+ * admits one per concurrency key; `metered` spends one rate token an hour.
  */
 export const TestRunmillPending = defineRunmill(registry, {
   binding: "RUNMILL_PENDING",
   leaseTimeoutMs: 1_000,
-  queues: { solo: { concurrency: 1 }, keyed: { concurrency: 1 }, spare: { concurrency: 4 } },
-  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 240_000 },
+  queues: {
+    solo: { concurrency: 1 },
+    keyed: { concurrency: 1 },
+    spare: { concurrency: 4 },
+    // One fresh admission an hour, on the queue's clock.
+    metered: { concurrency: 4, rateLimit: { max: 1, per: 3_600_000 } },
+  },
+  pendingVersion: { firstCheck: "1m", maxCheck: "4m" },
 });
 
 /**
@@ -1026,6 +1049,7 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "queue.depth", channels: ["flaky"], queue: "outboxq", threshold: 1 },
       { on: "queue.depth", channels: ["broken"], queue: "deadq", threshold: 1 },
       { on: "run.drifted", channels: ["ops"], throttle: "400ms" },
+      { on: "task.missing", channels: ["ops"], throttle: "400ms" },
     ],
   },
 });

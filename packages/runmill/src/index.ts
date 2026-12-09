@@ -153,6 +153,7 @@ export {
   type TaskDurationStats,
   type RunSnapshot,
   type RunDriftRecord,
+  type RunPendingVersionInfo,
   type ReplayDriftKind,
   type CodeVersion,
   type RunCodeVersions,

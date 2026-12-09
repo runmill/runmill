@@ -33,13 +33,6 @@ export interface PreflightGroup {
    * child or a retry backoff, or one waiting for a slot to resume.
    */
   state: "queued" | "running" | "waiting" | "pending-version";
-  /**
-   * False only for runs their queue never dispatched, which have no run
-   * object and nothing recorded. True for everything else: an item executing,
-   * waiting for a slot to resume, or parked for any reason, whatever its run
-   * last reported about its passes.
-   */
-  dispatched: boolean;
   /** Code version of the runs' latest pass, as they last reported it. */
   codeVersion?: string;
   codeTag?: string;
@@ -61,9 +54,9 @@ export interface PreflightVersion {
    * version metadata, or an item queued before storage v24 that has not
    * parked since.
    */
-  version?: string;
+  codeVersion?: string;
   /** The tag a Worker deploy set with `--tag`, when it set one. */
-  tag?: string;
+  codeTag?: string;
   runs: number;
   drifted: number;
 }
@@ -112,6 +105,15 @@ export interface PreflightReport {
   /** Queue shards this report read. */
   shards: number;
   /**
+   * Of the task ids the check was asked about, the ones this deployment
+   * serves: tasks the Worker registers and tasks a registered app serves.
+   * Present only when the check named tasks. A requested id missing here and
+   * absent from `tasks` is most likely a typo: nothing serves it and no run
+   * of it exists, so a gate that passes on it checked nothing. A removed task
+   * whose runs are still draining is missing here too, but has runs.
+   */
+  knownTasks?: string[];
+  /**
    * Present when more queue shards remain. Pass it back as `cursor` and
    * merge the pages with `mergePreflightReports`; a report with `next` is not
    * the whole environment.
@@ -132,10 +134,6 @@ const PREFLIGHT_CONCURRENCY = 6;
 
 interface QueuePreflightStub {
   queuePreflight(args: { env: string; queue: string; taskIds?: string[] }): Promise<PreflightGroup[]>;
-}
-
-export function emptyPreflightReport(env: string, checkedAt = Date.now()): PreflightReport {
-  return { env, checkedAt, tasks: [], totals: { inFlight: 0, drifted: 0, notStarted: 0 }, shards: 0 };
 }
 
 /**
@@ -170,7 +168,7 @@ function summarizePreflightGroups(groups: PreflightGroup[]): PreflightTask[] {
   const byTask = new Map<string, PreflightTask>();
   for (const g of groups) {
     const task = taskEntry(byTask, g.taskId);
-    if (!g.dispatched) {
+    if (g.state === "queued") {
       task.notStarted += g.runs;
       continue;
     }
@@ -182,7 +180,7 @@ function summarizePreflightGroups(groups: PreflightGroup[]): PreflightTask[] {
     task.openWaits += g.openWaits;
     task.lastResumeAt = maxOf(task.lastResumeAt, g.lastResumeAt);
     task.oldestOpenWaitAt = minOf(task.oldestOpenWaitAt, g.oldestOpenWaitAt);
-    addVersion(task, { version: g.codeVersion, tag: g.codeTag, runs: g.runs, drifted: g.drifted ? g.runs : 0 });
+    addVersion(task, { codeVersion: g.codeVersion, codeTag: g.codeTag, runs: g.runs, drifted: g.drifted ? g.runs : 0 });
   }
   return finish(byTask);
 }
@@ -219,6 +217,8 @@ export function mergePreflightReports(reports: PreflightReport[]): PreflightRepo
     totals: totalsOf(tasks),
     shards: reports.reduce((n, r) => n + r.shards, 0),
   };
+  const known = reports.filter((r) => r.knownTasks !== undefined);
+  if (known.length > 0) merged.knownTasks = [...new Set(known.flatMap((r) => r.knownTasks!))].sort();
   if (last.next !== undefined) merged.next = last.next;
   return merged;
 }
@@ -243,22 +243,22 @@ function taskEntry(byTask: Map<string, PreflightTask>, taskId: string): Prefligh
 }
 
 function addVersion(task: PreflightTask, v: PreflightVersion): void {
-  const same = task.versions.find((e) => e.version === v.version && e.tag === v.tag);
+  const same = task.versions.find((e) => e.codeVersion === v.codeVersion && e.codeTag === v.codeTag);
   if (same) {
     same.runs += v.runs;
     same.drifted += v.drifted;
     return;
   }
   const entry: PreflightVersion = { runs: v.runs, drifted: v.drifted };
-  if (v.version !== undefined) entry.version = v.version;
-  if (v.tag !== undefined) entry.tag = v.tag;
+  if (v.codeVersion !== undefined) entry.codeVersion = v.codeVersion;
+  if (v.codeTag !== undefined) entry.codeTag = v.codeTag;
   task.versions.push(entry);
 }
 
 function finish(byTask: Map<string, PreflightTask>): PreflightTask[] {
   const out: PreflightTask[] = [];
   for (const task of byTask.values()) {
-    task.versions.sort((a, b) => b.runs - a.runs || (a.version ?? "").localeCompare(b.version ?? ""));
+    task.versions.sort((a, b) => b.runs - a.runs || (a.codeVersion ?? "").localeCompare(b.codeVersion ?? ""));
     if (task.lastResumeAt === undefined) delete task.lastResumeAt;
     if (task.oldestOpenWaitAt === undefined) delete task.oldestOpenWaitAt;
     out.push(task);

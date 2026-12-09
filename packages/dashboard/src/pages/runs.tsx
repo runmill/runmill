@@ -407,7 +407,7 @@ export function RunsPage() {
           tag: serverTag,
           root: filters.root ? true : undefined,
           drifted: filters.drifted ? true : undefined,
-          version: serverVersion,
+          codeVersion: serverVersion,
           concurrencyKey: serverCkey,
           scheduleKey: serverSchedule,
           batch: serverBatch,

@@ -160,8 +160,8 @@ export interface ClientRunsListOptions {
   batch?: BatchId;
   /** Only runs a replay pass recorded drift on. Sent as `drifted=`. */
   drifted?: boolean;
-  /** Only runs whose most recent pass ran on this code version. Sent as `version=`. */
-  version?: string;
+  /** Only runs whose most recent pass ran on this code version id. Sent as `codeVersion=`. */
+  codeVersion?: string;
   limit?: number;
 }
 

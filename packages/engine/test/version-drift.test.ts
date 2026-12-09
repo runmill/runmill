@@ -113,8 +113,8 @@ describe("code versions", () => {
     // The timeline says which code each span's pass ran on.
     const trace = await run.stub().getTrace();
     const meta = (name: string) => trace.spans.find((s) => s.name === name)?.meta;
-    expect(meta("a")?.version).toBe("ver-1");
-    expect(meta("b")?.version).toBe("ver-2");
+    expect(meta("a")?.codeVersion).toBe("ver-1");
+    expect(meta("b")?.codeVersion).toBe("ver-2");
     expect(trace.versions.map((v) => v.version?.id)).toEqual(["ver-1", "ver-2"]);
 
     // The index row carries the latest pass's version, and it filters.
@@ -136,7 +136,7 @@ describe("code versions", () => {
     expect(done.status).toBe("completed");
     expect(done.version).toBeUndefined();
     const trace = await run.stub().getTrace();
-    expect(trace.spans.some((s) => s.meta?.version !== undefined)).toBe(false);
+    expect(trace.spans.some((s) => s.meta?.codeVersion !== undefined)).toBe(false);
     const [row] = await queryRuns(env.RUNMILL, { env: envName, ...window() });
     expect(row?.runId).toBe(run.runId);
     expect(row?.codeVersion).toBeUndefined();
@@ -247,6 +247,29 @@ describe("replay drift on a run object", () => {
     expect(missing?.previousVersion?.id).toBe("ver-1");
   });
 
+  it("blames a finding first seen a pass after the deploy on that deploy", async () => {
+    const envName = `drift-late${++seq}`;
+    const vars = versionVars("ver-1");
+    setTestEnvOverride(envName, vars);
+    const run = freshRun(env.RUNMILL, envName, "drift-late");
+    await run.start(); // a, b, and the first failure of c
+    deployedShape.set(run.key, "v2");
+    vars.CF_VERSION_METADATA = { id: "ver-2", tag: "", timestamp: "" };
+    await run.stub().advanceClock(1_500); // c fails again: behind the frontier
+    const parked = await run.stub().getState();
+    expect(parked.drift?.map((d) => d.kind)).toEqual(["reordered"]);
+    await run.stub().advanceClock(1_500); // c succeeds and the run completes
+    const done = await run.stub().getState();
+    expect(done.status).toBe("completed");
+    const missing = done.drift?.find((d) => d.kind === "missing");
+    expect(missing).toMatchObject({
+      stepIds: ["a"],
+      pass: 3,
+      version: { id: "ver-2", source: "worker" },
+      previousVersion: { id: "ver-1", source: "worker" },
+    });
+  });
+
   it("emits run.drifted once per new finding", async () => {
     const envName = `drift-alert${++seq}`;
     setTestEnvOverride(envName, versionVars("ver-1"));
@@ -272,8 +295,8 @@ describe("replay drift on a run object", () => {
       runId: run.runId,
       stepIds: ["a"],
       pass: 2,
-      version: "ver-2",
-      previousVersion: "ver-1",
+      codeVersion: "ver-2",
+      previousCodeVersion: "ver-1",
     });
     // The repeat on the next pass is not a new finding and sends nothing.
     await run.stub().advanceClock(HOUR + 1_000);
@@ -445,6 +468,7 @@ describe("upgrading a run stored at v22", () => {
         sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
       }
       sql.exec(`DROP TABLE queue_dir`);
+      sql.exec(`ALTER TABLE memo DROP COLUMN body_attempt`);
       sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
@@ -537,27 +561,35 @@ describe("a pass that throws after doing new work", () => {
     expect(snap.drift).toBeUndefined();
   });
 
-  it("is reported when a deploy came between the passes", async () => {
+  it("is not drift when the body retry succeeds without the compensation the failed attempt ran", async () => {
+    const run = await failAfterRecording("compensate-retry", versionVars("ver-1"));
+    await run.stub().advanceClock(HOUR + 1_000); // throws after "compensate", retries
+    failingUpstream.delete(run.key);
+    await run.stub().advanceClock(5_000); // the retry succeeds and never reaches "compensate"
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("completed");
+    expect(snap.steps.map((s) => s.id)).toContain("compensate");
+    expect(snap.drift).toBeUndefined();
+    const rows = await queryRuns(env.RUNMILL, { env: run.name.split(":")[0]!, ...window(), drifted: true });
+    expect(rows.map((r) => r.runId)).not.toContain(run.runId);
+  });
+
+  it("is not drift when a deploy came between the passes either", async () => {
+    // The pass that throws is not judged for skipped entries, whatever the
+    // versions say: a deploy that did not touch this task is the common case.
     const run = await failAfterRecording("compensate-fail", versionVars("ver-1"), "ver-2");
     await run.stub().advanceClock(HOUR + 1_000);
     const snap = await run.stub().getState();
     expect(snap.status).toBe("failed");
-    expect(snap.drift).toEqual([
-      expect.objectContaining({
-        kind: "missing",
-        stepIds: ["b", "$sleep"],
-        version: { id: "ver-2", source: "worker" },
-        previousVersion: { id: "ver-1", source: "worker" },
-      }),
-    ]);
+    expect(snap.drift).toBeUndefined();
   });
 
-  it("is reported when the run has no version record to rule a deploy out", async () => {
+  it("is not drift when the run has no version record", async () => {
     const run = await failAfterRecording("compensate-fail", {});
     await run.stub().advanceClock(HOUR + 1_000);
     const snap = await run.stub().getState();
     expect(snap.status).toBe("failed");
-    expect(snap.drift?.map((d) => [d.kind, d.stepIds])).toEqual([["missing", ["b", "$sleep"]]]);
+    expect(snap.drift).toBeUndefined();
   });
 });
 
@@ -618,7 +650,7 @@ describe("a long version history", () => {
     // the stretch names no version, where it used to name the first one.
     const trace = await run.stub().getTrace();
     const versionOfPass = (pass: number) =>
-      trace.spans.find((s) => s.kind === "wait" && s.meta?.pass === pass)?.meta?.version;
+      trace.spans.find((s) => s.kind === "wait" && s.meta?.pass === pass)?.meta?.codeVersion;
     expect(trace.spans.some((s) => s.kind === "wait" && s.meta?.pass === 5)).toBe(true);
     expect(versionOfPass(1)).toBe("ver-1");
     expect(versionOfPass(5)).toBeUndefined();

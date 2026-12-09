@@ -68,7 +68,7 @@ export const MIGRATIONS: Migration[] = [
   { to: 23, describe: "code versions per pass and replay drift findings", up: () => {} },
   {
     to: 24,
-    describe: "the code version tag, pending-version recovery and the queue directory",
+    describe: "the code version tag, pending-version recovery, the queue directory and memo body attempts",
     up: () => {},
   },
 ];

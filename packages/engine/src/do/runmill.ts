@@ -355,13 +355,13 @@ export interface RunmillOptions {
   };
   /**
    * How a queue shard holding `pending-version` runs checks whether their
-   * task is back. Its first check comes `firstCheckMs` after a task's first
+   * task is back. Its first check comes `firstCheck` after a task's first
    * run parks there (one minute by default) and the interval doubles up to
-   * `maxCheckMs` (one hour), where it stays for as long as the shard holds
+   * `maxCheck` (one hour), where it stays for as long as the shard holds
    * such runs. The ladder runs on the queue's clock, so a test steps it with
    * `advanceClock` on the queue rather than waiting it out.
    */
-  pendingVersion?: { firstCheckMs?: number; maxCheckMs?: number };
+  pendingVersion?: { firstCheck?: DurationInput; maxCheck?: DurationInput };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -475,9 +475,11 @@ export interface RunDriftRecord {
   /** Code the pass that first saw it ran on, when that pass reported a version. */
   version?: CodeVersion;
   /**
-   * Code the pass before it ran on, when that pass reported a version. A
-   * different version is a deploy between the two passes; the same version
-   * is task code that did not replay deterministically.
+   * Code the run ran on before its latest version change at or before
+   * `pass`, when that was known. A different version names the deploy the
+   * finding is attributed to, even when the finding surfaced passes after
+   * it. The same version means the run had seen only that version by then:
+   * task code that did not replay deterministically.
    */
   previousVersion?: CodeVersion;
 }
@@ -912,7 +914,7 @@ interface QueuePassReport {
  * for the task. A queue on code from before this reply answers nothing at
  * all, which a run reads as "not confirmed".
  */
-export interface QueueReleaseReply {
+interface QueueReleaseReply {
   tracked: boolean;
   pendingVersion: boolean;
 }
@@ -1467,7 +1469,8 @@ const runRetryBackoff = (attempts: number): number =>
  * marked on the shard becomes marked, so a freshly broken task is noticed
  * quickly after its fix. Further runs of a task already marked do not move
  * it, so a busy producer pointed at a missing task cannot keep the shard on
- * its shortest interval.
+ * its shortest interval. Nor does a task the shard itself put back in line
+ * moments before: see `#markPendingVersion`.
  *
  * The ladder is on the queue's own clock, like `score`, so a test steps it by
  * advancing the queue.
@@ -1619,14 +1622,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
     }
   }
-  const pvFirstCheckMs = opts.pendingVersion?.firstCheckMs ?? PENDING_VERSION_FIRST_CHECK_MS;
-  const pvMaxCheckMs = opts.pendingVersion?.maxCheckMs ?? PENDING_VERSION_MAX_CHECK_MS;
+  const pvFirstCheck = opts.pendingVersion?.firstCheck;
+  const pvMaxCheck = opts.pendingVersion?.maxCheck;
+  const pvFirstCheckMs =
+    pvFirstCheck === undefined ? PENDING_VERSION_FIRST_CHECK_MS : parseDuration(pvFirstCheck);
+  const pvMaxCheckMs = pvMaxCheck === undefined ? PENDING_VERSION_MAX_CHECK_MS : parseDuration(pvMaxCheck);
   for (const [name, value] of [
-    ["firstCheckMs", pvFirstCheckMs],
-    ["maxCheckMs", pvMaxCheckMs],
+    ["firstCheck", pvFirstCheckMs],
+    ["maxCheck", pvMaxCheckMs],
   ] as const) {
-    if (!Number.isInteger(value) || value < 1) {
-      throw new EngineError(`pendingVersion.${name} must be a whole number of at least 1 (got ${value})`);
+    if (!(value >= 1)) {
+      throw new EngineError(`pendingVersion.${name} must be a duration of at least 1ms (got ${value}ms)`);
     }
   }
   /** Interval a queue shard waits at `rung` of its pending-version ladder, from 0. */
@@ -1695,12 +1701,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
     /**
-     * True once this queue instance has looked for parked runs whose task its
-     * code registers again. New code only ever runs in a fresh instance, so
-     * the first dispatch of each instance is the moment the queue may be
-     * running code that brings a missing task back. See `#wakeReturnedTasks`.
+     * True once this queue instance has made its pending-version check due.
+     * New code only ever runs in a fresh instance, so the first dispatch of
+     * each instance is the moment the queue may be running code that brings
+     * a missing task back. See `#checkPendingVersion`.
      */
-    #returnedTasksChecked = false;
+    #pendingVersionStartChecked = false;
     /**
      * When this shard next tries to join the queue directory after a failed
      * attempt, on the queue's clock. Kept in memory: an evicted instance
@@ -4104,20 +4110,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
     }
 
-    /**
-     * True when every pass of this run so far ran on one known version: the
-     * first pass reported a version and no later pass reported a different
-     * one or none. That is a run no deploy touched.
-     */
-    #oneKnownVersion(): boolean {
-      const r = this.#sql
-        .exec(
-          `SELECT COUNT(*) AS n, MIN(pass) AS first, SUM(version IS NULL) AS unknown FROM run_version`
-        )
-        .toArray()[0] as { n: number; first: number | null; unknown: number | null } | undefined;
-      return r !== undefined && Number(r.n) === 1 && Number(r.first) === 1 && Number(r.unknown ?? 0) === 0;
-    }
-
     #versionRows(): RunVersionChange[] {
       return this.#sql
         .exec(`SELECT * FROM run_version ORDER BY pass ASC`)
@@ -4137,6 +4129,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .exec(`SELECT * FROM run_version WHERE pass <= ? ORDER BY pass DESC LIMIT 1`, pass)
         .toArray()[0] as Record<string, unknown> | undefined;
       return r === undefined ? undefined : versionFromRow(r);
+    }
+
+    /**
+     * The code a drift finding on `pass` is attributed to: the version in
+     * effect at that pass, and the version in effect before the latest
+     * change at or before it. A finding is often first seen a pass or more
+     * after the deploy that caused it (the pass right after the deploy may
+     * still be behind the frontier), and blaming the pass before it would
+     * name the new version twice and read as code that is not deterministic.
+     *
+     * Rows are written only where the version changes, so `previous` equals
+     * `version` exactly when a single row covers every pass up to this one:
+     * the run had seen one version by then. With no rows at all, both are
+     * unknown.
+     */
+    #driftVersions(pass: number): { version?: CodeVersion; previous?: CodeVersion } {
+      const rows = this.#sql
+        .exec(`SELECT * FROM run_version WHERE pass <= ? ORDER BY pass DESC LIMIT 2`, pass)
+        .toArray() as Record<string, unknown>[];
+      if (rows.length === 0) return {};
+      const version = versionFromRow(rows[0]!);
+      const previous = versionFromRow(rows[rows.length - 1]!);
+      const out: { version?: CodeVersion; previous?: CodeVersion } = {};
+      if (version !== undefined) out.version = version;
+      if (previous !== undefined) out.previous = previous;
+      return out;
     }
 
     /** The snapshot's view of `run_version`. Absent when no pass ever reported a version. */
@@ -4198,8 +4216,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         const total = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_drift`).toArray()[0]?.n ?? 0);
         if (total >= MAX_DRIFT_RECORDS) continue;
-        const version = this.#versionAt(pass);
-        const previous = pass > 1 ? this.#versionAt(pass - 1) : undefined;
+        const { version, previous } = this.#driftVersions(pass);
         this.#sql.exec(
           `INSERT INTO run_drift (kind, step_ids, count, pass, last_pass, version, previous_version, at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -4268,8 +4285,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         kind: finding.kind,
         stepIds: finding.stepIds,
         pass,
-        version: version?.id,
-        previousVersion: previous?.id,
+        codeVersion: version?.id,
+        previousCodeVersion: previous?.id,
         at: this.#now(),
       };
       this.ctx.waitUntil(
@@ -4467,20 +4484,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
       // Drift is written before the outcome is applied, so the index write
       // every branch below makes already carries the run's drift marker.
-      //
-      // A pass that ended because the body threw is judged for skipped
-      // entries once it did new work, so a run that dies on its first pass
-      // over changed code still says so. On code no deploy touched, the same
-      // finding is a body that caught an error, did something new about it,
-      // and threw: the entries after the throw point were skipped because of
-      // the error, not because the code changed. The executor cannot tell
-      // the two apart; the version record can.
-      let drift = outcome.drift ?? [];
-      const threw =
-        outcome.type === "failed" || (outcome.type === "suspended" && outcome.reason === "run-retry");
-      if (threw && drift.some((d) => d.kind === "missing") && this.#oneKnownVersion()) {
-        drift = drift.filter((d) => d.kind !== "missing");
-      }
+      const drift = outcome.drift ?? [];
       if (drift.length > 0) this.#recordDrift(run, pass, drift);
 
       const queue = this.#queueStub();
@@ -5575,7 +5579,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         now
       );
       // A changed manifest owes the steps the Worker takes after this call:
-      // queue limits, schedules, and waking the runs parked for its tasks.
+      // queue limits and schedules. (Waking the runs parked for its tasks is
+      // not owed: the queue shards' own checks find a missed wake.)
       // Storing the manifest and comparing it happen here in one go, so a
       // registration whose later steps failed would otherwise look unchanged
       // to its retry and skip them for good. The debt stays until the Worker
@@ -6235,12 +6240,45 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE ${where}`, ...taskIds).toArray()[0]?.n ?? 0
       );
       if (n === 0) return 0;
+      const moved = this.#sql
+        .exec(`SELECT DISTINCT task_id FROM queue_item WHERE ${where}`, ...taskIds)
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).task_id));
       this.#sql.exec(
         `UPDATE queue_item SET state = 'pending', pending_version = NULL, resume_at = NULL WHERE ${where}`,
         ...taskIds
       );
+      this.#noteRequeued(moved, this.#now());
       this.#settlePendingVersionLadder();
       return n;
+    }
+
+    /**
+     * Remember which tasks this shard just put back in line, and on which
+     * rung of its check ladder, so a run that parks again soon after does
+     * not start the ladder over. See `#markPendingVersion`.
+     *
+     * Held in `_rm_meta` as `{ taskId: [at, rung] }`. An entry only matters
+     * for one interval of its rung, so older ones are dropped on each write
+     * and the map stays as small as the set of tasks requeued lately.
+     */
+    #noteRequeued(taskIds: string[], now: number): void {
+      if (taskIds.length === 0) return;
+      const rung = Number(metaGet(this.#sql, "pv_check_rung") ?? 0);
+      const held = this.#requeuedTasks(now);
+      for (const taskId of taskIds) held[taskId] = [now, rung];
+      metaSet(this.#sql, "pv_requeued", JSON.stringify(held));
+    }
+
+    /** Requeue records still inside the interval of the rung they were made on. */
+    #requeuedTasks(now: number): Record<string, [number, number]> {
+      const raw = metaGet(this.#sql, "pv_requeued");
+      if (raw === undefined) return {};
+      const out: Record<string, [number, number]> = {};
+      for (const [taskId, [at, rung]] of Object.entries(JSON.parse(raw) as Record<string, [number, number]>)) {
+        if (now - at <= pvCheckDelay(rung)) out[taskId] = [at, rung];
+      }
+      return out;
     }
 
     /** Task ids this shard holds parked `pending-version` items of. */
@@ -6265,53 +6303,68 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Wake parked runs whose task this instance's code registers, once per
-     * instance.
+     * A task just became marked on this shard: the first of its runs here
+     * parked because nothing serves it.
      *
-     * An object only picks up new code in a fresh instance: after a plain
-     * deploy every instance is replaced, and under a gradual deployment an
-     * object moves when it is next assigned to the new version. So the first
-     * dispatch of an instance is the first moment this queue may run code
-     * that brings a missing task back. Checking then costs one indexed read,
-     * and nothing at all on a queue with no such runs: no version binding to
-     * compare, no call to another object, and no work on any later dispatch.
-     * An instance that restarted without a deploy finds the same registry and
-     * moves nothing.
+     * Usually that is a task that just went missing, the one most likely to
+     * be fixed soon, so the check ladder starts over at its first rung and
+     * the operator is told: one warning in the Worker's logs and a
+     * `task.missing` alert. An item of a task already marked changes
+     * nothing, so a producer that keeps triggering a removed task does not
+     * hold the shard on its first rung or repeat the alert. An earlier check
+     * already armed is kept.
      *
-     * A queue that has nothing to dispatch gets no event, so this can come
-     * late or not at all; the shard's own check ladder covers that, and it is
-     * also what reaches a task an app serves.
+     * The exception is a task this shard put back in line within the
+     * interval of the rung it was on. Under a gradual deployment the shard
+     * can run code that registers the task while the runs land on code that
+     * does not, and every check would requeue them only for them to park
+     * again. Starting over each time would repeat that every minute for as
+     * long as the split lasts, at the cost of a dispatch and a lane slot per
+     * run. The ladder resumes at the rung the requeue was made on instead,
+     * so it keeps climbing, and nothing new is announced.
      */
-    #wakeReturnedTasks(): void {
-      if (this.#returnedTasksChecked) return;
-      this.#returnedTasksChecked = true;
-      const back = this.#pendingVersionTasks().filter((taskId) => registry[taskId] !== undefined);
-      const woken = this.#requeuePendingVersion(back);
-      if (woken > 0) {
-        console.log(
-          `[runmill] queue ${this.#who().key}: ${woken} run(s) waiting for ` +
-            `${back.join(", ")} are back in line now that the task is deployed`
-        );
+    #markPendingVersion(taskId: string, runId: RunId, now: number): void {
+      const recent = this.#requeuedTasks(now)[taskId];
+      if (recent !== undefined) {
+        if (metaGet(this.#sql, "pv_check_at") === undefined) {
+          metaSet(this.#sql, "pv_check_rung", String(recent[1]));
+          metaSet(this.#sql, "pv_check_at", String(now + pvCheckDelay(recent[1])));
+        }
+        return;
       }
-    }
-
-    /**
-     * Start the check ladder over when a task becomes newly marked here: a
-     * task that just went missing is the one most likely to be fixed soon.
-     * An item of a task already marked changes nothing, so a producer that
-     * keeps triggering a removed task does not hold the shard on its first
-     * rung. An earlier check already armed is kept.
-     */
-    #restartPendingVersionLadder(now: number): void {
       const at = now + pvCheckDelay(0);
       const armed = metaGet(this.#sql, "pv_check_at");
       metaSet(this.#sql, "pv_check_rung", "0");
       if (armed === undefined || Number(armed) > at) metaSet(this.#sql, "pv_check_at", String(at));
+      const queue = baseQueueName(this.#who().key);
+      console.warn(
+        `[runmill] queue ${this.#who().key}: runs of task "${taskId}" are parked as pending-version ` +
+          `because nothing deployed serves the task. They resume when a deploy or an app serves it again.`
+      );
+      if (!alertRules.some((r) => r.on === "task.missing")) return;
+      const env = this.#who().env;
+      const event: AlertEvent = { type: "task.missing", taskId, queue, runId, at: now };
+      this.ctx.waitUntil(
+        retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        }).catch((err) => console.error(`[runmill] task.missing alert for "${taskId}" failed`, err))
+      );
     }
 
     /**
      * This shard's own check for the tasks its `pending-version` items wait
      * for, when the ladder says one is due. See the ladder's constants.
+     *
+     * The check is also due on the first dispatch of every instance that
+     * holds such items. An object only picks up new code in a fresh
+     * instance: after a plain deploy every instance is replaced, and under a
+     * gradual deployment an object moves when it is next assigned to the new
+     * version. So a fresh instance is the first moment this shard may run
+     * code that brings a missing task back. A shard with no marked item pays
+     * one indexed read for that, once per instance. A queue that has nothing
+     * to dispatch gets no event, so this can come late or not at all; the
+     * ladder covers that.
      *
      * The registry of this instance answers first, then one read of the app
      * registry covers every task it does not register. Items of a task found
@@ -6324,6 +6377,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * dispatch an app registry read, at most once per rung.
      */
     async #checkPendingVersion(now: number): Promise<void> {
+      if (!this.#pendingVersionStartChecked) {
+        this.#pendingVersionStartChecked = true;
+        const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
+        if (any.length > 0) metaSet(this.#sql, "pv_check_at", String(now));
+      }
       const due = metaGet(this.#sql, "pv_check_at");
       if (due === undefined || Number(due) > now) return;
       const waiting = this.#pendingVersionTasks();
@@ -6544,6 +6602,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       if (metaGet(this.#sql, "do_role") === undefined) return [];
       this.#assertRole("queue", "queuePreflight");
+      // A shard that held only untimed waits when the engine was upgraded
+      // gets no dispatch, so it never joined the directory, and once its
+      // queue leaves the configuration nothing else would reach it. Joining
+      // here enrols it on the first check after the upgrade, while its queue
+      // is still configured and therefore still read.
+      if (metaGet(this.#sql, "queue_dir") === undefined) {
+        const holds = this.#sql.exec(`SELECT 1 FROM queue_item LIMIT 1`).toArray().length > 0;
+        if (holds) await this.#joinQueueDir();
+      }
       const params: unknown[] = [];
       let where = "";
       if (args.taskIds && args.taskIds.length > 0) {
@@ -6560,14 +6627,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                        WHEN state = 'parked' AND pending_version = 1 THEN 'pending-version'
                        WHEN state = 'pending' AND started = 0 THEN 'queued'
                        ELSE 'waiting' END AS phase,
-                  CASE WHEN state = 'pending' AND started = 0 THEN 0 ELSE 1 END AS ran,
                   code_version, code_tag, drifted IS NOT NULL AS drift,
                   COUNT(*) AS n,
                   MAX(CASE WHEN state = 'parked' AND pending_version IS NULL THEN resume_at END) AS last_resume,
                   SUM(CASE WHEN ${openWait} THEN 1 ELSE 0 END) AS open_waits,
                   MIN(CASE WHEN ${openWait} THEN COALESCE(parked_at, enqueued_at) END) AS oldest_open
              FROM queue_item ${where}
-            GROUP BY task_id, phase, ran, code_version, code_tag, drift`,
+            GROUP BY task_id, phase, code_version, code_tag, drift`,
           ...params
         )
         .toArray();
@@ -6578,7 +6644,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const group: PreflightGroup = {
           taskId: String(r.task_id),
           state: r.phase as PreflightGroup["state"],
-          dispatched: Number(r.ran) === 1,
           drifted: Number(r.drift) === 1,
           runs: Number(r.n),
           openWaits: Number(r.open_waits),
@@ -6694,14 +6759,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (pendingVersion) {
         // Read before the write, so an item parking again for a task already
         // marked here, its own included, is not mistaken for a new one.
-        const marked = this.#sql
-          .exec(
-            `SELECT 1 FROM queue_item WHERE pending_version = 1
-               AND task_id = (SELECT task_id FROM queue_item WHERE run_id = ?) LIMIT 1`,
-            runId
-          )
-          .toArray();
-        if (marked.length === 0) this.#restartPendingVersionLadder(this.#now());
+        const row = this.#sql.exec(`SELECT task_id FROM queue_item WHERE run_id = ?`, runId).toArray()[0];
+        const taskId = row === undefined ? undefined : String(row.task_id);
+        const marked =
+          taskId === undefined
+            ? [1]
+            : this.#sql
+                .exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 AND task_id = ? LIMIT 1`, taskId)
+                .toArray();
+        if (taskId !== undefined && marked.length === 0) this.#markPendingVersion(taskId, runId, this.#now());
       }
       this.#sql.exec(
         `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
@@ -6748,16 +6814,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * score order, which leaves a queue without concurrency keys on pure score
      * order.
      *
-     * A configured rate limit caps the whole round: admission needs both a
-     * lane slot and a token from the queue-wide window.
+     * A configured rate limit caps the whole round: admitting a fresh item
+     * needs both a lane slot and a token from the queue-wide window. An item
+     * that was dispatched before needs only the slot. `fresh` says which
+     * kind each admitted item is, so the caller spends tokens for the first.
      */
-    #admitDue(now: number): RunId[] {
+    #admitDue(now: number): Array<{ runId: RunId; fresh: boolean }> {
       const limit = this.#concurrency();
       const rate = this.#rateLimit();
       const budget = rate
         ? Math.max(0, rate.max - this.#rateWindow(now, rate.per).length)
         : Number.POSITIVE_INFINITY;
-      if (budget === 0) return [];
       const executing = new Map<Lane, number>();
       for (const raw of this.#sql
         .exec(
@@ -6768,11 +6835,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const r = raw as Record<string, unknown>;
         executing.set(laneOf(r.k), Number(r.n));
       }
-      const waiting = new Map<Lane, RunId[]>();
+      // With no token left only items dispatched before can go, so the read
+      // skips the rest.
+      const waiting = new Map<Lane, Array<{ runId: RunId; fresh: boolean }>>();
       for (const raw of this.#sql
         .exec(
-          `SELECT run_id, concurrency_key FROM queue_item
-             WHERE state = 'pending' AND score <= ?
+          `SELECT run_id, concurrency_key, started FROM queue_item
+             WHERE state = 'pending' AND score <= ?${budget === 0 ? " AND started = 1" : ""}
            ORDER BY score ASC`,
           now
         )
@@ -6781,21 +6850,30 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const lane = laneOf(r.concurrency_key);
         let items = waiting.get(lane);
         if (!items) waiting.set(lane, (items = []));
-        items.push(String(r.run_id) as RunId);
+        items.push({ runId: String(r.run_id) as RunId, fresh: !r.started });
       }
-      const admitted: RunId[] = [];
+      const admitted: Array<{ runId: RunId; fresh: boolean }> = [];
+      let spent = 0;
       const taken = new Map<Lane, number>();
       for (;;) {
         let progressed = false;
         for (const [lane, items] of waiting) {
-          const at = taken.get(lane) ?? 0;
+          let at = taken.get(lane) ?? 0;
+          // An item that was dispatched before, such as a run that resumed
+          // into a full lane or one put back in line for its returning task,
+          // repeats work that was admitted once and spends no token. Fresh
+          // items past the budget wait for the window; the budget cannot
+          // grow inside one round, so they are passed over for good.
+          while (at < items.length && items[at]!.fresh && spent >= budget) at++;
+          taken.set(lane, at);
           if (at >= items.length) continue;
           const running = executing.get(lane) ?? 0;
           if (running >= limit) continue;
-          admitted.push(items[at]!);
+          const item = items[at]!;
+          admitted.push(item);
+          if (item.fresh) spent++;
           taken.set(lane, at + 1);
           executing.set(lane, running + 1);
-          if (admitted.length >= budget) return admitted;
           progressed = true;
         }
         if (!progressed) return admitted;
@@ -6953,18 +7031,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #dispatch(): Promise<void> {
       await this.#joinQueueDir();
-      this.#wakeReturnedTasks();
       await this.#checkPendingVersion(this.#now());
       const now = this.#now();
       const rate = this.#rateLimit();
       const paused = this.#paused();
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
-      const admitted = paused ? [] : this.#admitDue(now);
-      // Only fresh admissions spend tokens. Waking a parked run and re-kicking
-      // a stale lease repeat work that was already admitted once.
-      if (rate && admitted.length > 0) this.#rateSpend(now, admitted.length, rate);
-      for (const runId of admitted) {
+      const due = paused ? [] : this.#admitDue(now);
+      // Only fresh admissions spend tokens. Waking a parked run, admitting an
+      // item that was dispatched before, and re-kicking a stale lease repeat
+      // work that was already admitted once.
+      const fresh = due.filter((item) => item.fresh).length;
+      if (rate && fresh > 0) this.#rateSpend(now, fresh, rate);
+      for (const { runId } of due) {
         const row = this.#loadItem(runId)!;
         this.#sql.exec(
           `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL

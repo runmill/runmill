@@ -5,6 +5,7 @@
  * never opens a run object.
  */
 import {
+  appsDOName,
   EngineError,
   PREFLIGHT_PAGE_DEFAULT,
   PREFLIGHT_PAGE_MAX,
@@ -17,6 +18,7 @@ import {
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
+import { getRegisteredTask } from "./registry";
 
 export {
   mergePreflightReports,
@@ -47,12 +49,20 @@ interface QueueDirStub {
   queueDirList(args: { env: string }): Promise<string[]>;
 }
 
+interface AppsServedStub {
+  appTasksServed(args: { env: string; taskIds: string[] }): Promise<string[]>;
+}
+
 /**
  * Count the runs that have not settled, per task: where they stand, the code
  * version their latest pass ran on, how many drifted, and how long the
- * longest wait has to go. Runs that never opened a pass are counted apart,
- * under `notStarted`: they have nothing recorded, so any version of the task
- * body is safe for them, though they will run on it.
+ * longest wait has to go. Runs their queue never dispatched are counted
+ * apart, under `notStarted`: they have nothing recorded, so any version of
+ * the task body is safe for them, though they will run on it.
+ *
+ * With `tasks`, the report also says which of them this deployment serves,
+ * under `knownTasks`, so a caller can tell a misspelled id, which nothing
+ * serves and no run holds, from a task that simply has no runs.
  *
  * One call reads one page of queue shards. A report with `next` is not the
  * whole environment: call again with `cursor: report.next` until it is absent,
@@ -76,8 +86,26 @@ export async function preflight(opts: PreflightOptions = {}): Promise<PreflightR
   const start = opts.cursor === undefined ? 0 : keys.findIndex((key) => key > opts.cursor!);
   const page = start === -1 ? [] : keys.slice(start, start + limit);
   const report = await preflightQueues(ns, { env: envName, shardKeys: page, taskIds: opts.tasks });
+  if (opts.tasks && opts.tasks.length > 0) report.knownTasks = await knownTaskIds(ns, envName, opts.tasks);
   if (start !== -1 && start + limit < keys.length) report.next = page[page.length - 1];
   return report;
+}
+
+/**
+ * Which of `taskIds` this deployment serves: the Worker's own registry, then
+ * one read of the app registry for the rest.
+ */
+async function knownTaskIds(ns: DurableObjectNamespace, envName: string, taskIds: string[]): Promise<string[]> {
+  const known = taskIds.filter((id) => getRegisteredTask(id) !== undefined);
+  const rest = taskIds.filter((id) => getRegisteredTask(id) === undefined);
+  if (rest.length > 0) {
+    const served = await retryDOCall(() => {
+      const stub = ns.get(ns.idFromName(appsDOName(envName))) as unknown as AppsServedStub;
+      return stub.appTasksServed({ env: envName, taskIds: rest });
+    });
+    known.push(...rest.filter((id) => served.includes(id)));
+  }
+  return [...new Set(known)].sort();
 }
 
 /**

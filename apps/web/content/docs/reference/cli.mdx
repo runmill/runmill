@@ -20,7 +20,8 @@ npx runmill help                          # usage (also: no args, --help, -h)
 
 An unknown command prints the usage text and exits with code 1. All errors print
 to stderr with the `runmill:` prefix and exit with code 1. `preflight
---fail-on-runs` also exits with code 2 when it finds runs in flight.
+--fail-on-runs` also exits with code 2 when it finds runs in flight, and with
+code 1 for a task id nothing serves.
 
 ## runmill init
 
@@ -147,7 +148,7 @@ Sends `GET /api/runs` with any of these forwarded as query parameters:
 | `--since <duration>` | Activity window. The server defaults to `24h` and ignores this option for tag queries. |
 | `--tag <t>` | Filter by tag |
 | `--drifted` | Only runs a replay pass recorded [drift](/docs/concepts/steps-and-waits#replay-drift) on. Sent as `drifted=1`. |
-| `--code-version <id>` | Only runs whose latest pass ran on this exact version: a Worker version id, or an app's deployment id. Sent as `version`. A tag does not match. |
+| `--code-version <id>` | Only runs whose latest pass ran on this exact version: a Worker version id, or an app's deployment id. Sent as `codeVersion`. A tag does not match. |
 | `--limit <n>` | Maximum rows. The server default is `100`. |
 | `--url <url>` / `--key <key>` | Connection overrides |
 
@@ -287,7 +288,7 @@ until the last page and adds the pages up, so what it prints, and what
 |---|---|
 | `--task <id>` | Only these tasks. Repeat the flag or pass a comma-separated list |
 | `--json` | Print the merged `PreflightReport` JSON instead of tables |
-| `--fail-on-runs` | Exit with code 2 when any matching run is in flight |
+| `--fail-on-runs` | Exit with code 2 when any matching run is in flight, or 1 when a `--task` id is unknown |
 
 The first table has one row per task with runs in flight:
 
@@ -302,8 +303,9 @@ The first table has one row per task with runs in flight:
 | `longest wait` | Time until the latest timed wait among those runs resumes, plus the waits with no timeout and how long the oldest of them has waited |
 
 The second table splits each task's runs by the code version of their latest
-pass, as the run last reported it when it parked, with the deploy's tag in
-parentheses when it set one. `(not reported)` covers runs still in their first
+pass, as the run last reported it when it parked, shown as in `runmill runs`:
+the deploy's tag when it set one, otherwise the first 8 characters of the
+version id. `--json` carries full ids. `(not reported)` covers runs still in their first
 pass, runs that have not parked since the upgrade that added this check, and
 passes on a Worker with no `CF_VERSION_METADATA` binding.
 
@@ -311,9 +313,9 @@ passes on a Worker with no `CF_VERSION_METADATA` binding.
 task          in flight  waiting  running  pending-version  drifted  longest wait
 send-receipt  3          2        1        0                0        2d4h (+1 untimed, oldest 3h in)
 
-task          last ran on        runs  drifted
-send-receipt  8f3c1a2e (v41)     2     0
-send-receipt  (not reported)     1     0
+task          last ran on      runs  drifted
+send-receipt  v41             2     0
+send-receipt  (not reported)  1     0
 
 not started (nothing recorded yet; they run on whatever is deployed when they start): send-receipt 12
 
@@ -334,12 +336,19 @@ queue directory failure, runs on a new shard of a queue no configuration
 names. See [the guide](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy)
 for the details.
 
+A `--task` id that no deployed task or registered app serves, and that no run
+holds, prints `runmill: no deployed task or app serves "<id>", and it has no
+runs; check the task id` on stderr. It is most likely a typo, so with
+`--fail-on-runs` the command exits 1 rather than pass the gate. A task you
+removed whose runs are still draining has runs, so it is reported as usual.
+
 A task has drained when the report lists nothing for it, in flight or not
 started. `--fail-on-runs` checks only runs in flight, so it passes while runs
 that have not started are still queued.
 
 Exit codes: 0 on success, 1 on any error, including a page that could not be
-read, 2 with `--fail-on-runs` when runs are in flight.
+read, and with `--fail-on-runs` for an unknown task id, 2 with `--fail-on-runs`
+when runs are in flight.
 
 ## Connection resolution
 

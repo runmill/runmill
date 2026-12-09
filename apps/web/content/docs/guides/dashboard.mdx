@@ -155,9 +155,18 @@ A run with replay drift gets an amber banner above the trace. It says that a
 later pass took a different path through the run's recorded steps and that the
 run kept going on the new path. Expanding it lists each finding: whether steps
 were reordered or skipped, the step ids, the pass that first saw it (and the
-last pass that saw it again), and the code version on either side of that pass.
-A finding whose two versions match is flagged as code that is not
-deterministic rather than a deploy.
+last pass that saw it again), how many entries it covers, and the code version
+it ran on next to the one the run ran on before its latest deploy up to that
+pass. A finding stores at most 20 step ids; past that the banner says so. A
+finding on a run that had run on one version only is flagged as code that is
+not deterministic rather than a deploy.
+
+### Pending version
+
+A `pending-version` run gets a banner above the trace saying that no deployed
+code serves its task, since when it has been parked, and that it resumes on its
+own once a deploy or an app serves the task again. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### The inspector
 

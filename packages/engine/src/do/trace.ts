@@ -45,7 +45,8 @@ export interface TraceSpan {
   childRunId?: RunId;
   /**
    * Facts that only some kinds carry: memo key, replay pass, wait target, and
-   * `version`, the code version the span's pass ran on when it reported one.
+   * `codeVersion`, the code version id the span's pass ran on when it
+   * reported one.
    */
   meta?: Record<string, string | number | boolean>;
 }
@@ -262,7 +263,7 @@ export function buildTrace(input: {
     if (session.deploymentId !== undefined) meta.deploymentId = session.deploymentId;
     if (session.region !== undefined) meta.region = session.region;
     const sessionVersion = versionAt(session.pass);
-    if (sessionVersion !== undefined && session.attachedAt !== undefined) meta.version = sessionVersion;
+    if (sessionVersion !== undefined && session.attachedAt !== undefined) meta.codeVersion = sessionVersion;
     spans.push({
       id: `dispatch:${session.pass}`,
       parentId: attemptIds.has(attemptSpanId(session.attempt))
@@ -294,7 +295,7 @@ export function buildTrace(input: {
     if (row.resumeAt !== undefined) meta.resumeAt = row.resumeAt;
     if (row.tokenId !== undefined) meta.tokenId = row.tokenId;
     const version = versionAt(row.pass);
-    if (version !== undefined) meta.version = version;
+    if (version !== undefined) meta.codeVersion = version;
     if (isInternal(row.name)) meta.internal = true;
     spans.push({
       id: `span:${row.seq}`,

@@ -11,7 +11,7 @@ describe("runmill runs", () => {
     expect(runsQuery({})).toBe("");
     expect(runsQuery({ drifted: true })).toBe("?drifted=1");
     const qs = new URLSearchParams(runsQuery({ task: "sync", "code-version": "8d2c-ver", limit: "5" }));
-    expect(Object.fromEntries(qs)).toEqual({ task: "sync", version: "8d2c-ver", limit: "5" });
+    expect(Object.fromEntries(qs)).toEqual({ task: "sync", codeVersion: "8d2c-ver", limit: "5" });
   });
 
   it("uses the last value of a repeated --task or --tag", () => {
