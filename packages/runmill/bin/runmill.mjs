@@ -10,6 +10,7 @@
  *   npx runmill cancel     stops a run through the HTTP API
  *   npx runmill replay     starts the same task and payload again
  *   npx runmill queues     lists queues, and pauses or resumes one
+ *   npx runmill preflight  counts runs in flight per task before a deploy
  *
  * The package ships TypeScript source for the library, but this file is plain
  * ESM so `npx runmill` works without a TypeScript loader.
@@ -17,6 +18,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
+import { formatPreflight } from "./preflight-report.mjs";
 import { formatTrace } from "./trace-tree.mjs";
 import { runsQuery, runsTable } from "./runs-list.mjs";
 
@@ -34,9 +36,11 @@ function parseFlags(rest) {
       const key = arg.slice(2);
       const next = rest[i + 1];
       const value = next !== undefined && !next.startsWith("--") ? (i++, next) : true;
-      // A run accepts multiple --tag flags. Other repeated flags use the last value.
-      if (key === "tag" && flags.tag !== undefined) flags.tag = [].concat(flags.tag, value);
-      else flags[key] = value;
+      // A run accepts multiple --tag flags, and preflight multiple --task
+      // flags. Other repeated flags use the last value.
+      if ((key === "tag" || key === "task") && flags[key] !== undefined) {
+        flags[key] = [].concat(flags[key], value);
+      } else flags[key] = value;
     } else {
       positional.push(arg);
     }
@@ -449,6 +453,45 @@ async function replayCommand(rest) {
   console.log(`run ${result.runId} (replay of ${runId})`);
 }
 
+/**
+ * Before a deploy: which tasks have runs in flight with recorded steps, the
+ * runs a change to the task's body replays against. `--fail-on-runs` makes it
+ * a gate, exiting 2 when any matching run is in flight, or when the check
+ * cannot yet see every parked run. Errors still exit 1.
+ */
+async function preflightCommand(rest) {
+  const { flags } = parseFlags(rest);
+  const tasks = []
+    .concat(flags.task ?? [])
+    .filter((t) => t !== true)
+    .flatMap((t) => String(t).split(","))
+    .map((t) => t.trim())
+    .filter((t) => t !== "");
+  if (flags.task !== undefined && tasks.length === 0) {
+    fail("usage: runmill preflight [--task <id>]... [--json] [--fail-on-runs]");
+  }
+  const params = new URLSearchParams();
+  for (const task of tasks) params.append("task", task);
+  const qs = params.size > 0 ? `?${params}` : "";
+  const conn = connection(flags);
+  const report = await api(conn, `/api/preflight${qs}`);
+  if (flags.json) console.log(JSON.stringify(report, null, 2));
+  else console.log(formatPreflight(report, { tasks }));
+  if (!flags["fail-on-runs"]) return;
+  if (report.totals.inFlight > 0) {
+    if (!flags.json) {
+      console.error(
+        `runmill: ${report.totals.inFlight} run(s) in flight would replay against the new code`
+      );
+    }
+    process.exit(2);
+  }
+  if (!report.coverage.complete) {
+    if (!flags.json) console.error("runmill: the check is still sweeping older index buckets; try again shortly");
+    process.exit(2);
+  }
+}
+
 // Command dispatch
 
 const HELP = `runmill runs background jobs, schedules, and durable workflows on Cloudflare Workers
@@ -468,6 +511,10 @@ Usage:
   runmill queues                            list queues with depth, limits, and paused state
   runmill queues pause <queue>              stop admitting new runs on a queue
   runmill queues resume <queue>             admit work again
+  runmill preflight [--task id]... [--json] [--fail-on-runs]
+                                            count runs in flight per task, by the code version
+                                            they last ran on, before a deploy changes a task;
+                                            --fail-on-runs exits 2 when any are found
 
 Every command except init reads --url and --key first, then RUNMILL_URL and
 RUNMILL_API_KEY from the process environment, .env, or .dev.vars. The default
@@ -495,6 +542,9 @@ switch (command) {
     break;
   case "queues":
     await queuesCommand(args.slice(1));
+    break;
+  case "preflight":
+    await preflightCommand(args.slice(1));
     break;
   case undefined:
   case "help":

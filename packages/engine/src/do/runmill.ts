@@ -150,6 +150,7 @@ import {
   tokenDOName,
   appsDOName,
   poolDOName,
+  liveDirDOName,
   type ParsedDOName,
 } from "./naming";
 import {
@@ -194,9 +195,13 @@ import {
 import {
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,
+  LIVE_STATUSES,
   shardOf,
   type IndexConfig,
   type IndexRow,
+  type IndexTarget,
+  type LiveDirectoryState,
+  type LiveRunGroup,
 } from "../read/index-plane";
 // Type only, so the metrics plane can own its merged shape without this module
 // and that one forming an import cycle.
@@ -351,6 +356,15 @@ export interface RunmillOptions {
     fetch?: (url: string, init: RequestInit) => Promise<Response>;
     sessionGraceMs?: number;
   };
+  /**
+   * How a run parked as `pending-version` checks whether its task is back.
+   * Its first check comes `firstCheckMs` after it parks (one minute by
+   * default) and the interval doubles up to `maxCheckMs` (one hour). After
+   * `giveUpMs` in the state (30 days) the run stops checking on its own and
+   * waits for a deploy its queue sees, an app registration, or a cancel.
+   * Lowering them is how a test watches the ladder without waiting it out.
+   */
+  pendingVersion?: { firstCheckMs?: number; maxCheckMs?: number; giveUpMs?: number };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -414,6 +428,11 @@ export interface RunSnapshot {
   /** One record per task body attempt, oldest first. */
   attempts: RunAttemptRecord[];
   /**
+   * Where a `pending-version` run stands while it waits for its task to be
+   * deployed again. Absent for every other status.
+   */
+  pendingVersion?: RunPendingVersionInfo;
+  /**
    * Latest app pass of a task an app serves: where it went and whether it is
    * still attached. Absent for a task that runs in the Worker.
    */
@@ -431,6 +450,20 @@ export interface RunSnapshot {
    * with none. Drift never changes how the run executes.
    */
   drift?: RunDriftRecord[];
+}
+
+/** A `pending-version` run's own checks for its task, as its snapshot reports them. */
+export interface RunPendingVersionInfo {
+  /** When the run first found its task missing, in epoch milliseconds. */
+  since: number;
+  /** Checks that found the task still missing, counting the first. */
+  checks: number;
+  /**
+   * When the run checks again on its own. Absent once it has waited past the
+   * horizon and stopped checking; a deploy its queue sees, an app
+   * registration, or a cancel still reaches it.
+   */
+  nextCheckAt?: number;
 }
 
 /** One drift finding on a run, as its snapshot reports it. */
@@ -870,7 +903,7 @@ interface RunStubApi {
 
 interface QueueStubApi {
   acquire(runId: RunId): Promise<boolean>;
-  release(runId: RunId, resumeAt?: number): Promise<void>;
+  release(runId: RunId, resumeAt?: number, pendingVersion?: boolean): Promise<void>;
   finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
   renew(runId: RunId): Promise<void>;
 }
@@ -897,6 +930,27 @@ interface RunnerGoneStubApi {
 interface IndexStubApi {
   upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
   deleteIndexRun(runId: RunId): Promise<void>;
+}
+
+interface IndexAnnounceStubApi {
+  indexAnnounce(args: { env: string; key: string }): Promise<{ live: boolean }>;
+}
+
+interface LiveDirStubApi {
+  liveIndexAdd(args: { env: string; bucket: number; shard: number }): Promise<void>;
+  liveIndexRemove(args: { env: string; bucket: number; shard: number }): Promise<void>;
+}
+
+/**
+ * Where the live-run directory's one-time sweep stands: the bucket window it
+ * covers, the next bucket and shard to ask, and whether it has finished.
+ */
+interface LiveBackfill {
+  from: number;
+  to: number;
+  bucket: number;
+  shard: number;
+  done: boolean;
 }
 
 interface TokenStubApi {
@@ -1382,6 +1436,31 @@ const runRetryBackoff = (attempts: number): number =>
   RUN_RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RUN_RETRY_BACKOFF_MS.length) - 1]!;
 
 /**
+ * The ladder a `pending-version` run climbs while its task is missing: first
+ * check a minute after it parks, doubling to one an hour, and no checks of its
+ * own once it has waited 30 days. Real time, like the other self-heal alarms.
+ *
+ * A check costs one alarm and a registry lookup, plus one read of the app
+ * registry for a task this Worker does not register, so a run whose task
+ * never comes back costs about 24 checks a day and stops after the horizon.
+ * The prompt paths do not depend on this ladder: a queue that starts on code
+ * registering the task wakes its parked runs at once, and so does an app
+ * registration that serves it. The ladder is what reaches a run whose queue
+ * sees no traffic.
+ */
+const PENDING_VERSION_FIRST_CHECK_MS = 60_000;
+const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
+const PENDING_VERSION_GIVE_UP_MS = 30 * 86_400_000;
+
+/**
+ * How far back the live-run directory sweeps, once, for index objects written
+ * before it existed, and how many of them one alarm tick asks. See
+ * `liveIndexTargets`.
+ */
+const DEFAULT_LIVE_BACKFILL_MS = 30 * 86_400_000;
+const LIVE_BACKFILL_SLICE = 64;
+
+/**
  * What a run still owes the rest of the engine after it reaches a terminal
  * state, in the order the terminal sequence performs them.
  *
@@ -1525,6 +1604,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       throw new EngineError(`bulk.${name} must be a whole number of at least 1 (got ${value})`);
     }
   }
+  const pvFirstCheckMs = opts.pendingVersion?.firstCheckMs ?? PENDING_VERSION_FIRST_CHECK_MS;
+  const pvMaxCheckMs = opts.pendingVersion?.maxCheckMs ?? PENDING_VERSION_MAX_CHECK_MS;
+  const pvGiveUpMs = opts.pendingVersion?.giveUpMs ?? PENDING_VERSION_GIVE_UP_MS;
+  for (const [name, value] of [
+    ["firstCheckMs", pvFirstCheckMs],
+    ["maxCheckMs", pvMaxCheckMs],
+    ["giveUpMs", pvGiveUpMs],
+  ] as const) {
+    if (!Number.isInteger(value) || value < 1) {
+      throw new EngineError(`pendingVersion.${name} must be a whole number of at least 1 (got ${value})`);
+    }
+  }
+  /** Interval before a pending-version run's `checks`-th check of its own. */
+  const pvCheckDelay = (checks: number): number =>
+    Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(checks - 1, 0), 30));
+  const liveBackfillMs = opts.index?.liveBackfillMs ?? DEFAULT_LIVE_BACKFILL_MS;
   const destroyTickCalls = opts.destroy?.tickCalls ?? DESTROY_TICK_CALLS;
   if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 1) {
     throw new EngineError(
@@ -1587,6 +1682,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #depthSample?: QueueDepthSample;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
+    /**
+     * True once this queue instance has looked for parked runs whose task its
+     * code registers again. An instance starts fresh after every deploy, so
+     * the first dispatch of each instance is the moment the queue may be
+     * running code that brings a missing task back. See `#wakeReturnedTasks`.
+     */
+    #returnedTasksChecked = false;
     /** Aborts the pass in flight, local or app-hosted, when the run is canceled. */
     #passAbort?: AbortController;
     /**
@@ -1821,6 +1923,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "bulk") await this.#bulkAlarm();
       else if (role === "destroyer") await this.#destroyAlarm();
+      else if (role === "index") await this.#indexAlarm();
+      else if (role === "livedir") await this.#liveDirAlarm();
       else {
         // Terminal duties first. Retention sits days out, so letting the prune
         // arm run first would push the single run alarm past the duty retry and
@@ -1894,6 +1998,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // An environment destroy is the same shape again: a walk that ticks on
       // its own alarm, so an advance that deleted one runs the tick it took.
       else if (role === "destroyer") await this.#destroyAlarm();
+      // Index objects and the live-run directory run on real time; an advance
+      // that deleted their alarm runs the work it was armed for, which re-arms
+      // whatever is not due yet.
+      else if (role === "index") await this.#indexAlarm();
+      else if (role === "livedir") await this.#liveDirAlarm();
       else if (pending !== null) await this.#wake(); // Runs due work or restores the alarm.
     }
 
@@ -2183,6 +2292,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         startedAt: run.startedAt,
         finishedAt: run.finishedAt,
         attempts: this.#attemptRecords(),
+        pendingVersion: this.#pendingVersionInfo(run),
         session: this.#sessionInfo(),
         version: this.#codeVersions(),
         drift: this.#hasDrift() ? this.#driftRecords() : undefined,
@@ -2820,6 +2930,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         return;
       }
+      // A run waiting for its task asks whether the task is back before it
+      // asks its queue for a slot: taking a slot only to park again would hold
+      // up the lane for nothing.
+      if (run.status === "pending-version" && !(await this.#pendingVersionReady(run))) return;
       const queue = this.#queueStub();
       if (queue) {
         let granted: boolean;
@@ -2849,6 +2963,114 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#clearResumeRetry();
       await this.#replayPass({ requested: true });
+    }
+
+    /**
+     * Park a run whose task nothing serves: no task of that id in this
+     * Worker's registry and no app registered for it.
+     *
+     * The state used to keep the run's queue slot, so a missing task held its
+     * lane shut, and the queue's lease watchdog re-dispatched it every lease
+     * timeout for as long as the task stayed missing. Now the run gives the
+     * slot back and is woken by whatever can know the task returned:
+     *
+     * - The queue it parked on, the first time an instance of that queue runs
+     *   on code that registers the task. A deploy restarts every object, so a
+     *   fixed deploy reaches these runs as soon as the queue sees any traffic,
+     *   with no version binding and no extra call. See `#wakeReturnedTasks`.
+     * - An app registration that serves the task. See `wakePendingVersion`.
+     * - Its own alarm, on a ladder from `firstCheckMs` doubling to
+     *   `maxCheckMs`. This is the path that reaches a run on a queue nobody
+     *   touches, and it stops after `giveUpMs` so a task that never returns
+     *   stops costing anything. A run past that horizon keeps its status and
+     *   its recorded steps; the first two paths still wake it.
+     *
+     * Every one of them ends in the normal queue path: a wake asks the queue
+     * for a slot, and a queue wake puts the item back in line, so a run that
+     * comes back never bypasses its lane's concurrency.
+     */
+    async #parkPendingVersion(run: RunRow): Promise<void> {
+      const now = Date.now();
+      const since = Number(metaGet(this.#sql, "pv_since") ?? now);
+      const checks = Number(metaGet(this.#sql, "pv_checks") ?? 0) + 1;
+      metaSet(this.#sql, "pv_since", String(since));
+      metaSet(this.#sql, "pv_checks", String(checks));
+      const next = now - since >= pvGiveUpMs ? undefined : now + pvCheckDelay(checks);
+      if (next === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_next'`);
+      else metaSet(this.#sql, "pv_next", String(next));
+      // The run is not waiting on time or a token any more, so a resume time
+      // left on the index row by an earlier wait would only mislead.
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'wait_until'`);
+      if (run.status !== "pending-version") this.#update({ status: "pending-version" });
+      if (next !== undefined) await this.#armAlarmAt(next);
+      await this.#indexWrite();
+      if (this.#queueStub()) {
+        try {
+          await retryDOCall(() => this.#queueStub()!.release(run.id, undefined, true));
+        } catch (err) {
+          // The item stays "executing", which the lease watchdog re-dispatches,
+          // so a release that does not land costs a recheck, not the run.
+          console.error(`[runmill] slot release for pending-version ${run.id} failed`, err);
+        }
+      }
+    }
+
+    /**
+     * Whether a `pending-version` run may go ahead with a wake. True when its
+     * task is back; otherwise the check counts as one rung of the ladder when
+     * it was due, and the alarm is put back when it was not.
+     */
+    async #pendingVersionReady(run: RunRow): Promise<boolean> {
+      // A pass already running here proves the task is back. The wake goes
+      // on, so `#replayPass` can hold it for that pass the way it holds any
+      // wake that arrives mid-pass.
+      if (this.#localPass || this.#activeSession()) return true;
+      const back =
+        registry[run.taskId] !== undefined ||
+        (await this.#resolveAppTask(run.taskId)) !== undefined;
+      // Another wake may have run a pass, or a cancel landed, while the app
+      // registry answered.
+      const current = this.#loadRun();
+      if (!current || current.status !== "pending-version") return false;
+      if (back) return true;
+      const next = metaGet(this.#sql, "pv_next");
+      if (next !== undefined && Number(next) > Date.now()) {
+        // Woken early for another reason. The ladder keeps its place.
+        await this.#armAlarmAt(Number(next));
+        return false;
+      }
+      await this.#parkPendingVersion(current);
+      return false;
+    }
+
+    /**
+     * Forget the ladder once the run's task is found, and say the run is
+     * running again: the status otherwise stays `pending-version` until the
+     * pass settles, which for a long pass reads as a run that is still stuck.
+     */
+    async #leavePendingVersion(run: RunRow): Promise<void> {
+      if (metaGet(this.#sql, "pv_since") !== undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_since', 'pv_checks', 'pv_next')`);
+      }
+      if (run.status !== "pending-version") return;
+      this.#update({ status: "running" });
+      await this.#indexWrite();
+    }
+
+    /** The snapshot's view of the ladder. Only a `pending-version` run has one. */
+    #pendingVersionInfo(run: RunRow): RunPendingVersionInfo | undefined {
+      if (run.status !== "pending-version") return undefined;
+      const since = metaGet(this.#sql, "pv_since");
+      // A run parked by an engine before the ladder existed has no record
+      // until its next check.
+      if (since === undefined) return undefined;
+      const next = metaGet(this.#sql, "pv_next");
+      const info: RunPendingVersionInfo = {
+        since: Number(since),
+        checks: Number(metaGet(this.#sql, "pv_checks") ?? 0),
+      };
+      if (next !== undefined) info.nextCheckAt = Number(next);
+      return info;
     }
 
     /**
@@ -3181,6 +3403,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Carried on the row so the runs list can filter by batch and the
         // batch listing can group without opening one run object per row.
         batchKey: metaGet(this.#sql, "batch_id") as BatchId | undefined,
+        // Carried on the row so a pre-deploy check can say how long the runs
+        // parked on a task still have to go.
+        resumeAt: this.#waitUntil(run.status),
         // Carried on the row so the runs list can mark and filter drifted
         // runs, and filter by the code a run last ran on, without opening one
         // run object per row.
@@ -3221,6 +3446,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
       }
       return landed;
+    }
+
+    /** When the run's current wait resumes, for its index row. */
+    #waitUntil(status: RunStatus): number | undefined {
+      if (status !== "waiting" && status !== "running") return undefined;
+      const at = metaGet(this.#sql, "wait_until");
+      return at === undefined ? undefined : Number(at);
     }
 
     // Terminal duties
@@ -3639,14 +3871,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const route = await this.#resolveAppTask(run.taskId);
         if (!route) {
           // Keep a run pending when nothing serves its task. A later deploy
-          // or app registration may restore it.
-          this.#update({ status: "pending-version" });
-          await this.#indexWrite();
+          // or app registration may restore it, and the run checks for that
+          // itself as well. See `#parkPendingVersion`.
+          await this.#parkPendingVersion(run);
           return;
         }
+        await this.#leavePendingVersion(run);
         await this.#remotePass(run, route, opts.requested === true);
         return;
       }
+      await this.#leavePendingVersion(run);
 
       // A pass in flight on this object makes a second one a duplicate: the
       // queue's lease watchdog, a waitpoint completion, and this object's own
@@ -3733,6 +3967,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #openPass(run: RunRow): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
       const pass = Number(metaGet(this.#sql, "pass_count") ?? 0) + 1;
       metaSet(this.#sql, "pass_count", String(pass));
+      // Whatever the run was waiting on is over once a pass opens.
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'wait_until'`);
       this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
       // The attempt spans every pass it takes, so a run that parks and wakes
       // stays inside the record opened here until the body settles or retries.
@@ -4265,6 +4501,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             const realAt = Math.max(Date.now() + 1, resumeAt - this.#clockOffset);
             await this.ctx.storage.setAlarm(realAt);
           }
+          // Written down for the index row, which is how a pre-deploy check
+          // learns how long the runs parked on a task still have to go.
+          if (resumeAt !== undefined) metaSet(this.#sql, "wait_until", String(resumeAt));
+          else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'wait_until'`);
           await this.#indexWrite();
           // Waiting and retry backoffs release the run's queue slot, handing
           // over the time this run expects to be back. That is the alarm above
@@ -5770,12 +6010,85 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * from one that is simply waiting. A caller that omits it (a token wait
      * with no timeout, or an older engine mid-deploy) parks with NULL and is
      * left to its completion, which is the only thing that can end that wait.
+     *
+     * `pendingVersion` marks a run whose task nothing serves. It parks with no
+     * resume time, because no amount of waiting makes it due, and this queue
+     * wakes it when it can tell the task is back. See `#wakeReturnedTasks`.
      */
-    async release(runId: RunId, resumeAt?: number): Promise<void> {
+    async release(runId: RunId, resumeAt?: number, pendingVersion?: boolean): Promise<void> {
       this.#assertRole("queue", "release");
       this.#ensure();
-      if (this.#loadItem(runId)) this.#park(runId, resumeAt);
+      if (this.#loadItem(runId)) this.#park(runId, resumeAt, pendingVersion === true);
       await this.#dispatch();
+    }
+
+    /**
+     * Put this shard's runs that wait for one of `taskIds` back in line, for an
+     * app registration that serves those tasks. The runs go through admission
+     * like any queued item, so the lane's concurrency holds however many come
+     * back at once. Repeated calls are safe: an item moves once, and a run
+     * whose task is still missing parks again on its next pass.
+     */
+    async wakePendingVersion(args: { env: string; queue: string; taskIds: string[] }): Promise<number> {
+      this.#ensure();
+      // A queue that never received work holds nothing to wake.
+      if (metaGet(this.#sql, "do_role") === undefined) return 0;
+      this.#assertRole("queue", "wakePendingVersion");
+      const woken = this.#requeuePendingVersion(args.taskIds);
+      if (woken > 0) await this.#dispatch();
+      return woken;
+    }
+
+    /**
+     * Move parked pending-version items of these tasks back to `pending`,
+     * keeping their score so they keep their place. Returns how many moved.
+     */
+    #requeuePendingVersion(taskIds: string[]): number {
+      if (taskIds.length === 0) return 0;
+      const marks = taskIds.map(() => "?").join(", ");
+      const where = `pending_version = 1 AND state = 'parked' AND task_id IN (${marks})`;
+      // Counted and moved without an await between them, so nothing else can
+      // move an item in the gap.
+      const n = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE ${where}`, ...taskIds).toArray()[0]?.n ?? 0
+      );
+      if (n === 0) return 0;
+      this.#sql.exec(
+        `UPDATE queue_item SET state = 'pending', pending_version = NULL, resume_at = NULL WHERE ${where}`,
+        ...taskIds
+      );
+      return n;
+    }
+
+    /**
+     * Wake parked runs whose task this instance's code registers, once per
+     * instance.
+     *
+     * A deploy restarts every Durable Object, so the first dispatch of an
+     * instance is the first moment this queue may run code that brings a
+     * missing task back. Checking then costs one indexed read, and nothing at
+     * all on a queue with no such runs: no version binding to compare, no call
+     * to another object, and no work on any later dispatch. An instance that
+     * restarted without a deploy finds the same registry and moves nothing.
+     *
+     * Only this Worker's own tasks are checked here. A task an app serves
+     * comes back through the app's registration, which wakes it directly.
+     */
+    #wakeReturnedTasks(): void {
+      if (this.#returnedTasksChecked) return;
+      this.#returnedTasksChecked = true;
+      const waiting = this.#sql
+        .exec(`SELECT DISTINCT task_id FROM queue_item WHERE pending_version = 1`)
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).task_id));
+      const back = waiting.filter((taskId) => registry[taskId] !== undefined);
+      const woken = this.#requeuePendingVersion(back);
+      if (woken > 0) {
+        console.log(
+          `[runmill] queue ${this.#who().key}: ${woken} run(s) waiting for ` +
+            `${back.join(", ")} are back in line now that the task is deployed`
+        );
+      }
     }
 
     async finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void> {
@@ -5948,7 +6261,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
       this.#sql.exec(
-        `UPDATE queue_item SET state = ?, resume_at = NULL, dispatch_ack = 1 WHERE run_id = ?`,
+        `UPDATE queue_item SET state = ?, resume_at = NULL, pending_version = NULL, dispatch_ack = 1
+           WHERE run_id = ?`,
         state,
         runId
       );
@@ -5962,10 +6276,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Parking is a run telling this queue it is alive, so it acknowledges the
      * dispatch for the same reason `#setState` does.
      */
-    #park(runId: RunId, resumeAt: number | undefined): void {
+    #park(runId: RunId, resumeAt: number | undefined, pendingVersion = false): void {
       this.#sql.exec(
-        `UPDATE queue_item SET state = 'parked', resume_at = ?, dispatch_ack = 1 WHERE run_id = ?`,
+        `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1
+           WHERE run_id = ?`,
         resumeAt ?? null,
+        pendingVersion ? 1 : null,
         runId
       );
     }
@@ -6199,6 +6515,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and finish callbacks, causing a deadlock.
      */
     async #dispatch(): Promise<void> {
+      this.#wakeReturnedTasks();
       const now = this.#now();
       const rate = this.#rateLimit();
       const paused = this.#paused();
@@ -6590,6 +6907,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#writeIndexRow(args.row);
       this.#pruneReadRows();
+      // A live row is what puts this object on the live-run directory. The
+      // listing happens once per object, so it costs one call per bucket and
+      // shard that ever holds a live run, not one per write.
+      if ((LIVE_STATUSES as readonly string[]).includes(args.row.status)) await this.#listLive();
     }
 
     /** Shared by the index and tag roles, which store the same row shape. */
@@ -6598,8 +6919,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         `INSERT INTO index_run
            (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
             parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
-            code_tag)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            code_tag, resume_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET
            status = excluded.status,
            queue = excluded.queue,
@@ -6615,7 +6936,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            batch_key = excluded.batch_key,
            drifted = excluded.drifted,
            code_version = excluded.code_version,
-           code_tag = excluded.code_tag`,
+           code_tag = excluded.code_tag,
+           resume_at = excluded.resume_at`,
         r.runId,
         r.taskId,
         r.status,
@@ -6633,7 +6955,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.batchKey ?? null,
         r.drifted === true ? 1 : null,
         r.codeVersion ?? null,
-        r.codeTag ?? null
+        r.codeTag ?? null,
+        r.resumeAt ?? null
       );
     }
 
@@ -6671,12 +6994,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Null for an untagged version and for any row an engine before v24
         // wrote.
         codeTag: nullableText(r.code_tag),
+        // Null for a run that is not waiting, a wait with no known end, and any
+        // row an engine before v24 wrote.
+        resumeAt: r.resume_at === null || r.resume_at === undefined ? undefined : Number(r.resume_at),
       };
     }
 
     async deleteIndexRun(runId: RunId): Promise<void> {
       this.#ensure();
       this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
+      // A run moving its row to a newer bucket is how an old bucket loses its
+      // last live run, so this is where an old bucket leaves the directory.
+      // Only tag-less index objects are ever listed.
+      if (metaGet(this.#sql, "do_role") === "index") await this.#unlistLiveQuietly();
     }
 
     /**
@@ -6916,6 +7246,288 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         samples.push({ taskId, at: Number(r.updated_at), durationMs });
       }
       return { buckets, tasks, samples, capped };
+    }
+
+    // Live-run directory, index side
+    //
+    // The index is bucketed by when a run last changed, so the runs still in
+    // flight can sit in any bucket back to the oldest parked run. Each index
+    // object puts itself on the environment's live-run directory when its
+    // first live row lands, and takes itself off once its bucket is closed and
+    // no live row is left. A bucket is closed a full bucket after it ends: no
+    // run writes a row there any more, because every write lands in the bucket
+    // of its own time, so a closed bucket only ever loses live rows.
+
+    /** Bucket and shard of this index object, from its key. */
+    #indexTarget(): IndexTarget {
+      const [bucket, shard] = this.#who().key.split(":").map(Number);
+      return { bucket: bucket!, shard: shard! };
+    }
+
+    /** Real time from which this bucket can gain no new rows. */
+    #indexClosedAt(): number {
+      return (this.#indexTarget().bucket + 2) * (opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);
+    }
+
+    /** True when this object holds a run that has not settled. */
+    #hasLiveRows(): boolean {
+      return (
+        this.#sql
+          .exec(
+            `SELECT 1 FROM index_run WHERE status IN ('running', 'waiting', 'pending-version') LIMIT 1`
+          )
+          .toArray().length > 0
+      );
+    }
+
+    /** Put this object on the directory, once, and arm the check that takes it off. */
+    async #listLive(): Promise<void> {
+      if (metaGet(this.#sql, "live_listed") !== undefined) return;
+      const env = this.#who().env;
+      const { bucket, shard } = this.#indexTarget();
+      await retryDOCall(() =>
+        (this.#stubFor(liveDirDOName(env)) as LiveDirStubApi).liveIndexAdd({ env, bucket, shard })
+      );
+      metaSet(this.#sql, "live_listed", "1");
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, this.#indexClosedAt()));
+    }
+
+    /**
+     * Take this object off the directory when its bucket is closed and it
+     * holds no live row. A failure is retried by this object's own alarm
+     * rather than thrown at a caller whose own write already landed.
+     */
+    async #unlistLiveQuietly(): Promise<void> {
+      if (metaGet(this.#sql, "live_listed") === undefined) return;
+      if (Date.now() < this.#indexClosedAt() || this.#hasLiveRows()) return;
+      const env = this.#who().env;
+      const { bucket, shard } = this.#indexTarget();
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'live_listed'`);
+      try {
+        await retryDOCall(() =>
+          (this.#stubFor(liveDirDOName(env)) as LiveDirStubApi).liveIndexRemove({ env, bucket, shard })
+        );
+      } catch (err) {
+        console.warn(`[runmill] index ${bucket}:${shard} could not leave the live-run directory`, err);
+        metaSet(this.#sql, "live_listed", "1");
+        await this.ctx.storage.setAlarm(Date.now() + 60_000);
+      }
+    }
+
+    /**
+     * An index object's only alarm: its bucket has closed, so take it off the
+     * directory if every run it holds has settled or moved on. One that still
+     * holds a live run stays listed, and the delete that moves that run out
+     * takes it off.
+     */
+    async #indexAlarm(): Promise<void> {
+      if (metaGet(this.#sql, "live_listed") === undefined) return;
+      const closedAt = this.#indexClosedAt();
+      if (Date.now() < closedAt) {
+        await this.ctx.storage.setAlarm(closedAt);
+        return;
+      }
+      await this.#unlistLiveQuietly();
+    }
+
+    /**
+     * This object's runs in flight, grouped for a pre-deploy check. The groups
+     * are by task, status, code version, drift, and whether the run ever
+     * opened a pass, so the reply stays a few rows however many runs the
+     * object holds. The status predicate is written exactly as the partial
+     * index `index_run_live` declares it, which is what lets SQLite read only
+     * live rows.
+     */
+    async indexLive(args: { env: string; key: string; taskIds?: string[] }): Promise<LiveRunGroup[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#assertRole("index", "indexLive");
+      const where = [`status IN ('running', 'waiting', 'pending-version')`];
+      const params: string[] = [];
+      if (args.taskIds && args.taskIds.length > 0) {
+        where.push(`task_id IN (${args.taskIds.map(() => "?").join(", ")})`);
+        params.push(...args.taskIds);
+      }
+      const groups = this.#sql
+        .exec(
+          `SELECT task_id, status, started_at IS NOT NULL AS started, code_version,
+                  drifted IS NOT NULL AS drifted, COUNT(*) AS n, MAX(resume_at) AS last_resume,
+                  SUM(CASE WHEN status = 'waiting' AND resume_at IS NULL THEN 1 ELSE 0 END) AS open_waits,
+                  MIN(updated_at) AS oldest
+             FROM index_run WHERE ${where.join(" AND ")}
+            GROUP BY task_id, status, started, code_version, drifted`,
+          ...params
+        )
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          const group: LiveRunGroup = {
+            taskId: String(r.task_id),
+            status: r.status as LiveRunGroup["status"],
+            started: Number(r.started) === 1,
+            drifted: Number(r.drifted) === 1,
+            runs: Number(r.n),
+            openWaits: Number(r.open_waits),
+            oldestUpdatedAt: Number(r.oldest),
+          };
+          const version = nullableText(r.code_version);
+          if (version !== undefined) group.codeVersion = version;
+          if (r.last_resume !== null && r.last_resume !== undefined) group.lastResumeAt = Number(r.last_resume);
+          return group;
+        });
+      // A reader that finds a closed bucket with nothing live takes it off the
+      // directory, so an object whose alarm was lost costs one more read, not
+      // one on every later check.
+      if (groups.length === 0 && params.length === 0) await this.#unlistLiveQuietly();
+      return groups;
+    }
+
+    /**
+     * Whether this index object holds a live row, for the directory's one-time
+     * sweep of objects written before it existed. An object found live is
+     * marked as listed here, because the directory records it from the reply.
+     *
+     * The sweep asks every bucket and shard in its window, and most of them
+     * never held a run. Touching those would create storage for each, so an
+     * object with no tables answers without migrating or writing anything.
+     */
+    async indexAnnounce(args: { env: string; key: string }): Promise<{ live: boolean }> {
+      const exists =
+        this.#sql
+          .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+          .toArray().length > 0;
+      if (!exists) return { live: false };
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { live: false };
+      this.#adopt({ env: args.env, role: "index", key: args.key });
+      this.#assertRole("index", "indexAnnounce");
+      if (!this.#hasLiveRows()) return { live: false };
+      if (metaGet(this.#sql, "live_listed") === undefined) {
+        metaSet(this.#sql, "live_listed", "1");
+        await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, this.#indexClosedAt()));
+      }
+      return { live: true };
+    }
+
+    // Live-run directory methods
+
+    async liveIndexAdd(args: { env: string; bucket: number; shard: number }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "livedir", key: "hub" });
+      this.#assertRole("livedir", "liveIndexAdd");
+      this.#sql.exec(
+        `INSERT OR IGNORE INTO live_index (bucket, shard, added_at) VALUES (?, ?, ?)`,
+        args.bucket,
+        args.shard,
+        Date.now()
+      );
+    }
+
+    async liveIndexRemove(args: { env: string; bucket: number; shard: number }): Promise<void> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "livedir", key: "hub" });
+      this.#assertRole("livedir", "liveIndexRemove");
+      this.#sql.exec(`DELETE FROM live_index WHERE bucket = ? AND shard = ?`, args.bucket, args.shard);
+    }
+
+    /**
+     * The index objects worth reading for runs in flight, and how complete
+     * that list is.
+     *
+     * Objects written by this engine list themselves. Objects written before
+     * it, by an engine with no directory, cannot, so the first read of an
+     * environment's directory starts a one-time sweep back over
+     * `index.liveBackfillMs` (30 days by default) that asks each bucket and
+     * shard in the window whether it holds a live run. It runs on this
+     * object's alarm, a slice per tick, and the reply says when it is done.
+     * The sweep waits for a read rather than starting with the first listing
+     * because an environment nobody checks has no use for it, and a fresh one
+     * has nothing to find.
+     */
+    async liveIndexTargets(args: { env: string }): Promise<LiveDirectoryState> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "livedir", key: "hub" });
+      this.#assertRole("livedir", "liveIndexTargets");
+      let sweep = this.#liveBackfill();
+      if (sweep === undefined) {
+        const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+        const to = Math.floor(Date.now() / bucketMs);
+        const from = Math.floor((Date.now() - liveBackfillMs) / bucketMs);
+        sweep = { from, to, bucket: from, shard: 0, done: false };
+        metaSet(this.#sql, "live_backfill", JSON.stringify(sweep));
+        await this.ctx.storage.setAlarm(Date.now() + 1);
+      }
+      const targets = this.#sql
+        .exec(`SELECT bucket, shard FROM live_index ORDER BY bucket, shard`)
+        .toArray()
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return { bucket: Number(r.bucket), shard: Number(r.shard) };
+        });
+      return {
+        targets,
+        complete: sweep.done,
+        since: sweep.from * (opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS),
+      };
+    }
+
+    #liveBackfill(): LiveBackfill | undefined {
+      const raw = metaGet(this.#sql, "live_backfill");
+      return raw === undefined ? undefined : (JSON.parse(raw) as LiveBackfill);
+    }
+
+    /** One slice of the one-time sweep. See `liveIndexTargets`. */
+    async #liveDirAlarm(): Promise<void> {
+      const sweep = this.#liveBackfill();
+      if (sweep === undefined || sweep.done) return;
+      const env = this.#who().env;
+      const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
+      const slice: IndexTarget[] = [];
+      let { bucket, shard } = sweep;
+      while (slice.length < LIVE_BACKFILL_SLICE && bucket <= sweep.to) {
+        slice.push({ bucket, shard });
+        if (++shard >= shards) {
+          shard = 0;
+          bucket++;
+        }
+      }
+      const answers = await Promise.all(
+        slice.map((t) =>
+          retryDOCall(() =>
+            (this.#stubFor(indexDOName(env, t.bucket, t.shard)) as IndexAnnounceStubApi).indexAnnounce({
+              env,
+              key: `${t.bucket}:${t.shard}`,
+            })
+          ).catch((err) => {
+            console.warn(`[runmill] live-run sweep could not read index ${t.bucket}:${t.shard}`, err);
+            return undefined;
+          })
+        )
+      );
+      // Advance past the answered prefix only, so a target that failed is
+      // asked again on the next tick instead of being skipped for good.
+      let answered = 0;
+      for (const answer of answers) {
+        if (answer === undefined) break;
+        if (answer.live) {
+          const t = slice[answered]!;
+          this.#sql.exec(
+            `INSERT OR IGNORE INTO live_index (bucket, shard, added_at) VALUES (?, ?, ?)`,
+            t.bucket,
+            t.shard,
+            Date.now()
+          );
+        }
+        answered++;
+      }
+      const next = answered < slice.length ? slice[answered]! : { bucket, shard };
+      const done = answered === slice.length && bucket > sweep.to;
+      metaSet(
+        this.#sql,
+        "live_backfill",
+        JSON.stringify({ ...sweep, bucket: next.bucket, shard: next.shard, done } satisfies LiveBackfill)
+      );
+      if (!done) await this.ctx.storage.setAlarm(Date.now() + (answered < slice.length ? 30_000 : 1));
     }
 
     // Schedule methods
@@ -10791,6 +11403,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           case 7:
             budget.calls -= 1;
             await this.#wipeObject(batchDirDOName(env));
+            break;
+          case 8:
+            // The live-run directory lists index objects the walk has already
+            // wiped, so it goes with them.
+            budget.calls -= 1;
+            await this.#wipeObject(liveDirDOName(env));
             break;
           default:
             return true;

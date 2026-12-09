@@ -235,6 +235,10 @@ A run is `running`, `waiting`, `completed`, `failed`, `canceled`, or
 `pending-version`. The last three terminal states end the run: `completed` and
 `canceled` expire on the completed-run retention period, and `failed` expires on
 the failed-run period.
+`pending-version` is not terminal: the run is parked because no deployed code
+serves its task, and it resumes when a deploy or an app registration brings the
+task back. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### Cancel and replay
 

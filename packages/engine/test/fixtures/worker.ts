@@ -919,6 +919,22 @@ export const TestRunmillDestroy = defineRunmill(registry, {
 });
 
 /**
+ * Pending-version recovery and the pre-deploy check, in a namespace of their
+ * own. The recheck ladder starts at 300ms, tops out at 600ms, and gives up
+ * after three seconds, so a test can watch a run climb it and stop. Index
+ * buckets are two seconds wide, so a bucket closes, and leaves the live-run
+ * directory, inside a test; the directory's one-time sweep looks back ten
+ * seconds rather than 30 days.
+ */
+export const TestRunmillPending = defineRunmill(registry, {
+  binding: "RUNMILL_PENDING",
+  leaseTimeoutMs: 1_000,
+  queues: { solo: { concurrency: 1 } },
+  index: { bucketMs: 2_000, liveBackfillMs: 10_000 },
+  pendingVersion: { firstCheckMs: 300, maxCheckMs: 600, giveUpMs: 3_000 },
+});
+
+/**
  * A second engine class has short retention periods and R2 archival in its own
  * namespace. This keeps retention from deleting runs created by other tests.
  */

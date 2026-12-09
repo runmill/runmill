@@ -40,6 +40,12 @@ export {
 } from "./dynamic-schedules";
 export { runs, type RunsListOptions } from "./runs";
 export {
+  preflight,
+  type PreflightOptions,
+  type PreflightReport,
+  type PreflightTask,
+} from "./preflight";
+export {
   batches,
   startBatch,
   type BatchesListOptions,

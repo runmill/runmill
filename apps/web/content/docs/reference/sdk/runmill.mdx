@@ -452,7 +452,8 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
-| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000, liveBackfillMs: 2_592_000_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `liveBackfillMs` is how far back the first [`preflight`](#preflight) check in an environment sweeps, once, for runs that parked before the check existed. |
+| `pendingVersion` | `{ firstCheckMs?: number; maxCheckMs?: number; giveUpMs?: number }` | `{ firstCheckMs: 60_000, maxCheckMs: 3_600_000, giveUpMs: 2_592_000_000 }` | How a `pending-version` run checks for its task to come back. The first check comes `firstCheckMs` after it parks, and the interval doubles up to `maxCheckMs`. After `giveUpMs` the run stops checking and only a deploy or an app registration wakes it. A value that is not a whole number of at least 1 throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
 | `versionBinding` | `string` | `"CF_VERSION_METADATA"` | Name of the Worker's version metadata binding, which each pass reads to record the code version it ran on. Set it when your Wrangler config already binds version metadata under another name; a Worker can have only one. See [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs). |
 | `retention` | `{ completedRuns?: DurationInput; failedRuns?: DurationInput; archiveTo?: string; cancelRecords?: DurationInput }` | completed `"14d"`, failed `"60d"`, cancel records `"30d"` | How long terminal runs remain in Durable Object storage. `archiveTo` names an R2 binding that receives a summary before deletion. `cancelRecords` is how long an object holds a cancellation record for a run that was never dispatched; it defaults to the deduplication window, because the engine should not remember that an id was triggered for longer than it remembers that the id was cancelled. |
@@ -1087,6 +1088,33 @@ and returns the fresh stats.
 await queues.pause("emails"); // during a provider incident
 await queues.resume("emails"); // backlog drains in order
 ```
+
+## Preflight
+
+```ts
+function preflight(opts?: { tasks?: string[]; env?: unknown }): Promise<PreflightReport>
+```
+
+Counts the runs in flight per task before a deploy: runs that have run at
+least one pass and have not finished, so their next pass replays whatever code
+is deployed then. `tasks` limits the report to those task ids. `runmill
+preflight` and `GET /api/preflight` return the same report; the
+[HTTP reference](/docs/reference/http-api#get-apipreflight) describes each field.
+
+```ts
+import { preflight } from "runmill";
+
+const report = await preflight({ tasks: ["send-receipt"] });
+if (report.totals.inFlight > 0 || !report.coverage.complete) {
+  // runs on send-receipt would replay the new body
+}
+```
+
+It reads the environment's live-run directory and each index object that holds
+a live run, at most 1,024, and never opens a run. It throws `EngineError`
+above that cap. `report.objects` is the number of index objects it read.
+`coverage.complete` is `false` while the environment's one-time sweep for older
+runs is still going, and counts may be low until then.
 
 ## Waitpoints API
 
@@ -2198,6 +2226,12 @@ interface RunSnapshot {
   };
   /** Replay drift findings, oldest first. Absent when no pass drifted. */
   drift?: RunDriftRecord[];
+  /**
+   * Present while the run is `pending-version`: when it parked, how many
+   * times it has checked for its task, and when it checks next. `nextCheckAt`
+   * is absent once the run has stopped checking.
+   */
+  pendingVersion?: { since: number; checks: number; nextCheckAt?: number };
 }
 ```
 

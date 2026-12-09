@@ -224,6 +224,7 @@ export {
   destroyerDOName,
   appsDOName,
   poolDOName,
+  liveDirDOName,
   type DORole,
   type ParsedDOName,
 } from "./do/naming";
@@ -251,6 +252,13 @@ export {
   type IndexConfig,
   type IndexTarget,
   type RunsQuery,
+  preflightRuns,
+  summarizeLiveGroups,
+  LIVE_STATUSES,
+  type LiveRunGroup,
+  type LiveDirectoryState,
+  type PreflightReport,
+  type PreflightTask,
 } from "./read/index-plane";
 export {
   queryRunsMetrics,

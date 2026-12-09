@@ -66,7 +66,11 @@ export const MIGRATIONS: Migration[] = [
   { to: 21, describe: "app-hosted passes: run sessions and the app registry", up: () => {} },
   { to: 22, describe: "connected runners: the pool and the instance on a session", up: () => {} },
   { to: 23, describe: "code versions per pass and replay drift findings", up: () => {} },
-  { to: 24, describe: "the code version tag on index rows", up: () => {} },
+  {
+    to: 24,
+    describe: "the code version tag, pending-version recovery and the live-run directory",
+    up: () => {},
+  },
 ];
 
 /**

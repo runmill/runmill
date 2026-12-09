@@ -14,11 +14,13 @@ npx runmill trace <run-id> [flags]        # print one run's span tree
 npx runmill cancel <run-id> [flags]       # stop a run over the HTTP API
 npx runmill replay <run-id> [flags]       # start the same task and payload again
 npx runmill queues [pause|resume <queue>] # list queues, or stop and restart admissions
+npx runmill preflight [flags]             # count runs in flight per task before a deploy
 npx runmill help                          # usage (also: no args, --help, -h)
 ```
 
 An unknown command prints the usage text and exits with code 1. All errors print
-to stderr with the `runmill:` prefix and exit with code 1.
+to stderr with the `runmill:` prefix and exit with code 1. `preflight
+--fail-on-runs` also exits with code 2 when it finds runs in flight.
 
 ## runmill init
 
@@ -243,7 +245,7 @@ table of every known queue. It prints `no queues` when the deployment has none.
 | `queue` | Queue name |
 | `pending` | Items admitted to the queue but not started |
 | `executing` | Runs holding a concurrency slot |
-| `parked` | Runs waiting on a sleep, waitpoint, retry delay, or child runs |
+| `parked` | Runs waiting on a sleep, waitpoint, retry delay, child runs, or a task no deployed code serves |
 | `concurrency` | Configured concurrency limit |
 | `rate` | Rate limit as `max/window`, blank when unlimited |
 | `state` | `paused`, or blank while the queue admits work |
@@ -265,11 +267,70 @@ A paused queue still accepts triggers. It starts no new run until it resumes.
 An unknown queue name prints
 `runmill: 404 from <url>/api/queues/<name>/pause: unknown queue "<name>"`.
 
+## runmill preflight
+
+```bash
+runmill preflight [--task <id>]... [--json] [--fail-on-runs] [--url ...] [--key ...]
+```
+
+Sends `GET /api/preflight`, which requires the admin key, and prints the runs
+in flight per task: runs that have run at least one pass and have not
+finished. Their next pass replays the deployed code, so these are the runs a
+change to a task's body can reach. Run it before a deploy; see
+[Checking runs in flight before a deploy](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy).
+
+| Flag | Description |
+|---|---|
+| `--task <id>` | Only these tasks. Repeat the flag or pass a comma-separated list |
+| `--json` | Print the `PreflightReport` JSON instead of tables |
+| `--fail-on-runs` | Exit with code 2 when any matching run is in flight |
+
+The first table has one row per task with runs in flight:
+
+| Column | Contents |
+|---|---|
+| `task` | Task id |
+| `in flight` | Runs that started and have not finished |
+| `waiting` | Of those, runs parked on a wait |
+| `running` | Of those, runs mid-pass or between passes |
+| `pending-version` | Of those, runs parked because no deployed code serves the task |
+| `drifted` | Runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
+| `longest wait` | Time until the latest timed wait among those runs resumes, plus a count of waits with no timeout |
+
+The second table splits each task's runs by the code version of their latest
+pass, `(no version recorded)` when the Worker has no `CF_VERSION_METADATA`
+binding.
+
+```text
+task          in flight  waiting  running  pending-version  drifted  longest wait
+send-receipt  3          2        1        0                0        2d4h (+1 untimed)
+
+task          last ran on  runs  drifted
+send-receipt  8f3c1a2e     2     0
+send-receipt  51b07d9c     1     0
+
+1 run parked before their first pass is not counted: with nothing recorded, any version of the task is safe for them.
+
+checked 3 index objects in production
+```
+
+With nothing in flight it prints `no runs in flight`, or `no runs in flight
+for <ids>` with `--task`. The last line is the cost of the check: how many
+index objects it read. It never opens a run.
+
+The first check in an environment starts a one-time background sweep for runs
+that parked before the check existed and have not changed since. Until the
+sweep finishes the output says the counts may be low, and `--fail-on-runs`
+exits with code 2 even when it found nothing, so a deploy script fails closed.
+
+Exit codes: 0 on success, 1 on an error such as a missing key, 2 with
+`--fail-on-runs` when runs are in flight or the sweep is unfinished.
+
 ## Connection resolution
 
-`trigger`, `runs`, `cancel`, `replay`, and `queues` resolve the target URL and
-API key independently. Each uses
-the first available value in this order:
+`trigger`, `runs`, `trace`, `cancel`, `replay`, `queues`, and `preflight`
+resolve the target URL and API key independently. Each uses the first
+available value in this order:
 
 1. `--url` / `--key` flags
 2. `RUNMILL_URL` / `RUNMILL_API_KEY` in the process environment

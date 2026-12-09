@@ -523,6 +523,10 @@ export const Runmill = createRunmill({
     metered: { concurrency: 5, rateLimit: { max: 2, per: "1m" } },
   },
   leaseTimeoutMs: 1_000, // Keep lease recovery short during test reloads.
+  // The pre-deploy check's one-time sweep for runs indexed before the
+  // live-run directory existed looks back a minute, not 30 days: nothing in
+  // this suite predates it, and the full window is thousands of reads.
+  index: { liveBackfillMs: 60_000 },
   // Batch pacing turned right down, so every batch in these tests streams
   // through several append calls and drains over several alarm ticks without
   // needing thousands of runs to reach the real chunk sizes.
