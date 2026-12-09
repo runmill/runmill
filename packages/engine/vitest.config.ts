@@ -35,6 +35,7 @@ export default defineWorkersConfig({
             RUNMILL_APPS: { className: "TestRunmillApps", useSQLite: true },
             RUNMILL_SPILL: { className: "TestRunmillSpill", useSQLite: true },
             RUNMILL_SPILL_PRUNE: { className: "TestRunmillSpillPrune", useSQLite: true },
+            RUNMILL_VERSION_BINDING: { className: "TestRunmillVersionBinding", useSQLite: true },
           },
           r2Buckets: ["R2_ARCHIVE", "R2_PAYLOADS"],
         },

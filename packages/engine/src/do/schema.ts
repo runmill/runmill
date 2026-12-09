@@ -839,6 +839,17 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE index_run ADD COLUMN code_version TEXT`);
     },
   },
+  {
+    to: 24,
+    describe: "the code version tag on index rows",
+    up(sql) {
+      // The tag a Worker deploy set with `--tag`, next to the version id the
+      // row already carries, so the runs list can name a run's code the way
+      // people named it. Filtering stays on the id. Rows written before v24
+      // hold NULL and show the id alone.
+      sql.exec(`ALTER TABLE index_run ADD COLUMN code_tag TEXT`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

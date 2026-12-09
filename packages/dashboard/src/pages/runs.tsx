@@ -108,16 +108,17 @@ const LIVE_STATUSES: readonly RunStatus[] = ["running", "waiting"];
 /**
  * Optional columns, in table order. The three identity columns are locked on.
  *
- * `DEFAULT_HIDDEN_COLUMNS` names `version`, `concurrencyKey`, and `batch`. The
- * lane is on the index row as of engine storage v11 and has a column here;
- * tags and the attempt count arrived with v12; the batch key with v14, hidden
- * because most runs carry none; `version` still sits inertly in `hide` until a
- * row can fill it.
+ * `DEFAULT_HIDDEN_COLUMNS` names `concurrencyKey` and `batch`. The lane is on
+ * the index row as of engine storage v11 and has a column here; tags and the
+ * attempt count arrived with v12; the batch key with v14, hidden because most
+ * runs carry none; the code version of the latest pass with v23 and its tag
+ * with v24.
  */
 const COLUMNS: { id: string; label: string; locked?: boolean }[] = [
   { id: "id", label: "Run", locked: true },
   { id: "task", label: "Task", locked: true },
   { id: "status", label: "Status", locked: true },
+  { id: "version", label: "Version" },
   { id: "created", label: "Created" },
   { id: "queueTime", label: "Queue time" },
   { id: "duration", label: "Duration" },
@@ -255,6 +256,56 @@ function buildBulkFilter(filters: RunsFilters): FilterPlan {
 /** The head and tail treatment of a run id, for a batch id's longer prefix. */
 function shortBatchId(batchId: string): string {
   return batchId.length <= 18 ? batchId : `${batchId.slice(0, 6)}…${batchId.slice(-8)}`;
+}
+
+/**
+ * Compact label for a Worker version UUID or an app deployment id. Ids are
+ * opaque, so this only shortens one for reading; the full id is in the title
+ * and is what the filter matches.
+ */
+function shortVersion(id: string): string {
+  return id.length <= 12 ? id : id.slice(0, 8);
+}
+
+/**
+ * The code a run's latest pass ran on: the tag a deploy set, when it set one,
+ * then the short id. With `onFilter` it narrows the list to that version.
+ */
+function CodeVersionChip({
+  run,
+  onFilter,
+}: {
+  run: RunListRow;
+  onFilter?: (version: string) => void;
+}) {
+  const id = run.codeVersion;
+  if (id === undefined) return null;
+  const title = run.codeTag === undefined ? id : `${run.codeTag} (${id})`;
+  const label = (
+    <>
+      {run.codeTag !== undefined && <span className="text-foreground">{run.codeTag}</span>}
+      <span>{shortVersion(id)}</span>
+    </>
+  );
+  const className =
+    "inline-flex max-w-[14rem] items-center gap-1 truncate font-mono text-[10px] text-muted-foreground";
+  if (onFilter === undefined) {
+    return (
+      <span className={className} title={title}>
+        {label}
+      </span>
+    );
+  }
+  return (
+    <button
+      type="button"
+      title={`${title}. Filter the list by this version.`}
+      onClick={() => onFilter(id)}
+      className={cn(className, "border border-border px-1 hover:bg-muted hover:text-foreground")}
+    >
+      {label}
+    </button>
+  );
 }
 
 /** Trigger to first execution. Undefined until the run has started. */
@@ -906,6 +957,7 @@ export function RunsPage() {
                   <th className="py-2 pr-4 font-medium">Run</th>
                   <th className="py-2 pr-4 font-medium">Task</th>
                   <th className="py-2 pr-4 font-medium">Status</th>
+                  {shows("version") && <th className="py-2 pr-4 font-medium">Version</th>}
                   {shows("created") && <th className="py-2 pr-4 font-medium">Created</th>}
                   {shows("queueTime") && (
                     <th className="py-2 pr-4 text-right font-medium">Queue time</th>
@@ -988,6 +1040,14 @@ export function RunsPage() {
                       <td className="py-1.5 pr-4">
                         <StatusChip status={run.status} live={live} />
                       </td>
+                      {shows("version") && (
+                        <td className="py-1.5 pr-4" onClick={(e) => e.stopPropagation()}>
+                          <CodeVersionChip
+                            run={run}
+                            onFilter={(version) => void setFilters({ version })}
+                          />
+                        </td>
+                      )}
                       {shows("created") && (
                         <td
                           className="py-1.5 pr-4 text-xs text-muted-foreground"
@@ -1158,6 +1218,9 @@ function RunCard({
   const durationMs = durationOf(run, now);
   const fields: CardField[] = [];
 
+  if (shows("version") && run.codeVersion !== undefined) {
+    fields.push({ label: "Version", value: <CodeVersionChip run={run} /> });
+  }
   if (shows("created")) {
     fields.push({ label: "Created", value: formatRelativeTime(run.createdAt) });
   }

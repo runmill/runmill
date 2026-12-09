@@ -22,7 +22,10 @@
  * that as "no version information" rather than inventing one.
  */
 
-/** Binding name Runmill reads. `npx runmill init` adds it to the Wrangler config. */
+/**
+ * Binding name Runmill reads unless `versionBinding` names another.
+ * `npx runmill init` adds it to the Wrangler config.
+ */
 export const VERSION_METADATA_BINDING = "CF_VERSION_METADATA";
 
 export interface CodeVersion {
@@ -62,7 +65,12 @@ export interface RunCodeVersions {
   started?: CodeVersion;
   /** Version of the most recent pass. Absent when that pass reported none. */
   latest?: CodeVersion;
-  /** Every change, oldest first. The first entry is the first pass. */
+  /**
+   * Every change, oldest first. The first entry is the first pass. A run with
+   * more changes than one run keeps shows its oldest ones, after the first, as
+   * a single change to no version: the code of those passes is no longer
+   * known.
+   */
   history: RunVersionChange[];
 }
 
@@ -78,10 +86,13 @@ const nonEmpty = (v: unknown): string | undefined =>
  * each time it starts, so a restart of the dev server reads as a new version.
  * That is accurate enough: it is new code as far as a run can tell.
  */
-export function workerCodeVersion(env: unknown): CodeVersion | undefined {
+export function workerCodeVersion(
+  env: unknown,
+  bindingName: string = VERSION_METADATA_BINDING
+): CodeVersion | undefined {
   try {
     if (typeof env !== "object" || env === null) return undefined;
-    const binding = (env as Record<string, unknown>)[VERSION_METADATA_BINDING];
+    const binding = (env as Record<string, unknown>)[bindingName];
     if (typeof binding !== "object" || binding === null) return undefined;
     const id = nonEmpty((binding as { id?: unknown }).id);
     if (id === undefined) return undefined;

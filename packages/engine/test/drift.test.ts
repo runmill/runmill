@@ -22,8 +22,10 @@ import {
   type MemoStore,
   type ReplayOptions,
   type ReplayOutcome,
+  type ResidentWaitResult,
   type RunId,
   type TaskContext,
+  UNORDERED_SEQ,
 } from "../src/index";
 import { createHarness } from "./harness";
 
@@ -571,5 +573,372 @@ describe("app passes", () => {
     const last = frames[frames.length - 1]!;
     expect(last.t).toBe("outcome");
     expect(last.outcome?.drift).toEqual([{ kind: "missing", stepIds: ["gone"], count: 1 }]);
+  });
+});
+
+/** Every ordering of `items`. */
+function permutations<T>(items: T[]): T[][] {
+  if (items.length <= 1) return [items];
+  return items.flatMap((item, i) =>
+    permutations([...items.slice(0, i), ...items.slice(i + 1)]).map((rest) => [item, ...rest])
+  );
+}
+
+const macrotask = () => new Promise<void>((r) => setTimeout(r, 0));
+
+/**
+ * Drive a body with concurrent waits to completion, completing its tokens in
+ * the priority `order` gives: whenever a token can complete, the first one in
+ * `order` that exists completes. A pass `resident(n)` says is resident holds
+ * its token waits open the way an app host does, and completes up to
+ * `perPass` of them inside the pass before ending it, and lets its sleeps end
+ * on their own; any other pass parks on its first wait, the way a Worker pass
+ * does, and its sleeps elapse before the next one. The store has SQLite's
+ * semantics.
+ */
+async function driveConcurrent(
+  body: Body,
+  order: string[],
+  resident: (pass: number) => boolean,
+  perPass = Infinity
+) {
+  const store = new StickySeqStore();
+  let clock = 1_000_000;
+  const outcomes: ReplayOutcome[] = [];
+  const batches: BatchId[] = [];
+  const todo = [...order];
+  // "batch" names the token of the first batch the body waits on.
+  const tokenOf = (id: string) => (id === "batch" ? `$batch:${batches[0]}` : id);
+  const completeFirst = (accept: (tokenId: string) => boolean): string | undefined => {
+    for (const id of todo) {
+      const tokenId = tokenOf(id);
+      if (!accept(tokenId)) continue;
+      if (!completeToken(store, tokenId, superjson.stringify(id))) continue;
+      todo.splice(todo.indexOf(id), 1);
+      return tokenId;
+    }
+    return undefined;
+  };
+  for (let n = 1; n <= 60; n++) {
+    const held = new Map<string, (r: ResidentWaitResult) => void>();
+    let settled = false;
+    const running = executeReplay<null, undefined>({
+      run: body,
+      payload: superjson.stringify(null),
+      store,
+      now: () => clock,
+      runInfo: { id: "run_conc", taskId: "conc", queue: "conc", createdAt: 0, tags: [], env: "test" },
+      createBatch: async (args) => {
+        batches.push(args.batchId);
+      },
+      readBatchOutcomes: async (): Promise<BatchOutcomePageRaw> => ({ outcomes: [] }),
+      // A resident sleep is a short one: it ends on its own a moment later.
+      residentWait: resident(n)
+        ? (entry) =>
+            entry.kind === "token"
+              ? new Promise<ResidentWaitResult>((r) => held.set(entry.tokenId!, r))
+              : new Promise<ResidentWaitResult>((r) => setTimeout(() => r({ type: "completed" }), 0))
+        : undefined,
+    }).then((o) => {
+      settled = true;
+      return o;
+    });
+    await macrotask();
+    for (let done = 0; done < perPass && !settled; done++) {
+      const id = completeFirst((candidate) => held.has(candidate));
+      if (id === undefined) break;
+      held.get(id)!({ type: "completed", result: store.all().find((e) => e.tokenId === id)!.result });
+      held.delete(id);
+      await macrotask();
+    }
+    // End the pass. A sleep that ends meanwhile can open a new wait, which
+    // is let go too.
+    while (!settled) {
+      for (const release of held.values()) release({ type: "detach" });
+      held.clear();
+      await macrotask();
+    }
+    const outcome = await running;
+    outcomes.push(outcome);
+    if (outcome.type !== "suspended") return { outcome, outcomes, store };
+    completeFirst(() => true);
+    if (outcome.resumeAt !== undefined) clock = Math.max(clock, outcome.resumeAt);
+  }
+  throw new Error(`run never finished; order ${order.join(",")}`);
+}
+
+const twoBranches: Body = async (_p, { wait }) => {
+  const got: unknown[] = [];
+  await Promise.all([
+    (async () => {
+      got.push(await wait.forToken({ id: "a1" }));
+      got.push(await wait.forToken({ id: "a2" }));
+    })(),
+    (async () => {
+      got.push(await wait.forToken({ id: "b1" }));
+      got.push(await wait.forToken({ id: "b2" }));
+    })(),
+  ]);
+  return [...got].sort();
+};
+
+/** Worker-style passes only, app-style resident passes only, and the two alternating. */
+const passStyles: Array<[string, (n: number) => boolean]> = [
+  ["parked", () => false],
+  ["resident", () => true],
+  ["alternating", (n) => n % 2 === 1],
+];
+
+describe("concurrent waits on unchanged code report no drift", () => {
+  it("two branches of two tokens, under every completion order and pass style", async () => {
+    for (const order of permutations(["a1", "a2", "b1", "b2"])) {
+      for (const [style, resident] of passStyles) {
+        for (const perPass of [1, 2, Infinity]) {
+          const { outcome, outcomes } = await driveConcurrent(twoBranches, order, resident, perPass);
+          const label = `${style} ${order.join(",")} perPass=${perPass}`;
+          expect(outcome.type, label).toBe("completed");
+          expect(superjson.parse((outcome as { output: string }).output), label).toEqual([
+            "a1",
+            "a2",
+            "b1",
+            "b2",
+          ]);
+          expect(outcomes.flatMap((o) => o.drift ?? []), label).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it("the case the reviewers reproduced: b1 completes first inside a resident pass", async () => {
+    // a1 and b1 are recorded together at 0 and 1, b2 at 2 after b1 completes,
+    // and a2 at 3. A replay from the top meets them as a1, b1, a2, b2.
+    const { outcome, outcomes, store } = await driveConcurrent(
+      twoBranches,
+      ["b1", "b2", "a1", "a2"],
+      (n) => n === 1,
+      2
+    );
+    expect(outcome.type).toBe("completed");
+    expect(outcomes.flatMap((o) => o.drift ?? [])).toEqual([]);
+    // Everything after the first operation was created while another was open.
+    const seqs = Object.fromEntries(store.all().map((e) => [e.id, e.seq]));
+    expect(seqs["$token:a1"]).toBe(0);
+    expect(seqs["$token:b1"]).toBeGreaterThanOrEqual(UNORDERED_SEQ);
+    expect(seqs["$token:b2"]).toBeGreaterThanOrEqual(UNORDERED_SEQ);
+  });
+
+  it("a concurrent section followed by sequential steps and a sleep", async () => {
+    const body: Body = async (_p, { step, wait }) => {
+      await step.do("before", () => 1);
+      const [x, y] = await Promise.all([wait.forToken<string>({ id: "x" }), wait.forToken<string>({ id: "y" })]);
+      await step.do("after", () => 2);
+      await wait.for("1m");
+      await step.do("last", () => 3);
+      return `${x}${y}`;
+    };
+    for (const order of permutations(["x", "y"])) {
+      for (const [style, resident] of passStyles) {
+        const { outcome, outcomes } = await driveConcurrent(body, order, resident, 1);
+        expect(outcome.type, `${style} ${order}`).toBe("completed");
+        expect(outcomes.flatMap((o) => o.drift ?? []), `${style} ${order}`).toEqual([]);
+      }
+    }
+  });
+
+  it("sleeps mixed with tokens across branches", async () => {
+    const body: Body = async (_p, { wait }) => {
+      await Promise.all([
+        (async () => {
+          await wait.forToken({ id: "a1" });
+          await wait.for("1h");
+          await wait.forToken({ id: "a2" });
+        })(),
+        (async () => {
+          await wait.for("30m");
+          await wait.forToken({ id: "b1" });
+          await wait.for("10m");
+          await wait.forToken({ id: "b2" });
+        })(),
+      ]);
+      return "done";
+    };
+    for (const order of permutations(["a1", "a2", "b1", "b2"])) {
+      for (const [style, resident] of passStyles) {
+        const { outcome, outcomes } = await driveConcurrent(body, order, resident, 1);
+        expect(outcome.type, `${style} ${order}`).toBe("completed");
+        expect(outcomes.flatMap((o) => o.drift ?? []), `${style} ${order}`).toEqual([]);
+      }
+    }
+  });
+
+  it("a branch that reaches the engine only after non-engine awaits, racing a step", async () => {
+    // On the pass that runs "fetch" for real, the second branch reaches "x"
+    // while "fetch" is still executing; on a replay "fetch" is memoized and
+    // "o" gets there first. Neither pass sees the two overlap on the replay,
+    // so the entries have to say they were recorded out of order.
+    const body: Body = async (_p, { step, wait }) => {
+      await Promise.all([
+        (async () => {
+          await step.do("fetch", async () => {
+            for (let i = 0; i < 20; i++) await null;
+            return 1;
+          });
+          await wait.forToken({ id: "o" });
+        })(),
+        (async () => {
+          for (let i = 0; i < 5; i++) await null;
+          await wait.forToken({ id: "x" });
+        })(),
+      ]);
+      return "done";
+    };
+    for (const order of permutations(["o", "x"])) {
+      const { outcome, outcomes } = await driveConcurrent(body, order, () => false);
+      expect(outcome.type).toBe("completed");
+      expect(outcomes.flatMap((o) => o.drift ?? []), order.join(",")).toEqual([]);
+    }
+  });
+});
+
+describe("order drift around concurrent sections", () => {
+  it("still reports steps a deploy swapped ahead of a concurrent section", async () => {
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await step.do("a", () => 1);
+        await step.do("b", () => 2);
+        await Promise.all([wait.forToken({ id: "x" }), wait.for("1h")]);
+        return "v1";
+      },
+      { payload: null }
+    );
+    expect((await h.pass()).type).toBe("suspended");
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await step.do("b", () => 2);
+      await step.do("a", () => 1);
+      await Promise.all([wait.forToken({ id: "x" }), wait.for("1h")]);
+      return "v2";
+    });
+    const outcome = await h.pass();
+    expect(finding(outcome, "reordered")?.stepIds).toEqual(["b", "a"]);
+  });
+
+  it("does not judge order inside or after a concurrent section", async () => {
+    // A deploy that swaps two steps after a concurrent section is not
+    // reported: positions past the first overlap depend on which branch
+    // settled first, so they cannot tell a swap from a different race.
+    const h = createHarness(
+      async (_p: null, { step, wait }: TaskContext) => {
+        await Promise.all([wait.forToken({ id: "x" }), wait.forToken({ id: "y" })]);
+        await step.do("a", () => 1);
+        await step.do("b", () => 2);
+        await wait.for("1h");
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.completeToken("x", 1);
+    await h.pass();
+    h.completeToken("y", 2);
+    expect((await h.pass()).type).toBe("suspended");
+    h.setRun(async (_p: null, { step, wait }: TaskContext) => {
+      await Promise.all([wait.forToken({ id: "x" }), wait.forToken({ id: "y" })]);
+      await step.do("b", () => 2);
+      await step.do("a", () => 1);
+      await wait.for("1h");
+      return "v2";
+    });
+    h.advance("1h");
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(finding(outcome, "reordered")).toBeUndefined();
+  });
+});
+
+describe("missing judged around concurrent branches", () => {
+  it("is withheld from a pass that parked while another branch was turned away", async () => {
+    // A resident pass recorded b2 while a1 was still open. On a parked pass
+    // a2 is new and parks first, and b2's call arrives after the pass ended.
+    const { outcomes } = await driveConcurrent(twoBranches, ["b1", "a1", "a2", "b2"], (n) => n === 1, 1);
+    expect(outcomes.flatMap((o) => o.drift ?? [])).toEqual([]);
+  });
+
+  it("is still judged when the run completes", async () => {
+    const h = createHarness(
+      async (_p: null, { wait }: TaskContext) => {
+        await Promise.all([wait.forToken({ id: "x" }), wait.forToken({ id: "y" })]);
+        return "v1";
+      },
+      { payload: null }
+    );
+    await h.pass();
+    h.completeToken("x", 1);
+    await h.pass(); // records y
+    h.setRun(async (_p: null, { wait }: TaskContext) => {
+      await Promise.all([wait.forToken({ id: "x" })]);
+      return "v2";
+    });
+    const outcome = await h.pass();
+    expect(outcome.type).toBe("completed");
+    expect(finding(outcome, "missing")?.stepIds).toEqual(["$token:y"]);
+  });
+});
+
+describe("a batch or child wait a deploy removed", () => {
+  it("reports a batch the run waited on that now fires and forgets", async () => {
+    for (const store of [new MemoryMemoStore(), new StickySeqStore()]) {
+      const d = driver(store, async (_p, ctx) => {
+        await ctx.batchTriggerAndWait([{ taskId: "leaf", payload: 1 }]);
+        await ctx.step.do("after", () => 1);
+        return "v1";
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      d.setRun(async (_p, ctx) => {
+        await ctx.batchTrigger([{ taskId: "leaf", payload: 1 }]);
+        await ctx.step.do("after", () => 1);
+        return "v2";
+      });
+      const outcome = await d.pass();
+      expect(outcome.type).toBe("completed");
+      expect(outcome.drift).toEqual([
+        { kind: "missing", stepIds: [`$token:$batch:${d.batches[0]}`], count: 1 },
+      ]);
+    }
+  });
+
+  it("reports a child the run waited on whose spawn now feeds a fire-and-forget batch", async () => {
+    const store = new StickySeqStore();
+    const d = driver(store, async (_p, ctx) => {
+      await ctx.triggerAndWait("leaf", 1);
+      await ctx.wait.for("1m");
+      return "v1";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    d.setRun(async (_p, ctx) => {
+      await ctx.batchTrigger([{ taskId: "leaf", payload: 1 }]);
+      await ctx.wait.for("1m");
+      return "v2";
+    });
+    const outcome = await d.pass();
+    expect(outcome.type).toBe("suspended");
+    expect(finding(outcome, "missing")?.stepIds).toEqual([`$token:$child:${d.spawned[0]}`]);
+  });
+
+  it("says nothing on unchanged code that waits on a batch alongside a token", async () => {
+    const body: Body = async (_p, ctx) => {
+      const [batch] = await Promise.all([
+        ctx.batchTriggerAndWait([{ taskId: "leaf", payload: 1 }]),
+        ctx.wait.forToken({ id: "t" }),
+      ]);
+      await ctx.step.do("after", () => batch.total);
+      return "done";
+    };
+    for (const order of permutations(["batch", "t"])) {
+      for (const [style, resident] of passStyles) {
+        const { outcome, outcomes } = await driveConcurrent(body, order, resident, 1);
+        expect(outcome.type, `${style} ${order}`).toBe("completed");
+        expect(outcomes.flatMap((o) => o.drift ?? []), `${style} ${order}`).toEqual([]);
+      }
+    }
   });
 });

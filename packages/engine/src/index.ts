@@ -274,7 +274,7 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./do/schema";
-export { MAX_DRIFT_STEP_IDS } from "./replay/types";
+export { MAX_DRIFT_STEP_IDS, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,
   sameCodeVersion,

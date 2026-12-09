@@ -137,6 +137,12 @@ export interface RunListRow {
    * none, and for any run recorded before storage v23.
    */
   codeVersion?: string;
+  /**
+   * Tag of that version, when the Worker deploy set one. Absent for an
+   * untagged version, an app deployment, and any run recorded before storage
+   * v24.
+   */
+  codeTag?: string;
 }
 
 export interface SerializedError {

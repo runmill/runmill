@@ -22,7 +22,13 @@ export interface MemoEntry {
   /** Plain step id, for diagnostics and drift messages. */
   id: string;
   kind: StepKind;
-  /** Encounter order recorded when the entry was created, used for drift warnings. */
+  /**
+   * Position at which the pass that created the entry reached it, used to
+   * judge order drift. -1 marks a child or batch token created ahead of its
+   * await. `UNORDERED_SEQ` plus the position marks an entry created while the
+   * body was running operations concurrently, whose position depends on which
+   * of them settled first and so says nothing about the code.
+   */
   seq: number;
   /**
    * `completed` stores a cached result. `failed` is terminal after a step
@@ -264,6 +270,15 @@ export type ReplayDriftKind = "reordered" | "missing";
 
 /** Most step ids one drift finding names. `count` keeps the true total. */
 export const MAX_DRIFT_STEP_IDS = 20;
+
+/**
+ * Offset added to `MemoEntry.seq` for an entry created while the body ran
+ * operations concurrently. The position is kept under the offset so entries
+ * still sort in the order they were created. No run reaches this many
+ * operations, and an engine that predates the marker reads it as a position
+ * that does not match, which it only ever reported as a warning.
+ */
+export const UNORDERED_SEQ = 2 ** 30;
 
 /**
  * One kind of drift a pass observed. Results are still matched by id and the

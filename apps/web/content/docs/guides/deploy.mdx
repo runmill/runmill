@@ -122,16 +122,28 @@ pass. Add the Worker's version metadata binding under the name
 }
 ```
 
-`npx runmill init` adds this binding. If your config already binds version
-metadata under another name, `init` leaves it alone and tells you; Runmill reads
-only `CF_VERSION_METADATA`.
+`npx runmill init` adds this binding. A Worker can have only one version
+metadata binding, so if your config already binds it under another name,
+`init` leaves it alone and tells you. Point Runmill at that name with
+`versionBinding`:
+
+```ts
+export const Runmill = createRunmill({
+  tasks: [syncOrders],
+  versionBinding: "VERSION_METADATA",
+});
+```
 
 With the binding in place, the run snapshot carries `version.started` (the
 first pass), `version.latest` (the most recent pass), and `version.history`
 (each pass where the version changed). The version is the Worker version id
 from `wrangler deploy` or `wrangler versions upload`, with its tag when you set
 one (`--tag`). Trace spans carry the version of their pass as `meta.version`,
-and the runs list can filter by the latest version.
+and the runs list shows the latest version (its tag when it has one) and can
+filter by it. A run keeps at most 50 version changes; past that, the oldest
+ones after the first collapse into one stretch that reads as unknown, so a
+span or a drift record from those passes names no version rather than a
+wrong one.
 
 Without the binding, runs carry no version: the fields are absent and nothing
 else changes. Under `wrangler dev`, Wrangler gives the binding a new random id

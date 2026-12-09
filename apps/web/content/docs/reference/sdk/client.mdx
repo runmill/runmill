@@ -117,8 +117,8 @@ runs.list(listOpts?: ClientRunsListOptions): Promise<IndexRow[]>
 Returns `IndexRow` objects ordered by newest activity. Each row contains
 `runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `updatedAt`,
 `batchKey?` for a run a batch trigger started, `drifted?` for a run that
-recorded replay drift, and `codeVersion?`, the code version id of its latest
-pass.
+recorded replay drift, `codeVersion?`, the code version id of its latest
+pass, and `codeTag?`, that version's tag when the deploy set one.
 
 ### ClientRunsListOptions
 

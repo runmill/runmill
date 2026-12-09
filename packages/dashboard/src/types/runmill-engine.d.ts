@@ -190,6 +190,8 @@ export interface IndexRow {
   drifted?: boolean;
   /** Code version of the most recent pass. Absent when none was reported and pre-v23. */
   codeVersion?: string;
+  /** Tag of that version. Absent when the deploy set none and pre-v24. */
+  codeTag?: string;
 }
 
 export type MetricsRange = "6h" | "12h" | "24h";

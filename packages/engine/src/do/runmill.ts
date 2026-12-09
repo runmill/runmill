@@ -242,6 +242,13 @@ export interface RunmillOptions {
    */
   leaseTimeoutMs?: number;
   /**
+   * Name of the Worker's version metadata binding, which a pass reads to
+   * record the code it ran on. Defaults to `CF_VERSION_METADATA`. Set it when
+   * the Wrangler config already binds version metadata under another name: a
+   * Worker can have only one such binding.
+   */
+  versionBinding?: string;
+  /**
    * Retention periods for terminal runs. Completed runs default to 14 days;
    * failed runs default to 60 days. `archiveTo` names an R2 binding that
    * receives a run summary before deletion. Without it, the engine deletes
@@ -454,9 +461,24 @@ const MAX_DRIFT_RECORDS = 20;
 
 /**
  * Most version rows one run keeps. The first row is never dropped, because it
- * is what the run started on; past the cap the oldest of the rest go.
+ * is what the run started on; past the cap the oldest of the rest are folded
+ * into one stretch of unknown code (see `#recordPassVersion`).
  */
 const MAX_VERSION_ROWS = 50;
+
+/**
+ * The step ids a `run_drift` row holds. A row this engine wrote always
+ * parses; one that does not reads as naming no ids rather than failing the
+ * snapshot or the pass that consults it.
+ */
+function parseStepIds(raw: unknown): string[] {
+  try {
+    const ids = JSON.parse(String(raw)) as unknown;
+    return Array.isArray(ids) ? ids.map(String) : [];
+  } catch {
+    return [];
+  }
+}
 
 function versionFromRow(r: Record<string, unknown>): CodeVersion | undefined {
   if (r.version === null || r.version === undefined) return undefined;
@@ -3134,6 +3156,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const bucket = Math.floor(updatedAt / bucketMs);
       const shard = shardOf(run.id, shards);
       const name = indexDOName(env, bucket, shard);
+      const latestVersion = this.#versionAt(Number.MAX_SAFE_INTEGER);
       const row: IndexRow = {
         runId: run.id,
         taskId: run.taskId,
@@ -3162,7 +3185,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // runs, and filter by the code a run last ran on, without opening one
         // run object per row.
         drifted: this.#hasDrift() ? true : undefined,
-        codeVersion: this.#versionAt(Number.MAX_SAFE_INTEGER)?.id,
+        codeVersion: latestVersion?.id,
+        codeTag: latestVersion?.tag,
       };
       let landed = true;
       try {
@@ -3670,7 +3694,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { pass, attempt, initialMetadata } = this.#openPass(run);
       const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
-      this.#recordPassVersion(pass, workerCodeVersion(env));
+      this.#recordPassVersion(pass, workerCodeVersion(env, opts.versionBinding));
       const outcome = await executeReplay({
         run: task.run,
         payload: await this.#resolve(run.payload),
@@ -3759,12 +3783,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Keep the first row, which is what the run started on, and drop the
         // oldest of the rest. A run that flips between versions this often
         // is better described by its start and its recent history anyway.
+        //
+        // The second row becomes the start of a stretch of unknown code and
+        // the rows after it are dropped. Lookups take the newest row at or
+        // before a pass, so a pass inside the stretch resolves to unknown,
+        // never to the version on either side of it, and later trims only
+        // lengthen it.
+        this.#sql.exec(
+          `UPDATE run_version SET version = NULL, tag = NULL, source = NULL, app = NULL
+             WHERE pass = (SELECT pass FROM run_version ORDER BY pass ASC LIMIT 1 OFFSET 1)`
+        );
         this.#sql.exec(
           `DELETE FROM run_version WHERE pass IN
-             (SELECT pass FROM run_version ORDER BY pass ASC LIMIT ? OFFSET 1)`,
+             (SELECT pass FROM run_version ORDER BY pass ASC LIMIT ? OFFSET 2)`,
           rows - MAX_VERSION_ROWS
         );
       }
+    }
+
+    /**
+     * True when every pass of this run so far ran on one known version: the
+     * first pass reported a version and no later pass reported a different
+     * one or none. That is a run no deploy touched.
+     */
+    #oneKnownVersion(): boolean {
+      const r = this.#sql
+        .exec(
+          `SELECT COUNT(*) AS n, MIN(pass) AS first, SUM(version IS NULL) AS unknown FROM run_version`
+        )
+        .toArray()[0] as { n: number; first: number | null; unknown: number | null } | undefined;
+      return r !== undefined && Number(r.n) === 1 && Number(r.first) === 1 && Number(r.unknown ?? 0) === 0;
     }
 
     #versionRows(): RunVersionChange[] {
@@ -3801,11 +3849,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Persist what a pass reported about drift. A finding already on record
-     * (same kind, same steps) only moves its `last_pass`: drift that a deploy
-     * caused is seen again on every pass after it, and one row says that as
-     * well as a hundred. A new finding past `MAX_DRIFT_RECORDS` is dropped,
-     * because the first findings are the ones that explain the run.
+     * Persist what a pass reported about drift. A finding is new only when it
+     * names a step id this run has not reported for that kind yet: drift a
+     * deploy caused is seen again on every pass after it, often as a
+     * slightly different set (an entry reached on one pass is skipped on the
+     * next), and one record says that as well as a hundred. A finding with
+     * nothing new folds into the records it overlaps, which move their
+     * `last_pass`. A finding past `MAX_DRIFT_RECORDS` is dropped, because the
+     * first findings are the ones that explain the run.
+     *
+     * Ids are compared as the findings name them, which is at most
+     * `MAX_DRIFT_STEP_IDS` each. Entries past that cap are counted but not
+     * named, so they cannot make a finding new on their own.
      *
      * Visibility only: nothing here changes how the run executes, and the
      * outcome is applied exactly as it would be without it.
@@ -3813,28 +3868,40 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #recordDrift(run: RunRow, pass: number, drift: ReplayDrift[]): void {
       const fresh: Array<{ finding: ReplayDrift; version?: CodeVersion; previous?: CodeVersion }> = [];
       for (const finding of drift) {
-        const stepIds = JSON.stringify(finding.stepIds);
-        const existing = this.#sql
-          .exec(`SELECT seq FROM run_drift WHERE kind = ? AND step_ids = ?`, finding.kind, stepIds)
-          .toArray()[0] as { seq: number } | undefined;
-        if (existing !== undefined) {
-          this.#sql.exec(
-            `UPDATE run_drift SET last_pass = MAX(last_pass, ?), count = MAX(count, ?) WHERE seq = ?`,
-            pass,
-            finding.count,
-            existing.seq
-          );
+        const held = this.#sql
+          .exec(`SELECT seq, step_ids FROM run_drift WHERE kind = ?`, finding.kind)
+          .toArray()
+          .map((raw) => {
+            const r = raw as { seq: number; step_ids: string };
+            return { seq: Number(r.seq), stepIds: new Set(parseStepIds(r.step_ids)) };
+          });
+        const reported = new Set(held.flatMap((r) => [...r.stepIds]));
+        if (finding.stepIds.every((id) => reported.has(id))) {
+          for (const record of held) {
+            if (!finding.stepIds.some((id) => record.stepIds.has(id))) continue;
+            // The count is entries this record's finding involved. A later
+            // finding that names only ids this record holds is the same
+            // drift seen again and may count more of it; one that spans
+            // several records says nothing about this one's count.
+            const covered = finding.stepIds.every((id) => record.stepIds.has(id));
+            this.#sql.exec(
+              `UPDATE run_drift SET last_pass = MAX(last_pass, ?), count = MAX(count, ?) WHERE seq = ?`,
+              pass,
+              covered ? finding.count : 0,
+              record.seq
+            );
+          }
           continue;
         }
-        const held = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_drift`).toArray()[0]?.n ?? 0);
-        if (held >= MAX_DRIFT_RECORDS) continue;
+        const total = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_drift`).toArray()[0]?.n ?? 0);
+        if (total >= MAX_DRIFT_RECORDS) continue;
         const version = this.#versionAt(pass);
         const previous = pass > 1 ? this.#versionAt(pass - 1) : undefined;
         this.#sql.exec(
           `INSERT INTO run_drift (kind, step_ids, count, pass, last_pass, version, previous_version, at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
           finding.kind,
-          stepIds,
+          JSON.stringify(finding.stepIds),
           finding.count,
           pass,
           pass,
@@ -3855,13 +3922,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()
         .map((raw) => {
           const r = raw as Record<string, unknown>;
-          let stepIds: string[] = [];
-          try {
-            stepIds = JSON.parse(String(r.step_ids)) as string[];
-          } catch {
-            // A row this engine wrote always parses. Report it without ids
-            // rather than failing the whole snapshot.
-          }
+          const stepIds = parseStepIds(r.step_ids);
           const record: RunDriftRecord = {
             kind: r.kind as ReplayDriftKind,
             stepIds,
@@ -4103,9 +4164,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
       // Drift is written before the outcome is applied, so the index write
       // every branch below makes already carries the run's drift marker.
-      if (outcome.drift !== undefined && outcome.drift.length > 0) {
-        this.#recordDrift(run, pass, outcome.drift);
+      //
+      // A pass that ended because the body threw is judged for skipped
+      // entries once it did new work, so a run that dies on its first pass
+      // over changed code still says so. On code no deploy touched, the same
+      // finding is a body that caught an error, did something new about it,
+      // and threw: the entries after the throw point were skipped because of
+      // the error, not because the code changed. The executor cannot tell
+      // the two apart; the version record can.
+      let drift = outcome.drift ?? [];
+      const threw =
+        outcome.type === "failed" || (outcome.type === "suspended" && outcome.reason === "run-retry");
+      if (threw && drift.some((d) => d.kind === "missing") && this.#oneKnownVersion()) {
+        drift = drift.filter((d) => d.kind !== "missing");
       }
+      if (drift.length > 0) this.#recordDrift(run, pass, drift);
 
       const queue = this.#queueStub();
       switch (outcome.type) {
@@ -6524,8 +6597,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#sql.exec(
         `INSERT INTO index_run
            (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
-            parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
+            code_tag)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET
            status = excluded.status,
            queue = excluded.queue,
@@ -6540,7 +6614,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            attempts = excluded.attempts,
            batch_key = excluded.batch_key,
            drifted = excluded.drifted,
-           code_version = excluded.code_version`,
+           code_version = excluded.code_version,
+           code_tag = excluded.code_tag`,
         r.runId,
         r.taskId,
         r.status,
@@ -6557,7 +6632,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.attempts ?? null,
         r.batchKey ?? null,
         r.drifted === true ? 1 : null,
-        r.codeVersion ?? null
+        r.codeVersion ?? null,
+        r.codeTag ?? null
       );
     }
 
@@ -6592,6 +6668,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // wrote, which recorded none.
         drifted: r.drifted === 1 ? true : undefined,
         codeVersion: nullableText(r.code_version),
+        // Null for an untagged version and for any row an engine before v24
+        // wrote.
+        codeTag: nullableText(r.code_tag),
       };
     }
 

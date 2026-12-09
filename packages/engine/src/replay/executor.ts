@@ -16,6 +16,7 @@ import {
 } from "../batch";
 import {
   MAX_DRIFT_STEP_IDS,
+  UNORDERED_SEQ,
   type ChildResult,
   type MemoEntry,
   type ReplayDrift,
@@ -90,6 +91,41 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    */
   let progressed = false;
   const reordered = { ids: [] as string[], keys: new Set<string>() };
+  /**
+   * Operations the body was handed and that have not settled yet. Each one is
+   * released by a reaction registered on its promise before the body sees
+   * the promise, so the release always runs before any code that awaited it.
+   * A memoized result that is already resolved still counts until that
+   * reaction runs, one microtask later: a body that starts another operation
+   * in the same turn did not wait for the first.
+   */
+  let outstanding = 0;
+  /**
+   * True from the first operation that began while another was outstanding.
+   * Before that, every operation began after the previous one was delivered,
+   * so the pass walked one chain and positions are a property of the code.
+   * From then on, which operation reaches the engine next depends on which
+   * of the concurrent ones settles first: a token completed early, a memoized
+   * result against a step executing for real. Order is not judged past that
+   * point, and entries this pass creates past it are marked unordered so no
+   * later pass judges them either. It stays set: once branches interleave,
+   * positions after them depend on how they interleaved.
+   */
+  let concurrent = false;
+  /**
+   * True when the engine refused an operation because the pass had already
+   * ended. Only concurrent code can do that: one branch parked or finished
+   * the pass while another was still on its way to its next operation, which
+   * may be a recorded one this pass therefore never reached.
+   */
+  let cutOff = false;
+  /**
+   * Keys of the child and batch tokens whose spawn this pass met, for spawns
+   * whose token unchanged code awaits right after the spawn returns: a batch
+   * the run waits on, and a single child. A legacy batch of several children
+   * is left out, because it awaits them one by one across passes.
+   */
+  const spawnedWaits = new Set<string>();
 
   let onSuspend!: (o: ReplayOutcome) => void;
   const suspensionP = new Promise<ReplayOutcome>((r) => (onSuspend = r));
@@ -114,9 +150,25 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function nextKey(id: string): { key: string; mySeq: number } {
+    if (outstanding > 0) concurrent = true;
     const key = peekKey(id);
     counters.set(id, (counters.get(id) ?? 0) + 1);
     return { key, mySeq: seq++ };
+  }
+
+  /** The `seq` a new entry at this position is stored with. */
+  function seqToRecord(mySeq: number): number {
+    return concurrent ? UNORDERED_SEQ + mySeq : mySeq;
+  }
+
+  /** Count an operation as outstanding until its promise settles. */
+  function track<T>(p: Promise<T>): Promise<T> {
+    outstanding += 1;
+    const release = () => {
+      outstanding -= 1;
+    };
+    p.then(release, release);
+    return p;
   }
 
   function persist(entry: MemoEntry): void {
@@ -157,10 +209,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       // first time. Assign its real position without reporting order drift.
       // SQLite storage never rewrites `seq`, so this branch runs on every
       // pass for such an entry, and every pass skips the comparison.
-      entry.seq = mySeq;
+      entry.seq = seqToRecord(mySeq);
       persist(entry);
       return;
     }
+    // Order is only a property of the code along one chain of operations:
+    // this pass's, up to its first concurrent operation, and the recording
+    // pass's, which marked the entry if it was past its own.
+    if (concurrent || entry.seq >= UNORDERED_SEQ) return;
     if (entry.seq !== mySeq) {
       if (!reordered.keys.has(entry.key)) {
         reordered.keys.add(entry.key);
@@ -181,6 +237,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   function closedGuard(what: string): boolean {
     if (!closed && !done) return false;
+    cutOff = true;
     warn(
       `${what} called after the run suspended. This code continued past a wait, ` +
         `for example through Promise.race. The engine skipped the call.`
@@ -281,6 +338,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function stepDo(id: string, optsOrFn: unknown, maybeFn?: unknown): Promise<unknown> {
+    return track(stepDoUntracked(id, optsOrFn, maybeFn));
+  }
+
+  function stepDoUntracked(id: string, optsOrFn: unknown, maybeFn?: unknown): Promise<unknown> {
     const stepOpts: StepOptions = typeof optsOrFn === "function" ? {} : ((optsOrFn as StepOptions) ?? {});
     const fn = (typeof optsOrFn === "function" ? optsOrFn : maybeFn) as
       | ((step: { attempt: number }) => unknown)
@@ -326,7 +387,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       key,
       id,
       kind: "step",
-      seq: mySeq,
+      seq: seqToRecord(mySeq),
       status: "pending",
       attempts: 0,
       createdAt: now(),
@@ -367,6 +428,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function parkSleep(id: string, resumeAtOf: () => number): Promise<void> {
+    return track(parkSleepUntracked(id, resumeAtOf));
+  }
+
+  function parkSleepUntracked(id: string, resumeAtOf: () => number): Promise<void> {
     if (closedGuard(`wait ("${id}")`)) return never();
     const { key, mySeq } = nextKey(id);
     const existing = entries.get(key);
@@ -388,7 +453,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       key,
       id,
       kind: "sleep",
-      seq: mySeq,
+      seq: seqToRecord(mySeq),
       status: "pending",
       attempts: 0,
       resumeAt,
@@ -410,6 +475,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function forToken(tokenOpts: TokenOptions = {}): Promise<unknown> {
+    return track(forTokenUntracked(tokenOpts));
+  }
+
+  function forTokenUntracked(tokenOpts: TokenOptions): Promise<unknown> {
     const stepId = tokenOpts.id !== undefined ? `$token:${tokenOpts.id}` : "$token";
     if (closedGuard(`wait.forToken ("${stepId}")`)) return never();
     const { key, mySeq } = nextKey(stepId);
@@ -440,7 +509,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       key,
       id: stepId,
       kind: "token",
-      seq: mySeq,
+      seq: seqToRecord(mySeq),
       status: "pending",
       attempts: 0,
       tokenId: tokenOpts.id ?? key,
@@ -533,9 +602,29 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       );
       return { runIds: generated };
     });
+    noteSpawn(memoized);
     const runIds = legacySpawn(memoized)?.runIds ?? [];
     for (const id of runIds) preCreateChildToken(id);
     return runIds;
+  }
+
+  /**
+   * Remember the token unchanged code awaits as soon as this spawn returns,
+   * so a pass that meets the spawn and not the token can say the await is
+   * gone: a batch the run waited on that now fires and forgets, or a child
+   * whose spawn now feeds something else. Recorded tokens only matter, and a
+   * fire-and-forget batch never had one.
+   */
+  function noteSpawn(memoized: unknown): void {
+    const legacy = legacySpawn(memoized);
+    if (legacy) {
+      if (legacy.runIds.length === 1) {
+        spawnedWaits.add(`${hashStepId(`$token:$child:${legacy.runIds[0]}`)}#0`);
+      }
+      return;
+    }
+    const batchId = (memoized as { batchId?: unknown } | null)?.batchId;
+    if (typeof batchId === "string") spawnedWaits.add(`${hashStepId(`$token:$batch:${batchId}`)}#0`);
   }
 
   async function triggerAndWait(taskId: string, payload: unknown): Promise<unknown> {
@@ -661,6 +750,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   async function batchTriggerAndWait(items: BatchItem[]): Promise<BatchRunResult<unknown>> {
     const memoized = await sealBatch(items, true);
+    noteSpawn(memoized);
     const legacy = legacySpawn(memoized);
     if (legacy) return legacyBatchWait(items, legacy);
     const { batchId, total } = memoized as { batchId: BatchId; total: number };
@@ -684,6 +774,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   async function batchTrigger(items: BatchItem[]): Promise<BatchTriggerResult> {
     const memoized = await sealBatch(items, false);
+    noteSpawn(memoized);
     const legacy = legacySpawn(memoized);
     // A fire-and-forget batch is newer than every legacy memo shape, so this
     // only fires if a task body swapped one batch call for the other between
@@ -932,22 +1023,34 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    *   drifted because of it. One that did new work first is judged like any
    *   other: it was already past the frontier when it threw, and a run that
    *   dies on its first pass over changed code has no later pass to report it.
+   *   The run object drops that finding again when no deploy happened.
    * - A detach is a host asking the pass to stop, not the body deciding to.
+   * - Concurrent branches do not reach the frontier together. A pass that
+   *   parked while the engine turned away another branch's next operation,
+   *   or that threw while branches were still running, may have left that
+   *   branch short of entries it records on every pass. The pass that
+   *   completes judges them.
    *
-   * Child-completion and batch tokens are left out. They are created as a
-   * side effect of the `$spawn` step that starts the children, not by a call
-   * in the body, and they are awaited later or never (a legacy batch awaits
-   * them one by one). The `$spawn` entry is what records that the code
-   * started them, and it is judged like any other step.
+   * Child-completion and batch tokens are created as a side effect of the
+   * `$spawn` step that starts the children, not by a call in the body, and a
+   * legacy batch awaits its children one by one across passes. They are
+   * judged only when this pass met the spawn and unchanged code would have
+   * awaited the token right after it, on a pass with a single chain of
+   * operations. Otherwise the `$spawn` entry stands for them.
    */
   function missingEntries(o: ReplayOutcome): MemoEntry[] {
     if (o.type === "suspended" && o.reason === "detach") return [];
     if (o.type !== "completed" && !progressed) return [];
+    if (o.type === "suspended" && o.reason !== "run-retry" && cutOff) return [];
+    if ((o.type === "failed" || (o.type === "suspended" && o.reason === "run-retry")) && concurrent) {
+      return [];
+    }
     const out: MemoEntry[] = [];
     for (const key of recorded) {
       if (encountered.has(key)) continue;
       const e = entries.get(key);
-      if (e === undefined || isSpawnedWait(e)) continue;
+      if (e === undefined) continue;
+      if (isSpawnedWait(e) && (concurrent || cutOff || !spawnedWaits.has(key))) continue;
       out.push(e);
     }
     return out;

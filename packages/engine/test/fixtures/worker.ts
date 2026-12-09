@@ -91,8 +91,71 @@ const shapedBody = async (payload: { key: string }, { step, wait }: TaskContext)
   return "v2";
 };
 
+/**
+ * Keys whose upstream is failing for `compensate-*`. The task code does not
+ * change; only what it meets at run time does.
+ */
+export const failingUpstream = new Set<string>();
+
+/**
+ * Unchanged code that catches an error outside a step, records a new
+ * compensation step, and rethrows. Once "b" and the second sleep are
+ * recorded, a pass that meets the error skips them.
+ */
+const compensatingBody = async (payload: { key: string }, { step, wait }: TaskContext) => {
+  await step.do("a", () => "a");
+  await wait.for("1h");
+  try {
+    if (failingUpstream.has(payload.key)) throw new Error("upstream 503");
+    await step.do("b", () => "b");
+    await wait.for("1h");
+  } catch (err) {
+    await step.do("compensate", () => "undone");
+    throw err;
+  }
+  return "done";
+};
+
+/**
+ * Which of three shapes `drift-overlap` runs, by payload key. Shape 2 drops
+ * "a" and "b"; shape 3 brings "b" back, so it skips a subset of what shape 2
+ * skipped.
+ */
+export const overlapShape = new Map<string, 1 | 2 | 3>();
+
+const overlapBody = async (payload: { key: string }, { step, wait }: TaskContext) => {
+  const shape = overlapShape.get(payload.key) ?? 1;
+  if (shape === 1) {
+    await step.do("a", () => "a");
+    await step.do("b", () => "b");
+    await wait.for("1h");
+    return "v1";
+  }
+  if (shape === 3) await step.do("b", () => "b");
+  await wait.for("1h");
+  await step.do("c", () => "c");
+  await wait.for("1h");
+  await step.do("d", () => "d");
+  return `v${shape}`;
+};
+
 export const registry: TaskRegistry = {
   "drift-shape": { id: "drift-shape", run: shapedBody },
+  "drift-overlap": { id: "drift-overlap", run: overlapBody },
+  "compensate-fail": { id: "compensate-fail", retry: { maxAttempts: 1 }, run: compensatingBody },
+  "compensate-retry": {
+    id: "compensate-retry",
+    retry: { maxAttempts: 2, minDelay: "1s" },
+    run: compensatingBody,
+  },
+  /** One sleep per pass, sixty times: a run with a long version history. */
+  "many-passes": {
+    id: "many-passes",
+    run: async (_p: unknown, { wait }: TaskContext) => {
+      for (let i = 0; i < 60; i++) await wait.for("1m");
+      return "done";
+    },
+  },
 
   simple: {
     id: "simple",
@@ -875,6 +938,12 @@ export const TestRunmillSpill = defineRunmill(registry, {
   payloads: { spillTo: "R2_PAYLOADS", threshold: 256 },
 });
 
+/** Reads version metadata under a name of its own, as `versionBinding` allows. */
+export const TestRunmillVersionBinding = defineRunmill(registry, {
+  binding: "RUNMILL_VERSION_BINDING",
+  versionBinding: "DEPLOYED_VERSION",
+});
+
 /** Small log, stream, and span caps, so tests can watch rows drop. */
 export const TestRunmillCaps = defineRunmill(registry, {
   binding: "RUNMILL_CAPS",
@@ -992,6 +1061,18 @@ const appBump = (k: string) => (appCounters[k] = (appCounters[k] ?? 0) + 1);
 /** Tasks the fake app serves. The apps class below registers none of these. */
 export const appRegistry: TaskRegistry = {
   "app-shape": { id: "app-shape", run: shapedBody },
+  /** Two branches of two token waits each, named after the payload. */
+  "app-concurrent": {
+    id: "app-concurrent",
+    run: async (payload: { p: string }, { wait }: TaskContext) => {
+      const branch = async (name: string) => {
+        await wait.forToken({ id: `${payload.p}-${name}1` });
+        await wait.forToken({ id: `${payload.p}-${name}2` });
+      };
+      await Promise.all([branch("a"), branch("b")]);
+      return "done";
+    },
+  },
   "app-observant": {
     id: "app-observant",
     run: async (payload: { n: number }, { step, logger, metadata, stream }: TaskContext) => {

@@ -309,6 +309,7 @@ Response `200` contains index rows:
 | `batchKey` | string? | Batch that started the run. Absent for a run no batch trigger started, and for rows written before storage format v14 |
 | `drifted` | boolean? | `true` when the run recorded replay drift |
 | `codeVersion` | string? | Code version id of the run's latest pass. Absent when it reported none |
+| `codeTag` | string? | Tag of that version, when the Worker deploy set one with `--tag`. Absent for an untagged version, an app deployment, and rows written before storage format v24 |
 
 A tag that has never been attached to a run returns `{ "runs": [] }`.
 
@@ -376,7 +377,7 @@ The `steps` array contains `MemoEntry` objects:
 | `key` | string | Hashed step id and occurrence counter. It remains stable when code moves. |
 | `id` | string | Plain step id |
 | `kind` | string | `step` \| `sleep` \| `token` |
-| `seq` | number | Encounter order when created |
+| `seq` | number | Encounter order when created. `-1` for a child or batch wait created ahead of its await; `2^30` plus the position for an entry created while the body ran operations concurrently, whose position is not compared for [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `status` | string | `completed` \| `failed` \| `pending` |
 | `attempts` | number | Attempt count |
 | `result` | string? | SuperJSON-encoded step result. Present only when completed |

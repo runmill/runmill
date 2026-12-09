@@ -75,6 +75,12 @@ export interface IndexRow {
    * reported none and for rows an engine older than storage v23 wrote.
    */
   codeVersion?: string;
+  /**
+   * Tag of that version, when the Worker deploy set one with `--tag`. Absent
+   * for an untagged version, an app deployment, and rows an engine older
+   * than storage v24 wrote.
+   */
+  codeTag?: string;
 }
 
 export interface IndexConfig {

@@ -98,6 +98,7 @@ describe("runmill init", () => {
     });
     const out = run(dir, "init");
     expect(out).toContain('binds version metadata as "VERSION"');
+    expect(out).toContain('versionBinding: "VERSION"');
     const config = JSON.parse(readFileSync(join(dir, "wrangler.jsonc"), "utf8"));
     expect(config.version_metadata).toEqual({ binding: "VERSION" });
   });

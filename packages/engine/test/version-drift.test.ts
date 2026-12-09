@@ -15,25 +15,35 @@ import {
   appsDOName,
   bootstrapMeta,
   DO_MIGRATIONS,
+  ENGINE_FORMAT_VERSION,
   ensureFormat,
   parseDuration,
   queryRuns,
   queueDOName,
   runDOName,
   setTestEnvOverride,
+  tokenDOName,
   type AlertEvent,
   type AppManifest,
   type RunId,
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
-import { alertDeliveries, appControl, appRegistry, deployedShape } from "./fixtures/worker";
+import {
+  alertDeliveries,
+  appControl,
+  appRegistry,
+  deployedShape,
+  failingUpstream,
+  overlapShape,
+} from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_ALERT: DurableObjectNamespace;
     RUNMILL_APPS: DurableObjectNamespace;
+    RUNMILL_VERSION_BINDING: DurableObjectNamespace;
   }
 }
 
@@ -111,6 +121,7 @@ describe("code versions", () => {
     const rows = await queryRuns(env.RUNMILL, { env: envName, ...window(), codeVersion: "ver-2" });
     expect(rows.map((r) => r.runId)).toEqual([run.runId]);
     expect(rows[0]?.codeVersion).toBe("ver-2");
+    expect(rows[0]?.codeTag).toBeUndefined(); // ver-2 has no tag
     expect(rows[0]?.drifted).toBeUndefined();
     expect(await queryRuns(env.RUNMILL, { env: envName, ...window(), codeVersion: "ver-1" })).toEqual([]);
   });
@@ -129,6 +140,19 @@ describe("code versions", () => {
     const [row] = await queryRuns(env.RUNMILL, { env: envName, ...window() });
     expect(row?.runId).toBe(run.runId);
     expect(row?.codeVersion).toBeUndefined();
+  });
+
+  it("reads the binding under the name versionBinding gives, and only that name", async () => {
+    const envName = `ver${++seq}`;
+    setTestEnvOverride(envName, {
+      DEPLOYED_VERSION: { id: "ver-named", tag: "v1.2.0", timestamp: "" },
+      CF_VERSION_METADATA: { id: "ver-default", tag: "", timestamp: "" },
+    });
+    const run = freshRun(env.RUNMILL_VERSION_BINDING, envName);
+    const parked = await run.start();
+    expect(parked.version?.latest).toEqual({ id: "ver-named", tag: "v1.2.0", source: "worker" });
+    const [row] = await queryRuns(env.RUNMILL_VERSION_BINDING, { env: envName, ...window() });
+    expect([row?.codeVersion, row?.codeTag]).toEqual(["ver-named", "v1.2.0"]);
   });
 
   it("keeps the started version honest when the binding arrives mid-run", async () => {
@@ -330,6 +354,73 @@ describe("app passes", () => {
   });
 });
 
+describe("concurrent waits in an app pass", () => {
+  afterEach(() => {
+    appControl.residentMs = 5_000;
+  });
+
+  it("are not reported as reordered when the second branch's token completes first", async () => {
+    const envName = `apps-conc${++seq}`;
+    const ns = env.RUNMILL_APPS;
+    appControl.ns = ns;
+    appControl.mode = "normal";
+    // Long enough to see the first two waits held together, short enough
+    // that the pass ends and a later one replays from the top.
+    appControl.residentMs = 600;
+    setTestEnvOverride(envName, versionVars("worker-ver"));
+    const manifest: AppManifest = {
+      version: 1,
+      app: "bots",
+      url: "https://bots.test/api/runmill",
+      deploymentId: "dpl_test",
+      tasks: Object.keys(appRegistry).map((id) => ({ id, kind: "task" as const, queue: id, hasSchema: false })),
+      queues: {},
+    };
+    await (ns.get(ns.idFromName(appsDOName(envName))) as unknown as {
+      registerApp(args: { env: string; manifest: AppManifest }): Promise<unknown>;
+    }).registerApp({ env: envName, manifest });
+    const p = `conc${seq}`;
+    const { runId } = await (ns.get(ns.idFromName(queueDOName(envName, "app-concurrent"))) as unknown as {
+      enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
+    }).enqueue({ env: envName, queue: "app-concurrent", taskId: "app-concurrent", payload: superjson.stringify({ p }) });
+    const run = () => ns.get(ns.idFromName(runDOName(envName, runId))) as unknown as RunStub;
+    const complete = (name: string) =>
+      (ns.get(ns.idFromName(tokenDOName(envName, `${p}-${name}`))) as unknown as {
+        completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+      }).completeTokenById({ env: envName, key: `${p}-${name}`, resultJson: superjson.stringify(name) });
+    const waitFor = async (ok: (s: RunSnapshot) => boolean, what: string) => {
+      const deadline = Date.now() + 15_000;
+      for (;;) {
+        try {
+          const snap = await run().getState();
+          if (ok(snap)) return snap;
+        } catch {
+          // Not dispatched yet.
+        }
+        if (Date.now() > deadline) throw new Error(`run never got to ${what}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    const has = (s: RunSnapshot, id: string) => s.steps.some((e) => e.id === `$token:${p}-${id}`);
+
+    // One resident pass records a1 and b1 together, then b2 once b1 completes.
+    await waitFor((s) => has(s, "a1") && has(s, "b1"), "a1 and b1");
+    expect(await complete("b1")).toBe(true);
+    await waitFor((s) => has(s, "b2"), "b2");
+    // That pass ends; a1 completes, and the next pass records a2 after b2.
+    await waitFor((s) => s.session?.state === "ended", "the first pass ending");
+    expect(await complete("a1")).toBe(true);
+    await waitFor((s) => has(s, "a2"), "a2");
+    // A replay from the top now meets them as a1, b1, a2, b2.
+    await waitFor((s) => s.session?.state === "ended", "the second pass ending");
+    expect(await complete("a2")).toBe(true);
+    expect(await complete("b2")).toBe(true);
+    const done = await waitFor((s) => s.status === "completed", "completion");
+    expect(appControl.calls.filter((c) => c.runId === runId).length).toBeGreaterThan(1);
+    expect(done.drift).toBeUndefined();
+  });
+});
+
 describe("upgrading a run stored at v22", () => {
   it("migrates a parked run, says its early passes are unknown, and carries on", async () => {
     const envName = `upgrade${++seq}`;
@@ -347,6 +438,7 @@ describe("upgrading a run stored at v22", () => {
       sql.exec(`DROP TABLE run_drift`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN drifted`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN code_version`);
+      sql.exec(`ALTER TABLE index_run DROP COLUMN code_tag`);
       sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
@@ -386,7 +478,7 @@ describe("upgrading a run stored at v22", () => {
       async (_instance, state) =>
         state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
     );
-    expect(format).toBe("23");
+    expect(format).toBe(String(ENGINE_FORMAT_VERSION));
   });
 
   it("the v23 rung builds what it promises on a v22 object holding a started run", async () => {
@@ -405,5 +497,125 @@ describe("upgrading a run stored at v22", () => {
       return sql.exec(`SELECT * FROM run_version`).toArray();
     });
     expect(rows).toEqual([{ pass: 1, version: null, tag: null, source: null, app: null, at: 150 }]);
+  });
+});
+
+describe("a pass that throws after doing new work", () => {
+  /** Run `compensate-*` to its second sleep, then make its upstream fail. */
+  async function failAfterRecording(taskId: string, vars: Record<string, unknown>, deploy?: string) {
+    const envName = `throw${++seq}`;
+    setTestEnvOverride(envName, vars);
+    const run = freshRun(env.RUNMILL, envName, taskId);
+    expect((await run.start()).status).toBe("waiting"); // a, first sleep
+    await run.stub().advanceClock(HOUR + 1_000); // b, second sleep
+    failingUpstream.add(run.key);
+    if (deploy !== undefined) vars.CF_VERSION_METADATA = { id: deploy, tag: "", timestamp: "" };
+    return run;
+  }
+
+  it("is not drift on code no deploy touched, when it fails for good", async () => {
+    const run = await failAfterRecording("compensate-fail", versionVars("ver-1"));
+    await run.stub().advanceClock(HOUR + 1_000);
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("failed");
+    expect(snap.steps.map((s) => s.id)).toContain("compensate");
+    expect(snap.drift).toBeUndefined();
+  });
+
+  it("is not drift on code no deploy touched, when it retries", async () => {
+    const run = await failAfterRecording("compensate-retry", versionVars("ver-1"));
+    await run.stub().advanceClock(HOUR + 1_000); // throws, retries
+    await run.stub().advanceClock(5_000); // throws again, fails
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("failed");
+    expect(snap.drift).toBeUndefined();
+  });
+
+  it("is reported when a deploy came between the passes", async () => {
+    const run = await failAfterRecording("compensate-fail", versionVars("ver-1"), "ver-2");
+    await run.stub().advanceClock(HOUR + 1_000);
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("failed");
+    expect(snap.drift).toEqual([
+      expect.objectContaining({
+        kind: "missing",
+        stepIds: ["b", "$sleep"],
+        version: { id: "ver-2", source: "worker" },
+        previousVersion: { id: "ver-1", source: "worker" },
+      }),
+    ]);
+  });
+
+  it("is reported when the run has no version record to rule a deploy out", async () => {
+    const run = await failAfterRecording("compensate-fail", {});
+    await run.stub().advanceClock(HOUR + 1_000);
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("failed");
+    expect(snap.drift?.map((d) => [d.kind, d.stepIds])).toEqual([["missing", ["b", "$sleep"]]]);
+  });
+});
+
+describe("drift records across passes", () => {
+  it("folds a finding that names no new step into the records it overlaps, without a second alert", async () => {
+    const envName = `overlap${++seq}`;
+    setTestEnvOverride(envName, versionVars("ver-1"));
+    const run = freshRun(env.RUNMILL_ALERT, envName, "drift-overlap");
+    await run.start(); // a, b, sleep
+    overlapShape.set(run.key, 2);
+    setTestEnvOverride(envName, versionVars("ver-2"));
+    await run.stub().advanceClock(HOUR + 1_000); // skips a and b, parks after c
+    overlapShape.set(run.key, 3);
+    setTestEnvOverride(envName, versionVars("ver-3"));
+    await run.stub().advanceClock(HOUR + 1_000); // skips only a
+    const snap = await run.stub().getState();
+    const missing = snap.drift?.filter((d) => d.kind === "missing") ?? [];
+    expect(missing.map((d) => [d.stepIds, d.count, d.pass, d.lastPass])).toEqual([[["a", "b"], 2, 2, 3]]);
+
+    const missingAlerts = async () =>
+      alertDeliveries
+        .filter((d) => d.delivery.env === envName)
+        .map((d) => d.delivery.event)
+        .filter((e) => e.type === "run.drifted" && e.kind === "missing");
+    const deadline = Date.now() + 8_000;
+    while ((await missingAlerts()).length < 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    await new Promise((r) => setTimeout(r, 250));
+    expect(await missingAlerts()).toHaveLength(1);
+  });
+});
+
+describe("a long version history", () => {
+  it("resolves passes in the trimmed stretch to unknown rather than a neighbouring version", async () => {
+    const envName = `trim${++seq}`;
+    const vars = versionVars("ver-1");
+    setTestEnvOverride(envName, vars);
+    const run = freshRun(env.RUNMILL, envName, "many-passes");
+    await run.start();
+    // Every pass from the second on runs on a new version: 61 changes.
+    for (let pass = 2; pass <= 61; pass++) {
+      vars.CF_VERSION_METADATA = { id: `ver-${pass}`, tag: "", timestamp: "" };
+      await run.stub().advanceClock(61_000);
+    }
+    const snap = await run.stub().getState();
+    expect(snap.status).toBe("completed");
+    const history = snap.version!.history;
+    expect(history).toHaveLength(50);
+    expect([history[0]!.pass, history[0]!.version?.id]).toEqual([1, "ver-1"]);
+    // Pass 2 starts the stretch whose code is no longer known.
+    expect([history[1]!.pass, history[1]!.version]).toEqual([2, undefined]);
+    const firstKept = history[2]!.pass;
+    expect(history[2]!.version?.id).toBe(`ver-${firstKept}`);
+    expect(history[49]!.version?.id).toBe("ver-61");
+
+    // The trace resolves each span's pass from the same rows: a pass inside
+    // the stretch names no version, where it used to name the first one.
+    const trace = await run.stub().getTrace();
+    const versionOfPass = (pass: number) =>
+      trace.spans.find((s) => s.kind === "wait" && s.meta?.pass === pass)?.meta?.version;
+    expect(trace.spans.some((s) => s.kind === "wait" && s.meta?.pass === 5)).toBe(true);
+    expect(versionOfPass(1)).toBe("ver-1");
+    expect(versionOfPass(5)).toBeUndefined();
+    expect(versionOfPass(60)).toBe("ver-60");
   });
 });

@@ -39,6 +39,13 @@ export interface RunmillConfig {
   /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
   leaseTimeoutMs?: number;
   /**
+   * Name of the Worker's version metadata binding, which each pass reads to
+   * record the deployed version it ran on. Defaults to `"CF_VERSION_METADATA"`.
+   * Set it when your Wrangler config already binds version metadata under
+   * another name; a Worker can have only one such binding.
+   */
+  versionBinding?: string;
+  /**
    * Retention rules. By default, completed runs remain for 14 days and failed
    * runs for 60 days. `archiveTo` names an R2 binding that receives a summary
    * before deletion.
@@ -179,6 +186,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     queues,
     index: config.index,
     leaseTimeoutMs: config.leaseTimeoutMs,
+    versionBinding: config.versionBinding,
     retention: config.retention,
     alerts: config.alerts,
     payloads,

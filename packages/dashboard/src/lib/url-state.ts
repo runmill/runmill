@@ -47,7 +47,7 @@ export type LogMode = (typeof LOG_MODES)[number];
  * key is one of them: most runs carry none, so a column of blanks would cost
  * row density for nothing.
  */
-export const DEFAULT_HIDDEN_COLUMNS = ["version", "concurrencyKey", "batch"];
+export const DEFAULT_HIDDEN_COLUMNS = ["concurrencyKey", "batch"];
 
 /** `all` reads as unfiltered for the single-value filters. */
 export const ANY = "all";

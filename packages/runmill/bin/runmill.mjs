@@ -18,6 +18,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import process from "node:process";
 import { formatTrace } from "./trace-tree.mjs";
+import { runsQuery, runsTable } from "./runs-list.mjs";
 
 const args = process.argv.slice(2);
 const command = args[0];
@@ -164,14 +165,16 @@ function initWranglerConfig() {
   // The version metadata binding is how a run records which deployed version
   // of the Worker each pass ran on. A Worker has at most one such binding, so
   // one that already exists under another name is left alone and reported:
-  // renaming it could break code that reads it.
+  // renaming it could break code that reads it. Runmill can read it under
+  // that name instead.
   if (config.version_metadata === undefined) {
     config.version_metadata = { binding: "CF_VERSION_METADATA" };
     changed = true;
   } else if (config.version_metadata.binding !== "CF_VERSION_METADATA") {
+    const name = config.version_metadata.binding;
     console.log(
-      `${file} binds version metadata as "${config.version_metadata.binding}". Runmill reads ` +
-        `CF_VERSION_METADATA, so runs will not record the Worker version until the binding uses that name.`
+      `${file} binds version metadata as "${name}". Runmill reads CF_VERSION_METADATA by default, ` +
+        `so pass versionBinding: "${name}" to createRunmill for runs to record the Worker version.`
     );
   }
 
@@ -345,24 +348,19 @@ async function triggerCommand(rest) {
 async function runsCommand(rest) {
   const { flags } = parseFlags(rest);
   const conn = connection(flags);
-  const params = new URLSearchParams();
-  for (const key of ["task", "status", "since", "tag", "limit"]) {
-    if (flags[key] !== undefined) params.set(key, String(flags[key]));
+  let qs;
+  try {
+    qs = runsQuery(flags);
+  } catch (err) {
+    fail(err.message);
   }
-  const qs = params.size > 0 ? `?${params}` : "";
   const { runs } = await api(conn, `/api/runs${qs}`);
   if (!runs.length) {
     console.log("no runs");
     return;
   }
-  const rows = runs.map((r) => [
-    r.runId.slice(0, 8),
-    r.taskId,
-    r.status,
-    r.errorName ?? "",
-    new Date(r.updatedAt).toISOString(),
-  ]);
-  printTable(["run", "task", "status", "error", "updated"], rows);
+  const { headers, rows } = runsTable(runs);
+  printTable(headers, rows);
 }
 
 /** Print rows under headers, padding every column to its widest cell. */
@@ -460,7 +458,8 @@ Usage:
                                             or an engine-only Worker whose tasks live in an app
   runmill trigger <task-id> [--payload '<json>'] [--idempotency-key k] [--delay 5m] [--tag t]...
                             [--queue q] [--concurrency-key k]
-  runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--limit 50]
+  runmill runs [--task id] [--status failed] [--since 24h] [--tag t] [--drifted]
+               [--code-version <id>] [--limit 50]
   runmill trace <run-id> [--logs 100]       print the run's span tree with log and child counts
   runmill cancel <run-id>                   stop a queued, running, or waiting run
   runmill replay <run-id> [--payload '<json>']
