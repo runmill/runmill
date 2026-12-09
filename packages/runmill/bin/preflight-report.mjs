@@ -49,9 +49,15 @@ function versionLabel(v) {
 }
 
 /**
- * Combine the pages of one check into one report. Mirrors
- * `mergePreflightReports` in the engine: every count is a sum and every time
- * an extreme, so the result does not depend on how the shards were paged.
+ * Combine the pages of one check into one report. Every count is a sum and
+ * every time an extreme, so the result does not depend on how the shards were
+ * paged.
+ *
+ * This is a copy of `mergePreflightReports` in the engine, because this file
+ * has to run under plain Node with no dependencies and the engine is
+ * TypeScript. `test-cli/preflight.test.ts` feeds both the same pages in
+ * several orders and requires the same answer, so a change to one fails
+ * until the other matches.
  */
 export function mergePreflightPages(pages) {
   const byTask = new Map();

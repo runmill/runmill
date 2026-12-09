@@ -369,7 +369,7 @@ The `run` object has these `RunSnapshot` fields:
 | `replayOf` | string? | Source run id, present when the run was started by `POST /api/runs/:id/replay` |
 | `version` | object? | Code each pass ran on: `started` and `latest` (each `{ id, tag?, source, app? }`) and `history`, one `{ pass, at, version? }` per change. Absent when no pass reported a version. See [Deploying](/docs/guides/deploy#deploying-under-running-runs) |
 | `drift` | object[]? | Replay drift findings, oldest first: `{ kind, stepIds, count, pass, lastPass, at, version?, previousVersion? }`. `kind` is `reordered` or `missing`. Absent when no pass drifted. See [Replay drift](/docs/concepts/steps-and-waits#replay-drift) |
-| `pendingVersion` | object? | Present while the run is `pending-version`: `{ since, checks, nextCheckAt? }`. `since` is when it parked, `checks` how many times it has looked for its task, and `nextCheckAt` when it looks next. `nextCheckAt` is absent once the run has stopped checking. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
+| `pendingVersion` | object? | Present while the run is `pending-version`: `{ since }`, when it parked. Its queue shard checks for the task, so the run has no check time of its own to report. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover) |
 
 The `steps` array contains `MemoEntry` objects:
 
@@ -881,7 +881,9 @@ Registers an app from its manifest. Admin key. The body is
 `{ "manifest": <manifest>, "bypassSecret"?: string }`, where the manifest is
 what the app's route answers to `GET`. Queue limits and schedules in the
 manifest take effect. When the manifest changed, runs of its tasks that parked
-as `pending-version` go back in line on their queues. If a step after storing
+as `pending-version` go back in line, on every shard of each task's own queue.
+Runs parked on another queue, through a queue override at trigger time, are
+picked up by their shard's own check instead, within the hour. If a step after storing
 the manifest fails, the request errors and the next registration of the app
 does every step again, even with the same manifest. Responds
 `{ registered: true, changed, app, tasks }`, or `409` when a task id belongs to
@@ -895,8 +897,8 @@ protection bypass secret is on file. Admin key.
 ### DELETE /api/apps/:name
 
 Forgets an app. Runs of its tasks park as `pending-version` until something
-serves them again: registering the app again wakes them, and each one also
-checks on a timer. See
+serves them again: registering the app again wakes them, and the queue shard
+each one is parked on also checks on a timer, at most an hour apart. See
 [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### GET /api/connect
@@ -952,10 +954,10 @@ Response `200`:
 ## GET /api/preflight
 
 Reports, per task, the runs that have not finished: the runs in flight, which
-have run at least one pass and replay the deployed code on their next one, so
-a change to a task's body can reach them, and apart from those the runs that
-have not run a pass yet. Run it before a deploy; `runmill preflight` prints the
-same report. Authentication requires admin credentials.
+their queue has dispatched and which replay the deployed code on their next
+pass, so a change to a task's body can reach them, and apart from those the
+runs their queue has never dispatched. Run it before a deploy; `runmill
+preflight` prints the same report. Authentication requires admin credentials.
 
 | Param | Type | Required | Description |
 |---|---|---|---|
@@ -1002,8 +1004,8 @@ Response `200`:
 | `env` | string | Environment checked |
 | `checkedAt` | number | Epoch ms of the check |
 | `tasks` | object[] | One entry per task with a run that has not finished, most runs in flight first |
-| `tasks[].inFlight` | number | Runs that started and have not finished: `running + waiting + pendingVersion` |
-| `tasks[].running` | number | Runs holding a queue slot |
+| `tasks[].inFlight` | number | Runs dispatched and not finished: `running + waiting + pendingVersion`. A dispatched run counts here even if it never recorded a step |
+| `tasks[].running` | number | Runs holding a queue slot, which includes a run executing its first pass |
 | `tasks[].waiting` | number | Runs parked on a sleep, a waitpoint, a child, or a retry delay, or waiting for a slot to resume |
 | `tasks[].pendingVersion` | number | Runs parked because no deployed code serves the task |
 | `tasks[].drifted` | number | Runs in flight that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
@@ -1011,7 +1013,7 @@ Response `200`:
 | `tasks[].lastResumeAt` | number? | Epoch ms when the latest timed wait among the task's runs in flight resumes |
 | `tasks[].openWaits` | number | Runs in flight parked on a wait with no end time, such as a token with no timeout |
 | `tasks[].oldestOpenWaitAt` | number? | Epoch ms when the oldest of those parked. For a run that has not parked since the upgrade that added this check, the time it was triggered |
-| `tasks[].notStarted` | number | Runs that have not run a pass: still queued (delayed, waiting for a slot, on a paused queue, or held back behind a `pending-version` run of the same task), or parked as `pending-version` before their first pass. Not counted in `inFlight`: they have nothing recorded, so no change to the body can break them, but they will run on whatever is deployed when they start |
+| `tasks[].notStarted` | number | Runs their queue has never dispatched: delayed, waiting for a slot or the rate limit, or on a paused queue. Not counted in `inFlight`: they have no run object and nothing recorded, so no change to the body can break them, but they will run on whatever is deployed when they start |
 | `totals` | object | `inFlight`, `drifted`, and `notStarted` summed over `tasks` |
 | `shards` | number | Queue shards this page read |
 | `next` | string? | Present when more queue shards remain. Pass it as `cursor` for the next page, and add the pages up. A response with `next` is not the whole environment |
@@ -1022,10 +1024,18 @@ and each shard answers with a few grouped rows, so one request costs one call
 to the environment's queue directory plus one call per shard on the page. The
 default page of 40 keeps a request inside the Workers Free plan's limit of 50
 subrequests. The shards are those of every queue the Worker configures, plus
-every shard the queue directory lists: each queue shard joins it before it
-admits its first run, so a queue that configuration no longer names, such as
-the default queue of a removed task, is still read. A shard that never held a
-run is read without being created.
+every shard the queue directory lists, so a queue that configuration no longer
+names, such as the default queue of a removed task, is still read. A shard
+that never held a run is read without being created.
+
+The report is a snapshot, not a lock: a run triggered after its shard was read
+is not in it. A queue shard joins the directory on the dispatch after it
+admits its first run, so a directory outage never fails a trigger; a shard
+whose join failed retries every 10 seconds, and until it lands its runs are
+missed if nothing in the configuration names its queue. A shard on code older
+than this endpoint cannot answer, and the request fails rather than return a
+partial count. See
+[Checking runs in flight before a deploy](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy).
 
 
 ## GET /api/queues

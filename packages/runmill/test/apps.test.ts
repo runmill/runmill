@@ -65,6 +65,7 @@ describe("the serve route", () => {
       "app-echo",
       "app-fanout",
       "app-parent",
+      "app-wide",
     ]);
     expect(manifest.queues["app-lane"]).toEqual({ concurrency: 3 });
     expect(manifest.hash).toMatch(/^[0-9a-f]{24}$/);
@@ -125,7 +126,7 @@ describe("an app registered with the engine", () => {
       body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
     });
     expect(registered.status).toBe(200);
-    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 4 });
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 5 });
 
     // Other files register apps of their own in this environment.
     const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;

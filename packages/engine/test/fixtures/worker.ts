@@ -920,17 +920,16 @@ export const TestRunmillDestroy = defineRunmill(registry, {
 
 /**
  * Pending-version recovery and the pre-deploy check, in a namespace of their
- * own. The check ladder is on the run's clock and minutes long, so no check
- * fires by itself during a test: a test steps it with `advanceClock`, one
- * check per step, and can count exactly how many a run makes before it stops
- * at the 15-minute horizon. `solo` admits one run at a time; `keyed` admits
- * one per concurrency key.
+ * own. The queue shard's check ladder is on the queue's clock and minutes
+ * long, so no check fires by itself during a test: a test steps it with
+ * `advanceClock` on the queue. `solo` admits one run at a time; `keyed`
+ * admits one per concurrency key.
  */
 export const TestRunmillPending = defineRunmill(registry, {
   binding: "RUNMILL_PENDING",
   leaseTimeoutMs: 1_000,
   queues: { solo: { concurrency: 1 }, keyed: { concurrency: 1 }, spare: { concurrency: 4 } },
-  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 240_000, giveUpMs: 900_000 },
+  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 240_000 },
 });
 
 /**

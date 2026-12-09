@@ -20,6 +20,7 @@ import {
 } from "@runmill/engine";
 import { configureSdk, sdkConfig } from "./config";
 import { resolveTarget } from "./env";
+import { queueShardsOf } from "./queue";
 import { TaskHandle } from "./task";
 
 interface AppsHubStub {
@@ -133,12 +134,24 @@ export async function registerApp(
  * back in line rather than starting them, so a lane's concurrency, the rate
  * limit, and a pause hold however many come back at once.
  *
+ * The shard count is the one a trigger routes by: the Worker's own config for
+ * the queue when it has one, then the manifest's. `registerApp` adopts the
+ * manifest's queues before calling this, so a queue configured in the Worker
+ * rather than the manifest is woken on every shard it really has.
+ *
  * Only a registration that changed the manifest, or one after it that has not
  * finished, gets here, which is also the only kind that can bring a task back:
  * a task is missing only while no stored manifest lists it. A shard that never
  * held anything answers without creating storage. A run that was triggered on
- * a queue other than its task's default is not reached here; its own check
- * finds the task.
+ * a queue other than its task's default is not reached here; its shard's own
+ * check finds the task within that shard's ladder, an hour at most.
+ *
+ * This costs one subrequest per shard of each distinct queue the tasks use,
+ * on top of the registration's other calls: one to the hub before and one
+ * after, one per shard of each queue the manifest declares, and one per
+ * schedule. An app whose queues add up to about twenty shards still fits the
+ * Workers Free plan's 50; past that, the registration needs a paid plan, and
+ * a run it could not wake is still found by its shard's check.
  *
  * A wake that fails is thrown, so the registration stays owed and its retry
  * wakes again.
@@ -150,7 +163,8 @@ async function wakeServedTasks(
 ): Promise<void> {
   const byQueue = new Map<string, { shards: number; taskIds: string[] }>();
   for (const task of manifest.tasks) {
-    const shards = manifest.queues[task.queue]?.shards ?? task.queueConfig?.shards ?? 1;
+    const declared = task.queueConfig ? queueSettingsFromConfig(task.queueConfig) : undefined;
+    const shards = queueShardsOf(task.queue, declared);
     const entry = byQueue.get(task.queue) ?? { shards, taskIds: [] };
     entry.taskIds.push(task.id);
     byQueue.set(task.queue, entry);

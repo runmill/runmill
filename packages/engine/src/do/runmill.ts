@@ -354,15 +354,14 @@ export interface RunmillOptions {
     sessionGraceMs?: number;
   };
   /**
-   * How a run parked as `pending-version` checks whether its task is back.
-   * Its first check comes `firstCheckMs` after it parks (one minute by
-   * default) and the interval doubles up to `maxCheckMs` (one hour). After
-   * `giveUpMs` in the state (30 days) the run stops checking on its own and
-   * waits for a deploy its queue sees, an app registration, or a cancel.
-   * The ladder runs on the run's clock, so a test steps it with
-   * `advanceClock` rather than waiting it out.
+   * How a queue shard holding `pending-version` runs checks whether their
+   * task is back. Its first check comes `firstCheckMs` after a task's first
+   * run parks there (one minute by default) and the interval doubles up to
+   * `maxCheckMs` (one hour), where it stays for as long as the shard holds
+   * such runs. The ladder runs on the queue's clock, so a test steps it with
+   * `advanceClock` on the queue rather than waiting it out.
    */
-  pendingVersion?: { firstCheckMs?: number; maxCheckMs?: number; giveUpMs?: number };
+  pendingVersion?: { firstCheckMs?: number; maxCheckMs?: number };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -450,21 +449,14 @@ export interface RunSnapshot {
   drift?: RunDriftRecord[];
 }
 
-/** A `pending-version` run's own checks for its task, as its snapshot reports them. */
+/** Where a `pending-version` run stands, as its snapshot reports it. */
 export interface RunPendingVersionInfo {
   /**
    * When the run first found its task missing, in epoch milliseconds on the
-   * run's clock, which is real time outside tests.
+   * run's clock, which is real time outside tests. Its queue shard checks for
+   * the task on its own schedule, so the run has no next check to report.
    */
   since: number;
-  /** Checks that found the task still missing, counting the first. */
-  checks: number;
-  /**
-   * When the run checks again on its own. Absent once it has waited past the
-   * horizon and stopped checking; a deploy its queue sees, an app
-   * registration, or a cancel still reaches it.
-   */
-  nextCheckAt?: number;
 }
 
 /** One drift finding on a run, as its snapshot reports it. */
@@ -911,8 +903,18 @@ interface QueuePassReport {
   codeVersion?: string;
   codeTag?: string;
   drifted: boolean;
-  /** Whether the run has opened a pass at all. */
-  opened: boolean;
+}
+
+/**
+ * A queue's answer to a release. `tracked` is false when the shard holds no
+ * item for the run. `pendingVersion` is true when the shard now holds the
+ * item parked as `pending-version`, which is the shard taking over the check
+ * for the task. A queue on code from before this reply answers nothing at
+ * all, which a run reads as "not confirmed".
+ */
+export interface QueueReleaseReply {
+  tracked: boolean;
+  pendingVersion: boolean;
 }
 
 interface QueueStubApi {
@@ -922,7 +924,7 @@ interface QueueStubApi {
     resumeAt?: number,
     pendingVersion?: boolean,
     pass?: QueuePassReport
-  ): Promise<void>;
+  ): Promise<QueueReleaseReply | undefined>;
   requeuePendingVersion(runId: RunId): Promise<{ tracked: boolean }>;
   finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
   renew(runId: RunId): Promise<void>;
@@ -930,6 +932,7 @@ interface QueueStubApi {
 
 interface AppsStubApi {
   resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined>;
+  appTasksServed(args: { env: string; taskIds: string[] }): Promise<string[]>;
 }
 
 interface PoolStubApi {
@@ -1189,6 +1192,13 @@ const LOST_DISPATCH_MIN_MS = 50;
  */
 const LOST_DISPATCH_SWEEP_LIMIT = 20;
 /**
+ * How long a queue shard waits before trying the queue directory again after
+ * a join failed. Short, because the pre-deploy check may miss the shard until
+ * it lands, and cheap, because it is one call and only while the directory is
+ * failing.
+ */
+const QUEUE_DIR_RETRY_MS = 10_000;
+/**
  * Phases of an environment destroy, in the order they run. The order is the
  * ordering the inline walk documented and is load bearing: queues pause before
  * anything is deleted, runs go before the queues that would re-dispatch them,
@@ -1419,7 +1429,8 @@ const batchCreateBackoff = (attempts: number): number =>
   BATCH_CREATE_BACKOFF_MS[Math.min(Math.max(attempts, 1), BATCH_CREATE_BACKOFF_MS.length) - 1]!;
 /**
  * Backoff for the two run-side self-heal alarms: the resume retry a run arms
- * when its wake could not reach the queue, and the terminal duty retry it arms
+ * when its wake could not reach the queue (or, for a `pending-version` run,
+ * when the queue has not confirmed its release), and the terminal duty retry it arms
  * while it still owes somebody something. Indexed by attempts spent, clamped to
  * the last entry, so a target that stays down is retried forever at five
  * minutes rather than being given up on. Giving up is what stranded the run in
@@ -1439,30 +1450,30 @@ const runRetryBackoff = (attempts: number): number =>
   RUN_RETRY_BACKOFF_MS[Math.min(Math.max(attempts, 1), RUN_RETRY_BACKOFF_MS.length) - 1]!;
 
 /**
- * The ladder a `pending-version` run climbs while its task is missing: first
- * check a minute after it parks, doubling to one an hour, and no checks of its
- * own once it has waited 30 days.
+ * The ladder a queue shard climbs while it holds `pending-version` runs: first
+ * check a minute after a task's first run parks there, doubling to one an
+ * hour, and hourly from then on for as long as any such run stays parked.
  *
- * The ladder is on the run's own clock, unlike the retry backoffs above. A
- * production run's clock is real time, and a test that advances it steps the
- * ladder one check per advance, which is what lets a test reach the horizon
- * without waiting it out. One advance counts at most one check, so a jump
- * cannot burn through the ladder; it can only make the run older.
+ * The shard owns the check rather than each run, because one check covers
+ * every run it holds: it reads the distinct task ids of its marked items, asks
+ * this Worker's registry about each, and makes one read of the app registry
+ * for the rest. A parked run therefore costs what any run costs once, an
+ * object, an index row and the pass that found its task missing, and nothing
+ * afterwards however long it waits. A shard checking hourly is about 24 reads
+ * a day, and it never stops: a task that comes back a month later is still
+ * found within the hour.
  *
- * A check that finds the task still missing costs one alarm, a registry
- * lookup, one read of the app registry for a task this Worker does not
- * register, and a few rows of the run's own metadata: no index write and no
- * call to the queue. A run whose task never comes back makes about 24 of them
- * a day and stops after the horizon. Usually only one run per task and queue
- * shard climbs the ladder, because the queue holds the task's other items back
- * while one is parked. The prompt paths do not depend on this ladder: a
- * queue that dispatches on code registering the task wakes its parked runs at
- * once, and so does an app registration that serves it. The ladder is what
- * reaches a run whose queue sees no traffic.
+ * The ladder starts again at its first rung whenever a task id that was not
+ * marked on the shard becomes marked, so a freshly broken task is noticed
+ * quickly after its fix. Further runs of a task already marked do not move
+ * it, so a busy producer pointed at a missing task cannot keep the shard on
+ * its shortest interval.
+ *
+ * The ladder is on the queue's own clock, like `score`, so a test steps it by
+ * advancing the queue.
  */
 const PENDING_VERSION_FIRST_CHECK_MS = 60_000;
 const PENDING_VERSION_MAX_CHECK_MS = 3_600_000;
-const PENDING_VERSION_GIVE_UP_MS = 30 * 86_400_000;
 
 /**
  * What a run still owes the rest of the engine after it reaches a terminal
@@ -1610,19 +1621,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   }
   const pvFirstCheckMs = opts.pendingVersion?.firstCheckMs ?? PENDING_VERSION_FIRST_CHECK_MS;
   const pvMaxCheckMs = opts.pendingVersion?.maxCheckMs ?? PENDING_VERSION_MAX_CHECK_MS;
-  const pvGiveUpMs = opts.pendingVersion?.giveUpMs ?? PENDING_VERSION_GIVE_UP_MS;
   for (const [name, value] of [
     ["firstCheckMs", pvFirstCheckMs],
     ["maxCheckMs", pvMaxCheckMs],
-    ["giveUpMs", pvGiveUpMs],
   ] as const) {
     if (!Number.isInteger(value) || value < 1) {
       throw new EngineError(`pendingVersion.${name} must be a whole number of at least 1 (got ${value})`);
     }
   }
-  /** Interval before a pending-version run's `checks`-th check of its own. */
-  const pvCheckDelay = (checks: number): number =>
-    Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(checks - 1, 0), 30));
+  /** Interval a queue shard waits at `rung` of its pending-version ladder, from 0. */
+  const pvCheckDelay = (rung: number): number =>
+    Math.min(pvMaxCheckMs, pvFirstCheckMs * 2 ** Math.min(Math.max(rung, 0), 30));
   const destroyTickCalls = opts.destroy?.tickCalls ?? DESTROY_TICK_CALLS;
   if (!Number.isInteger(destroyTickCalls) || destroyTickCalls < 1) {
     throw new EngineError(
@@ -1692,6 +1701,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * running code that brings a missing task back. See `#wakeReturnedTasks`.
      */
     #returnedTasksChecked = false;
+    /**
+     * When this shard next tries to join the queue directory after a failed
+     * attempt, on the queue's clock. Kept in memory: an evicted instance
+     * simply tries again on its first dispatch. See `#joinQueueDir`.
+     */
+    #queueDirRetryAt?: number;
     /** Aborts the pass in flight, local or app-hosted, when the run is canceled. */
     #passAbort?: AbortController;
     /**
@@ -2966,62 +2981,75 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Worker's registry and no app registered for it. This runs from a pass,
      * so the run holds its queue slot here, and gives it back.
      *
-     * The run is woken by whatever can know the task returned:
+     * The run keeps no timer of its own for this. Its queue shard owns the
+     * check: the release marks the item, and a shard holding marked items
+     * checks for their tasks on a ladder of its own and puts the items of a
+     * task that is back in line (see `#checkPendingVersion`). A restarted
+     * queue instance checks too, on its first dispatch, and an app
+     * registration wakes the shards of the queues its tasks use. Every one of
+     * them ends in the same place: the item goes back to `pending`, and
+     * admission starts it like any other item, under the lane's concurrency,
+     * the rate limit, and a pause.
      *
-     * - The queue it parked on, the first time an instance of that queue
-     *   dispatches on code that registers the task. See `#wakeReturnedTasks`.
-     * - An app registration that serves the task. See `wakePendingVersion`.
-     * - Its own alarm, on a ladder from `firstCheckMs` doubling to
-     *   `maxCheckMs`. This is the path that reaches a run on a queue nobody
-     *   touches, and it stops after `giveUpMs` so a task that never returns
-     *   stops costing anything. A run past that horizon keeps its status and
-     *   its recorded steps; the first two paths still wake it.
-     *
-     * Every one of them ends in the same place: the queue moves the item back
-     * to `pending`, and admission starts it like any other item, under the
-     * lane's concurrency, the rate limit, and a pause. While the item is
-     * parked, the queue also holds back the task's other items on the shard,
-     * so a missing task costs one parked run per shard rather than one per
-     * trigger. See `#admitDue`.
+     * The release has to be confirmed, because the whole recovery rests on
+     * the queue knowing what the item waits for. See `#releasePendingVersion`.
      */
     async #parkPendingVersion(run: RunRow): Promise<void> {
-      const next = this.#countPendingVersionCheck();
-      if (next !== undefined) await this.#armAlarmAt(next - this.#clockOffset);
       // A run parking again after a wake that found nothing changed keeps its
       // index row: the status is the same, and moving `updated_at` would only
       // carry the row to a newer bucket.
       if (run.status !== "pending-version") {
+        if (metaGet(this.#sql, "pv_since") === undefined) metaSet(this.#sql, "pv_since", String(this.#now()));
         this.#update({ status: "pending-version" });
         await this.#indexWrite();
       }
-      if (this.#queueStub()) {
-        try {
-          await retryDOCall(() =>
-            this.#queueStub()!.release(run.id, undefined, true, this.#passReport())
-          );
-        } catch (err) {
-          // The item stays "executing", which the lease watchdog re-dispatches,
-          // so a release that does not land costs a recheck, not the run.
-          console.error(`[runmill] slot release for pending-version ${run.id} failed`, err);
-        }
-      }
+      await this.#releasePendingVersion(run);
     }
 
     /**
-     * Count one check that found the task missing and work out the next one,
-     * in this run's clock. Returns undefined once the run has waited past the
-     * horizon, and from then on it checks only when something else wakes it.
+     * Give the slot back with the `pending-version` mark, and keep trying
+     * until the queue confirms it holds the item that way.
+     *
+     * An unconfirmed release is the one state nothing else would ever repair.
+     * A queue still on older code during a gradual deployment ignores the
+     * mark and parks the item as an ordinary open wait, which no shard check
+     * reads and no lease watches; a release that failed on the way back may
+     * have landed the same way. So the run marks itself unconfirmed and arms
+     * its resume retry, and each retry releases again (see
+     * `#pendingVersionWake`) until a queue on current code answers. The
+     * retry backs off to five minutes, and it is the only timer a parked run
+     * keeps.
+     *
+     * A queue that holds no item for the run, which only a run started
+     * without one has, answers `tracked: false`. Releasing again cannot
+     * change that, so it counts as an answer.
      */
-    #countPendingVersionCheck(): number | undefined {
-      const now = this.#now();
-      const since = Number(metaGet(this.#sql, "pv_since") ?? now);
-      const checks = Number(metaGet(this.#sql, "pv_checks") ?? 0) + 1;
-      metaSet(this.#sql, "pv_since", String(since));
-      metaSet(this.#sql, "pv_checks", String(checks));
-      const next = now - since >= pvGiveUpMs ? undefined : now + pvCheckDelay(checks);
-      if (next === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_next'`);
-      else metaSet(this.#sql, "pv_next", String(next));
-      return next;
+    async #releasePendingVersion(run: RunRow): Promise<void> {
+      if (!this.#queueStub()) return;
+      let confirmed = false;
+      try {
+        const reply = await retryDOCall(() =>
+          this.#queueStub()!.release(run.id, undefined, true, this.#passReport())
+        );
+        confirmed = reply?.pendingVersion === true || reply?.tracked === false;
+        if (reply?.tracked === false) {
+          console.warn(
+            `[runmill] run ${run.id}: its queue holds no item for it, so only a wake addressed ` +
+              `to the run itself can bring it back once its task returns`
+          );
+        }
+      } catch (err) {
+        console.error(`[runmill] slot release for pending-version ${run.id} failed`, err);
+      }
+      if (confirmed) {
+        if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
+        }
+        this.#clearResumeRetry();
+        return;
+      }
+      metaSet(this.#sql, "pv_unconfirmed", "1");
+      await this.#armResumeRetry();
     }
 
     /**
@@ -3030,49 +3058,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #passReport(): QueuePassReport {
       const latest = this.#versionAt(Number.MAX_SAFE_INTEGER);
-      const report: QueuePassReport = {
-        drifted: this.#hasDrift(),
-        opened: Number(metaGet(this.#sql, "pass_count") ?? 0) > 0,
-      };
+      const report: QueuePassReport = { drifted: this.#hasDrift() };
       if (latest?.id !== undefined) report.codeVersion = latest.id;
       if (latest?.tag) report.codeTag = latest.tag;
       return report;
     }
 
     /**
-     * A wake reached a `pending-version` run: its own alarm, a completed
-     * token, or the resume retry below. Returns true only when the wake should
-     * go on as an ordinary one, which is when a pass is already running here.
+     * A wake addressed to this one `pending-version` run: a completed token,
+     * or its resume retry. Returns true only when the wake should go on as an
+     * ordinary one, which is when a pass is already running here.
      *
      * The run holds no slot while it is parked, so nothing here asks for one.
-     * A check that finds the task still missing writes the ladder and re-arms
-     * the alarm, and that is all: no index write, no call to the queue, no
-     * change to `updated_at`. A check that finds the task back asks the queue
-     * to put the item back in line, the same move the queue makes itself
-     * after a deploy, so the run starts through admission like any other and
-     * a paused queue or a spent rate limit holds it.
+     * If the task is still missing there is nothing to do, beyond releasing
+     * again when the queue never confirmed the mark. If the task is back, the
+     * run asks its queue to put its own item back in line, marked or not, so
+     * an item an older queue parked without the mark is reached too. The run
+     * then starts through admission like any other, and a paused queue or a
+     * spent rate limit holds it. A lookup that could not be answered decides
+     * nothing and is retried.
      */
     async #pendingVersionWake(run: RunRow): Promise<boolean> {
       // A pass already running here proves the task is back. The wake goes
       // on, so `#replayPass` can hold it for that pass the way it holds any
       // wake that arrives mid-pass.
       if (this.#localPass || this.#activeSession()) return true;
-      const back =
-        registry[run.taskId] !== undefined ||
-        (await this.#resolveAppTask(run.taskId)) !== undefined;
+      const found = registry[run.taskId] !== undefined ? "local" : await this.#findAppTask(run.taskId);
       // Another wake may have run a pass, or a cancel landed, while the app
       // registry answered.
       const current = this.#loadRun();
       if (!current || current.status !== "pending-version") return false;
-      if (!back) {
-        const due = metaGet(this.#sql, "pv_next");
-        if (due !== undefined && Number(due) > this.#now()) {
-          // Woken early for another reason. The ladder keeps its place.
-          await this.#armAlarmAt(Number(due) - this.#clockOffset);
-          return false;
-        }
-        const next = this.#countPendingVersionCheck();
-        if (next !== undefined) await this.#armAlarmAt(next - this.#clockOffset);
+      if (found === "unknown") {
+        await this.#armResumeRetry();
+        return false;
+      }
+      if (found === "missing") {
+        if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) await this.#releasePendingVersion(current);
         return false;
       }
       if (!this.#queueStub()) {
@@ -3085,13 +3106,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         ({ tracked } = await retryDOCall(() => this.#queueStub()!.requeuePendingVersion(run.id)));
       } catch (err) {
-        // Nothing else knows the task is back for this run, so it owns the
+        // Nothing else may know the task is back for this run, so it owns the
         // retry, the same way a failed acquire does.
         console.error(`[runmill] requeue of pending-version ${run.id} failed`, err);
         await this.#armResumeRetry();
         return false;
       }
       this.#clearResumeRetry();
+      // The item is back in line, so whatever the queue thought of the mark
+      // no longer matters.
+      if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
+      }
       // A queue that holds no item for the run cannot dispatch it, and an
       // untracked run needs no slot, so it runs here.
       if (!tracked) await this.#replayPass({ requested: true });
@@ -3099,33 +3125,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Forget the ladder once the run's task is found, and say the run is
-     * running again: the status otherwise stays `pending-version` until the
-     * pass settles, which for a long pass reads as a run that is still stuck.
+     * Say the run is running again once its task is found: the status
+     * otherwise stays `pending-version` until the pass settles, which for a
+     * long pass reads as a run that is still stuck.
      */
     async #leavePendingVersion(run: RunRow): Promise<void> {
-      if (metaGet(this.#sql, "pv_since") !== undefined) {
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_since', 'pv_checks', 'pv_next')`);
+      if (metaGet(this.#sql, "pv_since") !== undefined || metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_since', 'pv_unconfirmed')`);
       }
       if (run.status !== "pending-version") return;
       this.#update({ status: "running" });
       await this.#indexWrite();
     }
 
-    /** The snapshot's view of the ladder. Only a `pending-version` run has one. */
+    /** The snapshot's view of the parking. Only a `pending-version` run has one. */
     #pendingVersionInfo(run: RunRow): RunPendingVersionInfo | undefined {
       if (run.status !== "pending-version") return undefined;
       const since = metaGet(this.#sql, "pv_since");
-      // A run parked by an engine before the ladder existed has no record
-      // until its next check.
-      if (since === undefined) return undefined;
-      const next = metaGet(this.#sql, "pv_next");
-      const info: RunPendingVersionInfo = {
-        since: Number(since),
-        checks: Number(metaGet(this.#sql, "pv_checks") ?? 0),
-      };
-      if (next !== undefined) info.nextCheckAt = Number(next);
-      return info;
+      return since === undefined ? undefined : { since: Number(since) };
     }
 
     /**
@@ -3913,11 +3930,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!task) {
         // A task this Worker does not register may live in an app that serves
         // it over HTTP. The environment's app registry says which one.
-        const route = await this.#resolveAppTask(run.taskId);
-        if (!route) {
-          // Keep a run pending when nothing serves its task. A later deploy
-          // or app registration may restore it, and the run checks for that
-          // itself as well. See `#parkPendingVersion`.
+        const route = await this.#findAppTask(run.taskId);
+        if (route === "unknown") {
+          // The app registry did not answer, which says nothing about the
+          // task. Parking on it would take a served run out of line until a
+          // check, so the pass simply ends: the item is still executing, and
+          // the queue's lease watchdog dispatches the run again, as it does
+          // for any pass that went quiet.
+          return;
+        }
+        if (route === "missing") {
+          // Keep a run pending when nothing serves its task. Its queue shard
+          // checks for the task from here on. See `#parkPendingVersion`.
           await this.#parkPendingVersion(run);
           return;
         }
@@ -4715,19 +4739,35 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     // that request: dispatch, liveness, loss, and the ticket the app presents
     // when it needs an answer from this object.
 
-    /** Where an app-hosted task lives, from the environment's app registry. */
+    /**
+     * Where an app-hosted task lives, from the environment's app registry.
+     * Undefined for a task no app serves and for a lookup that failed; a
+     * caller that must tell those apart uses `#findAppTask`.
+     */
     async #resolveAppTask(taskId: string): Promise<AppTaskRoute | undefined> {
+      const found = await this.#findAppTask(taskId);
+      return typeof found === "string" ? undefined : found;
+    }
+
+    /**
+     * The app serving a task, `"missing"` when the registry says none does,
+     * or `"unknown"` when the registry could not be read. A failed read is
+     * not evidence that the task is gone, and the pending-version paths treat
+     * it that way.
+     */
+    async #findAppTask(taskId: string): Promise<AppTaskRoute | "missing" | "unknown"> {
       const who = this.#who();
       try {
-        return await retryDOCall(() =>
+        const route = await retryDOCall(() =>
           (this.#stubFor(appsDOName(who.env)) as AppsStubApi).resolveAppTask({
             env: who.env,
             taskId,
           })
         );
+        return route ?? "missing";
       } catch (err) {
         console.error(`[runmill] run ${who.key}: app registry lookup for "${taskId}" failed`, err);
-        return undefined;
+        return "unknown";
       }
     }
 
@@ -5587,6 +5627,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return undefined;
     }
 
+    /**
+     * Which of `taskIds` some registered app serves, in one read. A queue
+     * shard asks this for the tasks its `pending-version` items wait for, so
+     * a check costs one call however many tasks are missing.
+     */
+    async appTasksServed(args: { env: string; taskIds: string[] }): Promise<string[]> {
+      this.#ensure();
+      this.#adopt({ env: args.env, role: "apps", key: "hub" });
+      this.#assertRole("apps", "appTasksServed");
+      const wanted = new Set(args.taskIds);
+      const served = new Set<string>();
+      for (const raw of this.#sql.exec(`SELECT manifest FROM app_registry`).toArray()) {
+        const manifest = JSON.parse(String((raw as Record<string, unknown>).manifest)) as AppManifest;
+        for (const task of manifest.tasks) if (wanted.has(task.id)) served.add(task.id);
+      }
+      return [...served];
+    }
+
     async removeApp(args: { env: string; app: string }): Promise<boolean> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
@@ -5761,7 +5819,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
       this.#assertRole("queue", "enqueue");
-      await this.#joinQueueDir();
       const admitted = this.#admit(
         this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item
       );
@@ -5815,7 +5872,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "enqueueMany");
-      await this.#joinQueueDir();
       const runIds: RunId[] = [];
       const spawned: Array<{
         parentRunId: RunId;
@@ -6078,24 +6134,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * left to its completion, which is the only thing that can end that wait.
      *
      * `pendingVersion` marks a run whose task nothing serves. It parks with no
-     * resume time, because no amount of waiting makes it due, and this queue
-     * wakes it when it can tell the task is back. See `#wakeReturnedTasks`.
+     * resume time, because no amount of waiting makes it due, and this shard
+     * checks for the task from then on. See `#checkPendingVersion`. The reply
+     * says so, because a run cannot tell otherwise whether its queue is on
+     * code that knows the mark: a queue from before it answers nothing.
      *
      * `pass` is what the run says about its own passes: the code its latest
-     * one ran on, whether it drifted, and whether it opened one at all. It is
-     * kept on the item for `queuePreflight`. An engine from before storage v24
-     * sends none, and the item keeps whatever it held.
+     * one ran on and whether it drifted. It is kept on the item for
+     * `queuePreflight`. An engine from before storage v24 sends none, and the
+     * item keeps whatever it held.
      */
     async release(
       runId: RunId,
       resumeAt?: number,
       pendingVersion?: boolean,
       pass?: QueuePassReport
-    ): Promise<void> {
+    ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#ensure();
-      if (this.#loadItem(runId)) this.#park(runId, resumeAt, pendingVersion === true, pass);
+      const tracked = this.#loadItem(runId) !== undefined;
+      if (tracked) this.#park(runId, resumeAt, pendingVersion === true, pass);
       await this.#dispatch();
+      return { tracked, pendingVersion: tracked && pendingVersion === true };
     }
 
     /**
@@ -6121,12 +6181,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * A `pending-version` run found its task back on its own check. Its item,
-     * and every other item of the same task parked or held back on this
-     * shard, goes back in line; they wait on the same thing, so whatever told
-     * one that the task is back tells them all. Admission then starts them
-     * under the lane's concurrency, the rate limit, and a pause, the way
-     * `wakePendingVersion` does for an app registration.
+     * A `pending-version` run that was woken directly, by a completed token or
+     * its own retry, found its task back. Its own item goes back in line
+     * whether or not it carries the mark, because a queue on older code may
+     * have parked it without one, and the run is the only party that knows
+     * what that item waits for. Every marked item of the same task on this
+     * shard goes with it: they wait on the same thing. Admission then starts
+     * them under the lane's concurrency, the rate limit, and a pause.
      *
      * `tracked` is false when this shard holds no item for the run, which only
      * an untracked run has; that run goes ahead on its own.
@@ -6136,7 +6197,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const item = this.#loadItem(runId);
       if (!item) return { tracked: false };
-      if (this.#requeuePendingVersion([item.taskId]) > 0) await this.#dispatch();
+      let moved = 0;
+      if (item.state === "parked") {
+        this.#setState(runId, "pending");
+        moved++;
+      }
+      moved += this.#requeuePendingVersion([item.taskId]);
+      if (moved > 0) await this.#dispatch();
       return { tracked: true };
     }
 
@@ -6156,6 +6223,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Move parked pending-version items of these tasks back to `pending`,
      * keeping their score so they keep their place. Returns how many moved.
+     * A shard left with no marked item stops its check ladder.
      */
     #requeuePendingVersion(taskIds: string[]): number {
       if (taskIds.length === 0) return 0;
@@ -6171,7 +6239,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         `UPDATE queue_item SET state = 'pending', pending_version = NULL, resume_at = NULL WHERE ${where}`,
         ...taskIds
       );
+      this.#settlePendingVersionLadder();
       return n;
+    }
+
+    /** Task ids this shard holds parked `pending-version` items of. */
+    #pendingVersionTasks(): string[] {
+      return this.#sql
+        .exec(`SELECT DISTINCT task_id FROM queue_item WHERE pending_version = 1`)
+        .toArray()
+        .map((r) => String((r as Record<string, unknown>).task_id));
+    }
+
+    /**
+     * Drop the check ladder once nothing on this shard is marked. Any path
+     * that removes a marked item may leave the ladder armed for nothing, and
+     * the check itself tidies up then, so this is an early stop rather than
+     * the only one.
+     */
+    #settlePendingVersionLadder(): void {
+      if (metaGet(this.#sql, "pv_check_at") === undefined) return;
+      const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
+      if (any.length > 0) return;
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
     }
 
     /**
@@ -6189,24 +6279,83 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * moves nothing.
      *
      * A queue that has nothing to dispatch gets no event, so this can come
-     * late or not at all; the parked run's own check is what covers that.
-     *
-     * Only this Worker's own tasks are checked here. A task an app serves
-     * comes back through the app's registration, which wakes it directly.
+     * late or not at all; the shard's own check ladder covers that, and it is
+     * also what reaches a task an app serves.
      */
     #wakeReturnedTasks(): void {
       if (this.#returnedTasksChecked) return;
       this.#returnedTasksChecked = true;
-      const waiting = this.#sql
-        .exec(`SELECT DISTINCT task_id FROM queue_item WHERE pending_version = 1`)
-        .toArray()
-        .map((r) => String((r as Record<string, unknown>).task_id));
-      const back = waiting.filter((taskId) => registry[taskId] !== undefined);
+      const back = this.#pendingVersionTasks().filter((taskId) => registry[taskId] !== undefined);
       const woken = this.#requeuePendingVersion(back);
       if (woken > 0) {
         console.log(
           `[runmill] queue ${this.#who().key}: ${woken} run(s) waiting for ` +
             `${back.join(", ")} are back in line now that the task is deployed`
+        );
+      }
+    }
+
+    /**
+     * Start the check ladder over when a task becomes newly marked here: a
+     * task that just went missing is the one most likely to be fixed soon.
+     * An item of a task already marked changes nothing, so a producer that
+     * keeps triggering a removed task does not hold the shard on its first
+     * rung. An earlier check already armed is kept.
+     */
+    #restartPendingVersionLadder(now: number): void {
+      const at = now + pvCheckDelay(0);
+      const armed = metaGet(this.#sql, "pv_check_at");
+      metaSet(this.#sql, "pv_check_rung", "0");
+      if (armed === undefined || Number(armed) > at) metaSet(this.#sql, "pv_check_at", String(at));
+    }
+
+    /**
+     * This shard's own check for the tasks its `pending-version` items wait
+     * for, when the ladder says one is due. See the ladder's constants.
+     *
+     * The registry of this instance answers first, then one read of the app
+     * registry covers every task it does not register. Items of a task found
+     * served go back in line through the same move an app registration makes.
+     * An app registry that does not answer is not a verdict: those items stay
+     * marked and the next rung tries again. The rung is claimed before the
+     * read, so two dispatches that overlap on the read make one check.
+     *
+     * It runs inside a dispatch, so a check that is due costs that one
+     * dispatch an app registry read, at most once per rung.
+     */
+    async #checkPendingVersion(now: number): Promise<void> {
+      const due = metaGet(this.#sql, "pv_check_at");
+      if (due === undefined || Number(due) > now) return;
+      const waiting = this.#pendingVersionTasks();
+      if (waiting.length === 0) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
+        return;
+      }
+      const rung = Number(metaGet(this.#sql, "pv_check_rung") ?? 0) + 1;
+      metaSet(this.#sql, "pv_check_rung", String(rung));
+      metaSet(this.#sql, "pv_check_at", String(now + pvCheckDelay(rung)));
+      const back = waiting.filter((taskId) => registry[taskId] !== undefined);
+      const rest = waiting.filter((taskId) => registry[taskId] === undefined);
+      if (rest.length > 0) {
+        const env = this.#who().env;
+        try {
+          const served = await retryDOCall(() =>
+            (this.#stubFor(appsDOName(env)) as AppsStubApi).appTasksServed({ env, taskIds: rest })
+          );
+          back.push(...served.filter((taskId) => rest.includes(taskId)));
+        } catch (err) {
+          console.warn(
+            `[runmill] queue ${this.#who().key}: app registry unavailable for the pending-version check; ` +
+              `trying again at the next one`,
+            err
+          );
+        }
+      }
+      const woken = this.#requeuePendingVersion(back);
+      if (woken > 0) {
+        console.log(
+          `[runmill] queue ${this.#who().key}: ${woken} run(s) waiting for ` +
+            `${back.join(", ")} are back in line now that the task is served`
         );
       }
     }
@@ -6337,40 +6486,51 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Put this shard on the environment's queue directory, once, before the
-     * first item it admits. An enqueue awaits it and fails without it, which
-     * is what keeps the directory a complete list of the shards that hold
-     * runs: a shard either is listed or has never held an item.
+     * Put this shard on the environment's queue directory, once.
+     *
+     * Every dispatch tries until it lands, and nothing waits on it: an enqueue
+     * admits its item first and dispatches after, so a directory that is down
+     * costs the pre-deploy check its view of this shard, never a trigger. A
+     * failure backs off for `QUEUE_DIR_RETRY_MS` on this queue's clock, and
+     * the dispatch alarm is armed for the retry, so a shard that sees no
+     * further traffic still joins once the directory answers.
+     *
+     * The window this leaves is between a shard's first item and its join
+     * landing. A shard of a queue this deployment configures is read by the
+     * check anyway; only a shard reachable through the directory alone, such
+     * as the default queue of a task since removed, can be missed in it. A
+     * shard that held items before storage v24 joins the same way, on its
+     * first dispatch after the upgrade.
      */
     async #joinQueueDir(): Promise<void> {
       if (metaGet(this.#sql, "queue_dir") !== undefined) return;
+      if (this.#queueDirRetryAt !== undefined && this.#queueDirRetryAt > this.#now()) return;
       const { env, key } = this.#who();
-      await retryDOCall(() =>
-        (this.#stubFor(queueDirDOName(env)) as QueueDirStubApi).queueDirAdd({ env, shardKey: key })
-      );
+      try {
+        await retryDOCall(() =>
+          (this.#stubFor(queueDirDOName(env)) as QueueDirStubApi).queueDirAdd({ env, shardKey: key })
+        );
+      } catch (err) {
+        this.#queueDirRetryAt = this.#now() + QUEUE_DIR_RETRY_MS;
+        console.warn(`[runmill] queue ${key} could not join the queue directory; trying again`, err);
+        return;
+      }
+      this.#queueDirRetryAt = undefined;
       metaSet(this.#sql, "queue_dir", "1");
     }
 
     /**
-     * The same, for a shard that already held items when it was upgraded to
-     * storage v24: it joins on its first dispatch, and a failure waits for the
-     * next one rather than stopping this one.
-     */
-    async #joinQueueDirQuietly(): Promise<void> {
-      if (metaGet(this.#sql, "queue_dir") !== undefined) return;
-      try {
-        await this.#joinQueueDir();
-      } catch (err) {
-        console.warn(`[runmill] queue ${this.#who().key} could not join the queue directory`, err);
-      }
-    }
-
-    /**
      * This shard's items grouped for a pre-deploy check: by task, where the
-     * runs stand, whether they opened a pass, the code their latest pass ran
-     * on as they last reported it, and drift. The reply is a handful of rows
-     * however many items the shard holds, and a shard holds only runs that
-     * have not settled, so this reads nothing else.
+     * runs stand, whether they were ever dispatched, the code their latest
+     * pass ran on as they last reported it, and drift. The reply is a handful
+     * of rows however many items the shard holds, and a shard holds only runs
+     * that have not settled, so this reads nothing else.
+     *
+     * Only an item that was never dispatched counts as not started. Anything
+     * else may be executing or hold recorded steps, and a check that gates a
+     * deploy must err towards counting it: an item executing is in flight
+     * whatever its run last reported, and so is one waiting for a slot to
+     * resume or parked for any reason.
      *
      * Times are converted from this queue's clock to real time, so a report
      * can compare them with when it was made.
@@ -6400,8 +6560,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                        WHEN state = 'parked' AND pending_version = 1 THEN 'pending-version'
                        WHEN state = 'pending' AND started = 0 THEN 'queued'
                        ELSE 'waiting' END AS phase,
-                  CASE WHEN state = 'pending' AND started = 0 THEN 0
-                       WHEN opened = 0 THEN 0 ELSE 1 END AS ran,
+                  CASE WHEN state = 'pending' AND started = 0 THEN 0 ELSE 1 END AS ran,
                   code_version, code_tag, drifted IS NOT NULL AS drift,
                   COUNT(*) AS n,
                   MAX(CASE WHEN state = 'parked' AND pending_version IS NULL THEN resume_at END) AS last_resume,
@@ -6419,7 +6578,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const group: PreflightGroup = {
           taskId: String(r.task_id),
           state: r.phase as PreflightGroup["state"],
-          started: Number(r.ran) === 1,
+          dispatched: Number(r.ran) === 1,
           drifted: Number(r.drift) === 1,
           runs: Number(r.n),
           openWaits: Number(r.open_waits),
@@ -6532,6 +6691,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       pendingVersion = false,
       pass?: QueuePassReport
     ): void {
+      if (pendingVersion) {
+        // Read before the write, so an item parking again for a task already
+        // marked here, its own included, is not mistaken for a new one.
+        const marked = this.#sql
+          .exec(
+            `SELECT 1 FROM queue_item WHERE pending_version = 1
+               AND task_id = (SELECT task_id FROM queue_item WHERE run_id = ?) LIMIT 1`,
+            runId
+          )
+          .toArray();
+        if (marked.length === 0) this.#restartPendingVersionLadder(this.#now());
+      }
       this.#sql.exec(
         `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
              parked_at = ? WHERE run_id = ?`,
@@ -6542,11 +6713,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       );
       if (pass) {
         this.#sql.exec(
-          `UPDATE queue_item SET code_version = ?, code_tag = ?, drifted = ?, opened = ? WHERE run_id = ?`,
+          `UPDATE queue_item SET code_version = ?, code_tag = ?, drifted = ? WHERE run_id = ?`,
           pass.codeVersion ?? null,
           pass.codeTag ?? null,
           pass.drifted ? 1 : null,
-          pass.opened ? 1 : 0,
           runId
         );
       }
@@ -6580,24 +6750,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * A configured rate limit caps the whole round: admission needs both a
      * lane slot and a token from the queue-wide window.
-     *
-     * An item whose task already has a run parked here as `pending-version`
-     * is held back. Dispatching it would only create a run object that finds
-     * the same task missing, parks, and starts a check ladder of its own, so a
-     * schedule firing every minute at a removed task would build a parked run
-     * a minute. Held back, it stays a queue row. The hold is on the task, not
-     * the lane, so a task with concurrency keys is held in every lane, and
-     * other tasks sharing the queue or the lane are admitted as before: the
-     * held items are left out of the round before any lane counts them.
-     *
-     * The hold lasts exactly as long as a parked item of the task does. When
-     * one is put back in line, after a deploy, an app registration, or its
-     * run's own check, every parked item of the task is moved with it and the
-     * held ones become due in the same round. When it leaves any other way,
-     * canceled or settled, the next held item is admitted, finds the task
-     * still missing, and parks in its place. A parked run that stopped
-     * checking on its own holds the rest back until the deploy or
-     * registration that would have woken it.
      */
     #admitDue(now: number): RunId[] {
       const limit = this.#concurrency();
@@ -6619,11 +6771,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const waiting = new Map<Lane, RunId[]>();
       for (const raw of this.#sql
         .exec(
-          `SELECT run_id, concurrency_key FROM queue_item AS q
+          `SELECT run_id, concurrency_key FROM queue_item
              WHERE state = 'pending' AND score <= ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM queue_item AS p WHERE p.pending_version = 1 AND p.task_id = q.task_id
-               )
            ORDER BY score ASC`,
           now
         )
@@ -6803,8 +6952,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and finish callbacks, causing a deadlock.
      */
     async #dispatch(): Promise<void> {
-      await this.#joinQueueDirQuietly();
+      await this.#joinQueueDir();
       this.#wakeReturnedTasks();
+      await this.#checkPendingVersion(this.#now());
       const now = this.#now();
       const rate = this.#rateLimit();
       const paused = this.#paused();
@@ -6902,12 +7052,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         unacked && unacked.l !== null
           ? Number(unacked.l) + this.#lostDispatchMs(leaseTimeout)
           : undefined;
+      // A shard holding `pending-version` items checks for their tasks on its
+      // own ladder, and a shard the queue directory has not listed yet tries
+      // to join again. Both are on this queue's clock.
+      const pvCheck = metaGet(this.#sql, "pv_check_at");
       const wake = [
         nextScore,
         nextLease,
         nextParked,
         nextUnacked,
         this.#nextRateWake(now, rate, paused),
+        pvCheck === undefined ? undefined : Number(pvCheck),
+        this.#queueDirRetryAt,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.ctx.storage.setAlarm(

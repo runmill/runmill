@@ -7,10 +7,17 @@ import { queueDOName } from "../do/naming";
  * Every run that has not settled holds an item on the queue shard that
  * dispatched it, from the moment it is triggered until its terminal state
  * removes it: queued, delayed, running, parked on a sleep, a token, a child or
- * a retry backoff, and parked as `pending-version`. The queue is what decides
- * whether a run runs again, so counting its items cannot drift from the truth,
- * and a shard holds only its unsettled runs, so the count costs one grouped
- * query per shard however long the runs have been parked.
+ * a retry backoff, and parked as `pending-version`. A shard holds only its
+ * unsettled runs, so the count costs one grouped query per shard however long
+ * the runs have been parked.
+ *
+ * The count is as good as the list of shards and the moment it was taken. A
+ * shard nothing configures is reached only through the queue directory, which
+ * a new shard joins on the dispatch after its first item; a trigger that lands
+ * after a shard was read is not in the report; and a run started without a
+ * queue, which only a test does, holds no item. Where the check has to guess,
+ * it guesses towards "in flight": only an item that was never dispatched
+ * counts as not started.
  */
 
 /**
@@ -27,12 +34,12 @@ export interface PreflightGroup {
    */
   state: "queued" | "running" | "waiting" | "pending-version";
   /**
-   * False for runs that never opened a pass: still queued, or dispatched and
-   * parked as `pending-version` before running anything. True when the run
-   * opened one, and for an item that has not reported since storage v24,
-   * which may have.
+   * False only for runs their queue never dispatched, which have no run
+   * object and nothing recorded. True for everything else: an item executing,
+   * waiting for a slot to resume, or parked for any reason, whatever its run
+   * last reported about its passes.
    */
-  started: boolean;
+  dispatched: boolean;
   /** Code version of the runs' latest pass, as they last reported it. */
   codeVersion?: string;
   codeTag?: string;
@@ -65,8 +72,9 @@ export interface PreflightVersion {
 export interface PreflightTask {
   taskId: string;
   /**
-   * Runs that opened at least one pass and have not settled. These hold
-   * recorded steps a changed task body replays against.
+   * Runs their queue has dispatched and that have not settled. These may
+   * hold recorded steps a changed task body replays against, or be running
+   * one right now.
    */
   inFlight: number;
   running: number;
@@ -86,12 +94,11 @@ export interface PreflightTask {
   /** When the oldest of those parked, in epoch milliseconds. */
   oldestOpenWaitAt?: number;
   /**
-   * Runs that have not opened a pass: queued (delayed, held by a full lane or
-   * a paused queue, or held back behind a `pending-version` run of the same
-   * task), or dispatched and parked as `pending-version` before running
-   * anything. They have nothing recorded, so no change to the task body can
-   * break them, and they are not in `inFlight`. They will still run, on
-   * whatever code is deployed when they start.
+   * Runs their queue has never dispatched: delayed, or held by a full lane, a
+   * rate limit or a paused queue. They have no run object and nothing
+   * recorded, so no change to the task body can break them, and they are not
+   * in `inFlight`. They will still run, on whatever code is deployed when
+   * they start.
    */
   notStarted: number;
 }
@@ -163,7 +170,7 @@ function summarizePreflightGroups(groups: PreflightGroup[]): PreflightTask[] {
   const byTask = new Map<string, PreflightTask>();
   for (const g of groups) {
     const task = taskEntry(byTask, g.taskId);
-    if (!g.started) {
+    if (!g.dispatched) {
       task.notStarted += g.runs;
       continue;
     }

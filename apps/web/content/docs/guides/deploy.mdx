@@ -185,14 +185,18 @@ not started (nothing recorded yet; they run on whatever is deployed when they st
 checked 9 queue shards in production
 ```
 
-A run is in flight when it has run at least one pass and has not finished.
-Its next pass replays the deployed code against the steps it has stored, so
-these are the runs a change to the body can break. Runs that have not run a
-pass yet are counted on their own line: runs still queued (delayed, waiting
-for a free slot, on a paused queue) and runs parked as `pending-version`
-before their first pass. They have nothing recorded, so no change to the body
-can break them, but they will run, on whatever code is deployed when they
-start. Finished runs are left out.
+A run is in flight when its queue has dispatched it and it has not finished:
+it is running a pass now, parked on a wait, waiting for a slot to resume, or
+parked as `pending-version`. Its next pass replays the deployed code against
+the steps it has stored, so these are the runs a change to the body can
+break. Some of them may have stored nothing yet, such as a run that parked as
+`pending-version` before its first step; the check counts them in flight
+anyway, because a gate should overcount rather than miss a run that holds
+steps. Runs their queue has never dispatched are counted on their own line:
+delayed, waiting for a free slot or the rate limit, or on a paused queue.
+They have no run object and nothing recorded, so no change to the body can
+break them, but they will run, on whatever code is deployed when they start.
+Finished runs are left out.
 
 "Last ran on" is the code version of each run's most recent pass, as the run
 last reported it to its queue, with the tag when the deploy set one. A run
@@ -222,14 +226,31 @@ npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
 
 The check reads the queues, never a run. Every run that has not finished holds
 an item on the queue shard that dispatched it, from its trigger until it
-settles, and the queue is what decides whether it runs again, so the count
-cannot fall out of step with what will actually run. Each queue shard answers
-with a few grouped rows. The shards come from your configuration and from a
-list of every queue shard that has ever held a run in the environment, which
-is how runs on a queue you no longer configure, such as the default queue of a
-task you removed, are still found. The check reads 40 shards per request, so
-one request stays inside the Workers Free plan's 50 subrequests; the CLI reads
-every page and adds them up. See [`runmill preflight`](/docs/reference/cli#runmill-preflight).
+settles, and each shard answers with a few grouped rows. The shards come from
+your configuration and from the environment's queue directory, a list of every
+queue shard that has held a run, which is how runs on a queue you no longer
+configure, such as the default queue of a task you removed, are still found.
+The check reads 40 shards per request, so one request stays inside the
+Workers Free plan's 50 subrequests; the CLI reads every page and adds them up.
+See [`runmill preflight`](/docs/reference/cli#runmill-preflight).
+
+What the count covers, and where it can fall short:
+
+- It is a snapshot. A run triggered after its shard was read is not in it,
+  so stop or drain the producers first if the gate has to be exact.
+- A shard joins the directory on the dispatch that follows its first run,
+  not before admitting it, so a trigger never fails because the directory is
+  unavailable. If the join fails, the shard retries every 10 seconds until it
+  lands. In that window, the runs on that shard are missed if nothing in your
+  configuration names its queue: a queue you removed, a queue override passed
+  at trigger time, or an app's queue this Worker has not seen. Shards of
+  configured queues are always read.
+- A shard still running code older than this check (during a gradual
+  deployment of the Runmill upgrade) cannot answer it, and the check fails
+  rather than reporting a partial count.
+- "Last ran on" is what each run reported when it last parked, so a run in its
+  first pass, or one that has not parked since the upgrade, shows as
+  "(not reported)". It is still counted.
 
 ## How `pending-version` runs recover
 
@@ -237,54 +258,76 @@ A run parks as `pending-version` when a pass is due and this deployment does
 not serve its task: the task was removed from `createRunmill`, or its
 [app](/docs/guides/apps) was deleted or stopped serving it. The run keeps
 everything it has stored and gives its queue slot back, so other runs on the
-queue keep moving. While it is parked, its queue holds back the task's other
-runs on that queue: they stay queued, without starting or checking anything,
-so a schedule that keeps firing at a removed task builds a queue backlog
-rather than a crowd of parked runs. Other tasks on the queue are not affected.
+queue keep moving. It is an ordinary run otherwise: it has its own object and
+a row in the runs list, and cancel, bulk cancel, replay, and retention treat
+it like any other parked run.
 
-When a deploy or an app registration brings the task back, the run resumes on
-its own. Three things wake it:
+Its queue shard keeps track of it from then on. When a deploy or an app
+registration brings the task back, the run goes back in line on its own.
+Three things put it there:
 
 - **A deploy, once the queue runs the new code.** A queue's Durable Object
   picks up new code when a fresh instance starts: after a plain
   `wrangler deploy` that is its next event, and under a gradual deployment it
   is when the object is moved to the new version. The first time the queue
   dispatches anything on new code, it puts back in line each parked run whose
-  task that code registers. A queue with nothing to dispatch gets no event, so
-  on a quiet queue this can come late, and then the run's own checks cover it.
+  task that code registers. A queue with no traffic gets no event, so on a
+  quiet queue this can come late; the shard's own check covers that.
 - **An app registration.** `PUT /api/apps` with a changed manifest wakes the
-  parked runs of every task the app serves, on each task's own queue. If any
-  step of a registration fails, the next registration of the app does them all
-  again.
-- **The run's own checks.** Each parked run checks for its task on a timer:
-  first after a minute, then at doubling intervals up to once an hour. A check
-  that finds the task still missing only re-arms its timer: it writes no index
-  row and calls no other object besides the app registry, so it is cheap.
+  parked runs of every task the app serves, on every shard of each task's own
+  queue. A run that was triggered on a different queue (a queue override at
+  trigger time) is not reached this way; its shard's own check finds it. If
+  any step of a registration fails, the next registration of the app does
+  them all again.
+- **The queue shard's own check.** A shard that holds parked runs checks for
+  their tasks on a timer: first a minute after a task's first run parks
+  there, then at doubling intervals up to once an hour, and hourly from then
+  on for as long as such runs remain. One check covers every parked run on
+  the shard: it looks the tasks up in the Worker's registry and makes one
+  read of the app registry for the rest. The timer starts again at one
+  minute whenever a task that was not missing on the shard goes missing, so a
+  fresh break is noticed quickly once it is fixed. If the app registry cannot
+  be read, the check changes nothing and tries again at the next interval.
 
-Every wake puts the run back in line on its queue, together with the task's
-runs the queue held back. They start like newly queued runs: concurrency
-limits, the rate limit, and a paused queue all apply, and a run woken several
-ways at once runs once. The pass that resumes the run sets it back to
-`running`.
+So after the fix is deployed or registered, a parked run is back in line
+within the hour at the latest, whether or not its queue sees any traffic.
+Under a gradual deployment, the check runs on whichever version the shard is
+on: a shard on the old version still finds the task missing, and the first
+check after the shard moves to the new version finds it.
 
-A task that never comes back does not cost forever. After 30 days of checks a
-run stops checking and waits; a deploy that brings the task back, followed by
-any dispatch on its queue, or an app registration, still wakes it, along with
-the runs held back behind it. Until then an orphaned run costs about 24 cheap
-checks a day. To change the timings, pass `pendingVersion` to `createRunmill`:
+Every wake puts the run back in line on its queue. It starts like a newly
+queued run: concurrency limits, the rate limit, and a paused queue all apply,
+and a run woken several ways at once runs once. The pass that resumes the
+run sets it back to `running`. A lookup of the app registry that fails while a
+run is due is not taken to mean the task is gone: the pass ends without
+parking, and the queue dispatches the run again after its lease timeout.
+
+A parked run costs what any run costs once, its object, its row, and the pass
+that found the task missing, and nothing after that: it keeps no timer of
+its own, and the shard's hourly check is shared by every run parked there. The
+one exception is short-lived: while a queue has not yet confirmed that it is
+tracking the run, during a gradual deployment of a Runmill upgrade for
+example, the run retries its hand-off, backing off to every five minutes,
+until a queue on current code confirms it.
+
+The cost that does grow is the runs themselves. Anything still pointed at a
+removed task (a schedule, a producer, a webhook, a parent task) keeps
+creating runs for it, and each one parks. They all execute when the task
+returns. Remove or repoint those producers when you remove a task, or cancel
+the parked runs you do not want before you bring the task back.
+
+To change the check's timings, pass `pendingVersion` to `createRunmill`:
 
 ```ts
 export const Runmill = createRunmill({
   tasks: [sendReceipt],
-  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 3_600_000, giveUpMs: 30 * 86_400_000 },
+  pendingVersion: { firstCheckMs: 60_000, maxCheckMs: 3_600_000 },
 });
 ```
 
-The run snapshot shows the parking under `pendingVersion`: when it began, how
-many checks it has made, and `nextCheckAt` while it is still checking. Cancel
-works on a parked run as on any other; it ends the run, and a later deploy
-does not wake it. Canceling it lets the next held-back run of the task start,
-find the task missing, and park in its place.
+The run snapshot shows when the run parked under `pendingVersion.since`.
+Cancel works on a parked run as on any other: it ends the run and removes it
+from its queue, and a later deploy does not wake it.
 
 ## Shipping a changed body under a new task id
 
@@ -328,7 +371,8 @@ The task has drained when the report lists nothing for `send-receipt`: no runs
 in flight and none waiting to start. Check that nothing still triggers it, or
 new runs will keep arriving after you look. Then remove it in a later deploy.
 If you remove it earlier, its runs park as `pending-version` until you bring
-it back, and runs triggered for it after that wait behind them.
+it back, and every run triggered for it after that parks too, and runs when
+the task returns.
 `--fail-on-runs` alone is not the drain check: it passes while runs that have
 not started are still queued.
 

@@ -441,7 +441,7 @@ describe("upgrading a run stored at v22", () => {
       sql.exec(`ALTER TABLE index_run DROP COLUMN code_tag`);
       // And none of v24's, which the ladder adds again on the way up.
       sql.exec(`DROP INDEX queue_item_pending_version`);
-      for (const column of ["pending_version", "code_version", "code_tag", "drifted", "opened", "parked_at"]) {
+      for (const column of ["pending_version", "code_version", "code_tag", "drifted", "parked_at"]) {
         sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
       }
       sql.exec(`DROP TABLE queue_dir`);

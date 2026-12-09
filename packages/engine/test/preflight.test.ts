@@ -11,12 +11,14 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  chaosMethodCounts,
   mergePreflightReports,
   newRunId,
   preflightQueues,
   queueDirDOName,
   queueDOName,
   runDOName,
+  setChaosInjector,
   setTestEnvOverride,
   type PreflightReport,
   type QueueStats,
@@ -24,7 +26,7 @@ import {
   type RunSnapshot,
   type TaskContext,
 } from "../src/index";
-import { deployedShape, registry } from "./fixtures/worker";
+import { counters, deployedShape, registry } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -47,6 +49,8 @@ interface QueueStub {
     delay?: number;
   }): Promise<{ runId: RunId }>;
   pauseQueue(): Promise<QueueStats>;
+  resumeQueue(): Promise<QueueStats>;
+  advanceClock(ms: number): Promise<void>;
 }
 
 interface QueueDirStub {
@@ -54,6 +58,8 @@ interface QueueDirStub {
 }
 
 const HOUR = 3_600_000;
+/** The first rung of the queue shard's pending-version check in this namespace. */
+const FIRST_CHECK = 60_000;
 let uniq = 0;
 let testEnv = "";
 let vars: Record<string, unknown> = {};
@@ -104,6 +110,22 @@ async function waitFor(runId: RunId, ok: (s: RunSnapshot) => boolean, what: stri
     await new Promise((r) => setTimeout(r, 25));
   }
 }
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const v = await read();
+    if (ok(v)) return v;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}: ${JSON.stringify(v)}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** Items a shard holds parked as `pending-version`. */
+const markedItems = (name: string) =>
+  runInDurableObject(queue(name) as unknown as DurableObjectStub, async (_instance, state) =>
+    Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM queue_item WHERE pending_version = 1`).one().n)
+  );
 
 /** Every shard the environment's queue directory lists. */
 const listed = () => stub<QueueDirStub>(queueDirDOName(testEnv)).queueDirList({ env: testEnv });
@@ -160,7 +182,8 @@ describe("the pre-deploy check", () => {
     const tokenRun = await trigger(tokenId, { token: `tok-${uniq}` });
     await waitFor(tokenRun, (s) => s.status === "waiting", "waiting");
 
-    // Parked before its first pass: nothing recorded, so safe under any change.
+    // Parked before its first pass. It was dispatched, so it counts in
+    // flight: only a run its queue never dispatched is "not started".
     const ghost = await trigger(`pf-ghost-${uniq}`);
     await waitFor(ghost, (s) => s.status === "pending-version", "pending-version");
     // Queued with a delay, so never dispatched: no run object, still a run.
@@ -194,10 +217,10 @@ describe("the pre-deploy check", () => {
     expect(tokens.versions).toEqual([{ version: "v2", runs: 1, drifted: 0 }]);
 
     const ghosts = byTask.get(`pf-ghost-${uniq}`)!;
-    expect(ghosts).toMatchObject({ inFlight: 0, notStarted: 1, pendingVersion: 0 });
+    expect(ghosts).toMatchObject({ inFlight: 1, notStarted: 0, pendingVersion: 1 });
     expect(byTask.has("simple")).toBe(false);
 
-    expect(report.totals).toEqual({ inFlight: 4, drifted: 1, notStarted: 2 });
+    expect(report.totals).toEqual({ inFlight: 5, drifted: 1, notStarted: 1 });
 
     // The filter a pipeline passes when it knows which tasks a change touched.
     const filtered = await check([sleeperId, "drift-shape"]);
@@ -231,11 +254,87 @@ describe("the pre-deploy check", () => {
     expect(after.tasks[0]!.openWaits).toBe(0);
   });
 
+  it("counts a run woken from pending-version in flight, waiting for its slot and while it executes", async () => {
+    const id = `pf-woken-${uniq}`;
+    const runId = await trigger(id, null, { queue: "woken" });
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => markedItems("woken"), (n) => n === 1, "the marked item");
+    let release!: () => void;
+    const held = new Promise<void>((r) => (release = r));
+    registry[id] = {
+      id,
+      run: async (_p: null, { step }: TaskContext) => {
+        await step.do("a", () => {
+          counters[`${id}.a`] = (counters[`${id}.a`] ?? 0) + 1;
+          return 1;
+        });
+        await held;
+        return 2;
+      },
+    };
+    try {
+      // Back in line on a paused queue: dispatched once, so in flight, though
+      // its run reported no pass when it parked.
+      await queue("woken").pauseQueue();
+      await queue("woken").advanceClock(FIRST_CHECK);
+      const waiting = await check([id]);
+      expect(waiting.tasks[0]).toMatchObject({ inFlight: 1, waiting: 1, running: 0, notStarted: 0 });
+
+      // Executing, with a step recorded and the body still inside its pass.
+      await queue("woken").resumeQueue();
+      await until(() => Promise.resolve(counters[`${id}.a`] ?? 0), (n) => n === 1, "the step");
+      const running = await check([id]);
+      expect(running.tasks[0]).toMatchObject({ inFlight: 1, running: 1, notStarted: 0 });
+      expect(running.totals.inFlight).toBe(1);
+    } finally {
+      release();
+      delete registry[id];
+    }
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+  });
+
   it("lists every shard that ever admitted work, whatever configuration says now", async () => {
     await trigger("simple", { n: 1 }, { queue: "a" });
     await trigger("simple", { n: 1 }, { queue: "b#1" });
     await trigger(`pf-gone-${uniq}`, null, { queue: `pf-gone-${uniq}` });
     expect(await listed()).toEqual(["a", "b#1", `pf-gone-${uniq}`].sort());
+  });
+
+  it("lists a shard that held items before the upgrade once it next dispatches", async () => {
+    const runId = await trigger(sleeperId, null, { queue: "legacy" });
+    await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    // What a shard upgraded from v22 looks like: items, and no directory entry.
+    await runInDurableObject(queue("legacy") as unknown as DurableObjectStub, async (_instance, state) => {
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'queue_dir'`);
+    });
+    await runInDurableObject(stub<DurableObjectStub>(queueDirDOName(testEnv)), async (_instance, state) => {
+      state.storage.sql.exec(`DELETE FROM queue_dir WHERE shard_key = 'legacy'`);
+    });
+    expect(await listed()).not.toContain("legacy");
+    // Its next dispatch, here its alarm, joins it. No enqueue is involved.
+    await queue("legacy").advanceClock(0);
+    expect(await listed()).toContain("legacy");
+  });
+
+  it("admits a trigger while the queue directory is down, and joins once it answers", async () => {
+    setChaosInjector(testEnv, { seed: 9, rate: 1, roles: ["queuedir"], modes: ["before"] });
+    try {
+      const runId = await trigger("simple", { n: 2 }, { queue: "dir-down" });
+      const done = await waitFor(runId, (s) => s.status === "completed", "completed");
+      expect(superjson.parse(done.output!)).toBe(4);
+      expect(chaosMethodCounts(testEnv)["queuedir.queueDirAdd"]).toBeGreaterThanOrEqual(1);
+    } finally {
+      setChaosInjector(testEnv, undefined);
+    }
+    expect(await listed()).not.toContain("dir-down");
+    // The shard keeps an alarm for the retry, so it joins with no further
+    // traffic; advancing past the retry interval is that alarm firing.
+    const alarm = await runInDurableObject(queue("dir-down") as unknown as DurableObjectStub, (_instance, state) =>
+      state.storage.getAlarm()
+    );
+    expect(alarm).not.toBeNull();
+    await queue("dir-down").advanceClock(10_000);
+    expect(await listed()).toContain("dir-down");
   });
 
   it("reports an item that has not parked since the upgrade under an unknown version, in flight", async () => {
@@ -244,7 +343,7 @@ describe("the pre-deploy check", () => {
     // What an item written before v24 looks like: no report from its run.
     await runInDurableObject(queue("pf") as unknown as DurableObjectStub, async (_instance, state) => {
       state.storage.sql.exec(
-        `UPDATE queue_item SET code_version = NULL, code_tag = NULL, drifted = NULL, opened = NULL, parked_at = NULL`
+        `UPDATE queue_item SET code_version = NULL, code_tag = NULL, drifted = NULL, parked_at = NULL`
       );
     });
     const report = await check([sleeperId]);

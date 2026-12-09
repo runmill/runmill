@@ -274,9 +274,9 @@ runmill preflight [--task <id>]... [--json] [--fail-on-runs] [--url ...] [--key 
 ```
 
 Sends `GET /api/preflight`, which requires the admin key, and prints the runs
-in flight per task: runs that have run at least one pass and have not
-finished. Their next pass replays the deployed code, so these are the runs a
-change to a task's body can reach. Run it before a deploy; see
+in flight per task: runs their queue has dispatched that have not finished.
+Their next pass replays the deployed code, so these are the runs a change to
+a task's body can reach. Run it before a deploy; see
 [Checking runs in flight before a deploy](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy).
 
 The API answers one page of queue shards per request. The CLI follows `next`
@@ -294,9 +294,9 @@ The first table has one row per task with runs in flight:
 | Column | Contents |
 |---|---|
 | `task` | Task id |
-| `in flight` | Runs that started and have not finished |
+| `in flight` | Runs dispatched and not finished |
 | `waiting` | Of those, runs parked on a wait, or waiting for a slot to resume |
-| `running` | Of those, runs holding a slot |
+| `running` | Of those, runs holding a slot, whatever they last reported |
 | `pending-version` | Of those, runs parked because no deployed code serves the task |
 | `drifted` | Runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `longest wait` | Time until the latest timed wait among those runs resumes, plus the waits with no timeout and how long the oldest of them has waited |
@@ -321,11 +321,18 @@ checked 9 queue shards in production
 ```
 
 With nothing in flight it prints `no runs in flight`, or `no runs in flight
-for <ids>` with `--task`. The `not started` line counts runs that have not run
-a pass: still queued (delayed, waiting for a slot, on a paused queue, or held
-back behind a `pending-version` run of the same task), or parked as
-`pending-version` before their first pass. The last line is how many queue
-shards the check read. It never opens a run.
+for <ids>` with `--task`. The `not started` line counts runs their queue has
+never dispatched: delayed, waiting for a slot or the rate limit, or on a
+paused queue. A run that was dispatched counts in flight even if it never
+recorded a step, such as one that parked as `pending-version` on its first
+pass. The last line is how many queue shards the check read. It never opens
+a run.
+
+The count is a snapshot of the queue shards it read. It can miss a run
+triggered after its shard was read, and, for up to a few seconds after a
+queue directory failure, runs on a new shard of a queue no configuration
+names. See [the guide](/docs/guides/deploy#checking-runs-in-flight-before-a-deploy)
+for the details.
 
 A task has drained when the report lists nothing for it, in flight or not
 started. `--fail-on-runs` checks only runs in flight, so it passes while runs

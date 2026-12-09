@@ -12,6 +12,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error the CLI ships plain ESM without type declarations
 import { formatPreflight, formatWait, mergePreflightPages } from "../bin/preflight-report.mjs";
+// Bun runs the engine's TypeScript directly; the module imports nothing that
+// needs a Worker.
+import { mergePreflightReports, type PreflightReport } from "../../engine/src/read/preflight";
 
 const BIN = join(import.meta.dir, "../bin/runmill.mjs");
 const checkedAt = Date.parse("2026-12-01T10:00:00.000Z");
@@ -178,6 +181,83 @@ describe("mergePreflightPages", () => {
       notStarted: 1,
     });
     expect(merged.tasks[1]).toMatchObject({ taskId: "u", notStarted: 4, inFlight: 0 });
+  });
+
+  // The CLI is plain ESM with no dependencies, so it cannot import the
+  // engine's TypeScript merge and carries its own. This pins the two to the
+  // same answer on the same pages, in every order, so neither can change
+  // alone.
+  it("agrees with the engine's mergePreflightReports on every ordering of shared pages", () => {
+    const task = (taskId: string, over: Record<string, unknown>) => ({
+      taskId,
+      inFlight: 0,
+      running: 0,
+      waiting: 0,
+      pendingVersion: 0,
+      drifted: 0,
+      versions: [],
+      openWaits: 0,
+      notStarted: 0,
+      ...over,
+    });
+    const report = (checkedAt: number, shards: number, tasks: unknown[], next?: string) => ({
+      env: "production",
+      checkedAt,
+      shards,
+      tasks,
+      totals: { inFlight: 0, drifted: 0, notStarted: 0 },
+      ...(next === undefined ? {} : { next }),
+    });
+    const pages = [
+      report(30, 40, [
+        task("send-receipt", {
+          inFlight: 4,
+          waiting: 3,
+          pendingVersion: 1,
+          drifted: 1,
+          versions: [
+            { version: "v1", tag: "r1", runs: 3, drifted: 1 },
+            { runs: 1, drifted: 0 },
+          ],
+          lastResumeAt: 500,
+          openWaits: 2,
+          oldestOpenWaitAt: 20,
+          notStarted: 2,
+        }),
+        task("import-csv", { notStarted: 7 }),
+      ], "orders#3"),
+      report(10, 40, [
+        task("send-receipt", {
+          inFlight: 2,
+          running: 2,
+          versions: [
+            { version: "v1", runs: 1, drifted: 0 },
+            { version: "v1", tag: "r1", runs: 1, drifted: 0 },
+          ],
+          lastResumeAt: 900,
+        }),
+        task("nightly", { inFlight: 4, waiting: 4, versions: [{ version: "v2", runs: 4, drifted: 0 }], openWaits: 1, oldestOpenWaitAt: 3 }),
+      ], "orders#7"),
+      report(20, 5, [
+        task("import-csv", { inFlight: 1, pendingVersion: 1, versions: [{ runs: 1, drifted: 0 }] }),
+        // Ties import-csv on runs in flight, so the order falls to the runs
+        // not started and then to the id.
+        task("digest", { inFlight: 1, waiting: 1, versions: [{ version: "v2", runs: 1, drifted: 0 }], notStarted: 3 }),
+      ]),
+      report(25, 0, []),
+    ];
+    const orders = [
+      [0, 1, 2, 3],
+      [3, 2, 1, 0],
+      [1, 3, 0, 2],
+      [2, 0, 3, 1],
+    ];
+    for (const order of orders) {
+      const ordered = order.map((i) => structuredClone(pages[i]!));
+      const cli = mergePreflightPages(structuredClone(ordered));
+      const engine = mergePreflightReports(structuredClone(ordered) as PreflightReport[]);
+      expect(cli).toEqual(engine);
+    }
   });
 });
 

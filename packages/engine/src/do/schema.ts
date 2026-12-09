@@ -849,11 +849,11 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       //    v24 hold NULL and show the id alone.
       sql.exec(`ALTER TABLE index_run ADD COLUMN code_tag TEXT`);
       // 2. A parked queue item whose run is waiting for its task to be
-      //    deployed again rather than for a time or a token. The queue wakes
-      //    these itself when it starts on code that registers the task, and
-      //    when an app that serves the task registers, and it holds back the
-      //    task's other items while one is parked. The index serves both: the
-      //    admission check looks a task up in it on every dispatch.
+      //    deployed again rather than for a time or a token. The shard checks
+      //    for the tasks of these items on a ladder of its own, when it starts
+      //    on code that registers the task, and when an app that serves the
+      //    task registers. The index serves the check's distinct task ids and
+      //    the lookup a park makes to tell whether its task is newly marked.
       sql.exec(`ALTER TABLE queue_item ADD COLUMN pending_version INTEGER`);
       sql.exec(
         `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
@@ -863,17 +863,17 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       //    the item when the run parks, so a pre-deploy check can count the
       //    runs in flight by the code they last ran on without opening one
       //    run object per item: the version id and tag of the latest pass,
-      //    whether the run has recorded drift, whether it has opened a pass at
-      //    all, and when it parked. All NULL on an item that has not parked
-      //    since v24, which the check reports as an unknown version.
+      //    whether the run has recorded drift, and when it parked. All NULL on
+      //    an item that has not parked since v24, which the check reports as
+      //    an unknown version.
       sql.exec(`ALTER TABLE queue_item ADD COLUMN code_version TEXT`);
       sql.exec(`ALTER TABLE queue_item ADD COLUMN code_tag TEXT`);
       sql.exec(`ALTER TABLE queue_item ADD COLUMN drifted INTEGER`);
-      sql.exec(`ALTER TABLE queue_item ADD COLUMN opened INTEGER`);
       sql.exec(`ALTER TABLE queue_item ADD COLUMN parked_at INTEGER`);
       // 4. The environment's queue directory: every queue shard that has
       //    admitted work, so a reader can reach a queue that configuration no
-      //    longer names. A shard adds itself once, before its first item.
+      //    longer names. A shard adds itself once, on the dispatch that
+      //    follows its first item, retrying until the add lands.
       sql.exec(`
         CREATE TABLE IF NOT EXISTS queue_dir (
           shard_key TEXT PRIMARY KEY,

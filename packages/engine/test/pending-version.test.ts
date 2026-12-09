@@ -7,19 +7,28 @@
  * task again looks like to the run and its queue. A fresh queue instance, the
  * other half of a deploy, is made by aborting the queue object.
  *
- * The check ladder in this namespace is minutes long and on the run's clock,
- * so no check happens by itself while a test runs: `advanceClock` on the run
- * is its alarm firing, one check per call.
+ * The queue shard owns the check for a parked run's task. Its ladder in this
+ * namespace is minutes long and on the queue's clock, so no check happens by
+ * itself while a test runs: `advanceClock` on the queue is its alarm firing.
+ * A parked run keeps no timer of its own, except the retry of a release its
+ * queue has not confirmed, which a test fires with `advanceClock` on the run.
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
+  bulkDOName,
+  chaosMethodCounts,
+  newBulkId,
   queueDOName,
   runDOName,
+  setChaosInjector,
   type AppManifest,
   type AppRecord,
+  type BulkId,
+  type BulkKind,
+  type BulkRecord,
   type QueueStats,
   type RunChildRef,
   type RunId,
@@ -54,7 +63,13 @@ interface QueueStub {
   stats(): Promise<QueueStats>;
   pauseQueue(): Promise<QueueStats>;
   resumeQueue(): Promise<QueueStats>;
+  advanceClock(ms: number): Promise<void>;
   wakePendingVersion(args: { env: string; queue: string; taskIds: string[] }): Promise<number>;
+}
+
+interface BulkStub {
+  createBulk(args: { env: string; bulkId: BulkId; kind: BulkKind; runIds?: RunId[] }): Promise<BulkRecord>;
+  bulkRecord(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined>;
 }
 
 const FIRST_CHECK = 60_000;
@@ -69,6 +84,7 @@ beforeEach(() => {
 afterEach(() => {
   // Leave the shared registry the way the other suites expect it.
   for (const id of deployed.splice(0)) delete registry[id];
+  setChaosInjector(testEnv, undefined);
 });
 
 const ns = () => env.RUNMILL_PENDING;
@@ -125,8 +141,6 @@ async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: str
   }
 }
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
 /** A task with a recorded step on each side of an hour's sleep, counting each step. */
 function stepsTask(id: string) {
   return {
@@ -171,6 +185,7 @@ async function strandMidSleep(id: string, queueName = "solo"): Promise<RunId> {
   delete registry[id];
   await run(runId).advanceClock(3_600_000 + 1_000);
   await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+  await until(() => items(id, queueName), (q) => q.parked === 1, "the marked item");
   return runId;
 }
 
@@ -178,8 +193,9 @@ async function strandMidSleep(id: string, queueName = "solo"): Promise<RunId> {
  * Give the queue a fresh instance, the way a deploy does, without touching its
  * storage. The next call lands on a new instance running the same class.
  */
-async function restartQueue(name = "solo") {
-  await runInDurableObject(queue(name) as unknown as DurableObjectStub, async (_instance, state) => {
+async function restartQueue(name = "solo", namespace = ns()) {
+  const q = namespace.get(namespace.idFromName(queueDOName(testEnv, name)));
+  await runInDurableObject(q, async (_instance, state) => {
     try {
       state.abort("deploy");
     } catch {
@@ -189,8 +205,9 @@ async function restartQueue(name = "solo") {
 }
 
 /** The queue's items of one task, by state, read from its storage. */
-async function items(taskId: string, name = "solo") {
-  return runInDurableObject(queue(name) as unknown as DurableObjectStub, async (_instance, state) => {
+async function items(taskId: string, name = "solo", namespace = ns()) {
+  const q = namespace.get(namespace.idFromName(queueDOName(testEnv, name)));
+  return runInDurableObject(q, async (_instance, state) => {
     const rows = state.storage.sql
       .exec(`SELECT run_id, state, pending_version, parked_at FROM queue_item WHERE task_id = ?`, taskId)
       .toArray() as Array<{ run_id: string; state: string; pending_version: number | null; parked_at: number | null }>;
@@ -198,8 +215,29 @@ async function items(taskId: string, name = "solo") {
       rows,
       pending: rows.filter((r) => r.state === "pending").length,
       parked: rows.filter((r) => r.state === "parked" && r.pending_version === 1).length,
+      unmarked: rows.filter((r) => r.state === "parked" && r.pending_version !== 1).length,
       executing: rows.filter((r) => r.state === "executing").length,
     };
+  });
+}
+
+/** Where the queue shard's own check ladder stands, on the queue's clock. */
+async function ladder(name = "solo", namespace = ns()) {
+  const q = namespace.get(namespace.idFromName(queueDOName(testEnv, name)));
+  return runInDurableObject(q, async (_instance, state) => {
+    const meta = (key: string) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0];
+      return row === undefined ? undefined : Number(row.value);
+    };
+    return { at: meta("pv_check_at"), rung: meta("pv_check_rung"), offset: meta("clock_offset") ?? 0 };
+  });
+}
+
+/** A run object's alarm and one of its metadata keys. */
+async function runMeta(runId: RunId, key: string) {
+  return runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
+    const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0];
+    return { value: row === undefined ? undefined : String(row.value), alarm: await state.storage.getAlarm() };
   });
 }
 
@@ -214,8 +252,12 @@ async function exists(runId: RunId): Promise<boolean> {
   });
 }
 
+/** Count cross-object calls in this environment without faulting any. */
+const countCalls = () => setChaosInjector(testEnv, { seed: 1, rate: 0 });
+const calls = (key: string) => chaosMethodCounts(testEnv)[key] ?? 0;
+
 describe("a run whose task nothing serves", () => {
-  it("gives its queue slot back and parks with a check ladder", async () => {
+  it("gives its queue slot back, parks with no timer of its own, and its shard arms the check", async () => {
     const ghost = `ghost-${uniq}`;
     const parked = await trigger(ghost);
     const behind = await trigger("simple", { n: 3 });
@@ -223,52 +265,31 @@ describe("a run whose task nothing serves", () => {
     // The run behind it on a one-slot queue is not held up.
     const done = await waitFor(behind, (s) => s.status === "completed", "completed");
     expect(superjson.parse(done.output!)).toBe(6);
-    expect(snap.pendingVersion).toEqual({
-      since: snap.pendingVersion!.since,
-      checks: 1,
-      nextCheckAt: snap.pendingVersion!.since + FIRST_CHECK,
-    });
+    expect(snap.pendingVersion).toEqual({ since: expect.any(Number) });
+    await until(() => items(ghost), (q) => q.parked === 1, "the marked item");
     const stats = await until(() => queue().stats(), (s) => s.executing === 0 && s.pending === 0, "an idle queue");
     expect(stats.parked).toBe(1);
+
+    // The queue confirmed the mark, so the run holds nothing to retry.
+    expect(await runMeta(parked, "pv_unconfirmed")).toEqual({ value: undefined, alarm: null });
+    // The shard's first check is one rung out on its own clock.
+    const at = await ladder();
+    expect(at.rung).toBe(0);
+    expect(at.at! - at.offset - Date.now()).toBeGreaterThan(FIRST_CHECK - 5_000);
+    expect(at.at! - at.offset - Date.now()).toBeLessThanOrEqual(FIRST_CHECK);
   });
 
-  it("checks cheaply: a check that finds nothing changed writes the ladder and the alarm, nothing else", async () => {
-    const ghost = `cheap-${uniq}`;
-    const runId = await trigger(ghost);
-    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
-    const readRun = () =>
-      runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => ({
-        updatedAt: state.storage.sql.exec(`SELECT updated_at FROM run`).one().updated_at,
-        indexAt: state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'index_at'`).one().value,
-        alarm: await state.storage.getAlarm(),
-      }));
-    const before = await readRun();
-    const itemBefore = await items(ghost);
-
-    await run(runId).advanceClock(FIRST_CHECK);
-    const snap = await run(runId).getState();
-    expect(snap.pendingVersion!.checks).toBe(2);
-    expect(snap.pendingVersion!.nextCheckAt! - snap.pendingVersion!.since).toBeGreaterThanOrEqual(
-      FIRST_CHECK + 2 * FIRST_CHECK
-    );
-    const after = await readRun();
-    // The run row, its index row, and its queue item are as they were.
-    expect(after.updatedAt).toBe(before.updatedAt);
-    expect(after.indexAt).toBe(before.indexAt);
-    expect(await items(ghost)).toEqual(itemBefore);
-    // The next check is armed, two minutes out in real time.
-    expect(after.alarm! - Date.now()).toBeGreaterThan(2 * FIRST_CHECK - 5_000);
-    expect(after.alarm! - Date.now()).toBeLessThanOrEqual(2 * FIRST_CHECK);
-  });
-
-  it("comes back on its own check once the task is deployed again, keeping its recorded steps", async () => {
+  it("comes back on its shard's check once the task is deployed again, keeping its recorded steps", async () => {
     const id = `steps-${uniq}`;
     const runId = await strandMidSleep(id);
     expect(counters[`${id}.a`]).toBe(1);
-    // The fix. Nothing touches the queue, so only the run's own check can
-    // bring it back.
+    // Time passing on the run does nothing: it has no check of its own.
+    await run(runId).advanceClock(MAX_CHECK * 10);
+    expect((await run(runId).getState()).status).toBe("pending-version");
+    // The fix. Nothing touches the queue, so only the shard's check can bring
+    // it back.
     deploy(stepsTask(id));
-    await run(runId).advanceClock(FIRST_CHECK);
+    await queue().advanceClock(FIRST_CHECK);
     const done = await waitFor(runId, (s) => s.status === "completed", "completed");
     expect(superjson.parse(done.output!)).toBe(3);
     expect(done.pendingVersion).toBeUndefined();
@@ -279,18 +300,21 @@ describe("a run whose task nothing serves", () => {
       (s) => s.pending + s.executing + s.parked === 0,
       "the queue to let go of the run"
     );
+    // Nothing is marked any more, so the shard stops checking.
+    expect(await ladder()).toMatchObject({ at: undefined, rung: undefined });
   });
 
   it("is put back in line at once by a queue that restarts on code registering the task", async () => {
     const id = `restart-${uniq}`;
     const runId = await trigger(id);
     await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
     deploy(onePassTask(id));
     // The same queue instance has already looked once, so traffic alone does
-    // not move the run: the check belongs to a fresh instance.
+    // not move the run: the restart check belongs to a fresh instance. The
+    // enqueue's dispatch has run by the time it returns.
     await trigger("simple", { n: 1 });
-    await sleep(300);
-    expect((await run(runId).getState()).status).toBe("pending-version");
+    expect(await items(id)).toMatchObject({ parked: 1, pending: 0, executing: 0 });
 
     await restartQueue();
     await trigger("simple", { n: 2 });
@@ -303,58 +327,72 @@ describe("a run whose task nothing serves", () => {
     const id = `race-${uniq}`;
     const runId = await trigger(id);
     await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
     deploy(onePassTask(id));
     const results = await Promise.all([
       queue().wakePendingVersion({ env: testEnv, queue: "solo", taskIds: [id] }),
       queue().wakePendingVersion({ env: testEnv, queue: "solo", taskIds: [id] }),
-      run(runId).advanceClock(FIRST_CHECK),
+      queue().advanceClock(FIRST_CHECK),
       queue().wakePendingVersion({ env: testEnv, queue: "solo", taskIds: [id] }),
     ]);
     // The item moves at most once however many callers ask.
     expect((results[0] as number) + (results[1] as number) + (results[3] as number)).toBeLessThanOrEqual(1);
     await waitFor(runId, (s) => s.status === "completed", "completed");
-    await sleep(500);
+    // Once the item is gone nothing can dispatch the run again.
+    await until(() => items(id), (q) => q.rows.length === 0, "the item settled");
     expect(counters[`${id}.body`]).toBe(1);
     expect(await queue().wakePendingVersion({ env: testEnv, queue: "solo", taskIds: [id] })).toBe(0);
-    await until(
-      () => queue().stats(),
-      (s) => s.pending + s.executing + s.parked === 0,
-      "an empty queue"
-    );
   });
 
-  it("stops checking on its own at the horizon, after a known number of checks, and a deploy its queue sees still wakes it", async () => {
-    const id = `horizon-${uniq}`;
-    const runId = await trigger(id);
-    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
-    // Each advance is one alarm, and each is at least the longest interval,
-    // so each is exactly one check: at 0, 4, 8, 12 and 16 minutes on the
-    // run's clock. The last is past the 15-minute horizon and arms nothing.
-    const ladder: Array<{ checks: number; armed: boolean }> = [];
+  it("is checked on a ladder that doubles to its cap and never gives up, restarting only for a newly marked task", async () => {
+    countCalls();
+    const a = `ladder-a-${uniq}`;
+    const b = `ladder-b-${uniq}`;
+    const first = await trigger(a, null, "spare");
+    await waitFor(first, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(a, "spare"), (q) => q.parked === 1, "the marked item");
+    const steps: Array<{ rung?: number; gap: number; reads: number }> = [];
     for (let i = 0; i < 4; i++) {
-      await run(runId).advanceClock(MAX_CHECK);
-      const info = (await run(runId).getState()).pendingVersion!;
-      ladder.push({ checks: info.checks, armed: info.nextCheckAt !== undefined });
+      const before = await ladder("spare");
+      // Exactly to the due time: one check per advance.
+      await queue("spare").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
+      const after = await ladder("spare");
+      steps.push({
+        rung: after.rung,
+        gap: Math.round((after.at! - after.offset - Date.now()) / FIRST_CHECK),
+        reads: calls("apps.appTasksServed"),
+      });
     }
-    expect(ladder).toEqual([
-      { checks: 2, armed: true },
-      { checks: 3, armed: true },
-      { checks: 4, armed: true },
-      { checks: 5, armed: false },
+    // One app registry read per check, a minute doubling to the four-minute
+    // cap, and still armed at the cap.
+    expect(steps).toEqual([
+      { rung: 1, gap: 2, reads: 1 },
+      { rung: 2, gap: 4, reads: 2 },
+      { rung: 3, gap: 4, reads: 3 },
+      { rung: 4, gap: 4, reads: 4 },
     ]);
-    const alarm = await runInDurableObject(
-      run(runId) as unknown as DurableObjectStub,
-      async (_instance, state) => state.storage.getAlarm()
-    );
-    expect(alarm).toBeNull();
-    // With no alarm, time passing does nothing.
-    await run(runId).advanceClock(MAX_CHECK);
-    expect((await run(runId).getState()).pendingVersion!.checks).toBe(5);
 
-    deploy(onePassTask(id));
-    await restartQueue();
-    await trigger("simple", { n: 1 });
-    await waitFor(runId, (s) => s.status === "completed", "completed");
+    // Another run of a task already marked leaves the ladder where it is.
+    const second = await trigger(a, null, "spare");
+    await waitFor(second, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(a, "spare"), (q) => q.parked === 2, "both marked");
+    expect((await ladder("spare")).rung).toBe(4);
+
+    // A task newly marked here starts it over at the first rung.
+    const other = await trigger(b, null, "spare");
+    await waitFor(other, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(b, "spare"), (q) => q.parked === 1, "the new task marked");
+    const restarted = await ladder("spare");
+    expect(restarted.rung).toBe(0);
+    expect(Math.round((restarted.at! - restarted.offset - Date.now()) / FIRST_CHECK)).toBe(1);
+
+    // One check covers both tasks with one read, and brings back the one
+    // that returned.
+    deploy(onePassTask(a));
+    await queue("spare").advanceClock(FIRST_CHECK + 1_000);
+    expect(calls("apps.appTasksServed")).toBe(5);
+    for (const id of [first, second]) await waitFor(id, (s) => s.status === "completed", "completed");
+    expect(await items(b, "spare")).toMatchObject({ parked: 1 });
   });
 
   it("cancels cleanly, frees its queue item, and stays canceled when the task returns", async () => {
@@ -365,90 +403,153 @@ describe("a run whose task nothing serves", () => {
     const canceled = await run(runId).getState();
     expect(canceled.status).toBe("canceled");
     expect(canceled.pendingVersion).toBeUndefined();
-    await until(
-      () => queue().stats(),
-      (s) => s.pending + s.executing + s.parked === 0,
-      "the queue item to go"
-    );
+    await until(() => items(id), (q) => q.rows.length === 0, "the queue item to go");
     deploy(onePassTask(id));
     await restartQueue();
     await trigger("simple", { n: 1 });
-    await sleep(800);
+    await queue().advanceClock(FIRST_CHECK);
+    // No item is left for any wake to move, so the run cannot run.
     expect((await run(runId).getState()).status).toBe("canceled");
+    expect(counters[`${id}.body`]).toBeUndefined();
+  });
+
+  it("is canceled by a bulk cancel like any parked run, and none of them runs when the task returns", async () => {
+    const id = `bulk-${uniq}`;
+    const runIds: RunId[] = [];
+    for (let i = 0; i < 3; i++) runIds.push(await trigger(id, null, "spare"));
+    for (const runId of runIds) await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    const bulkId = newBulkId();
+    const action = stub<BulkStub>(bulkDOName(testEnv, bulkId));
+    await action.createBulk({ env: testEnv, bulkId, kind: "cancel", runIds });
+    const record = await until(
+      async () => (await action.bulkRecord({ env: testEnv, bulkId }))!,
+      (r) => r.status === "completed",
+      "the bulk cancel"
+    );
+    expect(record).toMatchObject({ matched: 3, done: 3, skipped: 0, failed: 0 });
+    for (const runId of runIds) expect((await run(runId).getState()).status).toBe("canceled");
+    await until(() => items(id, "spare"), (q) => q.rows.length === 0, "every item gone");
+    deploy(onePassTask(id));
+    await queue("spare").advanceClock(FIRST_CHECK);
     expect(counters[`${id}.body`]).toBeUndefined();
   });
 });
 
-describe("the queue holds back a missing task's other items", () => {
-  it("keeps later items as queue rows with no run object, and lets other tasks through", async () => {
-    const ghost = `gated-${uniq}`;
-    const marker = await trigger(ghost, null, "spare");
-    await waitFor(marker, (s) => s.status === "pending-version", "pending-version");
-    // The run says pending-version a moment before its release reaches the
-    // queue, and only a parked item holds the task back.
-    await until(() => items(ghost, "spare"), (q) => q.parked === 1, "the parked item");
-    const held: RunId[] = [];
-    for (let i = 0; i < 5; i++) held.push(await trigger(ghost, null, "spare"));
-    // Another task on the same queue and lane runs as usual.
+describe("a producer still pointed at a missing task", () => {
+  it("leaves one parked run per trigger, each costing nothing more, and they all run when the task returns", async () => {
+    const ghost = `busy-${uniq}`;
+    const runIds: RunId[] = [];
+    for (let i = 0; i < 5; i++) runIds.push(await trigger(ghost, null, "spare"));
+    // Another task on the same queue runs as usual.
     const other = await trigger("simple", { n: 5 }, "spare");
     await waitFor(other, (s) => s.status === "completed", "completed");
-    await sleep(300);
-    expect(await items(ghost, "spare")).toMatchObject({ pending: 5, parked: 1, executing: 0 });
-    for (const runId of held) expect(await exists(runId)).toBe(false);
+    for (const runId of runIds) await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(ghost, "spare"), (q) => q.parked === 5, "five marked items");
+    // An ordinary run object each, with no alarm: nothing recurs per run.
+    for (const runId of runIds) {
+      expect(await exists(runId)).toBe(true);
+      expect((await runMeta(runId, "pv_since")).alarm).toBeNull();
+    }
 
-    // The marker's own check finds the task back, and every held item goes
-    // with it.
     deploy(onePassTask(ghost));
-    await run(marker).advanceClock(FIRST_CHECK);
-    for (const runId of [marker, ...held]) await waitFor(runId, (s) => s.status === "completed", "completed");
-    expect(counters[`${ghost}.body`]).toBe(6);
+    await queue("spare").advanceClock(FIRST_CHECK);
+    for (const runId of runIds) await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(counters[`${ghost}.body`]).toBe(5);
   });
+});
 
-  it("is not stranded when the parked run is canceled: the next held item takes its place", async () => {
-    // One slot, so the cancel lets exactly one held item through.
-    const ghost = `strand-${uniq}`;
-    const marker = await trigger(ghost);
-    await waitFor(marker, (s) => s.status === "pending-version", "pending-version");
-    await until(() => items(ghost), (q) => q.parked === 1, "the parked item");
-    for (let i = 0; i < 3; i++) await trigger(ghost);
-    await until(() => items(ghost), (q) => q.pending === 3 && q.parked === 1, "three held");
+describe("the release that parks a run must be confirmed", () => {
+  it("retries an unconfirmed release, so an item parked without the mark recovers", async () => {
+    const id = `unconfirmed-${uniq}`;
+    // Every release lands on the queue, but its reply is lost: the run cannot
+    // tell whether the queue knows what the item waits for.
+    setChaosInjector(testEnv, { seed: 7, rate: 1, roles: ["queue"], methods: ["release"], modes: ["after"] });
+    const runId = await trigger(id);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    const pending = await until(() => runMeta(runId, "pv_unconfirmed"), (m) => m.value === "1", "the unconfirmed mark");
+    // The retry is armed: the only timer a parked run keeps.
+    expect(pending.alarm).not.toBeNull();
 
-    await run(marker).cancel();
-    const after = await until(
-      () => items(ghost),
-      (q) => q.parked === 1 && q.pending === 2 && q.executing === 0,
-      "a new parked run and two held"
+    // What a queue still on older code leaves behind: the item parked with
+    // no mark and no check. Nothing on the queue side would ever wake it.
+    const q = queue() as unknown as DurableObjectStub;
+    const stranded = await runInDurableObject(q, async (_instance, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET pending_version = NULL WHERE run_id = ?`, runId);
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
+      return state.storage.sql.exec(`SELECT state, pending_version FROM queue_item WHERE run_id = ?`, runId).one();
+    });
+    expect(stranded).toEqual({ state: "parked", pending_version: null });
+
+    // The queue is current again; the run's retry fires and releases again.
+    setChaosInjector(testEnv, undefined);
+    await run(runId).advanceClock(1);
+    const confirmed = await until(
+      () => runMeta(runId, "pv_unconfirmed"),
+      (m) => m.value === undefined,
+      "the release confirmed"
     );
-    const next = after.rows.find((r) => r.state === "parked")!.run_id as RunId;
-    expect(next).not.toBe(marker);
-    await waitFor(next, (s) => s.status === "pending-version", "pending-version");
+    expect(confirmed.alarm).toBeNull();
+    expect(await items(id)).toMatchObject({ parked: 1, unmarked: 0 });
+    expect((await ladder()).at).toBeDefined();
 
-    deploy(onePassTask(ghost));
-    await run(next).advanceClock(FIRST_CHECK);
-    await until(() => items(ghost), (q) => q.rows.length === 0, "every item settled");
-    expect(counters[`${ghost}.body`]).toBe(3);
+    deploy(onePassTask(id));
+    await queue().advanceClock(FIRST_CHECK);
+    await waitFor(runId, (s) => s.status === "completed", "completed");
   });
 
-  it("holds the task in every lane and no other work in any lane, for a task with concurrency keys", async () => {
-    const ghost = `keyed-${uniq}`;
-    const marker = await trigger(ghost, null, "keyed", "a");
-    await waitFor(marker, (s) => s.status === "pending-version", "pending-version");
-    await until(() => items(ghost, "keyed"), (q) => q.parked === 1, "the parked item");
-    const heldB = await trigger(ghost, null, "keyed", "b");
-    // Each lane admits one run at a time. Neither the parked run nor the held
-    // one occupies a lane, so other work in both lanes goes through.
-    const inA = await trigger("simple", { n: 1 }, "keyed", "a");
-    const inB = await trigger("simple", { n: 2 }, "keyed", "b");
-    await waitFor(inA, (s) => s.status === "completed", "completed");
-    await waitFor(inB, (s) => s.status === "completed", "completed");
-    expect(await items(ghost, "keyed")).toMatchObject({ pending: 1, parked: 1 });
-    expect(await exists(heldB)).toBe(false);
+  it("a wake addressed to the run moves its own item even when it carries no mark", async () => {
+    const id = `own-item-${uniq}`;
+    const runId = await trigger(id);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_instance, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET pending_version = NULL WHERE run_id = ?`, runId);
+    });
+    deploy(onePassTask(id));
+    // A resume retry armed on the run is its own wake; firing it asks the
+    // queue for this run's item rather than for marked items of its task.
+    await runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
+      await state.storage.setAlarm(Date.now() + 60_000);
+    });
+    await run(runId).advanceClock(1);
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(counters[`${id}.body`]).toBe(1);
+  });
+});
 
-    deploy(onePassTask(ghost));
-    await run(marker).advanceClock(FIRST_CHECK);
-    const done = await waitFor(heldB, (s) => s.status === "completed", "completed");
-    expect(done.concurrencyKey).toBe("b");
-    await waitFor(marker, (s) => s.status === "completed", "completed");
+describe("an app registry that does not answer", () => {
+  it("does not park a run: the pass ends and the lease brings it back", async () => {
+    countCalls();
+    const id = `hub-down-${uniq}`;
+    setChaosInjector(testEnv, { seed: 3, rate: 1, roles: ["apps"], methods: ["resolveAppTask"], modes: ["before"] });
+    const runId = await trigger(id);
+    // Two passes' worth of failed lookups: the first, and the lease watchdog's
+    // re-dispatch a second later, which only happens to a run still holding
+    // its slot.
+    await until(() => Promise.resolve(chaosMethodCounts(testEnv)["apps.resolveAppTask"] ?? 0), (n) => n >= 6, "two failed passes");
+    expect((await run(runId).getState()).status).toBe("running");
+    expect(await items(id)).toMatchObject({ parked: 0, executing: 1 });
+
+    setChaosInjector(testEnv, undefined);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
+  });
+
+  it("does not lose the shard's marked items: the next rung tries again", async () => {
+    const id = `check-down-${uniq}`;
+    const runId = await trigger(id);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
+    setChaosInjector(testEnv, { seed: 5, rate: 1, roles: ["apps"], methods: ["appTasksServed"], modes: ["before"] });
+    await queue().advanceClock(FIRST_CHECK);
+    expect(chaosMethodCounts(testEnv)["apps.appTasksServed"]).toBeGreaterThanOrEqual(1);
+    expect(await items(id)).toMatchObject({ parked: 1 });
+    expect((await ladder()).rung).toBe(1);
+
+    setChaosInjector(testEnv, undefined);
+    deploy(onePassTask(id));
+    await queue().advanceClock(2 * FIRST_CHECK);
+    await waitFor(runId, (s) => s.status === "completed", "completed");
   });
 });
 
@@ -457,12 +558,13 @@ describe("waking a run whose task is back goes through admission", () => {
     const id = `paused-${uniq}`;
     const runId = await trigger(id);
     await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
     await queue().pauseQueue();
     deploy(onePassTask(id));
-    await run(runId).advanceClock(FIRST_CHECK);
-    // Back in line, and held there by the pause.
-    await until(() => items(id), (q) => q.pending === 1, "the item back in line");
-    await sleep(500);
+    await queue().advanceClock(FIRST_CHECK);
+    // Back in line, and held there by the pause: the dispatch that moved it
+    // admitted nothing.
+    expect(await items(id)).toMatchObject({ pending: 1, executing: 0 });
     expect((await run(runId).getState()).status).toBe("pending-version");
     expect(counters[`${id}.body`]).toBeUndefined();
 
@@ -501,15 +603,17 @@ describe("runs that park for their task wherever they came from", () => {
     delete registry[child];
     await run(childId).advanceClock(3_600_000 + 1_000);
     await waitFor(childId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(child, child), (q) => q.parked === 1, "the child's marked item");
     expect((await run(parentId).getState()).status).toBe("waiting");
 
     deploy(stepsTask(child));
-    await run(childId).advanceClock(FIRST_CHECK);
+    // The child dispatches through its task's default queue.
+    await queue(child).advanceClock(FIRST_CHECK);
     const done = await waitFor(parentId, (s) => s.status === "completed", "the parent completed");
     expect(superjson.parse(done.output!)).toBe("parent:3");
   });
 
-  it("batch members come back together when one of them finds the task", async () => {
+  it("batch members come back together on one check", async () => {
     const member = `pv-member-${uniq}`;
     const parent = `pv-batch-${uniq}`;
     deploy(stepsTask(member));
@@ -531,10 +635,10 @@ describe("runs that park for their task wherever they came from", () => {
       await run(kid.runId).advanceClock(3_600_000 + 1_000);
       await waitFor(kid.runId, (s) => s.status === "pending-version", "pending-version");
     }
+    await until(() => items(member, member), (q) => q.parked === 2, "both marked");
 
     deploy(stepsTask(member));
-    // One member's check is enough: the queue moves every item of the task.
-    await run(kids[0]!.runId).advanceClock(FIRST_CHECK);
+    await queue(member).advanceClock(FIRST_CHECK);
     for (const kid of kids) await waitFor(kid.runId, (s) => s.status === "completed", "a member completed");
     const done = await waitFor(parentId, (s) => s.status === "completed", "the parent completed");
     expect(superjson.parse(done.output!)).toBe(2);
@@ -563,20 +667,26 @@ describe("an app that serves the task registers", () => {
     settleApp(args: { env: string; app: string; owed: string }): Promise<void>;
     listApps(args: { env: string }): Promise<AppRecord[]>;
   };
-
-  it("wakes the runs of its tasks through their queue, once", async () => {
+  const read = (id: RunId) => appStub<RunStub>(runDOName(testEnv, id)).getState();
+  /** Park a run of the app task on `queueName`, before any app serves it. */
+  async function parkAppRun(queueName: string): Promise<{ q: QueueStub; runId: RunId }> {
     appControl.mode = "normal";
     appControl.calls = [];
     appControl.ns = appsNs();
-    const q = appStub<QueueStub>(queueDOName(testEnv, "app-q"));
+    const q = appStub<QueueStub>(queueDOName(testEnv, queueName));
     const { runId } = await q.enqueue({
       env: testEnv,
-      queue: "app-q",
+      queue: queueName,
       taskId: "app-observant",
       payload: superjson.stringify({ n: 4 }),
     });
-    const read = (id: RunId) => appStub<RunStub>(runDOName(testEnv, id)).getState();
     await waitFor(runId, (s) => s.status === "pending-version", "pending-version", 15_000, read);
+    await until(() => items("app-observant", queueName, appsNs()), (i) => i.parked === 1, "the marked item");
+    return { q, runId };
+  }
+
+  it("wakes the runs of its tasks through their queue, once", async () => {
+    const { q, runId } = await parkAppRun("app-q");
     const hub = appStub<Hub>(appsDOName(testEnv));
     expect((await hub.registerApp({ env: testEnv, manifest: manifest() })).changed).toBe(true);
     // The queue half of what the Worker's registration route does for every
@@ -586,6 +696,19 @@ describe("an app that serves the task registers", () => {
     const done = await waitFor(runId, (s) => s.status === "completed", "completed", 15_000, read);
     expect(superjson.parse(done.output!)).toEqual({ doubled: 8 });
     expect(appControl.calls.filter((c) => c.runId === runId)).toHaveLength(1);
+  });
+
+  it("a run on a queue the registration does not wake is found by its shard's check", async () => {
+    // Triggered on a queue other than the task's own, which a registration
+    // has no way to know about.
+    const { q, runId } = await parkAppRun("elsewhere");
+    const hub = appStub<Hub>(appsDOName(testEnv));
+    await hub.registerApp({ env: testEnv, manifest: manifest() });
+    expect((await read(runId)).status).toBe("pending-version");
+    // The default ladder's first rung, on the queue's clock.
+    await q.advanceClock(60_000);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 15_000, read);
+    expect(superjson.parse(done.output!)).toEqual({ doubled: 8 });
   });
 
   it("keeps handing a changed registration's steps to every retry until they are confirmed", async () => {

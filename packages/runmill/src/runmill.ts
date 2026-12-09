@@ -98,10 +98,11 @@ export interface RunmillConfig {
    */
   apps?: RunmillOptions["apps"];
   /**
-   * How a run parked as `pending-version` rechecks for its task: a minute
-   * after it parks, doubling to once an hour, and no checks of its own after
-   * 30 days. A deploy its queue sees and an app registration that serves the
-   * task wake it sooner, whatever this says.
+   * How often a queue shard holding `pending-version` runs checks whether
+   * their task is back: a minute after a task's first run parks there,
+   * doubling to once an hour, and hourly for as long as such runs remain. A
+   * deploy the queue sees and an app registration that serves the task wake
+   * them sooner, whatever this says.
    */
   pendingVersion?: RunmillOptions["pendingVersion"];
 }

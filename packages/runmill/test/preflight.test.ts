@@ -129,7 +129,8 @@ describe("GET /api/preflight", () => {
     await until(() => runState(runId), (r) => r.status === "pending-version", "pending-version");
     const found = taskIn(await preflight(["retired-task"]), "retired-task");
     expect(found).toHaveLength(1);
-    expect(found[0]).toMatchObject({ inFlight: 0, notStarted: 1, pendingVersion: 0 });
+    // It was dispatched, so it is in flight, though it never ran a step.
+    expect(found[0]).toMatchObject({ inFlight: 1, notStarted: 0, pendingVersion: 1 });
     await api(`/api/runs/${runId}/cancel`, { method: "POST" });
   });
 });
@@ -139,21 +140,24 @@ describe("an app registration", () => {
     // Nothing serves the app's tasks once the app is gone. The trigger route
     // refuses an unknown task, so the runs are enqueued the way runs already
     // queued before the app went away would be: one on a plain queue, and
-    // one on the second shard of a sharded queue.
+    // one on the second shard of a sharded queue, and one on the last shard
+    // of a queue the Worker configures rather than the app.
     await api("/api/apps/bots", { method: "DELETE" });
     const echo = await enqueue("app-lane", "app-echo", { text: "came back" });
     const fan = await enqueue("app-fan#1", "app-fanout", { n: 21 });
-    for (const { runId } of [echo, fan]) {
+    const wide = await enqueue("app-wide#2", "app-wide", { n: 5 });
+    for (const { runId } of [echo, fan, wide]) {
       const parked = await until(() => runState(runId), (r) => r.status === "pending-version", "pending-version");
-      expect(parked.pendingVersion?.nextCheckAt).toBeGreaterThan(Date.now());
+      expect(parked.pendingVersion?.since).toBeLessThanOrEqual(Date.now());
     }
 
-    // They never ran, so the check leaves them out of the runs in flight.
-    const before = await preflight(["app-echo", "app-fanout"]);
-    expect(taskIn(before, "app-echo")[0]).toMatchObject({ inFlight: 0, notStarted: 1 });
-    expect(taskIn(before, "app-fanout")[0]).toMatchObject({ inFlight: 0, notStarted: 1 });
+    // They were dispatched, so the check counts them in flight.
+    const before = await preflight(["app-echo", "app-fanout", "app-wide"]);
+    for (const taskId of ["app-echo", "app-fanout", "app-wide"]) {
+      expect(taskIn(before, taskId)[0]).toMatchObject({ inFlight: 1, pendingVersion: 1, notStarted: 0 });
+    }
 
-    // The runs' own first check is a minute out, so only the registration
+    // Their shards' first check is a minute out, so only the registration
     // can bring them back inside this test.
     const registered = await api("/api/apps", {
       method: "PUT",
@@ -165,5 +169,7 @@ describe("an app registration", () => {
     expect(echoed.pendingVersion).toBeUndefined();
     const fanned = await until(() => runState(fan.runId), (r) => r.status === "completed", "fanout completed");
     expect(superjson.parse(fanned.output!)).toEqual({ doubled: 42 });
+    const widened = await until(() => runState(wide.runId), (r) => r.status === "completed", "wide completed");
+    expect(superjson.parse(widened.output!)).toEqual({ tripled: 15 });
   });
 });

@@ -435,6 +435,20 @@ export const appFanout = task({
   },
 });
 
+/**
+ * An app task on a queue it names but does not configure. The Worker
+ * configures that queue with three shards, which is the count a trigger routes
+ * by and the count a registration has to wake.
+ */
+export const appWide = task({
+  id: "app-wide",
+  queue: "app-wide",
+  run: async (payload: { n: number }, { step }) => {
+    const tripled = await step.do("triple", () => payload.n * 3);
+    return { tripled };
+  },
+});
+
 export const appApproval = task({
   id: "app-approval",
   run: async (payload: { key: string }, { step, wait }) => {
@@ -478,7 +492,7 @@ const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Re
 };
 
 export const appHandler = createServeHandler({
-  tasks: { appEcho, appParent, appApproval, appFanout },
+  tasks: { appEcho, appParent, appApproval, appFanout, appWide },
   url: ENGINE_URL,
   apiKey: "rm_test_key",
   app: "bots",
@@ -531,6 +545,9 @@ export const Runmill = createRunmill({
     imports: { concurrency: 1 },
     // Configured without a task, so listings report it with zero depth.
     metered: { concurrency: 5, rateLimit: { max: 2, per: "1m" } },
+    // Used only by the app's `app-wide` task, whose manifest leaves it at
+    // its defaults: the shard count comes from here.
+    "app-wide": { concurrency: 2, shards: 3 },
   },
   leaseTimeoutMs: 1_000, // Keep lease recovery short during test reloads.
   // Batch pacing turned right down, so every batch in these tests streams
