@@ -308,8 +308,9 @@ Three things put it there:
   read of the app registry for the rest. The timer starts again at one
   minute whenever a task that was not missing on the shard goes missing, so a
   fresh break is noticed quickly once it is fixed. A task the shard itself put
-  back in line does not count as newly missing while any of those runs has
-  yet to run a pass: under a gradual deployment the shard can run code that
+  back in line does not count as newly missing within its current interval,
+  or for as long as any of those runs has yet to run a pass: under a gradual
+  deployment the shard can run code that
   serves the task while its runs still land on code that does not, and they
   park again. The timer then keeps doubling rather than starting over, and
   nothing is announced a second time. If the app

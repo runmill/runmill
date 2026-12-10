@@ -158,7 +158,8 @@ so it does not count either: the run parks as
 [`pending-version`](/docs/guides/deploy#how-pending-version-runs-recover) and its
 start goes back to the window. The run takes a start like a new run when its
 task is served again, so a backlog that built up behind a missing task comes
-back at the configured rate.
+back at the configured rate. That includes a run that had already started and
+found its task missing on a later resume.
 
 Use the limit for a downstream API quota, and use `concurrency` for how much
 work may be in flight at once. They compose: `concurrency: 1` with

@@ -6207,9 +6207,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * have parked it without one, and the run is the only party that knows
      * what that item waits for. Every marked item of the same task on this
      * shard goes with it: they wait on the same thing. Admission then starts
-     * them under the lane's concurrency, the rate limit, and a pause. The
-     * run's own item is metered either way, because an older queue that
-     * parked it without the mark did not say so.
+     * them under the lane's concurrency, the rate limit, and a pause.
+     *
+     * The run's own item is given the mark first and then moved with the
+     * rest, so it is metered and recorded as put back like any of them: if
+     * its pass does not find the task after all, its next park is known for
+     * a run this shard sent back and not taken for a task newly missing.
      *
      * `tracked` is false when this shard holds no item for the run, which only
      * an untracked run has; that run goes ahead on its own.
@@ -6219,13 +6222,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const item = this.#loadItem(runId);
       if (!item) return { tracked: false };
-      let moved = 0;
-      if (item.state === "parked") {
-        this.#setState(runId, "pending");
-        this.#sql.exec(`UPDATE queue_item SET metered = 1 WHERE run_id = ?`, runId);
-        moved++;
-      }
-      moved += this.#requeuePendingVersion([item.taskId]);
+      this.#sql.exec(`UPDATE queue_item SET pending_version = 1 WHERE run_id = ? AND state = 'parked'`, runId);
+      const moved = this.#requeuePendingVersion([item.taskId]);
       if (moved > 0) await this.#dispatch();
       return { tracked: true };
     }
@@ -7132,7 +7130,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of stale) {
         const row = this.#loadItem(runId)!;
-        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+        // A dispatch a whole lease old may have run task code before its
+        // object reset, so its token is no longer one a later park as
+        // `pending-version` may give back.
+        this.#sql.exec(`UPDATE queue_item SET leased_at = ?, token_at = NULL WHERE run_id = ?`, now, runId);
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;

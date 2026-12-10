@@ -568,6 +568,39 @@ describe("a missing task on a queue with a rate limit", () => {
     expect(await rateWindow("metered")).toHaveLength(1);
   });
 
+  it("keeps the token of a dispatch that ran task code before its task went missing", async () => {
+    const id = `ran-${uniq}`;
+    deploy({
+      id,
+      run: async (_p: null, { step }: TaskContext) => {
+        await step.do("a", () => {
+          counters[`${id}.a`] = (counters[`${id}.a`] ?? 0) + 1;
+          return 1;
+        });
+        // The pass stays here until its object is reset.
+        await new Promise(() => {});
+      },
+    });
+    const runId = await trigger(id, null, "metered");
+    await until(() => Promise.resolve(counters[`${id}.a`]), (n) => n === 1, "the first step");
+    // A deploy removes the task and replaces the run's instance mid-pass.
+    delete registry[id];
+    await runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
+      try {
+        state.abort("deploy");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    // The lease runs out, the queue dispatches the run again, and that pass
+    // finds the task gone. The token paid for the step that ran, so it stays.
+    await queue("metered").advanceClock(2_000);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id, "metered"), (q) => q.parked === 1, "the marked item");
+    expect(counters[`${id}.a`]).toBe(1);
+    expect(await rateWindow("metered")).toHaveLength(1);
+  });
+
   it("costs the rate limit nothing when a run put back in line parks again", async () => {
     const id = `bounce-${uniq}`;
     const runId = await trigger(id, null, "metered");
@@ -665,6 +698,43 @@ describe("the release that parks a run must be confirmed", () => {
     await run(runId).advanceClock(1);
     await waitFor(runId, (s) => s.status === "completed", "completed");
     expect(counters[`${id}.body`]).toBe(1);
+  });
+
+  it("records the run a wake addressed to it put back, so its next park is not a task newly missing", async () => {
+    const id = `own-bounce-${uniq}`;
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    });
+    try {
+      const runId = await trigger(id, null, "spare");
+      await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+      await until(() => items(id, "spare"), (q) => q.parked === 1, "the marked item");
+      // The wake finds the task and the pass it leads to does not, the way a
+      // run can land on two versions during a gradual deployment.
+      const def = onePassTask(id);
+      Object.defineProperty(registry, id, {
+        configurable: true,
+        enumerable: true,
+        get: () => (new Error().stack?.includes("pendingVersionWake") ? def : undefined),
+      });
+      deployed.push(id);
+      await runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_instance, state) => {
+        await state.storage.setAlarm(Date.now() + 60_000);
+      });
+      await run(runId).advanceClock(1);
+      const requeued = () =>
+        runInDurableObject(queue("spare") as unknown as DurableObjectStub, async (_instance, state) => {
+          const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pv_requeued'`).toArray()[0];
+          return row === undefined ? {} : (JSON.parse(String(row.value)) as Record<string, unknown>);
+        });
+      await until(requeued, (held) => id in held, "the requeue recorded");
+      await until(() => items(id, "spare"), (q) => q.parked === 1, "the item marked again");
+      expect(warned.filter((w) => w.includes(`"${id}"`))).toHaveLength(1);
+      expect((await run(runId).getState()).status).toBe("pending-version");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
 
