@@ -18,8 +18,9 @@
  * all. When something is due, admission still visits every lane that holds a
  * waiting item to find its due head, about four rows per lane (two for the
  * step to the next lane key, two for the head), whether or not the lane has
- * room: a shard with 20,000 keys reads about 80,000 rows per dispatch here. Leaving full lanes out before the walk needs a per-lane record of
- * executing counts and heads, which this layout does not have. Past that, a
+ * room: a shard with 20,000 keys reads about 80,000 rows per dispatch here.
+ * Leaving full lanes out before the walk needs a per-lane record of executing
+ * counts and heads, which this layout does not have. Past that, a
  * lane with room reads at most as many items as it has room for, and a spent
  * rate budget reads only the items that need no token. The reads go through
  * three partial indexes built in storage v26, `queue_item_due`,
@@ -214,8 +215,8 @@ class DueLane {
  * a token.
  *
  * A lane already at its limit admits nothing in any round, so it is left out
- * once its head is read and none of its other items are; a lane with room admits at most that many
- * items, so its walk reads no further. With no token left only items
+ * once its head is read and none of its other items are; a lane with room
+ * admits at most that many items, so its walk reads no further. With no token left only items
  * dispatched before can go, so lanes are found, ordered and walked on the
  * resumable items alone, which is what reading every due item and dropping the
  * fresh ones produced.
