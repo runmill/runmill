@@ -561,6 +561,23 @@ export const registry: TaskRegistry = {
   },
 
   /**
+   * Await a batch, then park on a token. The parent stays alive after it has
+   * taken the batch's completion, which is what lets a test see whether the
+   * batch was told it was taken, rather than learning it from a parent that
+   * already settled.
+   */
+  "batch-then-gate": {
+    id: "batch-then-gate",
+    run: async (payload: { rows: number[]; token: string }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        payload.rows.map((row) => ({ taskId: "batch-leaf", payload: { row } }))
+      );
+      await ctx.wait.forToken({ id: payload.token });
+      return { batchId: result.batchId, succeeded: result.succeeded };
+    },
+  },
+
+  /**
    * Batch children and report only the summary, plus how many replay passes
    * the parent took. The pass count is what the wake-once test reads: it must
    * not grow with the member count.

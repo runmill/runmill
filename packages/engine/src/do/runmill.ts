@@ -904,9 +904,22 @@ interface CompleteWaitpointOptions {
  * Most completions a run keeps for waits it has not registered yet. A run
  * holds one only for the time between a spawn landing and the spawn's reply,
  * per child in flight, so this is far above anything a healthy run reaches.
- * Past it the run answers as it did before it kept any: nothing was waiting.
+ *
+ * What does reach it is orphans. A spawn whose call landed and then threw,
+ * or a `triggerAndWait` raced against a wait that parked first, leaves a
+ * child whose completion is kept for an entry the run will never write: the
+ * next pass spawns again under new ids. A long-lived run collects those, so
+ * at the cap the oldest row goes to make room. A real kept row is applied at
+ * the park of the pass that spawned it, so the oldest rows are the orphans.
  */
 const MAX_KEPT_COMPLETIONS = 1_000;
+
+/**
+ * What `start` answers. `dispatchServed` is set only for a start that
+ * carried a queue lease and ran a pass for it (or handed it to the pass in
+ * flight), so the caller need not resume the run as well.
+ */
+type StartReply = RunSnapshot & { dispatchServed?: true };
 
 /** Who to notify when this run settles (triggerAndWait). */
 export interface ParentRef {
@@ -936,7 +949,7 @@ interface RunStubApi {
     createdAt?: number;
     dequeuedAt?: number;
     lease?: number;
-  }): Promise<RunSnapshot>;
+  }): Promise<StartReply>;
   resume(args?: { lease?: number }): Promise<void>;
   /**
    * Whether the dispatch the queue leased at `lease` reached a pass. The
@@ -1834,6 +1847,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the pass it was owed rather than a duplicate of the one running.
      */
     #rewakeRequested = false;
+    /**
+     * True once the local pass in flight has sent the release that gives its
+     * queue slot back. From then on the pass does no more of the run's work,
+     * so a queue dispatch it turns away is owed a pass of its own. See
+     * `#replayPass`.
+     */
+    #passReleased = false;
     /** Virtual time the session watchdog alarm was last armed for. */
     #sessionAlarmAt?: number;
     /** Virtual time the queue lease was last renewed for an app pass. */
@@ -2219,7 +2239,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * for it so the queue can ask whether it landed (see `checkDispatch`).
        */
       lease?: number;
-    }): Promise<RunSnapshot> {
+    }): Promise<StartReply> {
       this.#ensure();
       this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
       this.#assertRole("run", "start");
@@ -2231,14 +2251,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // would run that pass, so a repeat runs it. A pass already in flight
         // turns this one away in `#replayPass`, so a start that is merely
         // slow is not run twice.
+        let served = false;
         if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
           metaGet(this.#sql, "pass_count") === undefined
         ) {
-          await this.#replayPass({ lease: startOpts.lease });
+          served = await this.#replayPass({ lease: startOpts.lease });
         }
-        return this.getState();
+        return this.#startReply(served, startOpts.lease);
       }
       if (startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset) {
         this.#clockOffset = startOpts.clockOffset;
@@ -2299,8 +2320,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // has run the first pass already (see above), and a second one here
       // would only replay it.
       if (metaGet(this.#sql, "pass_count") !== undefined) return this.getState();
-      await this.#replayPass({ lease: startOpts.lease });
-      return this.getState();
+      return this.#startReply(await this.#replayPass({ lease: startOpts.lease }), startOpts.lease);
+    }
+
+    /**
+     * The snapshot a start answers with. A queue dispatch (it carries a
+     * lease) also learns whether this start served it with a pass, so the
+     * lease watchdog, which sends `start` and then `resume`, does not replay
+     * a run a second time when the start already ran it. A queue on older
+     * code ignores the flag and resumes anyway, as it always has.
+     */
+    async #startReply(served: boolean, lease: number | undefined): Promise<StartReply> {
+      const snapshot = await this.getState();
+      return served && lease !== undefined ? { ...snapshot, dispatchServed: true } : snapshot;
     }
 
     /**
@@ -2388,9 +2420,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * for existed all along, and a start whose row landed may still not have
      * run its pass. So each dispatch carries the queue's lease stamp, a pass
      * that opens for it writes the stamp down (`#noteDispatch`), and this
-     * compares. A pass in flight answers yes whatever it was started by: the
-     * resume it would be sent is one `#replayPass` turns away. So does a run
-     * that has settled, which has nothing left to dispatch.
+     * compares. A pass in flight that still holds its slot answers yes
+     * whatever it was started by: it parks or finishes on its own, and the
+     * resume it would be sent is one `#replayPass` turns away. A local pass
+     * that has already sent its release does no more of the run's work, so
+     * it is held to the stamp like an idle run: the queue may have admitted
+     * the run again behind it, and the resume a "no" brings is kept as a
+     * pass owed once it yields. A run that has settled answers yes, as it
+     * has nothing left to dispatch.
      */
     async checkDispatch(args: { lease: number }): Promise<boolean> {
       this.#ensure();
@@ -2398,7 +2435,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run) throw new EngineError("run not started");
       this.#assertRole("run", "checkDispatch");
       if (isTerminalStatus(run.status)) return true;
-      if (this.#localPass || this.#activeSession()) return true;
+      if ((this.#localPass && !this.#passReleased) || this.#activeSession()) return true;
       const noted = metaGet(this.#sql, "dispatch_lease");
       return noted !== undefined && Number(noted) >= args.lease;
     }
@@ -2472,11 +2509,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`SELECT COUNT(*) AS n FROM kept_completion`).toArray()[0]?.n ?? 0
       );
       if (kept >= MAX_KEPT_COMPLETIONS) {
+        // Refusing the new one would lose a completion the run is about to
+        // need for the sake of ones it never will (see
+        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead.
+        const evicted = this.#sql
+          .exec(
+            `DELETE FROM kept_completion WHERE token_id IN
+               (SELECT token_id FROM kept_completion ORDER BY kept_at, rowid LIMIT ?)
+             RETURNING token_id`,
+            kept - MAX_KEPT_COMPLETIONS + 1
+          )
+          .toArray();
         console.warn(
-          `[runmill] run ${run.id}: already keeps ${kept} completions for waits it has not ` +
-            `registered; "${tokenId}" is refused`
+          `[runmill] run ${run.id}: keeps ${kept} completions for waits it has not registered; ` +
+            `dropped the oldest (${evicted.map((r) => String(r.token_id)).join(", ")}) to keep "${tokenId}"`
         );
-        return false;
       }
       this.#sql.exec(
         `INSERT OR IGNORE INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
@@ -2502,10 +2549,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Apply a completion that was there before the run parked on its token:
      * one a token object buffered, one a batch handed back when asked, or one
-     * this run kept. Reports whether it settled the entry. Only a batch
-     * completion this run collected for itself leaves the batch still
-     * believing it owes a wake, and only the run that consumed the entry can
-     * say so; a kept one was already accepted when it arrived.
+     * this run kept. Reports whether it settled the entry.
+     *
+     * A batch completion leaves the batch believing it still owes a wake
+     * until it hears otherwise, and only the run that consumed the entry can
+     * say so. That holds for a kept one too: the push that delivered it was
+     * answered "accepted", but that answer can be lost on the way back, and
+     * a batch that never heard it keeps pushing on its notify ladder, every
+     * push now answered "nothing waiting", until the run settles.
      */
     async #applyEarly(early: EarlyCompletion): Promise<boolean> {
       const taken = completeToken(
@@ -2515,7 +2566,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         early.waitKey
       );
       if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
-      if (taken && early.kept !== true && early.tokenId.startsWith("$batch:")) {
+      if (taken && early.tokenId.startsWith("$batch:")) {
         await this.#ackBatchWake(early.tokenId);
       }
       return taken;
@@ -4183,19 +4234,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.#driveDuties();
     }
 
-    async #replayPass(opts: { requested?: boolean; lease?: number } = {}): Promise<void> {
+    /**
+     * Run one pass of this run, or hand the request to the pass in flight.
+     * Reports whether the request was served: a pass opened for it, or the
+     * pass in flight took it. A settled run, a run whose task nothing serves,
+     * and an app registry that did not answer report false.
+     */
+    async #replayPass(opts: { requested?: boolean; lease?: number } = {}): Promise<boolean> {
       const run = this.#loadRun();
-      if (!run) return;
+      if (!run) return false;
       if (isTerminalStatus(run.status)) {
         // Re-drive whatever this run still owes, in case a reset interrupted
         // the terminal sequence. This used to re-issue `queue.finish` alone;
         // the duty list generalizes it to every hop the terminal path makes,
         // and a run that settled before the list existed is seeded with the
         // finish and the retention arm that this branch used to do by hand.
-        if (await this.#driveDuties()) return;
+        if (await this.#driveDuties()) return false;
         // Contacting older terminal runs also starts their retention period.
         await this.#armPruneAlarm();
-        return;
+        return false;
       }
 
       const task = registry[run.taskId];
@@ -4209,17 +4266,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // check, so the pass simply ends: the item is still executing, and
           // the queue's lease watchdog dispatches the run again, as it does
           // for any pass that went quiet.
-          return;
+          return false;
         }
         if (route === "missing") {
           // Keep a run pending when nothing serves its task. Its queue shard
           // checks for the task from here on. See `#parkPendingVersion`.
           await this.#parkPendingVersion(run);
-          return;
+          return false;
         }
         await this.#leavePendingVersion(run);
-        await this.#remotePass(run, route, opts.requested === true, opts.lease);
-        return;
+        return this.#remotePass(run, route, opts.requested === true, opts.lease);
       }
       await this.#leavePendingVersion(run);
 
@@ -4232,13 +4288,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#localPass) {
         // A wake refused here is not dropped: a completion that landed
         // mid-pass is applied to the memo already, and the pass it asked for
-        // starts when this one yields. A queue re-kick asks for nothing.
-        if (opts.requested) this.#rewakeRequested = true;
+        // starts when this one yields.
+        //
+        // A queue dispatch (it carries a lease) is served by the pass in
+        // flight while that pass still holds its slot: the pass parks or
+        // finishes on its own, and the slot goes back with it. Once the pass
+        // has sent its release that is no longer so. The queue can then have
+        // woken, denied, and re-admitted this run while the pass waits on the
+        // release's reply, and this dispatch is the only thing that will run
+        // the run again, so it is kept as a pass owed once this one yields.
+        // It goes through `#wake`, which asks the queue for the slot first, so
+        // a dispatch that was superseded costs one replay and nothing more. A
+        // dispatch with no lease (the parked sweep, an older queue) is left as
+        // it was: it has a keeper in the sweep that sent it.
+        if (opts.requested || (opts.lease !== undefined && this.#passReleased)) {
+          this.#rewakeRequested = true;
+        }
         this.#noteDispatch(opts.lease);
-        return;
+        return true;
       }
       this.#noteDispatch(opts.lease);
       this.#localPass = true;
+      this.#passReleased = false;
       const abort = new AbortController();
       this.#passAbort = abort;
       let rewake = false;
@@ -4246,9 +4317,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         rewake = await this.#localPassRun(run, task, abort.signal);
       } finally {
         this.#localPass = false;
+        this.#passReleased = false;
         if (this.#passAbort === abort) this.#passAbort = undefined;
       }
       await this.#afterPass(rewake);
+      return true;
     }
 
     /**
@@ -4869,6 +4942,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // held by the token object for this wait, but a batch's or a kept
           // one is held nowhere else.
           if (queue) {
+            // From here the slot is the queue's again, and a dispatch the
+            // queue sends this run is one this pass will not serve.
+            if (this.#localPass) this.#passReleased = true;
             try {
               await retryDOCall(() => this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport()));
             } catch (err) {
@@ -5145,17 +5221,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return s.state === "queued" ? sessionGraceMs * 20 : sessionGraceMs;
     }
 
-    /** Dispatch one pass to the app that serves this run's task. */
+    /**
+     * Dispatch one pass to the app that serves this run's task. Reports
+     * whether the request was served, as `#replayPass` does.
+     *
+     * A live session turns a second pass away. Unlike a local pass, it has
+     * not given its slot back while it is live: an app pass parks only by
+     * sending its outcome, and the session is marked ended before that
+     * outcome is settled and the release goes out. So a queue dispatch that
+     * reaches a live session is one the session serves, and only a wake asks
+     * for a pass after it. A dispatch that arrives while an ended session's
+     * release is still out finds no live session and opens a pass of its
+     * own, which is the rewake `#replayPass` keeps for a local pass.
+     */
     async #remotePass(
       run: RunRow,
       route: AppTaskRoute,
       requested: boolean,
       lease?: number
-    ): Promise<void> {
+    ): Promise<boolean> {
       if (this.#activeSession()) {
         if (requested) this.#rewakeRequested = true;
         this.#noteDispatch(lease);
-        return;
+        return true;
       }
       const who = this.#who();
       this.#noteDispatch(lease);
@@ -5179,7 +5267,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#poolDispatch(run, pass, ticket);
         this.#sessionAlarmAt = undefined;
         await this.#armSessionWatchdog(now);
-        return;
+        return true;
       }
       const begin = await this.#buildBegin(run, this.#sessionRow(pass)!);
       const abort = new AbortController();
@@ -5191,6 +5279,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.ctx.waitUntil(this.#drivePass(run, route, pass, attempt, begin, abort));
       this.#sessionAlarmAt = undefined;
       await this.#armSessionWatchdog(now);
+      return true;
     }
 
     /** Everything a pass needs, read from this object's storage. */
@@ -7327,8 +7416,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (landed === "idle") {
           // The run exists and no pass opened for this dispatch: a resume
           // that never arrived, or a start whose row landed without its
-          // pass. Either way the run needs a pass, which `resume` runs and
-          // which a pass already in flight turns away. The lease is
+          // pass. Either way the run needs a pass, which `resume` runs, or
+          // which the run keeps for when the pass in flight yields. The lease is
           // refreshed so a second loss is caught one interval later.
           this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
           console.warn(
@@ -7492,8 +7581,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
-          await stub.resume({ lease: now });
+          // A start that ran a pass for this lease (the run's first pass
+          // never opened) has done what the resume would do.
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
+          if (reply?.dispatchServed !== true) await stub.resume({ lease: now });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
