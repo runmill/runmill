@@ -358,6 +358,16 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /** Wait on the same token id twice and return both results, in order. */
+  "gate-twice": {
+    id: "gate-twice",
+    run: async (payload: { token: string }, { wait }: TaskContext) => {
+      const first = await wait.forToken<{ note: string }>({ id: payload.token });
+      const second = await wait.forToken<{ note: string }>({ id: payload.token });
+      return [first, second];
+    },
+  },
+
   /** Park on a token that gives up after a timeout instead of waiting forever. */
   "gate-timeout": {
     id: "gate-timeout",

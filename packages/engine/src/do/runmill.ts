@@ -891,6 +891,13 @@ function isEngineWaitToken(tokenId: string): boolean {
  */
 interface CompleteWaitpointOptions {
   keepIfEarly?: boolean;
+  /**
+   * Complete only the wait with this memo key. A token object handing over a
+   * completion a run already took names the wait it was taken for, so a run
+   * that has moved on to a second wait on the same id is not given the first
+   * wait's result.
+   */
+  waitKey?: string;
 }
 
 /**
@@ -1023,8 +1030,16 @@ interface TokenStubApi {
     env: string;
     key: string;
     runId: RunId;
+    waitKey?: string;
   }): Promise<{ buffered?: string }>;
 }
+
+/**
+ * A completion that was there before the run parked on its token, as
+ * `#registerParkedToken` finds it. `waitKey` names the wait a token object's
+ * buffered completion was handed over for.
+ */
+type EarlyCompletion = { tokenId: string; result: string; kept?: true; waitKey?: string };
 
 interface TokenDirectoryStubApi {
   registerWaitpoint(args: {
@@ -2407,7 +2422,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // not wake it, so report that nothing was waiting.
       if (this.#loadRun()?.status === "canceled") return false;
       const store = new SqliteMemoStore(this.#sql);
-      const ok = completeToken(store, tokenId, resultJson);
+      const ok = completeToken(store, tokenId, resultJson, completeOpts?.waitKey);
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
       }
@@ -2492,8 +2507,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * believing it owes a wake, and only the run that consumed the entry can
      * say so; a kept one was already accepted when it arrived.
      */
-    async #applyEarly(early: { tokenId: string; result: string; kept?: true }): Promise<boolean> {
-      const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
+    async #applyEarly(early: EarlyCompletion): Promise<boolean> {
+      const taken = completeToken(
+        new SqliteMemoStore(this.#sql),
+        early.tokenId,
+        early.result,
+        early.waitKey
+      );
       if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
       if (taken && early.kept !== true && early.tokenId.startsWith("$batch:")) {
         await this.#ackBatchWake(early.tokenId);
@@ -4802,7 +4822,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#update({ status, runAttempts: outcome.runAttempts });
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.
-          let early: { tokenId: string; result: string; kept?: true } | undefined;
+          let early: EarlyCompletion | undefined;
           // A completion that landed while this pass was still running could
           // not start a pass of its own, so the run owes it one now.
           let alreadyDone = false;
@@ -4812,7 +4832,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (entry !== undefined && entry.status === "completed") {
               alreadyDone = true;
             } else if (entry !== undefined && tokenId) {
-              early = await this.#registerParkedToken(run, entry);
+              const registered = await this.#registerParkedToken(run, entry);
+              early = registered.early;
+              // A registration that did not get through leaves the token
+              // object unable to find this run, and a completion buffered
+              // there is owed to it by nobody. Come back soon and register
+              // again, on a ladder so an object that stays out of reach is
+              // not hammered. The pass that comes back finds the wait still
+              // pending and its timeout not yet due, and parks again.
+              if (registered.unreachable) {
+                const streak = Number(metaGet(this.#sql, "token_reg_streak") ?? 0) + 1;
+                metaSet(this.#sql, "token_reg_streak", String(streak));
+                const retryAt = this.#now() + runRetryBackoff(streak);
+                if (resumeAt === undefined || retryAt < resumeAt) resumeAt = retryAt;
+              }
             }
           }
           if (resumeAt !== undefined) {
@@ -4832,8 +4865,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // "executing", which the queue's lease watchdog re-dispatches, so
           // this is the one hop on the park path that already has a keeper.
           // Throwing out of here instead is what has to be avoided, because the
-          // buffered completion below has already been consumed from the token
-          // object and this run is the only place left that holds it.
+          // completion below is applied only after it; a buffered one is still
+          // held by the token object for this wait, but a batch's or a kept
+          // one is held nowhere else.
           if (queue) {
             try {
               await retryDOCall(() => this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport()));
@@ -4866,24 +4900,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #registerParkedToken(
       run: RunRow,
       entry: MemoEntry
-    ): Promise<{ tokenId: string; result: string; kept?: true } | undefined> {
+    ): Promise<{ early?: EarlyCompletion; unreachable?: true }> {
       const who = this.#who();
       const tokenId = entry.tokenId;
-      if (!tokenId) return undefined;
+      if (!tokenId) return {};
       if (isDirectoryToken(tokenId)) {
-        let early: { tokenId: string; result: string } | undefined;
+        let early: EarlyCompletion | undefined;
+        let unreachable = false;
         try {
+          // The wait's memo key goes with the registration, so the token
+          // object can hand a buffered completion to this wait again when
+          // the reply carrying it is lost.
           const registered = await retryDOCall(() => {
             const dir = this.#stubFor(tokenDOName(who.env, tokenId)) as TokenStubApi;
-            return dir.registerToken({ env: who.env, key: tokenId, runId: run.id });
+            return dir.registerToken({ env: who.env, key: tokenId, runId: run.id, waitKey: entry.key });
           });
           // A rolling deploy can pair this run with a token object still
           // running code that returns nothing from registerToken.
           if (registered?.buffered !== undefined) {
-            early = { tokenId, result: registered.buffered };
+            early = { tokenId, result: registered.buffered, waitKey: entry.key };
+          }
+          if (metaGet(this.#sql, "token_reg_streak") !== undefined) {
+            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_reg_streak'`);
           }
         } catch (err) {
           console.error(`[runmill] token registration "${tokenId}" failed`, err);
+          unreachable = true;
         }
         // Parking is where a token becomes something a person can act on, so
         // it is where the environment's directory learns about it. A token
@@ -4899,16 +4941,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             timeoutAt: entry.resumeAt,
           });
         }
-        return early;
+        return unreachable ? { unreachable: true } : { early };
       }
       // A child or batch that finished before this run wrote the entry left
       // its completion here (see `#keepCompletion`).
       if (isEngineWaitToken(tokenId)) {
         const kept = this.#keptCompletion(tokenId);
-        if (kept !== undefined) return kept;
+        if (kept !== undefined) return { early: kept };
       }
-      if (tokenId.startsWith("$batch:")) return this.#pullBatchCompletion(tokenId);
-      return undefined;
+      if (tokenId.startsWith("$batch:")) return { early: await this.#pullBatchCompletion(tokenId) };
+      return {};
     }
 
     /** Hand a result to every poll parked on a memo key. Reports whether any was. */
@@ -5383,7 +5425,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // registers it, so a completion can find this run.
           const entry = new SqliteMemoStore(this.#sql).all().find((e) => e.key === frame.key);
           if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
-            const early = await this.#registerParkedToken(run, entry);
+            // A registration that fails here is retried when the pass leaves
+            // the wait: it parks, and the park registers again (see
+            // `#settlePass`). A resident wait lasts seconds at most.
+            const { early } = await this.#registerParkedToken(run, entry);
             if (early) {
               await this.#applyEarly(early);
               this.#resolveWaiters(entry.key, { state: "completed", result: early.result });
@@ -8886,19 +8931,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that arrived before this run parked. The registering run applies the
      * result to its own waitpoint: it is awaiting this call, so completing the
      * waitpoint from here would re-enter a run that is still suspending.
+     *
+     * The hand-off has to survive a lost reply. A run that names its wait
+     * (`waitKey`, the memo key of the entry it parks) takes the buffered
+     * result without removing it, and the token remembers who took it: the
+     * same run registering the same wait again, from a retried call or a
+     * later pass, is handed the same result again, while anyone else finds
+     * the token spent (see `#claimBufferedResult`). Removing the row on the first registration, which is
+     * what a run without `waitKey` still gets, lost the completion for good
+     * whenever the reply carrying it was dropped.
      */
     async registerToken(args: {
       env: string;
       key: string;
       runId: RunId;
+      waitKey?: string;
     }): Promise<{ buffered?: string }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       // A later run may reuse a stable id, so its registration replaces the old one.
       metaSet(this.#sql, "token_run", args.runId);
-      // A token is single use, so the row leaves with the first registration.
-      const buffered = this.#takeBufferedResult(args.key);
+      const buffered = this.#claimBufferedResult(args.key, args.runId, args.waitKey);
       return buffered === undefined ? {} : { buffered };
     }
 
@@ -8916,6 +8970,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const runId = metaGet(this.#sql, "token_run") as RunId | undefined;
       if (runId !== undefined) {
         const run = this.#stubFor(runDOName(args.env, runId)) as RunStubApi;
+        // A buffered completion this run took may never have reached it: the
+        // reply carrying it can be lost. It is still the token's result, so
+        // it goes to the wait it was taken for, and this later one is refused.
+        // A run already past that wait has it, and the hand-off is over.
+        const taken = this.#takenResult(args.key, runId);
+        if (taken !== undefined) {
+          const delivered = await run.completeWaitpoint(args.key, taken.result, {
+            waitKey: taken.waitKey,
+          });
+          this.#dropBufferedResult(args.key);
+          if (delivered) {
+            await this.#unregisterWaitpoint(args.key);
+            return false;
+          }
+        }
         const completed = await run.completeWaitpoint(args.key, args.resultJson);
         // Either outcome closes the token: the completion was delivered, or
         // the run is no longer waiting on it, which is what a canceled run and
@@ -8942,17 +9011,67 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Read and remove the buffered completion for a token. An expired row
-     * counts as absent; either way the row is gone afterwards.
+     * Hand the buffered completion to a registering run, or report there is
+     * none for it. An expired row counts as absent and is removed.
+     *
+     * With `waitKey`, the first run to register takes the result and the row
+     * stays, marked with who took it, so the same run and wait can register
+     * again and be handed it again. Nobody else is owed it. Another run
+     * reusing the id is answered with nothing and the row stays for the run
+     * that took it, which may still be waiting for a reply it lost. The same
+     * run on a different wait is past the one it took the result for, so the
+     * row goes. Without `waitKey` (a run on older code) the row leaves with
+     * the registration, as it always did, unless another run took it.
      */
-    #takeBufferedResult(key: string): string | undefined {
-      const rows = this.#sql
+    #claimBufferedResult(key: string, runId: RunId, waitKey: string | undefined): string | undefined {
+      const row = this.#sql
         .exec(`SELECT result, expires_at FROM token_result WHERE key = ?`, key)
-        .toArray();
-      const row = rows[0] as Record<string, unknown> | undefined;
-      if (row === undefined) return undefined;
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (row === undefined || Number(row.expires_at) <= this.#now()) {
+        this.#dropBufferedResult(key);
+        return undefined;
+      }
+      const result = String(row.result);
+      const taker = this.#bufferTaker();
+      if (taker !== undefined && taker.runId !== runId) return undefined;
+      if (taker !== undefined && waitKey !== undefined && taker.waitKey !== waitKey) {
+        this.#dropBufferedResult(key);
+        return undefined;
+      }
+      if (waitKey === undefined) {
+        this.#dropBufferedResult(key);
+        return result;
+      }
+      if (taker === undefined) {
+        metaSet(this.#sql, "token_taken", JSON.stringify({ runId, waitKey }));
+      }
+      return result;
+    }
+
+    /** Who took the buffered completion, when a run has. */
+    #bufferTaker(): { runId: RunId; waitKey: string } | undefined {
+      const raw = metaGet(this.#sql, "token_taken");
+      return raw === undefined ? undefined : (JSON.parse(raw) as { runId: RunId; waitKey: string });
+    }
+
+    /** The unexpired buffered completion `runId` took, and for which wait. */
+    #takenResult(key: string, runId: RunId): { result: string; waitKey: string } | undefined {
+      const taker = this.#bufferTaker();
+      if (taker?.runId !== runId) return undefined;
+      const row = this.#sql
+        .exec(`SELECT result, expires_at FROM token_result WHERE key = ?`, key)
+        .toArray()[0] as Record<string, unknown> | undefined;
+      if (row === undefined || Number(row.expires_at) <= this.#now()) {
+        this.#dropBufferedResult(key);
+        return undefined;
+      }
+      return { result: String(row.result), waitKey: taker.waitKey };
+    }
+
+    /** Remove the buffered completion and the record of who took it. */
+    #dropBufferedResult(key: string): void {
       this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
-      return Number(row.expires_at) <= this.#now() ? undefined : String(row.result);
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
     }
 
     // Waitpoint directory methods
@@ -9142,7 +9261,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const row = rows[0] as Record<string, unknown> | undefined;
       if (row === undefined) return false;
       if (Number(row.expires_at) > this.#now()) return true;
-      this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
+      this.#dropBufferedResult(key);
       return false;
     }
 
