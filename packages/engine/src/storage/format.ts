@@ -4,7 +4,7 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 25;
+export const ENGINE_FORMAT_VERSION = 26;
 
 /**
  * Run behavior version stored when a run is created. Only one value has ever
@@ -72,6 +72,11 @@ export const MIGRATIONS: Migration[] = [
     up: () => {},
   },
   { to: 25, describe: "rate tokens of runs put back in line for a returning task", up: () => {} },
+  {
+    to: 26,
+    describe: "indexes for bounded index cleanup, idempotency lookups and expiry, and lane admission",
+    up: () => {},
+  },
 ];
 
 /**

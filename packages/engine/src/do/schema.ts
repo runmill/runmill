@@ -913,6 +913,53 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       );
     },
   },
+  {
+    to: 26,
+    describe: "indexes for bounded index cleanup, idempotency lookups and expiry, and lane admission",
+    up: (sql) => {
+      // Indexes only: no table changes and no data rewritten. On an object
+      // that already holds rows each statement builds its index in one pass
+      // over the table, once, on the first wake after the deploy.
+      //
+      // 1. Index and tag objects. Listings, tag listings and the metrics
+      //    sample read newest first inside an `updated_at` window, which
+      //    without this index was a full scan and a sort on every read.
+      sql.exec(`CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`);
+      // 2. The retention cleanup of index and tag rows, which used to scan
+      //    the whole table on every write. Only finished rows can expire, so
+      //    only they are indexed, and a run's live upserts never touch it.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
+           WHERE status IN ('completed', 'canceled', 'failed')`
+      );
+      // 3. Queue shards. The key a run was admitted under, looked up by run
+      //    id when the run is dispatched and when a run that produced no
+      //    result frees its key.
+      sql.exec(`CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)`);
+      // 4. Expired keys, deleted a bounded batch at a time.
+      sql.exec(`CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`);
+      // 5. Items waiting for admission, by lane and in admission order:
+      //    admission reads the head of each lane with room instead of every
+      //    due item, and the next wake reads one entry per lane. Equal scores
+      //    keep the order admission always gave them, which came from the
+      //    index it used to read through: an item never dispatched first,
+      //    then by lease time, then in the order the items arrived.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_lane
+           ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+           WHERE state = 'pending'`
+      );
+      // 6. The waiting items that spend no rate token (an item whose run has
+      //    run a pass and is not metered), in the same order, so a queue whose
+      //    rate budget is spent finds them without reading the fresh items in
+      //    front of them.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_resumable
+           ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+           WHERE state = 'pending' AND started = 1 AND metered IS NULL`
+      );
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

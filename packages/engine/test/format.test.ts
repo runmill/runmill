@@ -1,5 +1,7 @@
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  bootstrapMeta,
   DO_MIGRATIONS,
   ENGINE_FORMAT_VERSION,
   ensureFormat,
@@ -308,6 +310,23 @@ describe("Durable Object migration ladder", () => {
     expect(statements.some((s) => s.startsWith("CREATE TABLE"))).toBe(false);
   });
 
+  it("applies only v26 to storage already at v25", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(25);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 26)).toBe(26);
+    // Indexes only, every one guarded: no table or column changes and no
+    // rows rewritten, so a store at v25 keeps all it holds. Partial where only
+    // some rows are ever looked up that way.
+    expect(statements).toEqual([
+      "CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)",
+      "CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at) WHERE status IN ('completed', 'canceled', 'failed')",
+      "CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)",
+      "CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)",
+      "CREATE INDEX IF NOT EXISTS queue_item_lane ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending'",
+      "CREATE INDEX IF NOT EXISTS queue_item_resumable ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
+    ]);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);
@@ -332,5 +351,77 @@ describe("Durable Object migration ladder", () => {
       "ALTER TABLE index_run ADD COLUMN code_tag TEXT",
     ]);
     expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
+  });
+});
+
+describe("the v26 rung on a store that holds rows", () => {
+  it("builds its indexes over existing rows, keeps every row, and the hot reads use them", async () => {
+    const ns = env.RUNMILL;
+    const stub = ns.get(ns.idFromName(`format-v26-${Date.now()}`));
+    const result = await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      const meta = bootstrapMeta(sql);
+      ensureFormat(meta, sql, DO_MIGRATIONS, 25);
+      const count = (table: string) =>
+        Number(sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0]!.n);
+      state.storage.transactionSync(() => {
+        for (let i = 0; i < 500; i++) {
+          sql.exec(
+            `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at)
+               VALUES (?, 't', ?, ?, ?)`,
+            `run_i${i}`,
+            i % 2 ? "completed" : "running",
+            i,
+            i
+          );
+          sql.exec(`INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`, `k${i}`, `run_q${i}`, i);
+          sql.exec(
+            `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key)
+               VALUES (?, 't', 'null', ?, ?, 0, 0, ?)`,
+            `run_q${i}`,
+            i,
+            i % 3 ? "pending" : "executing",
+            i % 4 ? null : `lane${i % 5}`
+          );
+        }
+      });
+      const before = [count("index_run"), count("idem"), count("queue_item")];
+      expect(ensureFormat(meta, sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION)).toBe(ENGINE_FORMAT_VERSION);
+      const after = [count("index_run"), count("idem"), count("queue_item")];
+      const indexes = sql
+        .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+                 ('index_run_updated', 'index_run_expiry', 'idem_run', 'idem_expiry',
+                  'queue_item_lane', 'queue_item_resumable') ORDER BY name`)
+        .toArray()
+        .map((r) => r.name);
+      const plan = (statement: string) =>
+        sql
+          .exec(`EXPLAIN QUERY PLAN ${statement}`)
+          .toArray()
+          .map((r) => String(r.detail))
+          .join("; ");
+      return {
+        before,
+        after,
+        indexes,
+        listing: plan(`SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 9 ORDER BY updated_at DESC LIMIT 5`),
+        keyOfRun: plan(`SELECT key FROM idem WHERE run_id = 'run_q1'`),
+        freeKey: plan(`DELETE FROM idem WHERE run_id = 'run_q1'`),
+      };
+    });
+    expect(result.after).toEqual(result.before);
+    expect(result.indexes).toEqual([
+      "idem_expiry",
+      "idem_run",
+      "index_run_expiry",
+      "index_run_updated",
+      "queue_item_lane",
+      "queue_item_resumable",
+    ]);
+    // The statements that read whole tables before v26.
+    expect(result.listing).toContain("USING INDEX index_run_updated");
+    expect(result.listing).not.toContain("TEMP B-TREE");
+    expect(result.keyOfRun).toContain("USING INDEX idem_run");
+    expect(result.freeKey).toContain("USING INDEX idem_run");
   });
 });

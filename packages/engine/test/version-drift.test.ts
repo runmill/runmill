@@ -469,6 +469,17 @@ describe("upgrading a run stored at v22", () => {
       }
       sql.exec(`DROP TABLE queue_dir`);
       sql.exec(`ALTER TABLE memo DROP COLUMN body_attempt`);
+      // Nor v26's, whose indexes name columns the steps below drop.
+      for (const index of [
+        "index_run_updated",
+        "index_run_expiry",
+        "idem_run",
+        "idem_expiry",
+        "queue_item_lane",
+        "queue_item_resumable",
+      ]) {
+        sql.exec(`DROP INDEX ${index}`);
+      }
       // Nor v25's.
       sql.exec(`DROP INDEX queue_item_metered`);
       for (const column of ["token_at", "metered"]) sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
