@@ -35,7 +35,9 @@ declare module "cloudflare:test" {
 async function campaign(
   name: string,
   seeds: number[],
-  make: (seed: number) => Parameters<typeof runEpisode>[0]
+  make: (seed: number) => Parameters<typeof runEpisode>[0],
+  /** `role.method` keys the workload must have reached, faulted or not. */
+  mustSee: string[] = []
 ): Promise<void> {
   const failures: string[] = [];
   const results: EpisodeResult[] = [];
@@ -64,6 +66,9 @@ async function campaign(
     injected,
     `${name} injected no faults. Calls actually seen: ${JSON.stringify(seen)}`
   ).toBeGreaterThan(0);
+  for (const key of mustSee) {
+    expect(seen[key] ?? 0, `${name} never reached ${key}. Calls seen: ${JSON.stringify(seen)}`).toBeGreaterThan(0);
+  }
   if (failures.length > 0) throw new Error(failures.join(""));
 }
 
@@ -300,6 +305,13 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
    * what these campaigns can prove is narrower: that faulting the one hop each
    * of them does make (`kickSchedule`, `notifyAlert`) costs no correctness.
    * They are here so the surfaces are swept rather than assumed.
+   *
+   * `schedule-tick` alone reaches none of the three methods: the harness
+   * triggers the schedule's task directly, nothing configures the schedule,
+   * and nothing fails. `schedule-watchdog` configures it for real, makes it
+   * expire missed ticks, loses its alarm, and lets the hub's sweep revive it;
+   * `trigger-failing` fails a run, which owes a `run.failed` alert. The
+   * checker holds every such run to its alert reaching the channel.
    */
   it("schedule kicks and alert notifies faulted", { timeout: 900_000 }, async () => {
     await campaign("sweep-and-latch", [4601, 4602], (seed) => ({
@@ -312,9 +324,11 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
         modes: ["before", "after"],
       },
       weights: {
-        "schedule-tick": 22,
-        "trigger-plain": 14,
-        "trigger-steps": 8,
+        "schedule-watchdog": 10,
+        "trigger-failing": 10,
+        "schedule-tick": 6,
+        "trigger-plain": 10,
+        "trigger-steps": 6,
         settle: 8,
         "advance-clock": 6,
         "trigger-gate": 0,
@@ -331,6 +345,6 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
         "pause-and-resume-queue": 0,
       },
       drainMs: 60_000,
-    }));
+    }), ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
   });
 });

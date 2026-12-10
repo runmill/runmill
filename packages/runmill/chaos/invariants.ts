@@ -37,6 +37,14 @@ import type { TestEngine } from "../src/test";
 import { batches, bulk, queues, runs, waitpoints } from "../src/index";
 import { knownBatches } from "./generator";
 import { summarizeModel, type ChaosModel } from "./model";
+import { cxAlerts } from "./worker";
+
+/**
+ * How long the alert check waits for a delivery still on its way. A failed
+ * run's alert is a duty the run retries on its own alarm, and the last retry
+ * the workload's faults pushed it to can still be pending when the drain ends.
+ */
+const ALERT_WAIT_MS = 30_000;
 
 export type Severity = "hard" | "soft";
 
@@ -215,6 +223,29 @@ export async function checkInvariants(
       "run-not-terminal",
       `run ${runId} (${record.taskId}) ended in "${snapshot.status}" after the drain window`,
       { runId, record, run: dumpRun(snapshot) }
+    );
+  }
+
+  // 1b. A run that failed owes the hub its `run.failed` alert, as a duty it
+  //     retries until the hub takes it, and the hub delivers every
+  //     occurrence of an unthrottled rule. So every such run's alert reaches
+  //     the capture channel, at least once.
+  const owed = [...model.runs.values()].filter(
+    (r) => r.expectAlert === true && r.error === undefined && snapshots.get(r.runId)?.status === "failed"
+  );
+  const alerted = () =>
+    new Set(cxAlerts.filter((a) => a.type === "run.failed").map((a) => a.runId));
+  let undelivered = owed.filter((r) => !alerted().has(r.runId));
+  const alertDeadline = Date.now() + ALERT_WAIT_MS;
+  while (undelivered.length > 0 && Date.now() < alertDeadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    undelivered = undelivered.filter((r) => !alerted().has(r.runId));
+  }
+  for (const record of undelivered) {
+    checks.fail(
+      "alert-undelivered",
+      `run ${record.runId} (${record.taskId}) failed and its run.failed alert never reached a channel`,
+      { runId: record.runId, run: dumpRun(snapshots.get(record.runId)) }
     );
   }
 

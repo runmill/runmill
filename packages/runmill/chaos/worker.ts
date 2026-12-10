@@ -101,6 +101,20 @@ export const cxTimed = task({
   },
 });
 
+/**
+ * Fails on its only attempt, so its run settles `failed` and owes a
+ * `run.failed` alert to the hub. Drawn only by the campaign that aims at the
+ * alert hop; every other campaign leaves it out.
+ */
+export const cxFail = task({
+  id: "cx-fail",
+  queue: cxMain,
+  retry: { maxAttempts: 1 },
+  run: async (payload: { tag: string }) => {
+    throw new Error(`cx-fail ${payload.tag}`);
+  },
+});
+
 /** Leaf of a chain or a batch. */
 export const cxLeaf = task({
   id: "cx-leaf",
@@ -170,8 +184,11 @@ export const cxBeat = schedule({
   },
 });
 
-/** Alert deliveries captured in memory, counted as a soft signal. */
-export const cxAlerts: Array<{ channel: string; kind: string }> = [];
+/**
+ * Alert deliveries captured in memory. The checker reads the `run.failed`
+ * ones to prove a failed run's alert reached a channel.
+ */
+export const cxAlerts: Array<{ channel: string; kind: string; type: string; runId?: string }> = [];
 
 export const Runmill = createRunmill({
   tasks: [
@@ -181,6 +198,7 @@ export const Runmill = createRunmill({
     cxSteps,
     cxGate,
     cxTimed,
+    cxFail,
     cxLeaf,
     cxChain,
     cxBatchWait,
@@ -201,11 +219,17 @@ export const Runmill = createRunmill({
       ops: {
         type: "capture",
         send: async (delivery) => {
-          cxAlerts.push({ channel: "ops", kind: delivery.kind });
+          const event = delivery.event as { type: string; runId?: string };
+          cxAlerts.push({ channel: "ops", kind: delivery.kind, type: event.type, runId: event.runId });
         },
       },
     },
-    rules: [{ on: "run.failed", channels: ["ops"] }],
+    // Only the campaign aimed at the alert and schedule hops configures the
+    // recurrence or fails a run, so these rules fire nowhere else.
+    rules: [
+      { on: "run.failed", channels: ["ops"] },
+      { on: "schedule.missed", channels: ["ops"] },
+    ],
   },
 });
 
