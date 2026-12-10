@@ -6156,34 +6156,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the shard ever stored. A key past its expiry already deduplicates
      * nothing (`#dedupRun` ignores it), so deleting it changes no answer.
      *
-     * The one reader that does not check expiry is dispatch, which reads a
-     * run's key back to stamp the run with its user key and schedule origin.
-     * A run still queued keeps its key for that reason, expired or not; it is
+     * Two readers do not check expiry: dispatch, which reads a run's key
+     * back to stamp the run with its user key and schedule origin, and the
+     * batch probe in `queueAdmitted`, which falls back to asking the run. A
+     * run still queued keeps its key for the first, expired or not; it is
      * purged once the run's item is gone. Candidates are taken oldest expiry
-     * first through `idem_expiry`, so a cleanup reads at most one batch.
+     * first through `idem_expiry`, so a cleanup deletes at most one batch,
+     * and reads that batch plus the expired keys of queued runs ahead of it.
      */
     #purgeExpiredKeys(): void {
       const real = Date.now();
       if (real < this.#idemPurgeAfter) return;
+      // Keys of queued runs are passed over inside the read, not after it, so
+      // a batch is always the oldest keys that can go: however many held
+      // keys sit at the front, the ones behind them are still reached.
       const candidates = this.#sql
         .exec(
-          `SELECT c.key AS key, EXISTS (SELECT 1 FROM queue_item AS q WHERE q.run_id = c.run_id) AS queued
-             FROM (SELECT key, run_id FROM idem INDEXED BY idem_expiry
-                     WHERE expires_at <= ? ORDER BY expires_at LIMIT ?) AS c`,
+          `SELECT key FROM idem INDEXED BY idem_expiry
+             WHERE expires_at <= ?
+               AND NOT EXISTS (SELECT 1 FROM queue_item AS q WHERE q.run_id = idem.run_id)
+             ORDER BY expires_at LIMIT ?`,
           this.#now(),
           IDEM_PURGE_BATCH
         )
         .toArray();
-      let purged = 0;
-      for (const row of candidates) {
-        if (Number(row.queued) === 1) continue;
-        this.#sql.exec(`DELETE FROM idem WHERE key = ?`, row.key);
-        purged++;
-      }
-      // A batch that deleted all it read may have left more behind. A batch
-      // held up by queued runs waits for the interval: those keys go once
-      // their runs finish.
-      this.#idemPurgeAfter = purged === IDEM_PURGE_BATCH ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      for (const row of candidates) this.#sql.exec(`DELETE FROM idem WHERE key = ?`, row.key);
+      // A full batch may have left more behind, so the next dispatch goes
+      // again. A short one took everything that can go for now.
+      this.#idemPurgeAfter = candidates.length === IDEM_PURGE_BATCH ? 0 : real + IDEM_PURGE_INTERVAL_MS;
     }
 
     /**
@@ -7316,26 +7316,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
       const last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
-      // indexes rather than the whole table. On a deep queue they are paced
-      // (see `QUEUE_DEPTH_EXACT_BELOW`); a new bucket always gets a reading.
+      // indexes rather than the whole table. On a deep queue the waiting
+      // count is paced (see `QUEUE_DEPTH_EXACT_BELOW`) and the last reading
+      // stands in between; a new bucket always gets a fresh one. Executing
+      // items are capped by the concurrency limit, so they are counted every
+      // time and their peaks inside a bucket are not missed.
       const real = Date.now();
-      if (
+      const paced =
         last !== undefined &&
         last.at === at &&
         this.#depthCountedAt !== undefined &&
         this.#depthCountedPending >= QUEUE_DEPTH_EXACT_BELOW &&
-        real - this.#depthCountedAt < this.#depthCountedPending
-      ) {
-        return;
-      }
-      const pending = countWaiting(this.#sql);
+        real - this.#depthCountedAt < this.#depthCountedPending;
+      const pending = paced ? this.#depthCountedPending : countWaiting(this.#sql);
       const executing = Number(
         this.#sql
           .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing'`)
           .toArray()[0]!.n
       );
-      this.#depthCountedAt = real;
-      this.#depthCountedPending = pending;
+      if (!paced) {
+        this.#depthCountedAt = real;
+        this.#depthCountedPending = pending;
+      }
       // A busy queue dispatches many times a second. The stored row only ever
       // rises inside its bucket, so a reading that cannot raise it is dropped
       // before it reaches SQLite. Losing this cache to an eviction costs one

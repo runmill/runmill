@@ -274,6 +274,21 @@ describe("queue shards", () => {
     expect(reused.deduplicated).toBe(false);
   });
 
+  it("expired keys behind more than a batch of queued runs' keys are still purged", async () => {
+    const envName = `bounds-held-${++seq}`;
+    const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
+    await stub.stats();
+    const now = Date.now();
+    // More keys held by queued runs than one batch reads, all of them older
+    // than the keys that can go.
+    await fill(stub, IDEM, 250, (i) => [`held-${i}`, `run_h${i}`, now - 100_000 - i]);
+    await fill(stub, ITEM, 250, (i) => [`run_h${i}`, now + 86_400_000, "pending", 0, now, null, null]);
+    await fill(stub, IDEM, 50, (i) => [`free-${i}`, `run_f${i}`, now - 1_000 - i]);
+    await stub.enqueue({ env: envName, queue: "solo", taskId: "simple", payload: "null", delay: 86_400_000 });
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'free-%'`)).toBe(0);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'held-%'`)).toBe(250);
+  });
+
   it("a completed run keeps its key and a failed run frees it", async () => {
     const envName = `bounds-free-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "default"));
