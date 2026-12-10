@@ -196,6 +196,7 @@ import {
 import {
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,
+  validateIndexConfig,
   shardOf,
   type IndexConfig,
   type IndexRow,
@@ -1668,6 +1669,7 @@ const SCHEDULE_SWEEP_MS = 3_600_000;
  */
 export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: RunmillOptions = {}) {
   const bindingName = opts.binding ?? "RUNMILL";
+  validateIndexConfig(opts.index);
   const retention = {
     completedMs: parseDuration(opts.retention?.completedRuns ?? "14d"),
     failedMs: parseDuration(opts.retention?.failedRuns ?? "60d"),

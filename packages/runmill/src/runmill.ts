@@ -2,6 +2,7 @@ import { defineRunmill } from "@runmill/engine/do";
 import {
   EngineError,
   validateAlertRules,
+  validateIndexConfig,
   type IndexConfig,
   type QueueConfig,
   type RunmillOptions,
@@ -121,6 +122,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
   const payloads =
     config.payloads === undefined ? undefined : resolvePayloadSettings(config.payloads);
   validateAlertRules(config.alerts?.rules ?? []);
+  validateIndexConfig(config.index);
   registerTasks(config.tasks);
   registerSchedules(config.tasks.filter((t): t is ScheduleHandle<any> => t instanceof ScheduleHandle));
 

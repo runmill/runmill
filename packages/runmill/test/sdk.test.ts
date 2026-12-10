@@ -153,6 +153,13 @@ describe("payloads config", () => {
     expect(() =>
       createRunmill({ tasks: [], payloads: { spillTo: "R2_PAYLOADS", threshold: 0 } })
     ).toThrow(EngineError);
+    // So does an index layout the default run listing could not read, which
+    // would otherwise fail every `runs.list` and `GET /api/runs` at runtime.
+    const layoutBefore = sdkConfig().index;
+    expect(() => createRunmill({ tasks: [], index: { shards: 40 } })).toThrow(
+      /lower index\.shards \(at most 39 with buckets of 1 hour\) or raise index\.bucketMs/
+    );
+    expect(sdkConfig().index).toEqual(layoutBefore);
 
     // A valid option builds the class. `createRunmill` replaces the SDK
     // config for the whole isolate, so the fixture Worker's config is put

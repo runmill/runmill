@@ -16,7 +16,61 @@ export const DEFAULT_INDEX_SHARDS = 4;
 export const DEFAULT_INDEX_BUCKET_MS = 3_600_000; // 1h buckets
 
 /** Maximum number of index objects queried by one request. */
-const MAX_QUERY_TARGETS = 1_024;
+export const MAX_QUERY_TARGETS = 1_024;
+
+/**
+ * The widest window a reader asks for by default: a run listing with no
+ * `since` or `until` reads from 24 hours back to an hour ahead. A layout must
+ * be able to serve it, so `validateIndexConfig` checks against it.
+ */
+export const DEFAULT_LIST_WINDOW_MS = 25 * 3_600_000;
+
+/** The most index objects a window of `windowMs` can touch: every bucket it can overlap, on every shard. */
+function maxTargets(windowMs: number, shards: number, bucketMs: number): number {
+  return (Math.ceil(windowMs / bucketMs) + 1) * shards;
+}
+
+/** The longest window that touches at most `MAX_QUERY_TARGETS` index objects wherever it falls. */
+function maxWindowMs(shards: number, bucketMs: number): number {
+  return (Math.floor(MAX_QUERY_TARGETS / shards) - 1) * bucketMs;
+}
+
+function describeMs(ms: number): string {
+  for (const [unit, size] of [["hours", 3_600_000], ["minutes", 60_000], ["seconds", 1_000]] as const) {
+    if (ms >= size && ms % size === 0) return `${ms / size} ${ms === size ? unit.slice(0, -1) : unit}`;
+  }
+  return `${ms} ms`;
+}
+
+/**
+ * Reject an index layout the readers cannot serve. Every listing reads one
+ * index object per bucket per shard in its window, at most
+ * `MAX_QUERY_TARGETS` of them, so `index.shards` times the buckets in the
+ * default 25 hour window has to fit under that. Called where the layout is
+ * read at startup, so a layout that would fail every default listing fails
+ * the deploy instead.
+ */
+export function validateIndexConfig(config: IndexConfig = {}): void {
+  const shards = config.shards ?? DEFAULT_INDEX_SHARDS;
+  const bucketMs = config.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
+  if (!Number.isInteger(shards) || shards < 1) {
+    throw new EngineError(`index.shards must be a whole number of at least 1 (got ${shards})`);
+  }
+  if (!Number.isInteger(bucketMs) || bucketMs < 1) {
+    throw new EngineError(`index.bucketMs must be a whole number of milliseconds of at least 1 (got ${bucketMs})`);
+  }
+  const targets = maxTargets(DEFAULT_LIST_WINDOW_MS, shards, bucketMs);
+  if (targets > MAX_QUERY_TARGETS) {
+    const shardCeiling = Math.floor(MAX_QUERY_TARGETS / (Math.ceil(DEFAULT_LIST_WINDOW_MS / bucketMs) + 1));
+    throw new EngineError(
+      `index layout of ${shards} shards and buckets of ${describeMs(bucketMs)} cannot serve the default run ` +
+        `listing: its 25 hour window can touch ${targets} index objects, and one query reads at most ` +
+        `${MAX_QUERY_TARGETS}. index.shards × (25 hours ÷ index.bucketMs + 1) must be at most ` +
+        `${MAX_QUERY_TARGETS}: lower index.shards (at most ${shardCeiling} with buckets of ${describeMs(bucketMs)}) ` +
+        `or raise index.bucketMs.`
+    );
+  }
+}
 
 export interface IndexRow {
   runId: RunId;
@@ -149,7 +203,9 @@ export function indexTargets(
   const targetCount = (lastBucket - firstBucket + 1) * shards;
   if (targetCount > MAX_QUERY_TARGETS) {
     throw new EngineError(
-      `runs query spans ${targetCount} index shards, above the maximum of ${MAX_QUERY_TARGETS}. Narrow the time window.`
+      `runs query spans ${targetCount} index objects (${lastBucket - firstBucket + 1} buckets of ` +
+        `${describeMs(bucketMs)} on ${shards} shards), above the maximum of ${MAX_QUERY_TARGETS}. ` +
+        `Narrow the time window (since and until) to at most ${describeMs(maxWindowMs(shards, bucketMs))}.`
     );
   }
   const targets: IndexTarget[] = [];
