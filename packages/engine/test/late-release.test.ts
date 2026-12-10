@@ -9,7 +9,7 @@
  * has no resume time, the run had already consumed its wake, and it waited
  * forever. The copy is delivered by hand here so the interleaving is exact.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -43,6 +43,7 @@ interface QueueStub {
     resumeAt?: number,
     pendingVersion?: boolean
   ): Promise<{ tracked: boolean; pendingVersion: boolean }>;
+  acquire(runId: RunId): Promise<boolean>;
 }
 
 interface RunStub {
@@ -152,6 +153,95 @@ describe("a late release after a denied wake", () => {
     // is confirmed: the run's own re-release path depends on both.
     expect(await queue().release(runId, undefined, true)).toEqual({ tracked: true, pendingVersion: true });
     expect((await queue().stats()).parked).toBe(1);
+  });
+});
+
+describe("a slot granted to a run that woke itself", () => {
+  it("starts a new lease", { timeout: 30_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const { runId } = await queue().enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "gate",
+      payload: payload({ token }),
+    });
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "waiting");
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
+    // The stamp from the admission that started the gate, made old. A lease
+    // that old reads as expired to the next dispatch, which would kick a run
+    // that had only just been given its slot.
+    const leasedAt = (set?: number) =>
+      runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+        if (set !== undefined) {
+          state.storage.sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, set, runId);
+        }
+        const row = state.storage.sql
+          .exec(`SELECT state, leased_at FROM queue_item WHERE run_id = ?`, runId)
+          .toArray()[0];
+        return { state: String(row?.state), leasedAt: Number(row?.leased_at) };
+      });
+    const old = Date.now() - 10 * LEASE_MS;
+    expect((await leasedAt(old)).leasedAt).toBe(old);
+
+    expect(await queue().acquire(runId)).toBe(true);
+    const granted = await leasedAt();
+    expect(granted.state).toBe("executing");
+    expect(granted.leasedAt).toBeGreaterThan(old + 9 * LEASE_MS);
+
+    // Let the gate finish so the item leaves the queue.
+    await stub<TokenStub>(tokenDOName(testEnv, token)).completeTokenById({
+      env: testEnv,
+      key: token,
+      resultJson: payload({ ok: true }),
+    });
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+  });
+});
+
+describe("a run reset after it was handed a completion and before it applied it", () => {
+  it("comes back and takes the completion again", { timeout: 60_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const tokenObj = stub<TokenStub>(tokenDOName(testEnv, token));
+    // The completion is there before the gate parks, so the gate is handed it
+    // as it registers.
+    expect(
+      await tokenObj.completeTokenById({ env: testEnv, key: token, resultJson: payload({ ok: true }) })
+    ).toBe(true);
+    // The park-time release lands and holds its reply back, which keeps the
+    // pass between being handed the completion and applying it.
+    setChaosInjector(testEnv, {
+      seed: 11,
+      rate: 1,
+      methods: ["release"],
+      targets: [queueDOName(testEnv, "solo")],
+      modes: ["delay-after"],
+      delayMs: RELEASE_TAIL_MS,
+      maxFaults: 1,
+    });
+    const { runId } = await queue().enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "gate",
+      payload: payload({ token }),
+    });
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
+    expect(chaosFaults(testEnv).map((f) => `${f.method}:${f.mode}`)).toEqual(["release:delay-after"]);
+    // The object goes away with the pass still waiting on that reply. Its
+    // item is parked, and the wait it parked on has no timeout.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      state.abort("reset in the park");
+    }).catch(() => undefined);
+
+    const done = await waitFor(
+      async () => await runStub(runId).getState(),
+      (s) => s.status === "completed",
+      LEASE_MS + 10_000
+    );
+    expect(done.output).toBe(payload(`gated:${token}`));
+    await waitFor(
+      async () => await queue().stats(),
+      (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
+    );
   });
 });
 

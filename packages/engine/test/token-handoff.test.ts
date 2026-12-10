@@ -37,6 +37,7 @@ interface RunStub {
   start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
   getState(): Promise<RunSnapshot>;
   dropAlarm(): Promise<boolean>;
+  resume(): Promise<void>;
 }
 
 interface TokenStub {
@@ -171,9 +172,19 @@ describe("a registration that never lands", () => {
     const runId = "run_never-landed" as RunId;
     expect((await start(runId, "gate-echo", key)).status).toBe("waiting");
     expect(chaosFaults(testEnv)).toHaveLength(3);
-    // The token object does not know the run, so this completion buffers.
-    expect(await tokenRun(key)).toBeUndefined();
+    // Hold the retry back so the completion is sure to arrive first: the
+    // wait has no timeout, so the alarm taken away here is the retry. On a
+    // machine slow enough that the retry already ran, the run is registered
+    // and the completion reaches it directly, which the end of the test
+    // accepts as well.
+    const held = await runStub(runId).dropAlarm();
+    if (held) {
+      // The token object does not know the run, so this completion buffers.
+      expect(await tokenRun(key)).toBeUndefined();
+    }
     expect(await complete(key, { note: "meanwhile" })).toBe(true);
+    // The retry comes due: the wake its alarm would have made.
+    if (held) await runStub(runId).resume();
 
     const done = await waitFor(() => runStub(runId).getState(), settled);
     expect(done.status).toBe("completed");

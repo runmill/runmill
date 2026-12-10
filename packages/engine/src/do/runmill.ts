@@ -909,10 +909,21 @@ interface CompleteWaitpointOptions {
  * or a `triggerAndWait` raced against a wait that parked first, leaves a
  * child whose completion is kept for an entry the run will never write: the
  * next pass spawns again under new ids. A long-lived run collects those, so
- * at the cap the oldest row goes to make room. A real kept row is applied at
- * the park of the pass that spawned it, so the oldest rows are the orphans.
+ * at the cap the oldest row goes to make room. A real kept row is applied
+ * when the run parks on its wait, which for the wait a pass parks on is the
+ * end of the pass that spawned it, so the oldest rows are usually orphans.
+ * Not always: a pass that starts many children at once parks on one wait at
+ * a time, and the kept rows of the others stay until the run reaches them.
+ * More than this many children finishing inside one pass before the pass
+ * recorded their waits would lose the oldest of those.
  */
 const MAX_KEPT_COMPLETIONS = 1_000;
+
+/**
+ * How soon a run that was handed a completion as it parked asks to be woken,
+ * in case it is reset before it applies the completion. See `#settlePass`.
+ */
+const EARLY_APPLY_GUARD_MS = 5_000;
 
 /**
  * What `start` answers. `dispatchServed` is set only for a start that
@@ -2459,6 +2470,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // not wake it, so report that nothing was waiting.
       if (this.#loadRun()?.status === "canceled") return false;
       const store = new SqliteMemoStore(this.#sql);
+      // The wait this completes, read before it stops being pending: a run can
+      // wait on one id more than once, and the earlier waits are settled.
+      const key = store
+        .all()
+        .find(
+          (e) =>
+            e.kind === "token" &&
+            e.tokenId === tokenId &&
+            e.status === "pending" &&
+            (completeOpts?.waitKey === undefined || e.key === completeOpts.waitKey)
+        )?.key;
       const ok = completeToken(store, tokenId, resultJson, completeOpts?.waitKey);
       if (!ok) {
         return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
@@ -2466,7 +2488,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A copy kept before the entry existed is spent by this one.
       this.#dropKeptCompletion(tokenId);
       // A pass resident on this wait takes the completion where it stands.
-      const key = store.all().find((e) => e.kind === "token" && e.tokenId === tokenId)?.key;
       if (key !== undefined && this.#resolveWaiters(key, { state: "completed", result: resultJson })) {
         return true;
       }
@@ -4921,6 +4942,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               }
             }
           }
+          // A completion handed over here is applied only after the slot
+          // release below. Until then nothing stored says this run owes a
+          // pass: if the object is reset in between, the run is parked on a
+          // wait that has already ended, and a wait with no timeout has no
+          // alarm and no resume time for the queue's parked sweep to notice.
+          // So the run asks to be back shortly. A pass that comes back after
+          // a reset parks on the same wait and is handed the same completion,
+          // which its holder still has: the token object keeps it for this
+          // wait, a batch keeps it until it is acknowledged, and a kept row
+          // stays until it is applied. When nothing goes wrong the cost is at
+          // most one spare wake.
+          if (early !== undefined) {
+            const guardAt = this.#now() + EARLY_APPLY_GUARD_MS;
+            if (resumeAt === undefined || guardAt < resumeAt) resumeAt = guardAt;
+          }
           if (resumeAt !== undefined) {
             // Memo stores virtual time; alarms are real time.
             const realAt = Math.max(Date.now() + 1, resumeAt - this.#clockOffset);
@@ -4938,9 +4974,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // "executing", which the queue's lease watchdog re-dispatches, so
           // this is the one hop on the park path that already has a keeper.
           // Throwing out of here instead is what has to be avoided, because the
-          // completion below is applied only after it; a buffered one is still
-          // held by the token object for this wait, but a batch's or a kept
-          // one is held nowhere else.
+          // completion below is applied only after it, and the wake armed
+          // above for it is then the only thing that brings the run back.
           if (queue) {
             // From here the slot is the queue's again, and a dispatch the
             // queue sends this run is one this pass will not serve.
@@ -6540,6 +6575,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A resuming run competes only inside its own lane.
       if (this.#laneExecuting(row.concurrencyKey) < this.#concurrency()) {
         this.#setState(runId, "executing");
+        // The lease starts now. The stamp left from the item's last admission
+        // can be hours old, and the next dispatch would read it as an expired
+        // lease and send this run a start and a resume it does not need.
+        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, this.#now(), runId);
         return true;
       }
       // Keep the original score so a resumed run retains its queue position.
