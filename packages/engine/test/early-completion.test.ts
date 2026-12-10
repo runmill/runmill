@@ -18,6 +18,7 @@ import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  batchDOName,
   chaosFaults,
   queueDOName,
   runDOName,
@@ -175,6 +176,71 @@ describe("a batch that settles before its parent registered the wait", () => {
   });
 });
 
+describe("a kept batch completion whose push lost its reply", () => {
+  /**
+   * The batch's push is kept and answered "accepted", but the answer is lost
+   * on the way back, so the batch climbs its notify ladder. Once the parent
+   * has applied the kept row every push is answered "nothing waiting", and
+   * only the parent saying it took the completion, or the parent settling,
+   * ends the ladder. The parent used to say so only for a completion it
+   * pulled from the batch itself, never for one it kept.
+   */
+  it("is acknowledged to the batch when the parent applies it", { timeout: 60_000 }, async () => {
+    // Seed 491 draws `delay-after` for the seal and then `after` for the
+    // batch's first eight pushes: each lands, and each reply is lost, for as
+    // long as the parent is still waiting for its seal to return.
+    setChaosInjector(testEnv, {
+      seed: 491,
+      rate: 1,
+      methods: ["sealBatch", "completeWaitpoint"],
+      modes: ["delay-after", "after"],
+      delayMs: 4_000,
+      maxFaults: 9,
+    });
+    const token = `tok-${testEnv}`;
+    const parentId = await start("batch-then-gate", { rows: [1, 2], token }, env.RUNMILL_BATCH);
+    const parked = await waitFor(
+      () => runStub(parentId, env.RUNMILL_BATCH).getState(),
+      (s) => s.status === "waiting" && s.steps.some((st) => st.tokenId === token),
+      30_000
+    );
+    const faults = chaosFaults(testEnv).map((f) => `${f.method}:${f.mode}`);
+    expect(faults[0]).toBe("sealBatch:delay-after");
+    // The batch's push reached the parent before its entry existed, and its
+    // reply was lost.
+    expect(faults[1]).toBe("completeWaitpoint:after");
+    const batchStep = parked.steps.find((st) => st.tokenId?.startsWith("$batch:"));
+    expect(batchStep?.status).toBe("completed");
+    const batchId = batchStep!.tokenId!.slice("$batch:".length);
+
+    const notified = () =>
+      runInDurableObject(
+        env.RUNMILL_BATCH.get(
+          env.RUNMILL_BATCH.idFromName(batchDOName(testEnv, batchId as never))
+        ) as unknown as DurableObjectStub,
+        async (_i, state) =>
+          Number(state.storage.sql.exec(`SELECT notified FROM batch_meta`).toArray()[0]?.notified ?? 0)
+      );
+    // The parent is still alive, so only its acknowledgement can tell the
+    // batch the wake was taken.
+    expect(await waitFor(notified, (n) => n === 1, 5_000)).toBe(1);
+    expect((await runStub(parentId, env.RUNMILL_BATCH).getState()).status).toBe("waiting");
+
+    // Faults left unspent would land on the gate's own completion.
+    setChaosInjector(testEnv, undefined);
+    expect(
+      await stub<TokenStub>(tokenDOName(testEnv, token), env.RUNMILL_BATCH).completeTokenById({
+        env: testEnv,
+        key: token,
+        resultJson: superjson.stringify({ go: true }),
+      })
+    ).toBe(true);
+    const done = await waitFor(() => runStub(parentId, env.RUNMILL_BATCH).getState(), terminal, 30_000);
+    expect(done.status).toBe("completed");
+    expect(await keptRows(parentId, env.RUNMILL_BATCH)).toEqual([]);
+  });
+});
+
 describe("kept completions", () => {
   it("are engine-only, first-wins, and cleared when the run settles", { timeout: 30_000 }, async () => {
     const token = `tok-${testEnv}`;
@@ -223,5 +289,54 @@ describe("kept completions", () => {
       await run().completeWaitpoint("$child:run_other", result({ ok: true }), { keepIfEarly: true })
     ).toBe(false);
     expect(await keptRows(runId)).toEqual([]);
+  });
+});
+
+describe("kept completions at the cap", () => {
+  /**
+   * A spawn that landed and then threw, or a `triggerAndWait` raced against a
+   * wait that parked first, leaves a child whose completion is kept for an
+   * entry the run never writes. A long-lived run collects those. At the cap
+   * the run used to refuse every new completion, which is the lost early
+   * completion all over again; it now drops the oldest kept rows instead.
+   */
+  it("drops the oldest to keep a new one", { timeout: 30_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const runId = await start("gate", { token });
+    await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
+    // A thousand orphans, the oldest first, as a long life would leave them.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      const sql = state.storage.sql;
+      const base = Date.now() - 1_000_000;
+      for (let i = 0; i < 1_000; i++) {
+        sql.exec(
+          `INSERT INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
+          `$child:orphan-${String(i).padStart(4, "0")}`,
+          superjson.stringify({ ok: true, output: i }),
+          // Out of id order on purpose: age, not the id, picks the victim.
+          base + (i === 7 ? -1 : i)
+        );
+      }
+    });
+
+    const fresh = superjson.stringify({ ok: true, output: "fresh" });
+    expect(
+      await runStub(runId).completeWaitpoint("$child:fresh", fresh, { keepIfEarly: true })
+    ).toBe(true);
+    const rows = await keptRows(runId);
+    expect(rows).toHaveLength(1_000);
+    expect(rows.find((r) => r.tokenId === "$child:fresh")?.result).toBe(fresh);
+    // The oldest went, and only it.
+    expect(rows.some((r) => r.tokenId === "$child:orphan-0007")).toBe(false);
+    expect(rows.some((r) => r.tokenId === "$child:orphan-0000")).toBe(true);
+    expect(rows.some((r) => r.tokenId === "$child:orphan-0999")).toBe(true);
+
+    // A repeat of one it keeps is still first-wins and evicts nothing.
+    expect(
+      await runStub(runId).completeWaitpoint("$child:fresh", superjson.stringify({ ok: false }), {
+        keepIfEarly: true,
+      })
+    ).toBe(true);
+    expect(await keptRows(runId)).toEqual(rows);
   });
 });

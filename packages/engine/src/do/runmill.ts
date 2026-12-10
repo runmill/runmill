@@ -897,7 +897,13 @@ interface CompleteWaitpointOptions {
  * Most completions a run keeps for waits it has not registered yet. A run
  * holds one only for the time between a spawn landing and the spawn's reply,
  * per child in flight, so this is far above anything a healthy run reaches.
- * Past it the run answers as it did before it kept any: nothing was waiting.
+ *
+ * What does reach it is orphans. A spawn whose call landed and then threw,
+ * or a `triggerAndWait` raced against a wait that parked first, leaves a
+ * child whose completion is kept for an entry the run will never write: the
+ * next pass spawns again under new ids. A long-lived run collects those, so
+ * at the cap the oldest row goes to make room. A real kept row is applied at
+ * the park of the pass that spawned it, so the oldest rows are the orphans.
  */
 const MAX_KEPT_COMPLETIONS = 1_000;
 
@@ -2488,11 +2494,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`SELECT COUNT(*) AS n FROM kept_completion`).toArray()[0]?.n ?? 0
       );
       if (kept >= MAX_KEPT_COMPLETIONS) {
+        // Refusing the new one would lose a completion the run is about to
+        // need for the sake of ones it never will (see
+        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead.
+        const evicted = this.#sql
+          .exec(
+            `DELETE FROM kept_completion WHERE token_id IN
+               (SELECT token_id FROM kept_completion ORDER BY kept_at, rowid LIMIT ?)
+             RETURNING token_id`,
+            kept - MAX_KEPT_COMPLETIONS + 1
+          )
+          .toArray();
         console.warn(
-          `[runmill] run ${run.id}: already keeps ${kept} completions for waits it has not ` +
-            `registered; "${tokenId}" is refused`
+          `[runmill] run ${run.id}: keeps ${kept} completions for waits it has not registered; ` +
+            `dropped the oldest (${evicted.map((r) => String(r.token_id)).join(", ")}) to keep "${tokenId}"`
         );
-        return false;
       }
       this.#sql.exec(
         `INSERT OR IGNORE INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
@@ -2518,15 +2534,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Apply a completion that was there before the run parked on its token:
      * one a token object buffered, one a batch handed back when asked, or one
-     * this run kept. Reports whether it settled the entry. Only a batch
-     * completion this run collected for itself leaves the batch still
-     * believing it owes a wake, and only the run that consumed the entry can
-     * say so; a kept one was already accepted when it arrived.
+     * this run kept. Reports whether it settled the entry.
+     *
+     * A batch completion leaves the batch believing it still owes a wake
+     * until it hears otherwise, and only the run that consumed the entry can
+     * say so. That holds for a kept one too: the push that delivered it was
+     * answered "accepted", but that answer can be lost on the way back, and
+     * a batch that never heard it keeps pushing on its notify ladder, every
+     * push now answered "nothing waiting", until the run settles.
      */
     async #applyEarly(early: { tokenId: string; result: string; kept?: true }): Promise<boolean> {
       const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
       if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
-      if (taken && early.kept !== true && early.tokenId.startsWith("$batch:")) {
+      if (taken && early.tokenId.startsWith("$batch:")) {
         await this.#ackBatchWake(early.tokenId);
       }
       return taken;
