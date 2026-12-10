@@ -95,6 +95,15 @@ After you update the package and deploy, each Durable Object updates its stored
 format the next time Runmill accesses it. The object applies every missing
 migration in one transaction. You do not need to run a separate migration job.
 
+Storage v26 adds indexes, which each object builds on that first access in
+one pass over its tables. Measured locally, building them over a million rows
+in each of the three tables they cover (run index rows, idempotency keys, and
+queue items) took about 2 seconds in total and wrote about 5 million rows;
+this is not yet measured on Cloudflare. A Durable Object gets 30 seconds of CPU per invocation by
+default, so if one object holds millions of idempotency keys or index rows,
+raise `limits.cpu_ms` in your Wrangler configuration (up to 300,000 on the
+Workers Paid plan) for that deploy.
+
 Do not roll back to code that predates a storage migration. Older code refuses
 to access newer storage and reports the supported and stored versions. Deploy
 the newer package again to restore access.
