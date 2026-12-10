@@ -3,12 +3,15 @@
  * time bucket, and a shard derived from the run id. Time-window queries read
  * each matching shard and merge the results without using D1.
  */
-import {  env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import { type RunId,
   DEFAULT_INDEX_BUCKET_MS,
+  indexDOName,
   parseDuration,
+  tagDOName,
+  type IndexRow,
   queryRuns,
   queueDOName,
   runDOName,
@@ -141,4 +144,82 @@ describe("sharded read plane", () => {
     const oldWindow = { since: Date.now() - parseDuration("1h"), until: Date.now() + parseDuration("10m") };
     await pollQuery({ env: testEnv, ...oldWindow }, (r) => !r.some((x) => x.runId === runId));
   });
+});
+
+describe("index and tag rows under out-of-order writes", () => {
+  // A run's index writes can land out of order: `start` awaits its first
+  // write while a repeated start or a rescue resume runs the pass and settles
+  // the run, so a retried `running` write can arrive after `completed`.
+  for (const role of ["index", "tag"] as const) {
+    it(`the ${role} row keeps a finished status against a late live write and an older write`, async () => {
+      const envName = `index-order-${role}-${Date.now()}`;
+      const name = role === "index" ? indexDOName(envName, 1, 0) : tagDOName(envName, "t");
+      const stub = env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as {
+        upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+        upsertTagRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+      };
+      const upsert = (row: IndexRow) =>
+        role === "index"
+          ? stub.upsertIndexRun({ env: envName, key: "1:0", row })
+          : stub.upsertTagRun({ env: envName, key: "t", row });
+      const stored = () =>
+        runInDurableObject(stub as unknown as DurableObjectStub, async (_i, state) =>
+          state.storage.sql
+            .exec(`SELECT run_id, status, updated_at FROM index_run ORDER BY run_id`)
+            .toArray()
+            .map((r) => `${r.run_id}:${r.status}@${r.updated_at}`)
+        );
+      // A tag object also sends each row to live views, which must not see
+      // the writes the listing drops.
+      const live: string[] = [];
+      let ws: WebSocket | undefined;
+      if (role === "tag") {
+        const res = await (stub as unknown as DurableObjectStub).fetch(
+          `https://runmill/stream?env=${envName}&tag=t`,
+          { headers: { Upgrade: "websocket" } }
+        );
+        ws = res.webSocket!;
+        ws.accept();
+        ws.addEventListener("message", (evt) => {
+          const msg = JSON.parse(String((evt as MessageEvent).data)) as { type: string; run?: IndexRow };
+          if (msg.type === "run") live.push(`${msg.run!.runId}:${msg.run!.status}@${msg.run!.updatedAt}`);
+        });
+      }
+      const base = { taskId: "simple", queue: "q", createdAt: 1_000 } as const;
+      const row = (runId: string, status: IndexRow["status"], updatedAt: number): IndexRow => ({
+        ...base,
+        runId: runId as RunId,
+        status,
+        updatedAt,
+      });
+
+      // In order: queued, running, completed.
+      await upsert(row("run_a", "running", 1_000));
+      await upsert(row("run_a", "completed", 2_000));
+      // The start's retried `running` write, computed before the completion.
+      await upsert(row("run_a", "running", 1_000));
+      // A live status stamped later still does not reopen a finished run.
+      await upsert(row("run_a", "waiting", 3_000));
+      // A live row takes a newer live write and drops an older one.
+      await upsert(row("run_b", "waiting", 2_000));
+      await upsert(row("run_b", "running", 1_500));
+      await upsert(row("run_b", "running", 2_500));
+      // A finished row still takes a newer finished write.
+      await upsert(row("run_c", "failed", 1_000));
+      await upsert(row("run_c", "canceled", 1_200));
+      expect(await stored()).toEqual(["run_a:completed@2000", "run_b:running@2500", "run_c:canceled@1200"]);
+      if (ws) {
+        await new Promise((r) => setTimeout(r, 100));
+        ws.close();
+        expect(live).toEqual([
+          "run_a:running@1000",
+          "run_a:completed@2000",
+          "run_b:waiting@2000",
+          "run_b:running@2500",
+          "run_c:failed@1000",
+          "run_c:canceled@1200",
+        ]);
+      }
+    });
+  }
 });

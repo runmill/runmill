@@ -7926,9 +7926,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#pruneReadRows();
     }
 
-    /** Shared by the index and tag roles, which store the same row shape. */
-    #writeIndexRow(r: IndexRow): void {
-      this.#sql.exec(
+    /**
+     * Shared by the index and tag roles, which store the same row shape.
+     *
+     * A run's writes can arrive out of order: `start` awaits its first write
+     * while a repeated start or a rescue resume runs the pass and settles the
+     * run, and a retried `running` write can then land after `completed`. So
+     * a write older than the stored row is dropped, and so is a live status
+     * over a finished one, which no run ever goes back from. Returns whether
+     * the write was kept.
+     */
+    #writeIndexRow(r: IndexRow): boolean {
+      const cursor = this.#sql.exec(
         `INSERT INTO index_run
            (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
             parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
@@ -7949,7 +7958,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            batch_key = excluded.batch_key,
            drifted = excluded.drifted,
            code_version = excluded.code_version,
-           code_tag = excluded.code_tag`,
+           code_tag = excluded.code_tag
+         WHERE excluded.updated_at >= index_run.updated_at
+           AND (index_run.status NOT IN ('completed', 'canceled', 'failed')
+                OR excluded.status IN ('completed', 'canceled', 'failed'))`,
         r.runId,
         r.taskId,
         r.status,
@@ -7969,6 +7981,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.codeVersion ?? null,
         r.codeTag ?? null
       );
+      cursor.toArray();
+      return cursor.rowsWritten > 0;
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -11663,9 +11677,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "tag", key: args.key });
       this.#assertRole("tag", "upsertTagRun");
-      this.#writeIndexRow(args.row);
+      const kept = this.#writeIndexRow(args.row);
       this.#pruneReadRows();
-      this.#broadcast({ type: "run", run: args.row });
+      // Live views see only what the listing would: a dropped write is stale.
+      if (kept) this.#broadcast({ type: "run", run: args.row });
     }
 
     /** Remove a deleted run from stored tag results and live views. */
