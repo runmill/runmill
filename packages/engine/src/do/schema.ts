@@ -958,6 +958,13 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
            ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
            WHERE state = 'pending' AND started = 1 AND metered IS NULL`
       );
+      // 7. The waiting items by score alone, so "is anything due" and "when
+      //    is the next one due" are a seek each however many lanes hold
+      //    items. Without it both questions read an entry or more per lane.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score)
+           WHERE state = 'pending'`
+      );
     },
   },
   {

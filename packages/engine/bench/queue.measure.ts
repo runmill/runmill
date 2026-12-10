@@ -2,7 +2,7 @@
  * Queue shard: rows read and written per dispatched run against the size of
  * its `idem` table, and per enqueue against a backlog of pending items.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, it } from "vitest";
 import { newRunId, queueDOName, runDOName, type RunId } from "../src/index";
@@ -141,6 +141,53 @@ describe("queue shard cost", () => {
         console.log(line);
         out.push(line);
       }
+    }
+    console.log(out.join("\n"));
+  });
+
+  it("per enqueue against many shallow lanes", async () => {
+    // A key per user or tenant: many lanes, each holding an item or two.
+    // `full-due`: every lane is at its limit with two due items behind it.
+    // `delayed`: every lane holds one item that is not due yet.
+    const out: string[] = [];
+    const L = Number((env as unknown as { BENCH_LANES?: string }).BENCH_LANES ?? 20_000);
+    for (const shape of ["full-due", "delayed"] as const) {
+      const q = "lanes";
+      const e = `bench-lanes-${shape}-${L}-${Date.now()}`;
+      const name = queueDOName(e, q);
+      const s = stub(name);
+      await s.enqueue({ env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000 });
+      const now = Date.now();
+      const far = now + 86_400_000;
+      if (shape === "full-due") {
+        await seed(name, ITEM, L, (i) => [`run_exec${i}`, now, "executing", 1, now, `lane${i}`, far]);
+        await seed(name, ITEM, 2 * L, (i) => [
+          `run_seed${String(i).padStart(7, "0")}`, now - 2 * L + i, "pending", 0, now, `lane${i % L}`, null,
+        ]);
+      } else {
+        await seed(name, ITEM, L, (i) => [
+          `run_seed${String(i).padStart(7, "0")}`, far + i, "pending", 0, now, `lane${i}`, null,
+        ]);
+      }
+      await s.enqueue({ env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000 });
+      await instrument(name);
+      const N = 20;
+      let ms = 0;
+      for (let i = 0; i < N; i++) {
+        await sleep(100);
+        const t0 = performance.now();
+        await s.enqueue({
+          env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000,
+          concurrencyKey: `lane${i}`,
+        });
+        ms += performance.now() - t0;
+      }
+      const c = await take(name);
+      const line =
+        `lanes ${shape.padEnd(8)} L=${L}: per enqueue read=${fmt(c.read / N)} written=${fmt(c.written / N)} ` +
+        `stmts=${fmt(c.stmts / N)} ms=${fmt(Math.round(ms / N))}; top: ${topOf(c, N)}`;
+      console.log(line);
+      out.push(line);
     }
     console.log(out.join("\n"));
   });
