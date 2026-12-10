@@ -960,6 +960,24 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       );
     },
   },
+  {
+    to: 27,
+    describe: "child and batch completions kept for a wait not registered yet",
+    up: (sql) => {
+      // A child or batch can finish before the run that awaits it has written
+      // the waitpoint entry its completion lands on: the entry is created
+      // only once the spawn returns, and the spawn can return late. The run
+      // keeps such a completion here, under the engine-owned token id it was
+      // addressed to, and applies it when it parks on that token. Rows leave
+      // when they are applied and when the run settles.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS kept_completion (
+          token_id TEXT PRIMARY KEY,
+          result TEXT NOT NULL,
+          kept_at INTEGER NOT NULL
+        )`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

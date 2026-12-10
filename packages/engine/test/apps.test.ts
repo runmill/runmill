@@ -7,11 +7,13 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
+  chaosFaults,
   queueDOName,
   runDOName,
+  setChaosInjector,
   tokenDOName,
   type AppManifest,
   type AppRecord,
@@ -60,6 +62,9 @@ beforeEach(() => {
   appControl.ns = env.RUNMILL_APPS;
   appHold.release = undefined;
   appHold.reached = undefined;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
 });
 
 const stub = <T>(name: string) => env.RUNMILL_APPS.get(env.RUNMILL_APPS.idFromName(name)) as unknown as T;
@@ -225,6 +230,39 @@ describe("a pass that runs in an app", () => {
     expect(trace.children.map((c) => c.taskId).sort()).toEqual(["app-observant", "simple"]);
     expect(trace.children.every((c) => c.waited)).toBe(true);
   });
+
+  // The spawn lands and its reply is held, so the first child finishes and
+  // reports before the app pass has written the entry for it. The run keeps
+  // that completion and applies it where the app pass meets the wait: in a
+  // resident wait, and in the park when the wait does not stay resident.
+  for (const resident of [true, false]) {
+    it(`wakes on a child that settled before the app registered the wait (${resident ? "resident" : "parked"})`, async () => {
+      appControl.residentMs = resident ? 5_000 : 0;
+      await registerApp();
+      setChaosInjector(testEnv, {
+        seed: 7,
+        rate: 1,
+        methods: ["enqueueMany"],
+        modes: ["delay-after"],
+        delayMs: 2_000,
+        maxFaults: 1,
+      });
+      const runId = await trigger("app-parent", { n: 4 });
+      const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+      expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+      expect(superjson.parse(done.output!)).toEqual({
+        local: { ok: true, output: 8 },
+        remote: { ok: true, output: { doubled: 8 } },
+      });
+      // The child whose spawn reply was held finished before its entry existed.
+      const early = [];
+      for (const entry of done.steps.filter((e) => e.id.startsWith("$token:$child:"))) {
+        const child = await run(entry.tokenId!.slice("$child:".length) as RunId).getState();
+        if (child.taskId === "simple") early.push(child.finishedAt! < entry.createdAt);
+      }
+      expect(early).toEqual([true]);
+    });
+  }
 
   it("runs a batch from an app pass", async () => {
     await registerApp();

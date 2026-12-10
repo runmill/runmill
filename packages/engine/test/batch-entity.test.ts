@@ -8,7 +8,7 @@
  * parent wakes once for the whole batch, so its replay cost and its memo size
  * do not grow with the member count.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -302,10 +302,12 @@ describe("batch entity", () => {
     expect(progress!.created).toBe(0);
   });
 
-  it("keeps retrying a completion the parent is not ready for", { timeout: 30_000 }, async () => {
+  it("hands a completion the parent is not ready for to the parent to keep", { timeout: 30_000 }, async () => {
     // A batch that settles before its parent parks must not lose the wake. The
     // parent here is a real run that never created this waitpoint, which is
-    // exactly what a parent that has not reached its park looks like.
+    // exactly what a parent that has not reached its park looks like. It
+    // keeps the completion and accepts it, so the batch is finished at once
+    // rather than pushing on a ladder.
     const parentId = await start("approval", null, "approval");
     await waitFor(
       () => stub<RunStub>(runDOName(testEnv, parentId)).getState(),
@@ -322,14 +324,13 @@ describe("batch entity", () => {
       parentRunId: parentId,
     });
     expect(sealed.done).toBe(true);
-    // Nothing took the completion, so the batch is done but not notified and
-    // its alarm keeps trying.
-    expect(sealed.notified).toBe(false);
-    const retried = await waitFor(
-      () => progressOf(batchId),
-      (p) => p !== undefined && p.notifyAttempts > 1
+    expect(sealed.notified).toBe(true);
+    const kept = await runInDurableObject(
+      stub<RunStub>(runDOName(testEnv, parentId)) as unknown as DurableObjectStub,
+      async (_i, state) =>
+        state.storage.sql.exec(`SELECT token_id FROM kept_completion`).toArray().map((r) => r.token_id)
     );
-    expect(retried!.done).toBe(true);
+    expect(kept).toEqual([`$batch:${batchId}`]);
   });
 
   it("survives a run of one-member batches without losing a wake", { timeout: 45_000 }, async () => {

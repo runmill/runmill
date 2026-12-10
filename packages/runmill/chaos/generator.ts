@@ -15,7 +15,14 @@
  * episode has runs to aim them at.
  */
 import superjson from "superjson";
-import { mulberry32, type BatchId, type BulkId, type RunId } from "@runmill/engine";
+import {
+  alertDOName,
+  mulberry32,
+  scheduleDOName,
+  type BatchId,
+  type BulkId,
+  type RunId,
+} from "@runmill/engine";
 import type { TestEngine } from "../src/test";
 import { batch, bulk, queues, runs } from "../src/index";
 import {
@@ -29,6 +36,7 @@ import {
   cxBatchFire,
   cxBatchWait,
   cxChain,
+  cxFail,
   cxGate,
   cxLeaf,
   cxNoop,
@@ -71,6 +79,8 @@ export const ACTION_NAMES = [
   "bulk-selection",
   "bulk-filter",
   "schedule-tick",
+  "schedule-watchdog",
+  "trigger-failing",
   "pause-and-resume-queue",
   "advance-clock",
   "settle",
@@ -97,7 +107,16 @@ interface Ctx {
   settled: RunId[];
   scale: number;
   step: number;
+  /**
+   * Offset the alert hub's clock was last moved to. The hub keeps its own
+   * clock, which the engine's `advance` does not move, so the watchdog action
+   * carries it forward itself and never moves it back.
+   */
+  hubOffset: number;
 }
+
+/** The hub's sweep interval plus the grace a tick gets before it counts as missed. */
+const HUB_SWEEP_REACH_MS = 2 * 60 * 60 * 1000;
 
 const pick = <T>(rand: () => number, list: readonly T[]): T =>
   list[Math.floor(rand() * list.length) % list.length]!;
@@ -567,6 +586,62 @@ const ACTIONS: Action[] = [
     },
   },
   {
+    // The schedule watchdog, end to end. Off unless a campaign weights it:
+    // it configures the recurrence for real, which the other campaigns never
+    // do, so leaving it at zero keeps their draws exactly as they were.
+    //
+    // Configuring registers the schedule with the alert hub
+    // (`registerSchedule`). Advancing past several ticks makes the schedule
+    // fire the latest one and expire the rest, which registers again and
+    // reports the expired ticks (`notifyAlert`, `schedule.missed`). Then the
+    // schedule loses its own alarm, which is the failure the watchdog exists
+    // for, and the hub's clock is carried past the tick, its grace, and the
+    // sweep interval, so the hub's sweep finds the schedule overdue and
+    // revives it (`kickSchedule`).
+    name: "schedule-watchdog",
+    weight: 0,
+    async go(ctx) {
+      const ns = ctx.engine.namespace;
+      const env = ctx.engine.internalEnv;
+      const stubOf = <T>(name: string) => ns.get(ns.idFromName(name)) as unknown as T;
+      await attempt(ctx, "reconcile cx-beat", () => ctx.engine.reconcileSchedules());
+      await attempt(ctx, "advance 45m", () => ctx.engine.advance("45m"));
+      await attempt(ctx, "drop cx-beat alarm", () =>
+        stubOf<{ dropAlarm(): Promise<boolean> }>(scheduleDOName(env, cxBeat.id)).dropAlarm()
+      );
+      const target =
+        Math.max(ctx.hubOffset, ctx.engine.now() - Date.now()) + HUB_SWEEP_REACH_MS;
+      ctx.hubOffset = target;
+      await attempt(ctx, "advance the alert hub", () =>
+        stubOf<{ advanceClockTo(offsetMs: number): Promise<void> }>(alertDOName(env)).advanceClockTo(
+          target
+        )
+      );
+    },
+  },
+  {
+    // A run that fails owes the hub a `run.failed` alert, delivered as a duty
+    // the run retries until it lands. Off unless a campaign weights it.
+    name: "trigger-failing",
+    weight: 0,
+    async go(ctx) {
+      const tag = label(ctx, "f");
+      const run = await attempt(ctx, "trigger cx-fail", () =>
+        ctx.engine.trigger(cxFail, { tag }, { tags: [tag] })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fail",
+        queue: "cx-main",
+        tags: [tag],
+        canceled: false,
+        expectAlert: true,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
     name: "pause-and-resume-queue",
     weight: 3,
     async go(ctx) {
@@ -639,6 +714,7 @@ export async function runWorkload(
     settled: [],
     scale: opts.scale ?? 6,
     step: 0,
+    hubOffset: 0,
   };
   const weightOf = (action: Action): number => opts.weights?.[action.name] ?? action.weight;
   const steps = opts.steps ?? 40;

@@ -202,3 +202,11 @@ export const Runmill = createRunmill({
 While the parent is parked on `triggerAndWait`, it releases its concurrency
 slot. The queue can then dispatch its children, even when they use the same
 queue. See [Queues](/docs/concepts/queues) for the slot rules.
+
+A child, or a whole batch, can finish before its parent has finished starting
+it: the queue starts the child before it answers the parent, and a fast child
+reports back in that gap. The parent's run keeps an outcome that arrives that
+early and takes it when it reaches the wait, so the parent resumes as if the
+child had finished a moment later. Only outcomes reported by the engine for
+the parent's own children and batches are kept this way, and nothing kept
+outlives the parent run.

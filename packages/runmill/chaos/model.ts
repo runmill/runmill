@@ -42,6 +42,11 @@ export interface ModelRun {
   /** Source run, when this run is itself a replay. */
   replayOf?: RunId;
   /**
+   * The run is meant to fail, and its `run.failed` alert must reach the
+   * capture channel.
+   */
+  expectAlert?: boolean;
+  /**
    * The workload's own call for this run threw. The run may or may not exist;
    * the checker reports it rather than demanding a terminal state, because a
    * trigger that failed outright never promised a run.

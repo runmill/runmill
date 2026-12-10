@@ -308,16 +308,26 @@ completes for most of a minute, and then everything arrives at once.
 
 So a queue also checks leases it has no acknowledgement for. A lease still
 unacknowledged **one twelfth of the lease timeout** after it was taken, five
-seconds at the default, is read once. If the run object is there, the queue
-records that and never reads it again, leaving it to the stale-lease sweep
-above. If nothing holds the run, the dispatch was lost, and starting it again is
-the whole repair.
+seconds at the default, is checked once: the queue asks the run whether a pass
+opened for that dispatch. If one did, the queue records that and never asks
+again, leaving the run to the stale-lease sweep above. If nothing holds the run,
+the dispatch was lost, and starting it again is the whole repair. If the run
+exists but no pass opened for the dispatch, the queue resumes it.
+
+That last case is two failures with the same cure. A run woken while its lane
+was full waits in line and is resumed when a slot frees, and that resume can be
+lost like a first start; the run existed all along, so existence proves nothing
+about the resume. And a start can land its run record without its first pass,
+if the object resets in between; a repeated start then runs that pass. Both are
+recovered in the same five seconds as a lost first start, not after the full
+lease timeout.
 
 A queue whose dispatches are landing does no work here at all. Runs that finish
 or park inside that window are gone from the table before the check can see
 them, so it selects nothing and makes no calls. A run that genuinely executes
-for minutes without suspending costs exactly one extra read, once, for its
-whole life: parking, resuming, and being read all count as the run reporting in.
+for minutes without suspending costs exactly one extra check per dispatch:
+parking, asking for its slot back, renewing an app pass's lease, and being
+checked all count as the run reporting in.
 
 Nothing is configurable here on its own. The interval is derived from
 `leaseTimeoutMs`, so a deployment that shortens its lease shortens this with
