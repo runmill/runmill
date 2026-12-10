@@ -7648,8 +7648,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       this.#purgeExpiredKeys();
-      this.#sampleDepth();
-      this.#checkDepth();
+      this.#checkDepth(this.#sampleDepth());
     }
 
     /**
@@ -7730,16 +7729,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * finishes, and the queue's own alarm all leave a sample without adding an
      * alarm of their own. Readings inside one sample bucket collapse to their
      * peak, so a burst that drains within the bucket still shows its height.
+     * Returns the waiting count it used, exact or the paced one standing in.
      */
-    #sampleDepth(): void {
+    #sampleDepth(): number {
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
       const last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
       // indexes rather than the whole table. On a deep queue the waiting
       // count is paced (see `QUEUE_DEPTH_EXACT_BELOW`) and the last reading
       // stands in between; a new bucket always gets a fresh one. Executing
-      // items are capped by the concurrency limit, so they are counted every
-      // time and their peaks inside a bucket are not missed.
+      // items are counted every time, so their peaks inside a bucket are not
+      // missed. That count is not small by construction: each concurrency key
+      // is its own lane with the full limit, so a shard with many keys can
+      // hold many times the limit executing.
       const real = Date.now();
       const paced =
         last !== undefined &&
@@ -7767,7 +7769,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pending <= last.pending &&
         executing <= last.executing
       ) {
-        return;
+        return pending;
       }
       this.#sql.exec(
         `INSERT INTO queue_depth (at, pending, executing) VALUES (?, ?, ?)
@@ -7797,6 +7799,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pending: Math.max(pending, last?.at === at ? last.pending : 0),
         executing: Math.max(executing, last?.at === at ? last.executing : 0),
       };
+      return pending;
     }
 
     /**
@@ -7846,25 +7849,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * threshold, so a queue that stays deep alerts once instead of on every
      * enqueue. The hub call is deferred: a dispatch that is itself part of a
      * hub-initiated chain would deadlock on a reentrant call.
+     *
+     * `depth` is the depth sample's reading, so the check reads nothing of
+     * its own. Below `QUEUE_DEPTH_EXACT_BELOW` that reading is exact on every
+     * dispatch; above it the reading is paced, so on a deep queue an alert
+     * fires or clears at most one pacing interval (a millisecond per item last
+     * counted, and never past the sample bucket) after the depth crossed.
      */
-    #checkDepth(): void {
+    #checkDepth(depth: number): void {
       const base = baseQueueName(this.#who().key);
       const rules = this.#depthRules(base);
       if (rules.length === 0) return;
-      // Crossing or falling back under a threshold only needs to know whether
-      // depth reaches it, so the count stops at the highest threshold: a
-      // backlog deeper than every rule costs that many index entries, not one
-      // per item. The exact depth is counted only for an alert that fires.
-      const depthAtLeast = countWaiting(
-        this.#sql,
-        Math.max(0, Math.ceil(Math.max(...rules.map((rule) => rule.threshold))))
-      );
       const raw = metaGet(this.#sql, "depth_alerted");
       const latched = new Set<number>(raw === undefined ? [] : (JSON.parse(raw) as number[]));
       const crossed: number[] = [];
       let changed = false;
       for (const rule of rules) {
-        if (depthAtLeast >= rule.threshold) {
+        if (depth >= rule.threshold) {
           if (latched.has(rule.index)) continue;
           latched.add(rule.index);
           crossed.push(rule.threshold);
@@ -7875,7 +7876,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (changed) metaSet(this.#sql, "depth_alerted", JSON.stringify([...latched]));
       if (crossed.length === 0) return;
-      const depth = countWaiting(this.#sql);
       const env = this.#who().env;
       for (const threshold of crossed) {
         const event: AlertEvent = {

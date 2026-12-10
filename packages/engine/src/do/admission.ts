@@ -297,18 +297,9 @@ function anyDue(sql: SqlStorage, now: number): boolean {
   );
 }
 
-/**
- * Waiting items, counted through the lane index rather than the table. Stops
- * at `cap` when one is given, for a caller that only needs to know whether
- * depth reaches a threshold.
- */
-export function countWaiting(sql: SqlStorage, cap?: number): number {
+/** Waiting items, counted through the lane index rather than the table. */
+export function countWaiting(sql: SqlStorage): number {
   const [index, waiting] = PENDING_ITEMS;
-  const statement =
-    cap === undefined
-      ? `SELECT COUNT(*) AS n FROM queue_item INDEXED BY ${index} WHERE ${waiting}`
-      : `SELECT COUNT(*) AS n FROM
-           (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} LIMIT ?)`;
-  const row = (cap === undefined ? sql.exec(statement) : sql.exec(statement, cap)).toArray()[0]!;
+  const row = sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY ${index} WHERE ${waiting}`).toArray()[0]!;
   return Number(row.n);
 }
