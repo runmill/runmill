@@ -291,6 +291,33 @@ describe("queue shards", () => {
     expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'held-%'`)).toBe(250);
   });
 
+  it("a run of full purge batches reads the held keys ahead of it once, not once per batch", async () => {
+    const envName = `bounds-held-sweep-${++seq}`;
+    const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
+    await stub.stats();
+    const now = Date.now();
+    // A deep backlog whose keys expired first, then five batches of keys
+    // that can go.
+    const HELD = 2_000;
+    await fill(stub, IDEM, HELD, (i) => [`held-${i}`, `run_h${i}`, now - 1_000_000 - i]);
+    await fill(stub, ITEM, HELD, (i) => [`run_h${i}`, now + 86_400_000, "pending", 0, now, null, null]);
+    await fill(stub, IDEM, 1_000, (i) => [`free-${i}`, `run_f${i}`, now - 1_000 - i]);
+    await watch(stub);
+    let purgeReads = 0;
+    for (let i = 0; i < 6; i++) {
+      await stub.enqueue({ env: envName, queue: "solo", taskId: "simple", payload: "null", delay: 86_400_000 });
+      const r = await reads(stub);
+      purgeReads += Object.entries(r.by)
+        .filter(([text]) => text.includes("FROM idem INDEXED BY idem_expiry"))
+        .reduce((sum, [, n]) => sum + n, 0);
+    }
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'free-%'`)).toBe(0);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'held-%'`)).toBe(HELD);
+    // The held keys once, plus the batches. Reading them on every batch
+    // would be about 6 × 2,000.
+    expect(purgeReads).toBeLessThanOrEqual(HELD * 1.5 + 6 * 400);
+  });
+
   it("a completed run keeps its key and a failed run frees it", async () => {
     const envName = `bounds-free-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "default"));

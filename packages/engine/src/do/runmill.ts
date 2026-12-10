@@ -1826,6 +1826,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #pruneAfter = 0;
     #idemPurgeAfter = 0;
+    /**
+     * Expiry the current run of full purge batches has reached, so the next
+     * batch starts there instead of reading again every held key ahead of
+     * it. Back to the start whenever a batch comes back short.
+     */
+    #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
     /**
@@ -6505,6 +6511,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * purged once the run's item is gone. Candidates are taken oldest expiry
      * first through `idem_expiry`, so a cleanup deletes at most one batch,
      * and reads that batch plus the expired keys of queued runs ahead of it.
+     * The batches that follow a full one start where it ended, so a deep
+     * backlog's held keys are read once per sweep rather than once per batch;
+     * a key expiring behind that point, or freed there by its run leaving,
+     * waits for the next sweep, after the pause.
      */
     #purgeExpiredKeys(): void {
       const real = Date.now();
@@ -6514,18 +6524,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // keys sit at the front, the ones behind them are still reached.
       const candidates = this.#sql
         .exec(
-          `SELECT key FROM idem INDEXED BY idem_expiry
-             WHERE expires_at <= ?
+          `SELECT key, expires_at FROM idem INDEXED BY idem_expiry
+             WHERE expires_at <= ? AND expires_at >= ?
                AND NOT EXISTS (SELECT 1 FROM queue_item AS q WHERE q.run_id = idem.run_id)
              ORDER BY expires_at LIMIT ?`,
           this.#now(),
+          this.#idemPurgeFrom,
           IDEM_PURGE_BATCH
         )
         .toArray();
       for (const row of candidates) this.#sql.exec(`DELETE FROM idem WHERE key = ?`, row.key);
       // A full batch may have left more behind, so the next dispatch goes
-      // again. A short one took everything that can go for now.
-      this.#idemPurgeAfter = candidates.length === IDEM_PURGE_BATCH ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      // again from where this one ended. A short one took everything that
+      // can go for now.
+      const full = candidates.length === IDEM_PURGE_BATCH;
+      this.#idemPurgeAfter = full ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      this.#idemPurgeFrom = full ? Number(candidates[candidates.length - 1]!.expires_at) : 0;
     }
 
     /**
