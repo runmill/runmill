@@ -5771,6 +5771,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       metaSet(this.#sql, "rate_admits", JSON.stringify(window.slice(-rate.max)));
     }
 
+    /**
+     * Give back the token a dispatch spent at `at`, for a dispatch that ran
+     * no task code. A token that already left the window, or was dropped as
+     * too old to restrict anything, is simply not there to take out.
+     */
+    #rateRefund(at: number): void {
+      const raw = metaGet(this.#sql, "rate_admits");
+      if (raw === undefined) return;
+      const window = JSON.parse(raw) as number[];
+      const i = window.lastIndexOf(at);
+      if (i === -1) return;
+      window.splice(i, 1);
+      metaSet(this.#sql, "rate_admits", JSON.stringify(window));
+    }
+
     async enqueue(item: {
       env: string;
       /**
@@ -6192,7 +6207,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * have parked it without one, and the run is the only party that knows
      * what that item waits for. Every marked item of the same task on this
      * shard goes with it: they wait on the same thing. Admission then starts
-     * them under the lane's concurrency, the rate limit, and a pause.
+     * them under the lane's concurrency, the rate limit, and a pause. The
+     * run's own item is metered either way, because an older queue that
+     * parked it without the mark did not say so.
      *
      * `tracked` is false when this shard holds no item for the run, which only
      * an untracked run has; that run goes ahead on its own.
@@ -6205,6 +6222,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let moved = 0;
       if (item.state === "parked") {
         this.#setState(runId, "pending");
+        this.#sql.exec(`UPDATE queue_item SET metered = 1 WHERE run_id = ?`, runId);
         moved++;
       }
       moved += this.#requeuePendingVersion([item.taskId]);
@@ -6228,6 +6246,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Move parked pending-version items of these tasks back to `pending`,
      * keeping their score so they keep their place. Returns how many moved.
+     * Each is metered: its next admission spends a rate token (see
+     * `#admitDue`).
      * A shard left with no marked item stops its check ladder.
      */
     #requeuePendingVersion(taskIds: string[]): number {
@@ -6245,7 +6265,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()
         .map((r) => String((r as Record<string, unknown>).task_id));
       this.#sql.exec(
-        `UPDATE queue_item SET state = 'pending', pending_version = NULL, resume_at = NULL WHERE ${where}`,
+        `UPDATE queue_item SET state = 'pending', pending_version = NULL, resume_at = NULL, metered = 1
+           WHERE ${where}`,
         ...taskIds
       );
       this.#noteRequeued(moved, this.#now());
@@ -6258,9 +6279,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * rung of its check ladder, so a run that parks again soon after does
      * not start the ladder over. See `#markPendingVersion`.
      *
-     * Held in `_rm_meta` as `{ taskId: [at, rung] }`. An entry only matters
-     * for one interval of its rung, so older ones are dropped on each write
-     * and the map stays as small as the set of tasks requeued lately.
+     * Held in `_rm_meta` as `{ taskId: [at, rung] }`. An entry is dropped
+     * on a later write once it no longer matters (see `#requeuedTasks`), so
+     * the map stays as small as the set of tasks requeued lately.
      */
     #noteRequeued(taskIds: string[], now: number): void {
       if (taskIds.length === 0) return;
@@ -6270,13 +6291,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       metaSet(this.#sql, "pv_requeued", JSON.stringify(held));
     }
 
-    /** Requeue records still inside the interval of the rung they were made on. */
+    /**
+     * Requeue records that still say something: the task was put back in
+     * line within the interval of the rung the record was made on, or one of
+     * its runs has not run a pass since it parked. The second holds however
+     * long such a run waits in line, behind a full lane, a spent rate limit,
+     * or a pause, so a run that parks again after a long wait is still
+     * recognized as one this shard sent back, not as a task newly missing.
+     */
     #requeuedTasks(now: number): Record<string, [number, number]> {
       const raw = metaGet(this.#sql, "pv_requeued");
       if (raw === undefined) return {};
       const out: Record<string, [number, number]> = {};
       for (const [taskId, [at, rung]] of Object.entries(JSON.parse(raw) as Record<string, [number, number]>)) {
-        if (now - at <= pvCheckDelay(rung)) out[taskId] = [at, rung];
+        const unproven = () =>
+          this.#sql.exec(`SELECT 1 FROM queue_item WHERE metered = 1 AND task_id = ? LIMIT 1`, taskId).toArray()
+            .length > 0;
+        if (now - at <= pvCheckDelay(rung) || unproven()) out[taskId] = [at, rung];
       }
       return out;
     }
@@ -6315,7 +6346,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * already armed is kept.
      *
      * The exception is a task this shard put back in line within the
-     * interval of the rung it was on. Under a gradual deployment the shard
+     * interval of the rung it was on, or whose runs it put back have not all
+     * run a pass since. Under a gradual deployment the shard
      * can run code that registers the task while the runs land on code that
      * does not, and every check would requeue them only for them to park
      * again. Starting over each time would repeat that every minute for as
@@ -6759,8 +6791,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (pendingVersion) {
         // Read before the write, so an item parking again for a task already
         // marked here, its own included, is not mistaken for a new one.
-        const row = this.#sql.exec(`SELECT task_id FROM queue_item WHERE run_id = ?`, runId).toArray()[0];
+        const row = this.#sql
+          .exec(`SELECT task_id, token_at FROM queue_item WHERE run_id = ?`, runId)
+          .toArray()[0];
         const taskId = row === undefined ? undefined : String(row.task_id);
+        // The dispatch that ends here ran no task code, so the token it
+        // spent goes back to the window.
+        if (row !== undefined && row.token_at !== null && row.token_at !== undefined) {
+          this.#rateRefund(Number(row.token_at));
+        }
         const marked =
           taskId === undefined
             ? [1]
@@ -6770,11 +6809,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (taskId !== undefined && marked.length === 0) this.#markPendingVersion(taskId, runId, this.#now());
       }
       this.#sql.exec(
+        // `metered` follows the park: a run waiting for its task owes a token
+        // when it comes back, and any other park proves a pass ran.
         `UPDATE queue_item SET state = 'parked', resume_at = ?, pending_version = ?, dispatch_ack = 1,
-             parked_at = ? WHERE run_id = ?`,
+             parked_at = ?, token_at = NULL, metered = ? WHERE run_id = ?`,
         resumeAt ?? null,
         pendingVersion ? 1 : null,
         this.#now(),
+        pendingVersion ? 1 : null,
         runId
       );
       if (pass) {
@@ -6816,8 +6858,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * A configured rate limit caps the whole round: admitting a fresh item
      * needs both a lane slot and a token from the queue-wide window. An item
-     * that was dispatched before needs only the slot. `fresh` says which
+     * whose run has run a pass before needs only the slot. `fresh` says which
      * kind each admitted item is, so the caller spends tokens for the first.
+     *
+     * Fresh is an item never dispatched, and an item put back in line after
+     * its run parked as `pending-version` (`metered`). That run's earlier
+     * dispatch ran no task code and gave its token back, so this is the start
+     * the rate limit is there to pace: however many runs a missing task left
+     * parked, they come back at the configured rate.
      */
     #admitDue(now: number): Array<{ runId: RunId; fresh: boolean }> {
       const limit = this.#concurrency();
@@ -6840,8 +6888,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const waiting = new Map<Lane, Array<{ runId: RunId; fresh: boolean }>>();
       for (const raw of this.#sql
         .exec(
-          `SELECT run_id, concurrency_key, started FROM queue_item
-             WHERE state = 'pending' AND score <= ?${budget === 0 ? " AND started = 1" : ""}
+          `SELECT run_id, concurrency_key, started, metered FROM queue_item
+             WHERE state = 'pending' AND score <= ?${budget === 0 ? " AND started = 1 AND metered IS NULL" : ""}
            ORDER BY score ASC`,
           now
         )
@@ -6850,7 +6898,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const lane = laneOf(r.concurrency_key);
         let items = waiting.get(lane);
         if (!items) waiting.set(lane, (items = []));
-        items.push({ runId: String(r.run_id) as RunId, fresh: !r.started });
+        items.push({ runId: String(r.run_id) as RunId, fresh: !r.started || Number(r.metered) === 1 });
       }
       const admitted: Array<{ runId: RunId; fresh: boolean }> = [];
       let spent = 0;
@@ -6859,11 +6907,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         let progressed = false;
         for (const [lane, items] of waiting) {
           let at = taken.get(lane) ?? 0;
-          // An item that was dispatched before, such as a run that resumed
-          // into a full lane or one put back in line for its returning task,
-          // repeats work that was admitted once and spends no token. Fresh
-          // items past the budget wait for the window; the budget cannot
-          // grow inside one round, so they are passed over for good.
+          // An item whose run has run a pass, such as a run that resumed
+          // into a full lane, repeats work that was admitted once and spends
+          // no token. Fresh items past the budget wait for the window; the
+          // budget cannot grow inside one round, so they are passed over for
+          // good.
           while (at < items.length && items[at]!.fresh && spent >= budget) at++;
           taken.set(lane, at);
           if (at >= items.length) continue;
@@ -7039,16 +7087,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // run so in-flight work keeps its recovery path.
       const due = paused ? [] : this.#admitDue(now);
       // Only fresh admissions spend tokens. Waking a parked run, admitting an
-      // item that was dispatched before, and re-kicking a stale lease repeat
-      // work that was already admitted once.
+      // item whose run has run a pass before, and re-kicking a stale lease
+      // repeat work that was already admitted once.
       const fresh = due.filter((item) => item.fresh).length;
       if (rate && fresh > 0) this.#rateSpend(now, fresh, rate);
-      for (const { runId } of due) {
+      for (const { runId, fresh: spent } of due) {
         const row = this.#loadItem(runId)!;
+        // The token's time stays on the item until its run reports back, so
+        // a dispatch that finds the task missing can return it. `metered`
+        // stays too until then: only a park that is not `pending-version`
+        // proves the task is served.
         this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL
-             WHERE run_id = ?`,
+          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL,
+               token_at = ? WHERE run_id = ?`,
           now,
+          rate && spent ? now : null,
           runId
         );
         // Create a stub for each attempt because a reset invalidates the old stub.

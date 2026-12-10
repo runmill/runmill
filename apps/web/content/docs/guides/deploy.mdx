@@ -210,8 +210,9 @@ Finished runs are left out.
 
 "Last ran on" is the code version of each run's most recent pass, as the run
 last reported it to its queue, shown the way `runmill runs` shows it: the tag
-when the deploy set one, otherwise the first 8 characters of the version id.
-`--json` carries the full id. A run reports it each time it parks. A run still in its first pass, or one that has
+when the deploy set one, otherwise the first 8 characters of the version id
+(the whole id when it has 12 characters or fewer). `--json` carries the full
+id. A run reports it each time it parks. A run still in its first pass, or one that has
 not parked since you upgraded to a Runmill version with this check, shows as
 "(not reported)". "Drifted" counts runs that already recorded drift; a run that
 drifted once is likely to drift again under further changes. "Longest wait" is
@@ -231,8 +232,10 @@ not.
 deploy script stop and ask. Any error exits 1, so a gate never passes on a
 check that could not finish. A `--task` id that no deployed task or registered
 app serves, and that no run holds, is almost always a typo: the command warns
-about it, and with `--fail-on-runs` exits 1 for it. A task you removed whose
-runs are still draining has runs, so it is checked as usual:
+about it, and with `--fail-on-runs` exits 3 for it when nothing is in flight.
+The other case is a task the deploy is about to add; a script that passes
+such ids can treat 3 as a pass. A task you removed whose runs are still
+draining has runs, so it is checked as usual:
 
 ```bash
 npx runmill preflight --task send-receipt --fail-on-runs && npx wrangler deploy
@@ -305,11 +308,11 @@ Three things put it there:
   read of the app registry for the rest. The timer starts again at one
   minute whenever a task that was not missing on the shard goes missing, so a
   fresh break is noticed quickly once it is fixed. A task the shard itself put
-  back in line within its current interval does not count as newly missing:
-  under a gradual deployment the shard can run code that serves the task
-  while its runs still land on code that does not, and they park again. The
-  timer then keeps doubling rather than starting over, and runs put back in
-  line this way do not spend the queue's rate limit again. If the app
+  back in line does not count as newly missing while any of those runs has
+  yet to run a pass: under a gradual deployment the shard can run code that
+  serves the task while its runs still land on code that does not, and they
+  park again. The timer then keeps doubling rather than starting over, and
+  nothing is announced a second time. If the app
   registry cannot be read, the check changes nothing and tries again at the
   next interval.
 
@@ -326,7 +329,10 @@ parked, and that it resumes when a deploy or an app serves the task again.
 
 Every wake puts the run back in line on its queue. It starts like a newly
 queued run: concurrency limits, the rate limit, and a paused queue all apply,
-and a run woken several ways at once runs once. The pass that resumes the
+and a run woken several ways at once runs once. However many runs a missing
+task left parked, they come back at the queue's configured rate. The dispatch
+that found the task missing does not count against the rate limit: it ran
+none of your code, so the token it took is given back when the run parks. The pass that resumes the
 run sets it back to `running`. A lookup of the app registry that fails while a
 run is due is not taken to mean the task is gone: the pass ends without
 parking, and the queue dispatches the run again after its lease timeout.

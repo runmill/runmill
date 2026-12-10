@@ -408,7 +408,9 @@ Drift without a deploy points at code that is not deterministic between
 steps: a step id built from `Date.now()` or a random value, or a branch that
 depends on the time, randomness, or a read outside a step. A finding's two
 versions are the same only when the run had run on that one version by then;
-look there first.
+look there first. A finding on a run that has been through a deploy always
+names that deploy, however many passes later it appears, so when the deploy
+did not touch the task, suspect the same kind of code.
 
 Drift compares step ids and the order they are reached in, nothing else. A
 deploy that changes what a step does, or which task a `triggerAndWait` starts,

@@ -888,6 +888,31 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE memo ADD COLUMN body_attempt INTEGER`);
     },
   },
+  {
+    to: 25,
+    describe: "rate tokens of runs put back in line for a returning task",
+    up: (sql) => {
+      // A dispatch that finds the run's task missing runs no task code, so it
+      // must not cost the queue a rate token, and the run must pay one when
+      // its task is back and it really starts.
+      //
+      // `token_at` is when the item's current dispatch spent a token, set by
+      // an admission that spent one and cleared by the park that follows. A
+      // park as `pending-version` takes that entry back out of the window.
+      //
+      // `metered` marks an item that parked as `pending-version` and has not
+      // run a pass since. Its next admission from the line spends a token
+      // like a first start. The index serves the read that tells whether any
+      // run of a task this shard put back in line has still to prove the
+      // task is served.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN token_at INTEGER`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN metered INTEGER`);
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
+           WHERE metered = 1`
+      );
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

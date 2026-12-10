@@ -153,6 +153,13 @@ Two things deliberately do not consume the limit:
 - **Recovering a stale lease.** Re-dispatching a run whose Durable Object reset
   continues work that was already admitted.
 
+A start that finds no deployed code for the run's task runs none of your code,
+so it does not count either: the run parks as
+[`pending-version`](/docs/guides/deploy#how-pending-version-runs-recover) and its
+start goes back to the window. The run takes a start like a new run when its
+task is served again, so a backlog that built up behind a missing task comes
+back at the configured rate.
+
 Use the limit for a downstream API quota, and use `concurrency` for how much
 work may be in flight at once. They compose: `concurrency: 1` with
 `rateLimit: { max: 10, per: "1s" }` still runs one at a time.

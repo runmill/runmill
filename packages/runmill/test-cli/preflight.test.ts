@@ -384,14 +384,21 @@ describe("runmill preflight", () => {
     expect((await authed("--fail-on-runs")).code).toBe(0);
   });
 
-  it("warns about a misspelled task id, and fails the gate on it", async () => {
+  it("warns about a task id nothing serves, and stops the gate on it with a code of its own", async () => {
     answer({ ...empty, knownTasks: [] });
     const warned = await authed("--task", "send-reciept");
     expect(warned.code).toBe(0);
     expect(warned.stdout).toContain("no runs in flight for send-reciept");
     expect(warned.stderr).toContain('no deployed task or app serves "send-reciept"');
+    // Not 1: a script that names a task its deploy adds has to be able to
+    // tell this from a check that failed.
     const gated = await authed("--task", "send-reciept", "--fail-on-runs");
-    expect(gated.code).toBe(1);
+    expect(gated.code).toBe(3);
+    // Runs in flight outrank it.
+    answer({ ...parked, knownTasks: ["send-receipt"] });
+    const both = await authed("--task", "send-receipt,send-reciept", "--fail-on-runs");
+    expect(both.code).toBe(2);
+    expect(both.stderr).toContain('no deployed task or app serves "send-reciept"');
     // A known task with no runs passes, as before.
     answer({ ...empty, knownTasks: ["send-receipt"] });
     const fine = await authed("--task", "send-receipt", "--fail-on-runs");

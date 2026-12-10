@@ -21,7 +21,7 @@ npx runmill help                          # usage (also: no args, --help, -h)
 An unknown command prints the usage text and exits with code 1. All errors print
 to stderr with the `runmill:` prefix and exit with code 1. `preflight
 --fail-on-runs` also exits with code 2 when it finds runs in flight, and with
-code 1 for a task id nothing serves.
+code 3 when nothing is in flight but a requested task id is unknown.
 
 ## runmill init
 
@@ -288,7 +288,7 @@ until the last page and adds the pages up, so what it prints, and what
 |---|---|
 | `--task <id>` | Only these tasks. Repeat the flag or pass a comma-separated list |
 | `--json` | Print the merged `PreflightReport` JSON instead of tables |
-| `--fail-on-runs` | Exit with code 2 when any matching run is in flight, or 1 when a `--task` id is unknown |
+| `--fail-on-runs` | Exit with code 2 when any matching run is in flight, or 3 when none is but a `--task` id is unknown |
 
 The first table has one row per task with runs in flight:
 
@@ -305,7 +305,8 @@ The first table has one row per task with runs in flight:
 The second table splits each task's runs by the code version of their latest
 pass, as the run last reported it when it parked, shown as in `runmill runs`:
 the deploy's tag when it set one, otherwise the first 8 characters of the
-version id. `--json` carries full ids. `(not reported)` covers runs still in their first
+version id, or the whole id when it has 12 characters or fewer. `--json`
+carries full ids. `(not reported)` covers runs still in their first
 pass, runs that have not parked since the upgrade that added this check, and
 passes on a Worker with no `CF_VERSION_METADATA` binding.
 
@@ -338,17 +339,19 @@ for the details.
 
 A `--task` id that no deployed task or registered app serves, and that no run
 holds, prints `runmill: no deployed task or app serves "<id>", and it has no
-runs; check the task id` on stderr. It is most likely a typo, so with
-`--fail-on-runs` the command exits 1 rather than pass the gate. A task you
-removed whose runs are still draining has runs, so it is reported as usual.
+runs; check the task id, unless the deploy adds this task` on stderr. It is
+most likely a typo, so with `--fail-on-runs` the command exits 3 rather than
+pass the gate. A script that passes the id of a task its deploy is about to
+add can accept 3. A task you removed whose runs are still draining has runs,
+so it is reported as usual.
 
 A task has drained when the report lists nothing for it, in flight or not
 started. `--fail-on-runs` checks only runs in flight, so it passes while runs
 that have not started are still queued.
 
-Exit codes: 0 on success, 1 on any error, including a page that could not be
-read, and with `--fail-on-runs` for an unknown task id, 2 with `--fail-on-runs`
-when runs are in flight.
+Exit codes: 0 on success, and 1 on any error, including a page that could not
+be read. With `--fail-on-runs`: 2 when runs are in flight, and 3 when none are
+but a `--task` id is unknown.
 
 ## Connection resolution
 

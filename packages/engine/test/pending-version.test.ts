@@ -492,30 +492,97 @@ describe("a split between a shard that serves a task and runs that do not", () =
     }
   });
 
-  it("spends no rate token putting back in line a run that was dispatched before", async () => {
-    const id = `metered-${uniq}`;
+  it("does not take a run that parks again after a long wait in line for a task newly missing", async () => {
+    const id = `late-${uniq}`;
+    const warned: string[] = [];
+    const spy = vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warned.push(args.map(String).join(" "));
+    });
+    try {
+      const runId = await trigger(id, null, "spare");
+      await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+      await until(() => items(id, "spare"), (q) => q.parked === 1, "the marked item");
+      splitDeploy(id);
+      // The check puts the run back in line on a paused queue, where it waits
+      // longer than the two minutes of the rung the check moved to.
+      await queue("spare").pauseQueue();
+      const before = await ladder("spare");
+      await queue("spare").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
+      await until(() => items(id, "spare"), (q) => q.pending === 1, "the run back in line");
+      await queue("spare").advanceClock(3 * FIRST_CHECK);
+      await queue("spare").resumeQueue();
+      await until(() => items(id, "spare"), (q) => q.parked === 1, "the item marked again");
+      // The shard knows it sent this run back, however long ago: the ladder
+      // resumes on its rung and nothing is announced a second time.
+      expect((await ladder("spare")).rung).toBe(1);
+      expect(warned.filter((w) => w.includes(`"${id}"`))).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+});
+
+/** The queue's rate window: when each token still held was spent. */
+async function rateWindow(name: string): Promise<number[]> {
+  return runInDurableObject(ns().get(ns().idFromName(queueDOName(testEnv, name))), async (_instance, state) => {
+    const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'rate_admits'`).toArray()[0];
+    return row === undefined ? [] : (JSON.parse(String(row.value)) as number[]);
+  });
+}
+
+describe("a missing task on a queue with a rate limit", () => {
+  it("gives back the token of a dispatch that found the task missing", async () => {
+    const id = `refund-${uniq}`;
     const runId = await trigger(id, null, "metered");
     await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
     await until(() => items(id, "metered"), (q) => q.parked === 1, "the marked item");
-    // The run's first admission took the hour's only token, so new work waits.
-    const fresh = await trigger("simple", { n: 1 }, "metered");
-    expect(await items("simple", "metered")).toMatchObject({ pending: 1 });
+    // That dispatch ran no task code, so the hour's only token is free again
+    // and the next run takes it.
+    expect(await rateWindow("metered")).toHaveLength(0);
+    const other = await trigger("simple", { n: 1 }, "metered");
+    await waitFor(other, (s) => s.status === "completed", "completed");
+    expect(await rateWindow("metered")).toHaveLength(1);
+  });
 
+  it("paces a run whose task returns like a first start", async () => {
+    const id = `paced-${uniq}`;
+    const runId = await trigger(id, null, "metered");
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id, "metered"), (q) => q.parked === 1, "the marked item");
+    const other = await trigger("simple", { n: 1 }, "metered");
+    await waitFor(other, (s) => s.status === "completed", "completed");
+
+    // The task is back. The check puts the run in line, and with the hour's
+    // token spent it waits there instead of starting.
+    deploy(onePassTask(id));
+    const before = await ladder("metered");
+    await queue("metered").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
+    await until(() => items(id, "metered"), (q) => q.pending === 1, "the run back in line");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await items(id, "metered")).toMatchObject({ pending: 1 });
+    expect(counters[`${id}.body`]).toBeUndefined();
+    // The window frees the token an hour after it was spent.
+    await queue("metered").advanceClock(3_600_000);
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    expect(counters[`${id}.body`]).toBe(1);
+    expect(await rateWindow("metered")).toHaveLength(1);
+  });
+
+  it("costs the rate limit nothing when a run put back in line parks again", async () => {
+    const id = `bounce-${uniq}`;
+    const runId = await trigger(id, null, "metered");
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    await until(() => items(id, "metered"), (q) => q.parked === 1, "the marked item");
     splitDeploy(id);
     const before = await ladder("metered");
     await queue("metered").advanceClock(before.at! - (before.offset + Date.now()) + 1_000);
-    // The requeued run is dispatched again inside the same window and parks
-    // again, without a token: the new run is still the one waiting for one.
+    // The run takes the token, parks again on code without the task, and
+    // gives the token back, so new work is not held up by the round trip.
     await until(() => ladder("metered"), (l) => l.rung === 1 && l.at !== undefined, "the run parked again");
     await until(() => items(id, "metered"), (q) => q.parked === 1, "the item marked again");
-    expect(await items("simple", "metered")).toMatchObject({ pending: 1 });
-    expect((await run(fresh).getState().catch(() => undefined))?.status).toBeUndefined();
-    const window = await runInDurableObject(
-      ns().get(ns().idFromName(queueDOName(testEnv, "metered"))),
-      async (_instance, state) =>
-        JSON.parse(String(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'rate_admits'`).one().value))
-    );
-    expect(window).toHaveLength(1);
+    expect(await rateWindow("metered")).toHaveLength(0);
+    const other = await trigger("simple", { n: 1 }, "metered");
+    await waitFor(other, (s) => s.status === "completed", "completed");
   });
 });
 
