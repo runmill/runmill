@@ -126,8 +126,13 @@ export function formatRefusalEnv(): string | undefined {
  * duplicated effect reaches a site that is supposed to be idempotent.
  *
  * `delay` resolves late, which reorders concurrent work without losing it.
+ *
+ * `delay-after` runs the call on the target at once and holds its response
+ * back. The effect lands on time and the caller learns of it late, which is
+ * the window in which work the call started can finish before the caller
+ * has acted on the reply.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay";
+export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -150,7 +155,7 @@ export interface ChaosConfig {
   rate: number;
   /** Modes the PRNG chooses between. Defaults to `before` and `after`. */
   modes?: ChaosMode[];
-  /** Milliseconds a `delay` fault waits. Defaults to 250. */
+  /** Milliseconds a `delay` or `delay-after` fault waits. Defaults to 250. */
   delayMs?: number;
   /** Restrict faults to these target roles. Unset means every role. */
   roles?: readonly string[];
@@ -331,6 +336,13 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         if (fault.mode === "before") return Promise.reject(transientError(where));
         if (fault.mode === "delay") {
           return sleep(state.config.delayMs ?? 250).then(invoke);
+        }
+        if (fault.mode === "delay-after") {
+          const delayMs = state.config.delayMs ?? 250;
+          return Promise.resolve(invoke()).then(
+            (value) => sleep(delayMs).then(() => value),
+            (err: unknown) => sleep(delayMs).then(() => Promise.reject(err))
+          );
         }
         // Both `after` shapes run the target first, so the effect lands.
         return Promise.resolve(invoke()).then(

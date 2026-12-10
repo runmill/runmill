@@ -816,6 +816,15 @@ function nullableText(value: unknown): string | undefined {
  * record was vacuumed, or the id is simply wrong. A bulk action treats this as
  * a target it cannot act on rather than as a failure.
  */
+/**
+ * True for the error an RPC call raises when the object on the other end runs
+ * code that has no such method, which during a gradual deployment is an older
+ * version of this engine.
+ */
+function isUnimplementedMethodError(err: unknown): boolean {
+  return err instanceof Error && /does not implement|is not a function/.test(err.message);
+}
+
 function isMissingRunError(err: unknown): boolean {
   return (
     err instanceof Error &&
@@ -853,6 +862,33 @@ function isDirectoryToken(tokenId: string): boolean {
   );
 }
 
+/**
+ * True for the token ids the engine mints for a run awaiting a child or a
+ * batch. Only these may be kept for a wait the run has not registered yet:
+ * their entry is created by the run itself, right after a spawn whose reply
+ * can trail the child's own finish.
+ */
+function isEngineWaitToken(tokenId: string): boolean {
+  return tokenId.startsWith("$child:") || tokenId.startsWith("$batch:");
+}
+
+/**
+ * How an engine object completes a run's waitpoint. `keepIfEarly` is set only
+ * by the two engine callers that deliver a child's or a batch's outcome; a
+ * completion that reaches a run through the public API never sets it.
+ */
+interface CompleteWaitpointOptions {
+  keepIfEarly?: boolean;
+}
+
+/**
+ * Most completions a run keeps for waits it has not registered yet. A run
+ * holds one only for the time between a spawn landing and the spawn's reply,
+ * per child in flight, so this is far above anything a healthy run reaches.
+ * Past it the run answers as it did before it kept any: nothing was waiting.
+ */
+const MAX_KEPT_COMPLETIONS = 1_000;
+
 /** Who to notify when this run settles (triggerAndWait). */
 export interface ParentRef {
   env: string;
@@ -880,15 +916,28 @@ interface RunStubApi {
     batchSettle?: boolean;
     createdAt?: number;
     dequeuedAt?: number;
+    lease?: number;
   }): Promise<RunSnapshot>;
-  resume(): Promise<void>;
+  resume(args?: { lease?: number }): Promise<void>;
   /**
-   * Read the run. The queue uses this once per lease, and only when a lease it
-   * has no acknowledgement for is overdue, to tell a lost dispatch from a run
-   * that is simply taking its time.
+   * Whether the dispatch the queue leased at `lease` reached a pass. The
+   * queue asks once per lease, and only when a lease it has no
+   * acknowledgement for is overdue, to tell a lost dispatch from a run that
+   * is simply taking its time. Throws the missing-run error for an object
+   * that holds no run.
+   */
+  checkDispatch(args: { lease: number }): Promise<boolean>;
+  /**
+   * Read the run. The lost-dispatch sweep falls back to it for a run object
+   * on code that predates `checkDispatch`, where existence is all it can
+   * learn.
    */
   getState(): Promise<RunSnapshot>;
-  completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
+  completeWaitpoint(
+    tokenId: string,
+    resultJson: string,
+    completeOpts?: CompleteWaitpointOptions
+  ): Promise<boolean>;
   recordChildren(args: {
     env: string;
     runId: RunId;
@@ -2101,11 +2150,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       createdAt?: number;
       /** Time the queue shard admitted the run, before this call. */
       dequeuedAt?: number;
+      /**
+       * The queue's lease stamp for this dispatch, recorded when a pass opens
+       * for it so the queue can ask whether it landed (see `checkDispatch`).
+       */
+      lease?: number;
     }): Promise<RunSnapshot> {
       this.#ensure();
       this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
       this.#assertRole("run", "start");
-      if (this.#loadRun()) return this.getState(); // idempotent start
+      const existing = this.#loadRun();
+      if (existing) {
+        // Idempotent: the first start to land wins. A start whose row landed
+        // and whose pass never ran (the object reset in between, or the
+        // reply was lost and the retry arrived first) has nothing else that
+        // would run that pass, so a repeat runs it. A pass already in flight
+        // turns this one away in `#replayPass`, so a start that is merely
+        // slow is not run twice.
+        if (
+          !isTerminalStatus(existing.status) &&
+          existing.status !== "pending-version" &&
+          metaGet(this.#sql, "pass_count") === undefined
+        ) {
+          await this.#replayPass({ lease: startOpts.lease });
+        }
+        return this.getState();
+      }
       if (startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset) {
         this.#clockOffset = startOpts.clockOffset;
         metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
@@ -2161,7 +2231,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#driveDuties();
         return this.getState();
       }
-      await this.#replayPass();
+      // A repeat of this start that arrived while the index write was out
+      // has run the first pass already (see above), and a second one here
+      // would only replay it.
+      if (metaGet(this.#sql, "pass_count") !== undefined) return this.getState();
+      await this.#replayPass({ lease: startOpts.lease });
       return this.getState();
     }
 
@@ -2232,16 +2306,52 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Resume a parked run after its queue grants a slot. */
-    async resume(): Promise<void> {
+    async resume(args?: { lease?: number }): Promise<void> {
       this.#assertRole("run", "resume");
       this.#ensure();
       // The queue reached this run, so whatever the run's own resume retry was
       // waiting for has happened and its backoff starts over.
       this.#clearResumeRetry();
-      await this.#replayPass();
+      await this.#replayPass({ lease: args?.lease });
     }
 
-    async completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean> {
+    /**
+     * Answer the queue's lost-dispatch sweep: did the dispatch it leased at
+     * `lease` reach a pass?
+     *
+     * Existence alone cannot say. A run the queue starts fresh exists only
+     * once its start landed, but a run that is resumed into a lane it waited
+     * for existed all along, and a start whose row landed may still not have
+     * run its pass. So each dispatch carries the queue's lease stamp, a pass
+     * that opens for it writes the stamp down (`#noteDispatch`), and this
+     * compares. A pass in flight answers yes whatever it was started by: the
+     * resume it would be sent is one `#replayPass` turns away. So does a run
+     * that has settled, which has nothing left to dispatch.
+     */
+    async checkDispatch(args: { lease: number }): Promise<boolean> {
+      this.#ensure();
+      const run = this.#loadRun();
+      if (!run) throw new EngineError("run not started");
+      this.#assertRole("run", "checkDispatch");
+      if (isTerminalStatus(run.status)) return true;
+      if (this.#localPass || this.#activeSession()) return true;
+      const noted = metaGet(this.#sql, "dispatch_lease");
+      return noted !== undefined && Number(noted) >= args.lease;
+    }
+
+    /** Record that a pass opened for the dispatch leased at `lease`. */
+    #noteDispatch(lease: number | undefined): void {
+      if (lease === undefined) return;
+      const noted = metaGet(this.#sql, "dispatch_lease");
+      if (noted !== undefined && Number(noted) >= lease) return;
+      metaSet(this.#sql, "dispatch_lease", String(lease));
+    }
+
+    async completeWaitpoint(
+      tokenId: string,
+      resultJson: string,
+      completeOpts?: CompleteWaitpointOptions
+    ): Promise<boolean> {
       this.#assertRole("run", "completeWaitpoint");
       this.#ensure();
       // A canceled run keeps its pending waitpoint rows. Completing one must
@@ -2249,7 +2359,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#loadRun()?.status === "canceled") return false;
       const store = new SqliteMemoStore(this.#sql);
       const ok = completeToken(store, tokenId, resultJson);
-      if (!ok) return false;
+      if (!ok) {
+        return completeOpts?.keepIfEarly === true && this.#keepCompletion(store, tokenId, resultJson);
+      }
+      // A copy kept before the entry existed is spent by this one.
+      this.#dropKeptCompletion(tokenId);
       // A pass resident on this wait takes the completion where it stands.
       const key = store.all().find((e) => e.kind === "token" && e.tokenId === tokenId)?.key;
       if (key !== undefined && this.#resolveWaiters(key, { state: "completed", result: resultJson })) {
@@ -2261,6 +2375,81 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (this.#activeSession()) return true;
       await this.#wake();
       return true;
+    }
+
+    /**
+     * Keep a child's or a batch's completion that arrived before this run
+     * wrote the waitpoint entry it is addressed to, and answer that it was
+     * accepted.
+     *
+     * The entry is written by the pass that spawned the child, once the spawn
+     * returns, and the spawn's reply can trail the child: the queue starts
+     * the child inside `enqueueMany` and goes on to other work before it
+     * answers. A child that finishes in that gap used to be told nothing was
+     * waiting, which its notify duty takes as discharged, and the parent then
+     * parked on a token nobody would ever complete. Keeping the completion
+     * here closes that gap from this side: the pass that parks on the token
+     * applies it (see `#registerParkedToken`), so the order of operations,
+     * the child, and its duty are all unchanged.
+     *
+     * Kept only for an engine-owned token, only by a run that has not
+     * finished, and only while no entry exists: an entry that already settled
+     * means this is a repeat, and a repeat is answered false as it always
+     * was. A second copy of a kept completion is answered true and changes
+     * nothing, so the first result wins.
+     */
+    #keepCompletion(store: SqliteMemoStore, tokenId: string, resultJson: string): boolean {
+      if (!isEngineWaitToken(tokenId)) return false;
+      const run = this.#loadRun();
+      if (!run || isTerminalStatus(run.status)) return false;
+      if (store.all().some((e) => e.kind === "token" && e.tokenId === tokenId)) return false;
+      if (this.#keptCompletion(tokenId) !== undefined) return true;
+      const kept = Number(
+        this.#sql.exec(`SELECT COUNT(*) AS n FROM kept_completion`).toArray()[0]?.n ?? 0
+      );
+      if (kept >= MAX_KEPT_COMPLETIONS) {
+        console.warn(
+          `[runmill] run ${run.id}: already keeps ${kept} completions for waits it has not ` +
+            `registered; "${tokenId}" is refused`
+        );
+        return false;
+      }
+      this.#sql.exec(
+        `INSERT OR IGNORE INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
+        tokenId,
+        resultJson,
+        this.#now()
+      );
+      return true;
+    }
+
+    /** A completion this run kept for `tokenId`, shaped as an early one. */
+    #keptCompletion(tokenId: string): { tokenId: string; result: string; kept: true } | undefined {
+      const row = this.#sql
+        .exec(`SELECT result FROM kept_completion WHERE token_id = ?`, tokenId)
+        .toArray()[0] as { result: string } | undefined;
+      return row === undefined ? undefined : { tokenId, result: String(row.result), kept: true };
+    }
+
+    #dropKeptCompletion(tokenId: string): void {
+      this.#sql.exec(`DELETE FROM kept_completion WHERE token_id = ?`, tokenId);
+    }
+
+    /**
+     * Apply a completion that was there before the run parked on its token:
+     * one a token object buffered, one a batch handed back when asked, or one
+     * this run kept. Reports whether it settled the entry. Only a batch
+     * completion this run collected for itself leaves the batch still
+     * believing it owes a wake, and only the run that consumed the entry can
+     * say so; a kept one was already accepted when it arrived.
+     */
+    async #applyEarly(early: { tokenId: string; result: string; kept?: true }): Promise<boolean> {
+      const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
+      if (isEngineWaitToken(early.tokenId)) this.#dropKeptCompletion(early.tokenId);
+      if (taken && early.kept !== true && early.tokenId.startsWith("$batch:")) {
+        await this.#ackBatchWake(early.tokenId);
+      }
+      return taken;
     }
 
     async getState(): Promise<RunSnapshot> {
@@ -2734,7 +2923,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // call is a read. Either answer discharges the duty.
         await retryDOCall(() => {
           const stub = this.#stubFor(runDOName(parent.env, parent.runId)) as RunStubApi;
-          return stub.completeWaitpoint(parent.token, superjson.stringify(result));
+          return stub.completeWaitpoint(parent.token, superjson.stringify(result), {
+            keepIfEarly: true,
+          });
         });
         return true;
       } catch (err) {
@@ -2973,6 +3164,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // put the item back in "pending" and dispatch will `resume()` the run
         // when a lane slot frees, so this path must NOT retry: it would spin
         // against a full queue and race the dispatch that is already coming.
+        // The item stays in line because `release` never parks a pending
+        // item, and a resume that is lost on its way here is caught by the
+        // queue's lost-dispatch sweep (see `checkDispatch`).
         if (!granted) {
           this.#clearResumeRetry();
           return; // surfaced as queued-mid-run; queue will resume()
@@ -3424,6 +3618,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             this.#now()
           );
           if (fields.duties !== undefined) this.#recordDuties(fields.duties);
+          // A settled run parks on nothing again, so nothing it kept can
+          // still be applied.
+          this.#sql.exec(`DELETE FROM kept_completion`);
         }
       });
       this.#broadcast({
@@ -3917,7 +4114,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.#driveDuties();
     }
 
-    async #replayPass(opts: { requested?: boolean } = {}): Promise<void> {
+    async #replayPass(opts: { requested?: boolean; lease?: number } = {}): Promise<void> {
       const run = this.#loadRun();
       if (!run) return;
       if (isTerminalStatus(run.status)) {
@@ -3952,7 +4149,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return;
         }
         await this.#leavePendingVersion(run);
-        await this.#remotePass(run, route, opts.requested === true);
+        await this.#remotePass(run, route, opts.requested === true, opts.lease);
         return;
       }
       await this.#leavePendingVersion(run);
@@ -3968,8 +4165,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // mid-pass is applied to the memo already, and the pass it asked for
         // starts when this one yields. A queue re-kick asks for nothing.
         if (opts.requested) this.#rewakeRequested = true;
+        this.#noteDispatch(opts.lease);
         return;
       }
+      this.#noteDispatch(opts.lease);
       this.#localPass = true;
       const abort = new AbortController();
       this.#passAbort = abort;
@@ -4554,7 +4753,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#update({ status, runAttempts: outcome.runAttempts });
           // Register a user-keyed token on every pass so `wait.complete(id)`
           // can find the parked run after a reset.
-          let early: { tokenId: string; result: string } | undefined;
+          let early: { tokenId: string; result: string; kept?: true } | undefined;
           // A completion that landed while this pass was still running could
           // not start a pass of its own, so the run owes it one now.
           let alreadyDone = false;
@@ -4600,14 +4799,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // Applied to the memo here rather than through `completeWaitpoint`,
             // whose wake would be refused while this pass is still yielding.
             // The pass it owes starts once this one returns.
-            const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
-            if (taken) alreadyDone = true;
-            // Only a batch completion this run collected for itself leaves the
-            // batch still believing it owes a wake, and only the run that
-            // consumed the entry can say so.
-            if (taken && early.tokenId.startsWith("$batch:")) {
-              await this.#ackBatchWake(early.tokenId);
-            }
+            if (await this.#applyEarly(early)) alreadyDone = true;
           }
           return alreadyDone;
         }
@@ -4625,7 +4817,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #registerParkedToken(
       run: RunRow,
       entry: MemoEntry
-    ): Promise<{ tokenId: string; result: string } | undefined> {
+    ): Promise<{ tokenId: string; result: string; kept?: true } | undefined> {
       const who = this.#who();
       const tokenId = entry.tokenId;
       if (!tokenId) return undefined;
@@ -4659,6 +4851,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           });
         }
         return early;
+      }
+      // A child or batch that finished before this run wrote the entry left
+      // its completion here (see `#keepCompletion`).
+      if (isEngineWaitToken(tokenId)) {
+        const kept = this.#keptCompletion(tokenId);
+        if (kept !== undefined) return kept;
       }
       if (tokenId.startsWith("$batch:")) return this.#pullBatchCompletion(tokenId);
       return undefined;
@@ -4857,12 +5055,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Dispatch one pass to the app that serves this run's task. */
-    async #remotePass(run: RunRow, route: AppTaskRoute, requested: boolean): Promise<void> {
+    async #remotePass(
+      run: RunRow,
+      route: AppTaskRoute,
+      requested: boolean,
+      lease?: number
+    ): Promise<void> {
       if (this.#activeSession()) {
         if (requested) this.#rewakeRequested = true;
+        this.#noteDispatch(lease);
         return;
       }
       const who = this.#who();
+      this.#noteDispatch(lease);
       const { pass, attempt } = this.#openPass(run);
       const ticket = newTicket();
       const now = this.#now();
@@ -5131,8 +5336,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (entry !== undefined && entry.status === "pending" && entry.kind === "token") {
             const early = await this.#registerParkedToken(run, entry);
             if (early) {
-              const taken = completeToken(new SqliteMemoStore(this.#sql), early.tokenId, early.result);
-              if (taken && early.tokenId.startsWith("$batch:")) await this.#ackBatchWake(early.tokenId);
+              await this.#applyEarly(early);
               this.#resolveWaiters(entry.key, { state: "completed", result: early.result });
             }
           }
@@ -5713,8 +5917,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async renew(runId: RunId): Promise<void> {
       this.#assertRole("queue", "renew");
       this.#ensure();
+      // Only a pass that is running renews, so a renewal acknowledges the
+      // dispatch that started it, as a park or a slot request does.
       this.#sql.exec(
-        `UPDATE queue_item SET leased_at = ? WHERE run_id = ? AND state = 'executing'`,
+        `UPDATE queue_item SET leased_at = ?, dispatch_ack = 1 WHERE run_id = ? AND state = 'executing'`,
         this.#now(),
         runId
       );
@@ -6163,6 +6369,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * one ran on and whether it drifted. It is kept on the item for
      * `queuePreflight`. An engine from before storage v24 sends none, and the
      * item keeps whatever it held.
+     *
+     * An item waiting for admission (`pending`) is never parked here. Only
+     * the run's own `acquire` puts an item there, after the park this release
+     * describes, so a release that finds one is a late copy of an earlier
+     * park: the run sends each release inside a retry, and a copy whose first
+     * attempt landed and whose reply was lost arrives again. Parking the item
+     * then would take a run that already consumed its wake out of line with
+     * nothing left to bring it back. An executing item parks, and so does a
+     * parked one: a run re-kicked by the parked sweep runs its pass without
+     * leaving `parked`, and a `pending-version` run releases again until a
+     * queue confirms the mark.
      */
     async release(
       runId: RunId,
@@ -6172,9 +6389,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#ensure();
-      const tracked = this.#loadItem(runId) !== undefined;
-      if (tracked) this.#park(runId, resumeAt, pendingVersion === true, pass);
+      const item = this.#loadItem(runId);
+      const tracked = item !== undefined;
+      if (item !== undefined && item.state !== "pending") {
+        this.#park(runId, resumeAt, pendingVersion === true, pass);
+      }
       await this.#dispatch();
+      // A `pending-version` release that found the item in line is confirmed
+      // as well: the line dispatches the run, which is all the mark is for.
       return { tracked, pendingVersion: tracked && pendingVersion === true };
     }
 
@@ -6761,7 +6983,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Either transition is proof that the run object exists, because only the
      * run itself asks for its slot back, so both acknowledge the dispatch. A
      * run that parks and resumes therefore never costs the lost-dispatch scan
-     * a single read, however long it lives.
+     * a single read, however long it lives. A run that is denied and waits in
+     * line is acknowledged here too, and its admission clears that again:
+     * the resume admission sends is a dispatch of its own.
      */
     #setState(runId: RunId, state: Exclude<QueueRow["state"], "parked">): void {
       this.#sql.exec(
@@ -6973,12 +7197,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * set once this queue has evidence the run object exists, and until then
      * the item is a candidate.
      *
-     * The evidence is cheap and it is collected at most once per run. A run
-     * that reports in on its own, by parking or by asking for its slot back,
-     * sets the flag without any call at all. Only a run that is still holding
-     * its lease `#lostDispatchMs` later, and has never reported in, is read,
-     * and that read either finds the run (set the flag, never look again) or
-     * finds nothing (the dispatch was lost, start it).
+     * The evidence is cheap and it is collected at most once per dispatch. A
+     * run that reports in on its own, by parking, by asking for its slot
+     * back, or by renewing its lease, sets the flag without any call at all.
+     * Only a run that is still holding its lease `#lostDispatchMs` later, and
+     * has not reported in since it was admitted, is read. The read asks the
+     * run whether a pass opened for this dispatch (`checkDispatch`), because
+     * existence is not enough: a run admitted from the line after its wake
+     * was denied existed all along, and its resume can be lost like a start.
+     * The answer either finds the pass (set the flag, never look again),
+     * finds the run without one (resume it), or finds nothing (start it).
      *
      * Two properties matter and both are load bearing:
      *
@@ -6998,7 +7226,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<void> {
       const overdue = this.#sql
         .exec(
-          `SELECT run_id FROM queue_item
+          `SELECT run_id, leased_at FROM queue_item
              WHERE state = 'executing' AND dispatch_ack = 0
                AND leased_at IS NOT NULL AND leased_at + ? <= ?
              ORDER BY leased_at ASC LIMIT ?`,
@@ -7007,37 +7235,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           LOST_DISPATCH_SWEEP_LIMIT
         )
         .toArray()
-        .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
+        .map((raw) => {
+          const r = raw as Record<string, unknown>;
+          return { runId: String(r.run_id) as RunId, lease: Number(r.leased_at) };
+        });
       if (overdue.length === 0) return;
-      for (const runId of overdue) {
+      for (const { runId, lease } of overdue) {
         const row = this.#loadItem(runId);
         // The item settled while this pass was running. Nothing to rescue.
         if (!row || row.state !== "executing") continue;
-        let exists = true;
-        try {
-          await retryDOCall(() =>
-            (this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi).getState()
-          );
-        } catch (err) {
-          if (!isMissingRunError(err)) {
-            // The read failed for some other reason, so this tells us nothing
-            // about whether the run is there. Leave the lease unacknowledged
-            // and try again next pass rather than guessing, and above all do
-            // not throw: this sweep runs inside the dispatch pass, and a throw
-            // here would take the admissions and the alarm re-arm with it, so
-            // one unreadable run would stop the whole queue.
-            console.warn(
-              `[runmill] queue ${this.#who().key}: could not read ${runId} to check its dispatch`,
-              err
-            );
-            continue;
-          }
-          exists = false;
-        }
-        if (exists) {
+        const landed = await this.#readDispatch(runId, lease);
+        if (landed === undefined) continue;
+        if (landed === true) {
           // The dispatch landed. Record it so this run is never read again,
           // and leave it to the lease timeout if it later goes quiet.
           this.#ackDispatch(runId);
+          continue;
+        }
+        if (landed === "idle") {
+          // The run exists and no pass opened for this dispatch: a resume
+          // that never arrived, or a start whose row landed without its
+          // pass. Either way the run needs a pass, which `resume` runs and
+          // which a pass already in flight turns away. The lease is
+          // refreshed so a second loss is caught one interval later.
+          this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+          console.warn(
+            `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
+          );
+          const kick = retryDOCall(async () => {
+            const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+            await stub.resume({ lease: now });
+          });
+          this.ctx.waitUntil(
+            kick.catch((err) =>
+              console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
+            )
+          );
           continue;
         }
         // No object holds this run, so the dispatch was lost between this
@@ -7051,13 +7284,57 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start(this.#startArgs(runId, row, now));
+          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
             console.error(`[runmill] queue ${this.#who().key}: rescue of ${runId} failed`, err)
           )
         );
+      }
+    }
+
+    /**
+     * Ask a run whether the dispatch leased at `lease` reached a pass: true
+     * when it did, `"idle"` when the run exists and no pass opened for it,
+     * `"missing"` when no object holds the run, and undefined when the
+     * answer could not be had.
+     *
+     * A run object on code from before `checkDispatch` (a gradual deployment)
+     * cannot answer the question, so the read falls back to the existence
+     * check that came before it, which is all such a run can prove.
+     *
+     * Never throws: this runs inside the dispatch pass, and a throw here
+     * would take the admissions and the alarm re-arm with it, so one
+     * unreadable run would stop the whole queue.
+     */
+    async #readDispatch(
+      runId: RunId,
+      lease: number
+    ): Promise<true | "idle" | "missing" | undefined> {
+      const stub = () => this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
+      const unreadable = (err: unknown): undefined => {
+        // The read failed for some other reason, so this tells us nothing
+        // about whether the run is there. Leave the lease unacknowledged and
+        // try again next pass rather than guessing.
+        console.warn(
+          `[runmill] queue ${this.#who().key}: could not read ${runId} to check its dispatch`,
+          err
+        );
+        return undefined;
+      };
+      try {
+        return (await retryDOCall(() => stub().checkDispatch({ lease }))) ? true : "idle";
+      } catch (err) {
+        if (isMissingRunError(err)) return "missing";
+        if (!isUnimplementedMethodError(err)) return unreadable(err);
+      }
+      try {
+        await retryDOCall(() => stub().getState());
+        return true;
+      } catch (err) {
+        if (isMissingRunError(err)) return "missing";
+        return unreadable(err);
       }
     }
 
@@ -7095,9 +7372,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // a dispatch that finds the task missing can return it. `metered`
         // stays too until then: only a park that is not `pending-version`
         // proves the task is served.
+        //
+        // Every admission is a dispatch the lost-dispatch sweep watches until
+        // the run proves a pass opened for it, a resume as much as a first
+        // start: a run that waited in line after its wake was denied had
+        // acknowledged its earlier dispatch, and that acknowledgement says
+        // nothing about this one.
         this.#sql.exec(
           `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL,
-               token_at = ? WHERE run_id = ?`,
+               token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
           now,
           rate && spent ? now : null,
           runId
@@ -7105,8 +7388,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Create a stub for each attempt because a reset invalidates the old stub.
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          if (row.started) return stub.resume();
-          await stub.start(this.#startArgs(runId, row, now));
+          if (row.started) return stub.resume({ lease: now });
+          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
         });
         this.ctx.waitUntil(
           kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
@@ -7137,8 +7420,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start(this.#startArgs(runId, row, now));
-          await stub.resume();
+          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
+          await stub.resume({ lease: now });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -9710,7 +9993,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         delivered = await retryDOCall(() => {
           const stub = this.#stubFor(runDOName(parentEnv, meta.parentRunId!)) as RunStubApi;
-          return stub.completeWaitpoint(meta.parentToken!, superjson.stringify(totals));
+          return stub.completeWaitpoint(meta.parentToken!, superjson.stringify(totals), {
+            keepIfEarly: true,
+          });
         });
       } catch (err) {
         console.error(`[runmill] batch ${meta.batchId}: parent wake failed`, err);

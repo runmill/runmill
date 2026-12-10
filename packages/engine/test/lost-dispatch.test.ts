@@ -20,15 +20,17 @@
  * meaningful: a run recovered in a couple of seconds cannot have been recovered
  * by the sweep, because the sweep could not have run yet.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   chaosFaults,
   chaosMethodCounts,
+  newRunId,
   queueDOName,
   runDOName,
   setChaosInjector,
+  tokenDOName,
   type QueueStats,
   type RunId,
   type RunSnapshot,
@@ -57,6 +59,11 @@ interface QueueStub {
 
 interface RunStub {
   getState(): Promise<RunSnapshot>;
+  start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+}
+
+interface TokenStub {
+  completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
 }
 
 let uniq = 0;
@@ -182,7 +189,7 @@ describe("a rescue read that fails for some other reason", () => {
     setChaosInjector(testEnv, {
       seed: 5,
       rate: 1,
-      methods: ["start", "getState"],
+      methods: ["start", "checkDispatch"],
       modes: ["before"],
       // Three attempts at the lost dispatch, then three at the first rescue
       // read. Everything after this is clean.
@@ -259,6 +266,7 @@ describe("a queue whose dispatches are landing", () => {
     // by now. The queue is woken again to be sure it had the chance.
     await sleep(RESCUE_MS * 2);
     await q.stats();
+    expect(chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0).toBe(0);
     expect(chaosMethodCounts(testEnv)["run.getState"] ?? 0).toBe(0);
     expect(chaosFaults(testEnv)).toHaveLength(0);
   });
@@ -282,7 +290,7 @@ describe("a queue whose dispatches are landing", () => {
     await waitFor(
       async () => {
         await q.stats();
-        return chaosMethodCounts(testEnv)["run.getState"] ?? 0;
+        return chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0;
       },
       (n) => n >= 1,
       LEASE_MS - 2_000
@@ -290,18 +298,120 @@ describe("a queue whose dispatches are landing", () => {
 
     // From here the lease is acknowledged, so the run is left alone however
     // long it takes. Several rescue intervals pass and the count does not move.
-    const after = chaosMethodCounts(testEnv)["run.getState"] ?? 0;
+    const after = chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0;
     for (let i = 0; i < 3; i++) {
       await sleep(RESCUE_MS);
       await q.stats();
     }
-    expect(chaosMethodCounts(testEnv)["run.getState"] ?? 0).toBe(after);
+    expect(chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0).toBe(after);
     expect(after).toBe(1);
+    // The question is answered by the run, never by a full read of it.
+    expect(chaosMethodCounts(testEnv)["run.getState"] ?? 0).toBe(0);
 
     slotHold.release?.();
     await waitFor(
       async () => await q.stats(),
       (s) => s.executing === 0 && s.pending === 0
     );
+  });
+});
+
+describe("a resume admitted from the line that never lands", () => {
+  /**
+   * A run woken while its lane is full waits in line, and the queue resumes
+   * it when a slot frees. That resume is a dispatch like a first start, and
+   * it can be lost the same way. The run had already acknowledged its earlier
+   * dispatch while it waited, so the queue used to see nothing wrong and only
+   * the lease timeout brought the run back.
+   */
+  it("is rescued in seconds rather than at the lease timeout", { timeout: 60_000 }, async () => {
+    const q = queue("solo");
+    const token = `tok-${testEnv}`;
+    const { runId: gateId } = await q.enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "gate",
+      payload: payload({ token }),
+    });
+    await waitFor(
+      async () => (await runStub(gateId).getState().catch(() => undefined))?.status,
+      (s) => s === "waiting"
+    );
+    // Fill the single slot, then wake the gate into the full lane.
+    const holdsBefore = counters["hold-slot.runs"] ?? 0;
+    await q.enqueue({ env: testEnv, queue: "solo", taskId: "hold-slot", payload: payload(null) });
+    await waitFor(async () => counters["hold-slot.runs"] ?? 0, (n) => n > holdsBefore);
+    expect(
+      await stub<TokenStub>(tokenDOName(testEnv, token)).completeTokenById({
+        env: testEnv,
+        key: token,
+        resultJson: payload({ ok: true }),
+      })
+    ).toBe(true);
+    await waitFor(async () => await q.stats(), (s) => s.pending === 1 && s.executing === 1);
+
+    // Every attempt of the resume the next admission sends is lost.
+    setChaosInjector(testEnv, {
+      seed: 6,
+      rate: 1,
+      methods: ["resume"],
+      targets: [runDOName(testEnv, gateId)],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+    const freedAt = Date.now();
+    slotHold.release?.();
+    const done = await waitFor(
+      async () => await runStub(gateId).getState(),
+      (s) => s.status === "completed",
+      LEASE_MS + 10_000
+    );
+    const elapsed = Date.now() - freedAt;
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["resume", "resume", "resume"]);
+    expect(done.output).toBe(payload(`gated:${token}`));
+    // Back well before the stale-lease sweep could have run (a full lease
+    // after the admission), so the rescue did it.
+    expect(elapsed).toBeLessThan(LEASE_MS / 2);
+    expect(elapsed).toBeGreaterThanOrEqual(RESCUE_MS);
+    await waitFor(
+      async () => await q.stats(),
+      (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
+    );
+  });
+});
+
+describe("a start whose run row landed without its first pass", () => {
+  /**
+   * `start` writes the run row, then reaches the index, then runs the first
+   * pass. An object that resets in between keeps the row and never ran the
+   * pass. A repeat of the start used to see the row and return, leaving the
+   * run with nothing that would ever run it.
+   */
+  it("runs that pass on a repeat", { timeout: 30_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const runId = newRunId();
+    const args = { env: testEnv, runId, taskId: "gate", payload: payload({ token }) };
+    await runStub(runId).start(args);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "waiting");
+    // Put the object back where the reset left it: the row, and nothing a
+    // pass wrote.
+    await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`DELETE FROM memo`);
+      sql.exec(`DELETE FROM run_attempt`);
+      sql.exec(`DELETE FROM _rm_meta WHERE key = 'pass_count'`);
+      sql.exec(`UPDATE run SET status = 'running', started_at = NULL`);
+    });
+
+    await runStub(runId).start(args);
+    const snapshot = await waitFor(
+      async () => await runStub(runId).getState(),
+      (s) => s.status === "waiting"
+    );
+    expect(snapshot.steps.map((s) => s.tokenId)).toEqual([token]);
+
+    // A repeat once a pass has opened is the idempotent start it always was.
+    await runStub(runId).start(args);
+    expect((await runStub(runId).getState()).steps).toHaveLength(1);
   });
 });
