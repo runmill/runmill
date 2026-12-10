@@ -38,7 +38,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Waitpoint directory rows per environment | newest 2,000 kept | Older rows drop, so `GET /api/waitpoints` lists the newest tokens rather than all of them. Registration is best effort, and completing a token by id never depends on the directory |
 | Alert delivery attempts | 1 inline plus 8 outbox retries | Backoff starts at 30 seconds, doubles, caps at 1 hour, then the delivery is recorded as given up |
 | Alert activity rows per environment | newest 500 kept on the hub | Older delivery rows drop. `GET /api/alerts/activity` returns 100 by default and never more than 500, whatever `limit` asks for |
-| Queue depth samples per queue shard | newest 288 kept in a ring buffer | Oldest samples drop. Samples land on a 60 second grid and only on passes the shard already runs, so a busy shard holds about five hours and a quiet one holds far more |
+| Queue depth samples per queue shard | newest 288 kept in a ring buffer | Oldest samples drop. Samples land on a 60 second grid and only on passes the shard already runs, so a busy shard holds about five hours and a quiet one holds far more. A shard with 1,000 or more items waiting counts them exactly once per sample minute and then at most once per that many milliseconds (once every 10 seconds at 10,000 waiting), so inside a minute a sample can trail the backlog's peak |
 | Duration samples per task in `metrics.runs` | 1,000 merged, 40 per task per index shard, 200 per index shard | Percentiles come from the newest samples and `truncated` reports `true`. Status counts stay exact |
 | Members per batch | none | A batch has no size limit. The practical ceiling is the batch object's own storage, below |
 | Targets per bulk action | none | An action has no size limit either. A filter action is unbounded; only the request body that carries a selection is capped, below |
@@ -49,7 +49,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Batch outcomes or bulk targets per page | 100 by default, 1,000 maximum | `GET /api/batches/:id/outcomes` and `GET /api/bulk/:id` page by ordinal; the response carries a `cursor` until the last page |
 | Span rows per run | newest 20,000 kept, configurable via `trace.keep` | Older rows drop silently and the trace reports `truncated: true` |
 | Trace log lines per request | 500 by default | `GET /api/runs/:id/trace` and `runs.trace` take a `logs` option to ask for fewer or more, bounded by the run's own retained lines |
-| Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume |
+| Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume. Lowering `shards` or changing `bucketMs` on a deployment with runs hides older rows from listings; see [Changing the index layout](/docs/reference/sdk/runmill#changing-the-index-layout) |
 
 A run keeps one span row per step execution, wait, and child run, up to
 `trace.keep`, which defaults to 20,000. Past that the oldest rows drop and the
@@ -188,13 +188,20 @@ operator with the dashboard open while the system is busy.
 Across 1,125 reads under load there were no failures of any kind: no 5xx, no
 subrequest-limit errors, no overloaded Durable Objects.
 
-Two things are worth reading off this table. **Naming a task makes a listing
-about three times faster** (344 ms against 1,010 ms), because the filter reaches
-fewer index rows, so filter your listings when you can. And **widening `limit`
-from 100 to 5,000 costs less than a third more** (1,337 ms against 1,010 ms),
+Two things are worth reading off this table. **Naming a task made a listing
+about three times faster** (344 ms against 1,010 ms). And **widening `limit`
+from 100 to 5,000 cost less than a third more** (1,337 ms against 1,010 ms),
 because the cost is dominated by the fan-out across index shards for the window
 rather than by the rows returned. Narrow the *window* to make a listing faster,
 not the limit.
+
+These figures predate storage v26. Before it, each index shard read every row
+in the window and sorted them for every listing, which is why a filter that
+reached fewer rows helped so much. Since v26 a shard reads newest first through
+an index on `updated_at` and stops once it has `limit` matching rows, so an
+unfiltered listing reads about `limit` rows per shard, and a filter reads
+further back only as far as it must to find its matches. The fan-out across
+bucket-shard targets is unchanged, and it still sets the floor.
 
 `GET /api/queues` costs about the same as a wide listing because it fans out to
 every shard of every queue, so poll it on a timer measured in seconds rather

@@ -452,7 +452,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
-| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
 | `pendingVersion` | `{ firstCheck?: DurationInput; maxCheck?: DurationInput }` | `{ firstCheck: "1m", maxCheck: "1h" }` | How often a queue shard holding `pending-version` runs checks whether their task is back. The first check comes `firstCheck` after a task's first run parks on the shard, and the interval doubles up to `maxCheck`, where it stays for as long as such runs remain. A duration shorter than 1ms throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
 | `versionBinding` | `string` | `"CF_VERSION_METADATA"` | Name of the Worker's version metadata binding, which each pass reads to record the code version it ran on. Set it when your Wrangler config already binds version metadata under another name; a Worker can have only one. See [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs). |
@@ -465,6 +465,26 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `trace` | `{ keep?: number }` | `{ keep: 20_000 }` | Newest span rows each run keeps; older rows drop as new ones arrive and the trace reports `truncated: true`. A `keep` that is not a whole number of at least 1 throws `EngineError`. |
 | `batch` | `{ appendChunk?: number; createChunk?: number }` | `{ appendChunk: 1_000, createChunk: 100 }` | Batch pacing. Neither number caps how many members a batch may hold; both decide how the work is spread out. `appendChunk` is the members one append RPC carries, and the SDK splits a larger list itself. `createChunk` is the members one alarm tick enqueues. A value that is not a whole number of at least 1 throws `EngineError`. |
 | `bulk` | `{ resolveSlice?: number; actChunk?: number }` | `{ resolveSlice: 8, actChunk: 100 }` | Bulk action pacing. Neither number caps how many runs an action may cover. `resolveSlice` is the index bucket-shard targets one resolve tick scans, so a wider filter costs more ticks rather than a bigger tick. `actChunk` is the targets one tick cancels or replays. A value that is not a whole number of at least 1 throws `EngineError`. |
+
+### Changing the index layout
+
+Each run's index row lives in the index object named by its time bucket and
+its shard, both computed from the layout in force when the row was written.
+Readers compute the same names from the layout in force when they read, so
+rows written under another layout are only found where the two agree:
+
+- **Raising `shards`** keeps every old row reachable, because the old shard
+  numbers are a subset of the new ones.
+- **Lowering `shards`** hides old rows in the shards past the new count.
+- **Changing `bucketMs`** renumbers every bucket, so no old row is reachable.
+
+Hidden rows are not lost, and nothing migrates them. A run that is still live
+moves its row to the new layout the next time it writes it, on its next status
+change. A finished run stays out of listings, metrics, batch member lists, bulk
+filters and environment destroys until retention deletes it, which removes the
+run's storage whatever the layout. To keep every run visible, raise `shards`
+rather than lowering it, and leave `bucketMs` alone once a deployment has
+runs.
 
 Alert rules take one of these shapes:
 
@@ -2146,8 +2166,10 @@ function queryRuns(
 Queries the sharded run index. It reads each time bucket and shard in
 the requested window, removes duplicate rows, sorts by `updatedAt` descending,
 and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 1,024 bucket and shard combinations. `runs.list`
-provides the same rows without requiring a namespace and index configuration.
+window spans more than 1,024 bucket and shard combinations. Pass the `index`
+you gave `createRunmill` as `config`: without it the default layout is read,
+which misses rows written under any other layout. `runs.list` provides the
+same rows without requiring a namespace and index configuration.
 
 ### RunsQuery
 

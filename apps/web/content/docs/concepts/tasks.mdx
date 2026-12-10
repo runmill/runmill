@@ -170,6 +170,8 @@ scoped per environment and expire after 30 days.
 
 A failed run clears its idempotency key, so re-triggering after a
 failure starts a fresh run. Completed runs keep their key for the full TTL.
+After that the queue shard deletes the expired key in the background, a
+bounded batch at a time, so stored keys do not pile up on a busy queue.
 
 ## Environment gating with `enabled`
 
