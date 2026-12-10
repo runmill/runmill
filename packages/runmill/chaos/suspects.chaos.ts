@@ -37,7 +37,13 @@ async function campaign(
   seeds: number[],
   make: (seed: number) => Parameters<typeof runEpisode>[0],
   /** `role.method` keys the workload must have reached, faulted or not. */
-  mustSee: string[] = []
+  mustSee: string[] = [],
+  /**
+   * `role.method` keys that must have had a fault injected into them. A
+   * campaign that faults several methods can otherwise pass on faults in
+   * one of them alone, which proves nothing about the others.
+   */
+  mustFault: string[] = []
 ): Promise<void> {
   const failures: string[] = [];
   const results: EpisodeResult[] = [];
@@ -61,13 +67,28 @@ async function campaign(
       seen[key] = (seen[key] ?? 0) + count;
     }
   }
+  const faulted: Record<string, number> = {};
+  for (const result of results) {
+    for (const fault of result.report.faults) {
+      const key = `${fault.role}.${fault.method}`;
+      faulted[key] = (faulted[key] ?? 0) + 1;
+    }
+  }
   console.log(`[${name}] calls seen: ${JSON.stringify(seen)}`);
+  console.log(`[${name}] faults injected: ${JSON.stringify(faulted)}`);
   expect(
     injected,
     `${name} injected no faults. Calls actually seen: ${JSON.stringify(seen)}`
   ).toBeGreaterThan(0);
   for (const key of mustSee) {
     expect(seen[key] ?? 0, `${name} never reached ${key}. Calls seen: ${JSON.stringify(seen)}`).toBeGreaterThan(0);
+  }
+  for (const key of mustFault) {
+    expect(
+      faulted[key] ?? 0,
+      `${name} injected no fault into ${key}. Faults: ${JSON.stringify(faulted)}; ` +
+        `calls seen: ${JSON.stringify(seen)}`
+    ).toBeGreaterThan(0);
   }
   if (failures.length > 0) throw new Error(failures.join(""));
 }
@@ -314,7 +335,7 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
    * checker holds every such run to its alert reaching the channel.
    */
   it("schedule kicks and alert notifies faulted", { timeout: 900_000 }, async () => {
-    await campaign("sweep-and-latch", [4601, 4602], (seed) => ({
+    await campaign("sweep-and-latch", [4601, 4602, 4603], (seed) => ({
       seed,
       rate: 0.6,
       steps: 26,
@@ -345,6 +366,12 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
         "pause-and-resume-queue": 0,
       },
       drainMs: 60_000,
-    }), ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
+    }),
+    // Reached, and faulted: each of the three is made several times an
+    // episode (about 15 registrations, 15 notifies and 5 kicks), so at rate
+    // 0.6 over three seeds a method that is reached and never faulted is a
+    // filter that stopped matching, not bad luck (0.4^15 for the kicks).
+    ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"],
+    ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
   });
 });

@@ -22,10 +22,12 @@
  * injected faults some soft loss is the documented behaviour rather than a
  * finding.
  */
+import { runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
   isTerminalStatus,
   queueShardDOName,
+  runDOName,
   type BatchProgress,
   type BulkRecord,
   type ChaosFault,
@@ -40,11 +42,21 @@ import { summarizeModel, type ChaosModel } from "./model";
 import { cxAlerts } from "./worker";
 
 /**
- * How long the alert check waits for a delivery still on its way. A failed
- * run's alert is a duty the run retries on its own alarm, and the last retry
- * the workload's faults pushed it to can still be pending when the drain ends.
+ * How long the alert check waits for a delivery still on its way before it
+ * asks the run whether one is still owed. A failed run's alert is a duty the
+ * run retries on its own alarm, and the last retry the workload's faults
+ * pushed it to can still be pending when the drain ends.
  */
 const ALERT_WAIT_MS = 30_000;
+
+/**
+ * The longest a run's duty retry is ever armed ahead (the top of the engine's
+ * retry ladder), and the time a retry that has come due gets to land. A run
+ * that still owes its alert past its next retry, with chaos disarmed, is not
+ * retrying its way there: it is stuck.
+ */
+const DUTY_RETRY_CEILING_MS = 300_000;
+const DUTY_RETRY_SLACK_MS = 15_000;
 
 export type Severity = "hard" | "soft";
 
@@ -235,17 +247,51 @@ export async function checkInvariants(
   );
   const alerted = () =>
     new Set(cxAlerts.filter((a) => a.type === "run.failed").map((a) => a.runId));
+  //
+  //     Elapsed time alone cannot decide this: after enough failed drives the
+  //     duty's next retry is minutes away, and a wait shorter than that calls
+  //     a run that is still retrying a loss. So once the plain wait is over,
+  //     each run still missing its alert is asked, from its stored duty list
+  //     and alarm, whether delivery is still owed and a retry is coming. The
+  //     wait goes on until that retry has come due and had time to land, and
+  //     no further: chaos is disarmed by now, so a retry that comes due
+  //     delivers. What remains is a real loss, and the detail says which:
+  //     the duty was discharged and nothing arrived, the duty is owed with no
+  //     retry armed, or the retry came and went.
   let undelivered = owed.filter((r) => !alerted().has(r.runId));
-  const alertDeadline = Date.now() + ALERT_WAIT_MS;
-  while (undelivered.length > 0 && Date.now() < alertDeadline) {
-    await new Promise((r) => setTimeout(r, 250));
+  const alertStart = Date.now();
+  let alertDeadline = alertStart + ALERT_WAIT_MS;
+  const alertCeiling = alertStart + ALERT_WAIT_MS + DUTY_RETRY_CEILING_MS + DUTY_RETRY_SLACK_MS;
+  for (;;) {
     undelivered = undelivered.filter((r) => !alerted().has(r.runId));
+    if (undelivered.length === 0) break;
+    if (Date.now() >= alertDeadline) {
+      let retryDue = 0;
+      for (const record of undelivered) {
+        const duty = await alertDutyState(engine, record.runId);
+        if (duty?.retryAt !== undefined) retryDue = Math.max(retryDue, duty.retryAt + DUTY_RETRY_SLACK_MS);
+      }
+      if (retryDue <= Date.now() || Date.now() >= alertCeiling) break;
+      alertDeadline = Math.min(retryDue, alertCeiling);
+    }
+    await new Promise((r) => setTimeout(r, 250));
   }
   for (const record of undelivered) {
+    const duty = await alertDutyState(engine, record.runId);
+    const why =
+      duty === undefined
+        ? "its duty list could not be read"
+        : !duty.owed
+          ? "its alert duty was discharged and nothing arrived"
+          : duty.alarmAt === null
+            ? "its alert duty is still owed and no retry is armed"
+            : duty.retryAt === undefined
+              ? `its alert duty is still owed and the run's alarm is ${duty.alarmAt - Date.now()}ms away, past any retry`
+              : "its alert duty is still owed after its retry came due";
     checks.fail(
       "alert-undelivered",
-      `run ${record.runId} (${record.taskId}) failed and its run.failed alert never reached a channel`,
-      { runId: record.runId, run: dumpRun(snapshots.get(record.runId)) }
+      `run ${record.runId} (${record.taskId}) failed and its run.failed alert never reached a channel: ${why}`,
+      { runId: record.runId, duty, run: dumpRun(snapshots.get(record.runId)) }
     );
   }
 
@@ -594,6 +640,39 @@ function checkOneBatch(
       `batch ${record.batchId}: parent woke with succeeded+failed+canceled (${parentSummed}) not equal to total (${summary.total})`,
       { ...where, summary, parent: dumpRun(parent) }
     );
+  }
+}
+
+/**
+ * Whether a failed run still owes its `run.failed` alert, read from the run
+ * object's own storage. Read in place rather than through `getState`, which
+ * re-drives an owed duty list and would make the checker the thing that
+ * delivers it. `retryAt` is the run's alarm when the alert is owed and the
+ * alarm is close enough to be the duty's retry; an alarm further out than the
+ * retry ladder ever arms is something else, such as retention.
+ */
+async function alertDutyState(
+  engine: TestEngine,
+  runId: RunId
+): Promise<{ owed: boolean; attempts: number; alarmAt: number | null; retryAt?: number } | undefined> {
+  const stub = engine.namespace.get(
+    engine.namespace.idFromName(runDOName(engine.internalEnv, runId))
+  ) as unknown as DurableObjectStub;
+  try {
+    return await runInDurableObject(stub, async (_instance, state) => {
+      const raw = state.storage.sql
+        .exec(`SELECT value FROM _rm_meta WHERE key = 'duties'`)
+        .toArray()[0]?.value;
+      const record =
+        raw === undefined ? undefined : (JSON.parse(String(raw)) as { p: string[]; a: number });
+      const owed = record?.p.includes("alert") ?? false;
+      const alarmAt = await state.storage.getAlarm();
+      const retryAt =
+        owed && alarmAt !== null && alarmAt <= Date.now() + DUTY_RETRY_CEILING_MS ? alarmAt : undefined;
+      return { owed, attempts: record?.a ?? 0, alarmAt, retryAt };
+    });
+  } catch {
+    return undefined;
   }
 }
 
