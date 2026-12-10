@@ -41,7 +41,8 @@ When the alarm fires, the run:
 The main index and tag indexes also remove expired terminal rows when they
 receive writes. This catches stale rows left behind when a run could not
 remove its own index entries. Active runs do not expire from the indexes. The
-cleanup deletes at most 200 expired rows per write, oldest first, and while it
+cleanup deletes at most 200 expired rows per write, oldest first within each
+status (not across completed, failed, and canceled rows together), and while it
 finds fewer than that it waits a minute before looking again, so a write costs
 the same however many rows the index holds. An expired row can therefore
 outlive its retention by about a minute, or by longer if the index object

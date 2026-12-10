@@ -196,6 +196,7 @@ import {
 import {
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,
+  validateIndexConfig,
   shardOf,
   type IndexConfig,
   type IndexRow,
@@ -1679,6 +1680,7 @@ const SCHEDULE_SWEEP_MS = 3_600_000;
  */
 export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: RunmillOptions = {}) {
   const bindingName = opts.binding ?? "RUNMILL";
+  validateIndexConfig(opts.index);
   const retention = {
     completedMs: parseDuration(opts.retention?.completedRuns ?? "14d"),
     failedMs: parseDuration(opts.retention?.failedRuns ?? "60d"),
@@ -1835,6 +1837,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #pruneAfter = 0;
     #idemPurgeAfter = 0;
+    /**
+     * Expiry the current run of full purge batches has reached, so the next
+     * batch starts there instead of reading again every held key ahead of
+     * it. Back to the start whenever a batch comes back short.
+     */
+    #idemPurgeFrom = 0;
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
     /**
@@ -6538,6 +6546,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * purged once the run's item is gone. Candidates are taken oldest expiry
      * first through `idem_expiry`, so a cleanup deletes at most one batch,
      * and reads that batch plus the expired keys of queued runs ahead of it.
+     * The batches that follow a full one start where it ended, so a deep
+     * backlog's held keys are read once per sweep rather than once per batch;
+     * a key expiring behind that point, or freed there by its run leaving,
+     * waits for the next sweep, after the pause.
      */
     #purgeExpiredKeys(): void {
       const real = Date.now();
@@ -6547,18 +6559,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // keys sit at the front, the ones behind them are still reached.
       const candidates = this.#sql
         .exec(
-          `SELECT key FROM idem INDEXED BY idem_expiry
-             WHERE expires_at <= ?
+          `SELECT key, expires_at FROM idem INDEXED BY idem_expiry
+             WHERE expires_at <= ? AND expires_at >= ?
                AND NOT EXISTS (SELECT 1 FROM queue_item AS q WHERE q.run_id = idem.run_id)
              ORDER BY expires_at LIMIT ?`,
           this.#now(),
+          this.#idemPurgeFrom,
           IDEM_PURGE_BATCH
         )
         .toArray();
       for (const row of candidates) this.#sql.exec(`DELETE FROM idem WHERE key = ?`, row.key);
       // A full batch may have left more behind, so the next dispatch goes
-      // again. A short one took everything that can go for now.
-      this.#idemPurgeAfter = candidates.length === IDEM_PURGE_BATCH ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      // again from where this one ended. A short one took everything that
+      // can go for now.
+      const full = candidates.length === IDEM_PURGE_BATCH;
+      this.#idemPurgeAfter = full ? 0 : real + IDEM_PURGE_INTERVAL_MS;
+      this.#idemPurgeFrom = full ? Number(candidates[candidates.length - 1]!.expires_at) : 0;
     }
 
     /**
@@ -7687,8 +7703,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       this.#purgeExpiredKeys();
-      this.#sampleDepth();
-      this.#checkDepth();
+      this.#checkDepth(this.#sampleDepth());
     }
 
     /**
@@ -7769,16 +7784,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * finishes, and the queue's own alarm all leave a sample without adding an
      * alarm of their own. Readings inside one sample bucket collapse to their
      * peak, so a burst that drains within the bucket still shows its height.
+     * Returns the waiting count it used, exact or the paced one standing in.
      */
-    #sampleDepth(): void {
+    #sampleDepth(): number {
       const at = Math.floor(this.#now() / QUEUE_DEPTH_SAMPLE_MS) * QUEUE_DEPTH_SAMPLE_MS;
       const last = this.#depthSample;
       // The two counts read every waiting and executing item, through their
       // indexes rather than the whole table. On a deep queue the waiting
       // count is paced (see `QUEUE_DEPTH_EXACT_BELOW`) and the last reading
       // stands in between; a new bucket always gets a fresh one. Executing
-      // items are capped by the concurrency limit, so they are counted every
-      // time and their peaks inside a bucket are not missed.
+      // items are counted every time, so their peaks inside a bucket are not
+      // missed. That count is not small by construction: each concurrency key
+      // is its own lane with the full limit, so a shard with many keys can
+      // hold many times the limit executing.
       const real = Date.now();
       const paced =
         last !== undefined &&
@@ -7806,7 +7824,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pending <= last.pending &&
         executing <= last.executing
       ) {
-        return;
+        return pending;
       }
       this.#sql.exec(
         `INSERT INTO queue_depth (at, pending, executing) VALUES (?, ?, ?)
@@ -7836,6 +7854,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         pending: Math.max(pending, last?.at === at ? last.pending : 0),
         executing: Math.max(executing, last?.at === at ? last.executing : 0),
       };
+      return pending;
     }
 
     /**
@@ -7885,25 +7904,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * threshold, so a queue that stays deep alerts once instead of on every
      * enqueue. The hub call is deferred: a dispatch that is itself part of a
      * hub-initiated chain would deadlock on a reentrant call.
+     *
+     * `depth` is the depth sample's reading, so the check reads nothing of
+     * its own. Below `QUEUE_DEPTH_EXACT_BELOW` that reading is exact on every
+     * dispatch; above it the reading is paced, so on a deep queue an alert
+     * fires or clears at most one pacing interval (a millisecond per item last
+     * counted, and never past the sample bucket) after the depth crossed.
      */
-    #checkDepth(): void {
+    #checkDepth(depth: number): void {
       const base = baseQueueName(this.#who().key);
       const rules = this.#depthRules(base);
       if (rules.length === 0) return;
-      // Crossing or falling back under a threshold only needs to know whether
-      // depth reaches it, so the count stops at the highest threshold: a
-      // backlog deeper than every rule costs that many index entries, not one
-      // per item. The exact depth is counted only for an alert that fires.
-      const depthAtLeast = countWaiting(
-        this.#sql,
-        Math.max(0, Math.ceil(Math.max(...rules.map((rule) => rule.threshold))))
-      );
       const raw = metaGet(this.#sql, "depth_alerted");
       const latched = new Set<number>(raw === undefined ? [] : (JSON.parse(raw) as number[]));
       const crossed: number[] = [];
       let changed = false;
       for (const rule of rules) {
-        if (depthAtLeast >= rule.threshold) {
+        if (depth >= rule.threshold) {
           if (latched.has(rule.index)) continue;
           latched.add(rule.index);
           crossed.push(rule.threshold);
@@ -7914,7 +7931,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (changed) metaSet(this.#sql, "depth_alerted", JSON.stringify([...latched]));
       if (crossed.length === 0) return;
-      const depth = countWaiting(this.#sql);
       const env = this.#who().env;
       for (const threshold of crossed) {
         const event: AlertEvent = {
@@ -7963,9 +7979,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#pruneReadRows();
     }
 
-    /** Shared by the index and tag roles, which store the same row shape. */
-    #writeIndexRow(r: IndexRow): void {
-      this.#sql.exec(
+    /**
+     * Shared by the index and tag roles, which store the same row shape.
+     *
+     * A run's writes can arrive out of order: `start` awaits its first write
+     * while a repeated start or a rescue resume runs the pass and settles the
+     * run, and a retried `running` write can then land after `completed`. So
+     * a write older than the stored row is dropped, and so is a live status
+     * over a finished one, which no run ever goes back from. Returns whether
+     * the write was kept.
+     */
+    #writeIndexRow(r: IndexRow): boolean {
+      const cursor = this.#sql.exec(
         `INSERT INTO index_run
            (run_id, task_id, status, queue, error_name, created_at, updated_at, started_at, finished_at,
             parent_run_id, concurrency_key, schedule_key, tags, attempts, batch_key, drifted, code_version,
@@ -7986,7 +8011,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
            batch_key = excluded.batch_key,
            drifted = excluded.drifted,
            code_version = excluded.code_version,
-           code_tag = excluded.code_tag`,
+           code_tag = excluded.code_tag
+         WHERE excluded.updated_at >= index_run.updated_at
+           AND (index_run.status NOT IN ('completed', 'canceled', 'failed')
+                OR excluded.status IN ('completed', 'canceled', 'failed'))`,
         r.runId,
         r.taskId,
         r.status,
@@ -8006,6 +8034,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         r.codeVersion ?? null,
         r.codeTag ?? null
       );
+      cursor.toArray();
+      return cursor.rowsWritten > 0;
     }
 
     /** Read one stored index or tag row back into its wire shape. */
@@ -11700,9 +11730,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "tag", key: args.key });
       this.#assertRole("tag", "upsertTagRun");
-      this.#writeIndexRow(args.row);
+      const kept = this.#writeIndexRow(args.row);
       this.#pruneReadRows();
-      this.#broadcast({ type: "run", run: args.row });
+      // Live views see only what the listing would: a dropped write is stale.
+      if (kept) this.#broadcast({ type: "run", run: args.row });
     }
 
     /** Remove a deleted run from stored tag results and live views. */

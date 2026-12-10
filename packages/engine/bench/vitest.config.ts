@@ -26,7 +26,10 @@ export default defineWorkersConfig({
             RUNMILL: { className: "BenchRunmill", useSQLite: true },
           },
           r2Buckets: ["R2_PAYLOADS"],
-          bindings: { BENCH_SIZES: process.env.BENCH_SIZES ?? "1000,10000,100000,300000" },
+          bindings: {
+            BENCH_SIZES: process.env.BENCH_SIZES ?? "1000,10000,100000,300000",
+            BENCH_LANES: process.env.BENCH_LANES ?? "20000",
+          },
         },
       },
     },

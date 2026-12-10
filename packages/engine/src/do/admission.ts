@@ -5,23 +5,31 @@
  * The rules are the queue's, unchanged: every lane holds up to the queue's
  * concurrency limit; admission gives every lane one item per round, so a deep
  * backlog in one lane cannot starve another; lanes are visited in order of
- * their oldest due item and items inside a lane in score order; and with a rate limit, a fresh item needs a token
- * from the queue-wide window while an item whose run has run a pass does not,
- * so fresh items past the budget are passed over for the rest of the round.
+ * their oldest due item and items inside a lane in score order; and with a
+ * rate limit, a fresh item needs a token from the queue-wide window while an
+ * item whose run has run a pass does not, so fresh items past the budget are
+ * passed over for the rest of the round.
  *
  * What changed is what the rules cost. Admission used to read every due item
  * on every dispatch and the next wake every waiting item, so a queue with a
  * backlog paid for all of it on each enqueue and each finish, whether or not
- * anything could start. Now a lane at its limit costs an index entry or two
- * and none of its items, a lane with room reads at most as many items as it
- * has room for, and a spent rate budget reads only the items that need no
- * token. The reads go through two partial indexes built in storage v26,
+ * anything could start. Now "is anything due" and the next wake are a seek
+ * each on `queue_item_due`, and a dispatch with nothing due reads no lane at
+ * all. When something is due, admission still visits every lane that holds a
+ * waiting item to find its due head, about four rows per lane (two for the
+ * step to the next lane key, two for the head), whether or not the lane has
+ * room: a shard with 20,000 keys reads about 80,000 rows per dispatch here.
+ * Leaving full lanes out before the walk needs a per-lane record of executing
+ * counts and heads, which this layout does not have. Past that, a
+ * lane with room reads at most as many items as it has room for, and a spent
+ * rate budget reads only the items that need no token. The reads go through
+ * three partial indexes built in storage v26, `queue_item_due`,
  * `queue_item_lane` and `queue_item_resumable`.
  *
  * Equal scores are ordered the way the old read ordered them: it went through
  * `queue_item_unacked (state, dispatch_ack, leased_at)` and sorted by score
  * with a stable sort, so among equal scores a never-dispatched item came
- * first, then earlier leases, then earlier rows. Both indexes carry those
+ * first, then earlier leases, then earlier rows. The lane indexes carry those
  * columns after `score`, and every read here orders by `ADMISSION_ORDER`.
  */
 import type { RunId } from "../id";
@@ -46,6 +54,8 @@ export function laneOf(value: unknown): Lane {
  * rate token (fresh items are the rest).
  */
 export const PENDING_ITEMS = ["queue_item_lane", "state = 'pending'"] as const;
+/** Every waiting item by score alone, for the questions that span lanes. */
+const DUE_ITEMS = ["queue_item_due", "state = 'pending'"] as const;
 const RESUMABLE_ITEMS = [
   "queue_item_resumable",
   "state = 'pending' AND started = 1 AND metered IS NULL",
@@ -205,8 +215,8 @@ class DueLane {
  * a token.
  *
  * A lane already at its limit admits nothing in any round, so it is left out
- * before any of its items are read; a lane with room admits at most that many
- * items, so its walk reads no further. With no token left only items
+ * once its head is read and none of its other items are; a lane with room
+ * admits at most that many items, so its walk reads no further. With no token left only items
  * dispatched before can go, so lanes are found, ordered and walked on the
  * resumable items alone, which is what reading every due item and dropping the
  * fresh ones produced.
@@ -217,6 +227,9 @@ export function admitDue(
   args: { limit: number; budget: number; executing: Map<Lane, number> }
 ): Array<{ runId: RunId; fresh: boolean }> {
   const { limit, budget } = args;
+  // Nothing due, nothing to walk: a backlog that is all in the future costs
+  // one seek here rather than a step per lane.
+  if (!anyDue(sql, now)) return [];
   const executing = new Map(args.executing);
   const lanes = dueLaneHeads(sql, now, budget === 0)
     .filter((head) => (executing.get(head.lane) ?? 0) < limit)
@@ -252,24 +265,19 @@ export function admitDue(
 
 /**
  * The earliest score among waiting items that are not yet due, which is when
- * the queue next has to look, and whether any waiting item is due. Read a lane
- * at a time like admission, so a deep backlog costs an index entry or two per
- * lane rather than one per item.
+ * the queue next has to look, and whether any waiting item is due. Two seeks
+ * on `queue_item_due`, whatever the backlog and however many lanes hold it.
  */
 export function waitingWake(
   sql: SqlStorage,
   now: number
 ): { nextScore: number | undefined; anyDue: boolean } {
-  const [index, waiting] = PENDING_ITEMS;
+  const [index, waiting] = DUE_ITEMS;
   const row = sql
     .exec(
-      `${laneWalk(index, waiting)}
-       SELECT
-         MIN((SELECT MIN(score) FROM queue_item INDEXED BY ${index}
-                WHERE ${waiting} AND concurrency_key IS lanes.k AND score > ?)) AS next,
-         MAX((SELECT 1 FROM queue_item INDEXED BY ${index}
-                WHERE ${waiting} AND concurrency_key IS lanes.k AND score <= ? LIMIT 1)) AS due
-       FROM lanes`,
+      `SELECT
+         (SELECT MIN(score) FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score > ?) AS next,
+         EXISTS (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ?) AS due`,
       now,
       now
     )
@@ -280,18 +288,19 @@ export function waitingWake(
   };
 }
 
-/**
- * Waiting items, counted through the lane index rather than the table. Stops
- * at `cap` when one is given, for a caller that only needs to know whether
- * depth reaches a threshold.
- */
-export function countWaiting(sql: SqlStorage, cap?: number): number {
+/** Whether any waiting item is due: one seek on `queue_item_due`. */
+function anyDue(sql: SqlStorage, now: number): boolean {
+  const [index, waiting] = DUE_ITEMS;
+  return (
+    sql
+      .exec(`SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} AND score <= ? LIMIT 1`, now)
+      .toArray().length > 0
+  );
+}
+
+/** Waiting items, counted through the lane index rather than the table. */
+export function countWaiting(sql: SqlStorage): number {
   const [index, waiting] = PENDING_ITEMS;
-  const statement =
-    cap === undefined
-      ? `SELECT COUNT(*) AS n FROM queue_item INDEXED BY ${index} WHERE ${waiting}`
-      : `SELECT COUNT(*) AS n FROM
-           (SELECT 1 FROM queue_item INDEXED BY ${index} WHERE ${waiting} LIMIT ?)`;
-  const row = (cap === undefined ? sql.exec(statement) : sql.exec(statement, cap)).toArray()[0]!;
+  const row = sql.exec(`SELECT COUNT(*) AS n FROM queue_item INDEXED BY ${index} WHERE ${waiting}`).toArray()[0]!;
   return Number(row.n);
 }

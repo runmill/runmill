@@ -477,6 +477,7 @@ describe("upgrading a run stored at v22", () => {
         "idem_expiry",
         "queue_item_lane",
         "queue_item_resumable",
+        "queue_item_due",
       ]) {
         sql.exec(`DROP INDEX ${index}`);
       }

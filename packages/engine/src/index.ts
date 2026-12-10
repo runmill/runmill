@@ -247,6 +247,8 @@ export {
   queryRuns,
   shardOf,
   indexTargets,
+  validateIndexConfig,
+  MAX_QUERY_TARGETS,
   DEFAULT_INDEX_SHARDS,
   DEFAULT_INDEX_BUCKET_MS,
   type IndexRow,

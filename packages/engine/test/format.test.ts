@@ -324,6 +324,7 @@ describe("Durable Object migration ladder", () => {
       "CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)",
       "CREATE INDEX IF NOT EXISTS queue_item_lane ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending'",
       "CREATE INDEX IF NOT EXISTS queue_item_resumable ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
+      "CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score) WHERE state = 'pending'",
     ]);
   });
 
@@ -391,7 +392,7 @@ describe("the v26 rung on a store that holds rows", () => {
       const indexes = sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
                  ('index_run_updated', 'index_run_expiry', 'idem_run', 'idem_expiry',
-                  'queue_item_lane', 'queue_item_resumable') ORDER BY name`)
+                  'queue_item_lane', 'queue_item_resumable', 'queue_item_due') ORDER BY name`)
         .toArray()
         .map((r) => r.name);
       const plan = (statement: string) =>
@@ -415,6 +416,7 @@ describe("the v26 rung on a store that holds rows", () => {
       "idem_run",
       "index_run_expiry",
       "index_run_updated",
+      "queue_item_due",
       "queue_item_lane",
       "queue_item_resumable",
     ]);

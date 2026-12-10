@@ -1075,6 +1075,8 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "queue.depth", channels: ["ops"], queue: "depth-shards", threshold: 4 },
       { on: "queue.depth", channels: ["flaky"], queue: "outboxq", threshold: 1 },
       { on: "queue.depth", channels: ["broken"], queue: "deadq", threshold: 1 },
+      // A threshold far above every other rule, for the depth check's read cost.
+      { on: "queue.depth", channels: ["ops"], queue: "deepq", threshold: 3_000 },
       { on: "run.drifted", channels: ["ops"], throttle: "400ms" },
       { on: "task.missing", channels: ["ops"], throttle: "400ms" },
     ],

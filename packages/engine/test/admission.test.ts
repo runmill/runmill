@@ -78,6 +78,7 @@ const V26_INDEXES = [
   "idem_expiry",
   "queue_item_lane",
   "queue_item_resumable",
+  "queue_item_due",
 ];
 
 interface Case {
@@ -160,6 +161,9 @@ describe("admission against the admission it replaced", () => {
       const rung26 = DO_MIGRATIONS.find((m) => m.to === 26)!;
       let admittedTotal = 0;
       let cases = 0;
+      // Cases where nothing is due, which admission answers from one seek
+      // without walking the lanes.
+      let noneDue = 0;
       for (let seed = 1; seed <= 600; seed++) {
         // The old read runs on the old schema, so its plan (and with it the
         // order of equal scores) is the one a v25 shard used.
@@ -191,12 +195,14 @@ describe("admission against the admission it replaced", () => {
         }
         if (wake.anyDue !== legacyDue > 0) return { label, legacyDue, wake };
         admittedTotal += before.length;
+        if (legacyDue === 0) noneDue++;
         cases++;
       }
-      return { cases, admittedTotal };
+      return { cases, admittedTotal, noneDue };
     });
     expect(outcome).toMatchObject({ cases: 600 });
     // The cases exercised admission, not just empty queues.
     expect((outcome as { admittedTotal: number }).admittedTotal).toBeGreaterThan(400);
+    expect((outcome as { noneDue: number }).noneDue).toBeGreaterThan(0);
   });
 });

@@ -35,6 +35,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Retention | 14 days completed, 60 days failed, configurable | Run data deleted, optionally archived first; see [Retention](/docs/guides/retention) |
 | Batch retention | the completed-run period, 14 days by default | A settled or canceled batch object deletes its own storage, taking the member outcomes with it. Its directory row is not deleted, so the batch keeps listing and keeps opening with its final counters |
 | Buffered waitpoint completion | 30 days | A completion posted before anyone waits is discarded after 30 days |
+| Kept child and batch completions per run | 1,000 | A child or batch that finishes before its parent has recorded the wait is kept on the parent until it does. At the cap the oldest kept completion is dropped with a warning |
 | Waitpoint directory rows per environment | newest 2,000 kept | Older rows drop, so `GET /api/waitpoints` lists the newest tokens rather than all of them. Registration is best effort, and completing a token by id never depends on the directory |
 | Alert delivery attempts | 1 inline plus 8 outbox retries | Backoff starts at 30 seconds, doubles, caps at 1 hour, then the delivery is recorded as given up |
 | Alert activity rows per environment | newest 500 kept on the hub | Older delivery rows drop. `GET /api/alerts/activity` returns 100 by default and never more than 500, whatever `limit` asks for |
@@ -49,7 +50,8 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Batch outcomes or bulk targets per page | 100 by default, 1,000 maximum | `GET /api/batches/:id/outcomes` and `GET /api/bulk/:id` page by ordinal; the response carries a `cursor` until the last page |
 | Span rows per run | newest 20,000 kept, configurable via `trace.keep` | Older rows drop silently and the trace reports `truncated: true` |
 | Trace log lines per request | 500 by default | `GET /api/runs/:id/trace` and `runs.trace` take a `logs` option to ask for fewer or more, bounded by the run's own retained lines |
-| Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume. Lowering `shards` or changing `bucketMs` on a deployment with runs hides older rows from listings; see [Changing the index layout](/docs/reference/sdk/runmill#changing-the-index-layout) |
+| Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume, up to the ceiling in the next row. Lowering `shards` or changing `bucketMs` on a deployment with runs hides older rows from listings; see [Changing the index layout](/docs/reference/sdk/runmill#changing-the-index-layout) |
+| Index objects per run listing | 1,024 | A listing reads every index shard in every bucket its window touches. The default listing covers 25 hours (24 back, 1 ahead), so `index.shards × (25 hours ÷ index.bucketMs + 1)` must be at most 1,024: 39 shards with 1 hour buckets. `createRunmill` rejects a layout above that, and a listing with a wider explicit window is rejected with the longest window it can read |
 
 A run keeps one span row per step execution, wait, and child run, up to
 `trace.keep`, which defaults to 20,000. Past that the oldest rows drop and the

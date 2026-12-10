@@ -19,11 +19,13 @@ import {
   type IndexRow,
   type RunId,
 } from "../src/index";
+import { alertDeliveries } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_PRUNE: DurableObjectNamespace;
+    RUNMILL_ALERT: DurableObjectNamespace;
   }
 }
 
@@ -289,6 +291,33 @@ describe("queue shards", () => {
     expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'held-%'`)).toBe(250);
   });
 
+  it("a run of full purge batches reads the held keys ahead of it once, not once per batch", async () => {
+    const envName = `bounds-held-sweep-${++seq}`;
+    const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
+    await stub.stats();
+    const now = Date.now();
+    // A deep backlog whose keys expired first, then five batches of keys
+    // that can go.
+    const HELD = 2_000;
+    await fill(stub, IDEM, HELD, (i) => [`held-${i}`, `run_h${i}`, now - 1_000_000 - i]);
+    await fill(stub, ITEM, HELD, (i) => [`run_h${i}`, now + 86_400_000, "pending", 0, now, null, null]);
+    await fill(stub, IDEM, 1_000, (i) => [`free-${i}`, `run_f${i}`, now - 1_000 - i]);
+    await watch(stub);
+    let purgeReads = 0;
+    for (let i = 0; i < 6; i++) {
+      await stub.enqueue({ env: envName, queue: "solo", taskId: "simple", payload: "null", delay: 86_400_000 });
+      const r = await reads(stub);
+      purgeReads += Object.entries(r.by)
+        .filter(([text]) => text.includes("FROM idem INDEXED BY idem_expiry"))
+        .reduce((sum, [, n]) => sum + n, 0);
+    }
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'free-%'`)).toBe(0);
+    expect(await count(stub, `SELECT COUNT(*) AS n FROM idem WHERE key LIKE 'held-%'`)).toBe(HELD);
+    // The held keys once, plus the batches. Reading them on every batch
+    // would be about 6 × 2,000.
+    expect(purgeReads).toBeLessThanOrEqual(HELD * 1.5 + 6 * 400);
+  });
+
   it("a completed run keeps its key and a failed run frees it", async () => {
     const envName = `bounds-free-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "default"));
@@ -316,10 +345,11 @@ describe("queue shards", () => {
   async function enqueueCost(
     queue: string,
     fillQueue: (stub: DurableObjectStub, now: number) => Promise<void>,
-    item: (i: number) => Record<string, unknown> = () => ({})
-  ): Promise<{ perEnqueue: number; depthCounts: number; by: Record<string, number> }> {
+    item: (i: number) => Record<string, unknown> = () => ({}),
+    ns: DurableObjectNamespace = env.RUNMILL
+  ): Promise<{ perEnqueue: number; depthCounts: number; by: Record<string, number>; envName: string }> {
     const envName = `bounds-backlog-${++seq}`;
-    const stub = stubOf(env.RUNMILL, queueDOName(envName, queue));
+    const stub = stubOf(ns, queueDOName(envName, queue));
     const enqueue = (i: number) =>
       stub.enqueue({
         env: envName, queue, taskId: "simple", payload: "null", delay: 86_400_000, ...item(i),
@@ -337,6 +367,7 @@ describe("queue shards", () => {
       perEnqueue: (r.read - depthRead) / N,
       depthCounts: depth === undefined ? 0 : r.runs[depth]!,
       by: r.by,
+      envName,
     };
   }
 
@@ -348,6 +379,29 @@ describe("queue shards", () => {
     );
     expect(cost.perEnqueue, JSON.stringify(cost.by)).toBeLessThanOrEqual(60);
     expect(cost.depthCounts).toBeLessThan(5);
+  });
+
+  it("a queue.depth rule at 3,000 adds no reads behind 5,000 items", async () => {
+    // The depth check takes the depth sample's paced reading. It used to
+    // count up to the highest threshold on every dispatch, 3,000 rows here.
+    const cost = await enqueueCost(
+      "deepq",
+      (stub, now) =>
+        fill(stub, ITEM, BACKLOG, (i) => [`run_a${i}`, now + 86_400_000 + i, "pending", 0, now, null, null]),
+      () => ({}),
+      env.RUNMILL_ALERT
+    );
+    expect(cost.perEnqueue, JSON.stringify(cost.by)).toBeLessThanOrEqual(60);
+    expect(cost.depthCounts).toBeLessThan(5);
+    // And the rule still fires on the reading it shares.
+    let fired: unknown[] = [];
+    for (let i = 0; i < 100 && fired.length === 0; i++) {
+      fired = alertDeliveries.filter(
+        (d) => d.delivery.env === cost.envName && d.delivery.event.type === "queue.depth"
+      );
+      if (fired.length === 0) await sleep(40);
+    }
+    expect(fired).toHaveLength(1);
   });
 
   it("an enqueue reads a few rows behind 5,000 due items in a full lane", async () => {
