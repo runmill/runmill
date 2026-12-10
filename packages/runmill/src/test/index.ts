@@ -493,9 +493,11 @@ export class TestEngine {
       // a clock days ahead would instead visit every hour in between, all of
       // them empty, at a round trip apiece.
       const windows: Array<{ since: number; until: number }> = [];
+      const index = sdkConfig().index;
+      const bucketMs = index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
       for (const offset of [...this.#offsets].sort((a, b) => a - b)) {
-        const since = this.#realStart + offset - DEFAULT_INDEX_BUCKET_MS;
-        const until = Date.now() + offset + DEFAULT_INDEX_BUCKET_MS;
+        const since = this.#realStart + offset - bucketMs;
+        const until = Date.now() + offset + bucketMs;
         const last = windows[windows.length - 1];
         // Offsets close together describe overlapping windows, and a test that
         // advances in many small steps would otherwise ask for the same
@@ -505,7 +507,7 @@ export class TestEngine {
       }
       const pages = await Promise.all(
         windows.map((w) =>
-          queryRuns(this.ns, { env: this.doEnv, since: w.since, until: w.until, limit: 10_000 })
+          queryRuns(this.ns, { env: this.doEnv, since: w.since, until: w.until, limit: 10_000 }, index)
         )
       );
       const found = new Set<RunId>();

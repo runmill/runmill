@@ -30,6 +30,7 @@ import {
   type DestroyProgress,
   type SinceInput,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -157,7 +158,7 @@ export async function destroyEnvironment(
   const { ns } = resolveTarget(opts.env, "destroyEnvironment");
   const now = Date.now();
   // Runs on a virtual clock write index rows ahead of real time.
-  const until = now + DEFAULT_INDEX_BUCKET_MS;
+  const until = now + (sdkConfig().index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS);
   const since = parseSince(opts.since ?? DESTROY_DEFAULT_WINDOW, now);
   const stub = ns.get(ns.idFromName(destroyerDOName(envName))) as unknown as DestroyerStub;
   const queueKeys = await queueKeysOf(ns, envName);

@@ -170,6 +170,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     binding,
     queues: [...queueNames],
     queueConfigs: queues,
+    index: config.index,
     appsFetch: config.apps?.fetch,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,

@@ -23,6 +23,7 @@ import { type BatchId,
   type RunTrace,
 } from "@runmill/engine";
 import superjson from "superjson";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueNameOf, queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -173,7 +174,7 @@ export const runs = {
       drifted: opts.drifted,
       codeVersion: opts.codeVersion,
       limit,
-    });
+    }, sdkConfig().index);
   },
 
   /** Return run status, steps, metadata, and tags, or `undefined` if unknown. */

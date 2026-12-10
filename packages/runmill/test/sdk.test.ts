@@ -176,7 +176,8 @@ async function pollRuns(
   const win = { since: Date.now() - 3_600_000, until: Date.now() + 3_600_000 };
   const deadline = Date.now() + 20_000;
   for (;;) {
-    const rows = await queryRuns(env.RUNMILL, { env: "sdktest", ...win });
+    // The fixture's index layout is not the default, so a direct read says it.
+    const rows = await queryRuns(env.RUNMILL, { env: "sdktest", ...win }, sdkConfig().index);
     if (pred(rows)) return rows;
     if (Date.now() > deadline) throw new Error(`runs never converged: ${JSON.stringify(rows)}`);
     await new Promise((r) => setTimeout(r, 15));

@@ -74,6 +74,20 @@ export const onboardingDrip = task({
   },
 });
 
+/**
+ * Start a drip as a child and wait for it. The child's timed wait parks it,
+ * and the test engine only finds a run another run started through the run
+ * index, so this settles under a virtual clock only when the engine reads the
+ * index by the configured layout.
+ */
+export const dripParent = task({
+  id: "drip-parent",
+  run: async (payload: { userId: string }) => {
+    const child = await onboardingDrip.triggerAndWait({ userId: payload.userId });
+    return child.ok ? child.output : { done: false };
+  },
+});
+
 export const expense = task({
   id: "expense",
   run: async (payload: { key: string; amount: number }) => {
@@ -524,6 +538,7 @@ export const Runmill = createRunmill({
     batchEcho,
     batchFire,
     onboardingDrip,
+    dripParent,
     sendDigest,
     generateReport,
     echoWhen,
@@ -550,6 +565,10 @@ export const Runmill = createRunmill({
     "app-wide": { concurrency: 2, shards: 3 },
   },
   leaseTimeoutMs: 1_000, // Keep lease recovery short during test reloads.
+  // A run index layout off the defaults (4 shards, 1h buckets) on purpose:
+  // every reader of the index must read by the configured layout, and with
+  // the defaults a reader that ignored it would still pass.
+  index: { shards: 6, bucketMs: 2 * 3_600_000 },
   // Batch pacing turned right down, so every batch in these tests streams
   // through several append calls and drains over several alarm ticks without
   // needing thousands of runs to reach the real chunk sizes.

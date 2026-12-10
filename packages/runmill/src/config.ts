@@ -1,5 +1,5 @@
 /** Settings registered by `createRunmill`. */
-import type { QueueConfig } from "@runmill/engine";
+import type { IndexConfig, QueueConfig } from "@runmill/engine";
 
 export interface AlertChannelInfo {
   name: string;
@@ -17,6 +17,13 @@ export interface SdkConfig {
   queues: string[];
   /** Resolved limits by queue name, with durations already in milliseconds. */
   queueConfigs: Record<string, QueueConfig>;
+  /**
+   * The run index layout `createRunmill` was given. Run objects write their
+   * rows by it, so every reader of the index (run listings, run metrics,
+   * batch members, the test engine) must read by it too: a reader on the
+   * default layout misses every row a non-default one put elsewhere.
+   */
+  index?: IndexConfig;
   /**
    * How the Worker reaches apps that serve task code: for fetching a manifest
    * from an app's route. Defaults to the global fetch; tests route it in

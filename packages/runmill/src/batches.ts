@@ -46,6 +46,7 @@ import {
   type SinceInput,
   type IndexRow,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 
 // Response shapes live in the engine so the Worker SDK and the browser client
@@ -283,7 +284,7 @@ export const batches = {
       until,
       batchKey: batchId,
       limit: opts.runs ?? 100,
-    });
+    }, sdkConfig().index);
 
     if (progress) return { batch: batchDirectoryRow(progress), runs, progress, source: "object" };
     if (stored) return { batch: stored, runs, source: "directory" };
