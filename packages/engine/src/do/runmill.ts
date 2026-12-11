@@ -1249,6 +1249,7 @@ interface TokenStubApi {
     key: string;
     runId: RunId;
     waitKey?: string;
+    createdAt?: number;
   }): Promise<{ buffered?: string }>;
   unregisterToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void>;
 }
@@ -1756,6 +1757,8 @@ const TOKEN_DELIVERY_RESULT = "token_delivery_result";
 const TOKEN_DELIVERY_ANSWERED = "token_delivery_answered";
 /** `_rm_meta` key prefix a run keeps for each token wait it registered. */
 const TOKEN_REG_PREFIX = "token_reg:";
+/** `_rm_meta` key a token object holds once any run has registered on it. */
+const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
 const TOKEN_OWED_PREFIX = "token_owed:";
 const TOKEN_OWED_END = `${TOKEN_OWED_PREFIX}\uffff`;
@@ -5763,7 +5766,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // the reply carrying it is lost.
           const registered = await retryDOCall(() => {
             const dir = this.#stubFor(tokenDOName(who.env, tokenId)) as TokenStubApi;
-            return dir.registerToken({ env: who.env, key: tokenId, runId: run.id, waitKey: entry.key });
+            return dir.registerToken({
+              env: who.env,
+              key: tokenId,
+              runId: run.id,
+              waitKey: entry.key,
+              createdAt: run.createdAt,
+            });
           });
           // A rolling deploy can pair this run with a token object still
           // running code that returns nothing from registerToken.
@@ -11105,6 +11114,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * later pass, is handed the same result again, while anyone else finds
      * the token spent (see `#claimBufferedResult`).
      *
+     * Who may take a held completion: on an id no run has registered on
+     * before, the first run to register, since the completion may rightly
+     * come before the run exists. On an id that has been used, only a run
+     * created before the completion arrived (`createdAt`), such as a replay
+     * whose registration had not landed yet; a run created later is an
+     * ordinary waiter and waits for its own completion.
+     *
      * A run handed a result is not recorded as a waiter: it has what it
      * waited for. Any other run is, alongside the runs already recorded, so a
      * later registration never takes the place of an earlier run that is
@@ -11115,12 +11131,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       key: string;
       runId: RunId;
       waitKey?: string;
+      createdAt?: number;
     }): Promise<{ buffered?: string }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       this.#adoptLegacyTokenRun();
-      const buffered = this.#claimBufferedResult(args.key, args.runId, args.waitKey);
+      const used = metaGet(this.#sql, TOKEN_USED) !== undefined;
+      if (!used) metaSet(this.#sql, TOKEN_USED, "1");
+      const buffered = this.#claimBufferedResult(
+        args.key,
+        args.runId,
+        args.waitKey,
+        used ? args.createdAt : undefined
+      );
       if (buffered !== undefined) return { buffered };
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
       // The same wait registering again (a retried call, a later pass) keeps
@@ -11137,9 +11161,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * The completion goes to every registered run that is still waiting on
      * the id, and each of them resumes with it, whether or not an earlier
-     * completion is held. A completion none of them takes is held for the
-     * next run that registers, unless an earlier completion is still held:
-     * then this call answers false and the first one stands. A held completion a run took, whose reply may have been
+     * completion is held. A completion none of them takes is held for a run
+     * that registers later (see `registerToken` for which), unless an earlier
+     * completion is still held: then this call answers false and the first
+     * one stands. A held completion a run took, whose reply may have been
      * lost, is handed to that run first.
      *
      * With runs to offer it to, the completion is recorded as being delivered
@@ -11440,7 +11465,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * A completion no waiting run took. Refused when the call is still
      * waiting for the answer and a held result it handed over just won, or
      * an earlier completion is still held. Otherwise held, from `at`, the
-     * time it arrived, for the next run that registers.
+     * time it arrived, for a run that registers later.
      *
      * A delivery that outlived its call was already answered true, and
      * cannot be refused now: with an earlier completion still held, that one
@@ -11544,13 +11569,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Turn the single `token_run` an object written by older code holds into
      * a waiter row, so a run that registered before the upgrade is still
-     * reached by the completion.
+     * reached by the completion, and count the id as used.
      */
     #adoptLegacyTokenRun(): void {
       const legacy = metaGet(this.#sql, "token_run");
       if (legacy === undefined) return;
       const metaKey = `${TOKEN_WAITER_PREFIX}${legacy}`;
       if (metaGet(this.#sql, metaKey) === undefined) metaSet(this.#sql, metaKey, "{}");
+      metaSet(this.#sql, TOKEN_USED, "1");
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_run'`);
     }
 
@@ -11566,10 +11592,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * run on a different wait is past the one it took the result for, so the
      * row goes. Without `waitKey` (a run on older code) the row leaves with
      * the registration, as it always did, unless another run took it.
+     *
+     * `createdAfter` is the registering run's creation time on an id that has
+     * been used: an untaken completion that arrived before the run was
+     * created is not for it.
      */
-    #claimBufferedResult(key: string, runId: RunId, waitKey: string | undefined): string | undefined {
+    #claimBufferedResult(
+      key: string,
+      runId: RunId,
+      waitKey: string | undefined,
+      createdAt: number | undefined
+    ): string | undefined {
       const row = this.#sql
-        .exec(`SELECT result, expires_at FROM token_result WHERE key = ?`, key)
+        .exec(`SELECT result, completed_at, expires_at FROM token_result WHERE key = ?`, key)
         .toArray()[0] as Record<string, unknown> | undefined;
       if (row === undefined || Number(row.expires_at) <= this.#now()) {
         this.#dropBufferedResult(key);
@@ -11582,6 +11617,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#dropBufferedResult(key);
         return undefined;
       }
+      if (taker === undefined && createdAt !== undefined && createdAt >= Number(row.completed_at)) return undefined;
       if (waitKey === undefined) {
         this.#dropBufferedResult(key);
         return result;

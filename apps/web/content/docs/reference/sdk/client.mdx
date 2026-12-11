@@ -477,8 +477,8 @@ as a view of what is outstanding rather than a ledger. `WaitpointRow` and
 waitpoints.get(tokenId: string): Promise<{ waitpoint: WaitpointRow; buffered: boolean } | undefined>
 ```
 
-One token's directory row plus whether a completion is being held for the first
-run that parks on the id. Returns `undefined` on a `404`, which is what a
+One token's directory row plus whether a completion is being held for a run
+that has not parked on the id yet. Returns `undefined` on a `404`, which is what a
 completed, timed out, or never registered token looks like. Requires the admin
 API key.
 
@@ -490,8 +490,10 @@ waitpoints.complete(tokenId: string, payload: unknown): Promise<boolean>
 
 Completes a waitpoint by its stable id over HTTP. Completing before a run parks
 on the id is accepted: the server holds the result for the first run that gets
-there. It returns `false` when the server responds with `404` because an
-earlier completion of that id is still held.
+there, or, on an id runs have waited on before, for a run created before the
+completion arrived. It returns `false` when the server responds with `404`
+because no waiting run took the completion and an earlier completion of that id
+is still held.
 
 ## client.schedules
 

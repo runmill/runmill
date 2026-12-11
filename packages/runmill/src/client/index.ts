@@ -785,9 +785,10 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
 
       /**
        * Complete a waitpoint by its stable ID. Every run waiting on it resumes;
-       * a completion no waiting run takes, such as one that arrives before any
-       * run parks on it, is held for the next run that does. Returns false
-       * only while an earlier completion of that ID is still held.
+       * a completion no waiting run takes is held: for the first run to park
+       * on an ID no run has waited on, and on an ID runs have used, only for a
+       * run created before it arrived. Returns false only when no waiting run
+       * took it and an earlier completion of that ID is still held.
        */
       async complete(tokenId: string, payload: unknown): Promise<boolean> {
         const res = await call(`/api/waitpoints/${encodeURIComponent(tokenId)}/complete`, {

@@ -36,6 +36,13 @@ interface RunStub {
 
 interface TokenStub {
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey?: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
   advanceClock(ms: number): Promise<void>;
 }
 
@@ -148,24 +155,33 @@ describe("waitpoint token directory", () => {
     });
   });
 
-  it("holds a completion of a token a run already consumed for the next run", async () => {
+  it("holds a completion of a token a run already consumed for a run created before it", async () => {
     const key = "consumed";
     const parked = await startGate("run_run-consumed", key);
     expect(parked.status).toBe("waiting");
 
     expect(await complete(key, { note: "one" })).toBe(true);
     // The run keeps the result it resumed with. The second completion may be
-    // meant for a later run on the id that has not parked yet, so it is held
-    // for the next one rather than refused.
+    // meant for a run on the id that exists and has not parked yet, such as
+    // a replay, so it is held rather than refused.
+    const before = Date.now() - 1;
     expect(await complete(key, { note: "two" })).toBe(true);
     expect(output(await waitFor(() => runStub("run_run-consumed").getState(), settled))).toEqual({
       token: key,
       decision: { note: "one" },
     });
-    expect(output(await startGate("run_run-consumed-next", key))).toEqual({
-      token: key,
-      decision: { note: "two" },
-    });
+    // A run created after it, on an id runs have used, waits for its own.
+    expect((await startGate("run_run-consumed-next", key)).status).toBe("waiting");
+    // A run created before it takes it when its registration lands.
+    expect(
+      await tokenDir(key).registerToken({
+        env: testEnv,
+        key,
+        runId: "run_run-consumed-replay" as RunId,
+        waitKey: "k",
+        createdAt: before,
+      })
+    ).toEqual({ buffered: superjson.stringify({ note: "two" }) });
   });
 });
 
@@ -318,7 +334,7 @@ describe("waitpoint directory", () => {
     const parked = await startGate("run_run-unlisted", key);
     expect(parked.status).toBe("waiting");
     expect(await complete(key, { note: "still works" })).toBe(true);
-    expect(output(await runStub("run_run-unlisted").getState())).toEqual({
+    expect(output(await waitFor(() => runStub("run_run-unlisted").getState(), settled))).toEqual({
       token: key,
       decision: { note: "still works" },
     });

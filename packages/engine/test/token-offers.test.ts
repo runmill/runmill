@@ -14,6 +14,8 @@
  *   twice was handed the first result twice after a reset.
  * - A waiter whose offers failed ten times was dropped, and missed a
  *   completion its caller had been told was accepted.
+ * - A duplicate completion on an id that had been used was held and handed to
+ *   the next unrelated run that parked there.
  *
  * Wiped runs here are real: `destroy()` is what retention does to a run.
  */
@@ -235,5 +237,44 @@ describe("an offer that keeps failing", () => {
     await runDurableObjectAlarm(tokenDO(key));
     const done = await waitFor(() => runStub(a).getState(), settled);
     expect(output(done)).toEqual({ token: key, decision: { note: "eventually" } });
+  });
+});
+
+describe("a held completion on an id that has been used", () => {
+  it("is not handed to a run created after it", async () => {
+    const key = "dup-webhook";
+    const a = "run_dup-a" as RunId;
+    const b = "run_dup-b" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    expect(await complete(key, { note: "one" })).toBe(true);
+    expect(output(await waitFor(() => runStub(a).getState(), settled))).toEqual({
+      token: key,
+      decision: { note: "one" },
+    });
+    // The caller's webhook fires again with the same body.
+    expect(await complete(key, { note: "one" })).toBe(true);
+
+    // A run created after it waits for its own.
+    expect((await start(b, key)).status).toBe("waiting");
+    // And the held one does not stand in the way of that.
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const done = await waitFor(() => runStub(b).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "two" } });
+  });
+
+  it("counts an object written by the published code as used", async () => {
+    const key = "legacy-used";
+    const ghost = "run_legacy-ghost" as RunId;
+    // What the published code left: one `token_run`, nothing else.
+    await tokenObj(key).registerToken({ env: testEnv, key, runId: ghost, waitKey: "k" });
+    await sql(key, (s) => {
+      s.exec(`DELETE FROM _rm_meta WHERE key LIKE 'token_%'`);
+      s.exec(`INSERT INTO _rm_meta (key, value) VALUES ('token_run', ?)`, ghost);
+    });
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const next = "run_legacy-next" as RunId;
+    expect((await start(next, key)).status).toBe("waiting");
+    await waitFor(() => delivering(key), (d) => !d, 3_000);
+    expect((await runStub(next).getState()).status).toBe("waiting");
   });
 });
