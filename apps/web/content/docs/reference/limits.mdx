@@ -173,7 +173,7 @@ registered:
 |---|---|---|---|
 | A schedule renews its lease | About once an hour per active schedule (every 60 to 75 minutes: each schedule's lease runs up to 15 minutes longer than an hour, by an amount fixed per schedule, so leases taken in the same minute do not all end in the same minute); every tick for a schedule whose ticks are more than an hour apart; and on a create, resume, pause, delete or change of recurrence | 6 | 2 |
 | A schedule that fires every minute, per tick | (the renewal above, spread over an hour of ticks) | 0.1 | 0.03 |
-| A watchdog sweep | Every 15 minutes, reading only leases more than 15 minutes overdue, through an index, 100 at a time | 9 with one overdue lease | 3 |
+| A watchdog sweep | Every 15 minutes, reading only leases more than 15 minutes overdue, through an index, 100 at a time, kicking ten schedules at once and giving up on a kick after 15 seconds; while overdue leases remain, the next sweep follows at once | 9 with one overdue lease | 3 |
 
 So the hub's schedule load is about one call per active schedule per hour:
 100,000 minute-schedules cost it about 28 calls a second, a million about

@@ -23,6 +23,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts lanecheck.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts sweep.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set

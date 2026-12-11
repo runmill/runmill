@@ -32,6 +32,7 @@ export default defineWorkersConfig({
             METRICS_SIZES: process.env.METRICS_SIZES ?? "100000,1000000",
             BENCH_CHECK_LANES: process.env.BENCH_CHECK_LANES ?? "196000",
             BENCH_CHECK_PER: process.env.BENCH_CHECK_PER ?? "10",
+            BENCH_SWEEP: process.env.BENCH_SWEEP ?? "500",
           },
         },
       },

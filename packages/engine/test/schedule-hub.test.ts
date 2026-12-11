@@ -13,6 +13,7 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
+  chaosFaults,
   chaosMethodCounts,
   queryRuns,
   parseDuration,
@@ -219,6 +220,56 @@ describe("the hub at 100,000 registered schedules", () => {
     // kicked: its row, the kick's rewrite of it, and the hub's bookkeeping.
     expect(cost.read, cost.top).toBeLessThan(50);
   }, 300_000);
+});
+
+describe("the watchdog sweep with a backlog", () => {
+  const overdueCount = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).toArray()[0];
+      const now = Date.now() + Number(row?.value ?? 0);
+      return Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM schedule_registry WHERE due_at <= ?`, now).one().n);
+    });
+
+  it("sweeps a backlog back to back, not a batch a minute", async () => {
+    await create("first");
+    // 350 leases overdue, of schedules this environment no longer has, so
+    // each kick answers at once and its row goes.
+    await seedRegistry(350, () => Date.now() - 1);
+    await hubStub().advanceClock(parseDuration("2h"));
+    // No further advance: the sweeps that follow run on their own.
+    await until(registry, (rows) => rows.length === 1, "the backlog clearing");
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("kicks in parallel, and a kick that hangs neither holds up the others nor stays first in line", async () => {
+    await create("first");
+    await seedRegistry(40, (i) => Date.now() - 1_000 + i);
+    // Every kick takes 400 ms, and the first one hangs.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 400, maxFaults: 1_000 });
+    const started = Date.now();
+    const sweeping = hubStub().advanceClock(parseDuration("2h"));
+    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the first kick");
+    // The rows were moved out of the way before any kick was sent.
+    expect(await overdueCount()).toBe(0);
+    await sweeping;
+    // Forty 400 ms kicks one after another would take 16 s.
+    expect(Date.now() - started).toBeLessThan(8_000);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("gives up on a kick that does not answer and asks again on a later sweep", async () => {
+    await create("first");
+    await seedRegistry(5, () => Date.now() - 1);
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 60_000, maxFaults: 1 });
+    const started = Date.now();
+    await hubStub().advanceClock(parseDuration("2h"));
+    expect(Date.now() - started).toBeLessThan(30_000);
+    const left = await registry();
+    // The four that answered are gone; the one that did not is due again a sweep out.
+    expect(left).toHaveLength(2);
+    const hung = left.find((r) => r.key !== "tick-log::first")!;
+    expect(hung.dueAt).toBeGreaterThan(await hubNow());
+  }, 60_000);
 });
 
 describe("the lease each schedule holds on the hub", () => {
