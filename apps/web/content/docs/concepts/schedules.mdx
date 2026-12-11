@@ -139,9 +139,11 @@ import { schedules, task } from "runmill";
 export const weeklyReport = task({
   id: "weekly-report",
   run: async (payload: { userId: string }, ctx) => {
-    // The tick this run is for, and the one before it that fired.
+    // The tick this run is for, and the one before it that fired. A run
+    // triggered by hand rather than by a schedule has no ctx.schedule.
+    const until = ctx.schedule?.scheduledAt ?? new Date();
     const since = ctx.schedule?.lastScheduledAt ?? new Date(0);
-    return buildReport(payload.userId, since, ctx.schedule!.scheduledAt);
+    return buildReport(payload.userId, since, until);
   },
 });
 
@@ -273,6 +275,10 @@ Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `every` (with
 `everyMs`), `timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not
 carry the payload; `get` returns it, with `lastScheduledAt`, the time the last
 tick that fired was scheduled for. `limit` defaults to 100 and is at most 500.
+
+A dynamic schedule created before the listings existed reaches them the
+first time it wakes: at its next tick, or when it is read, changed, paused or
+resumed. Until then `get` finds it and `list` does not.
 
 Each owner has a directory of its own, so listing one owner's schedules reads
 one object however many schedules the environment has. Listing everything,
