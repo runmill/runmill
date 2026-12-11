@@ -146,7 +146,7 @@ describe("an alarm on storage this engine cannot open", () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       await delayedItem();
-      // Claim v30 while v31's column is already there: rung 31 adds it again
+      // Claim v30 while v31's columns are already there: rung 31 adds them again
       // without a guard and throws on every wake, as a rung that fails would.
       await rewrite((sql) => {
         pastDelay(sql);
@@ -161,10 +161,11 @@ describe("an alarm on storage this engine cannot open", () => {
       }
       expect(errors.mock.calls.some((c) => /duplicate column/i.test(String(c.join(" "))))).toBe(true);
 
-      // Whatever made the rung fail is gone (here: the column it adds).
+      // Whatever made the rung fail is gone (here: the columns it adds).
       await rewrite((sql) => {
         sql.exec(`DROP INDEX schedule_registry_due`);
         sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`);
+        sql.exec(`ALTER TABLE schedule_registry DROP COLUMN version`);
       });
       expect(await fire()).toBe(true);
       await drained();
