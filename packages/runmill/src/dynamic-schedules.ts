@@ -27,6 +27,7 @@ import {
   type ScheduleState,
   validateRecurrence,
   validateRunLabels,
+  validateScheduleIds,
 } from "@runmill/engine";
 import { resolveTarget } from "./env";
 import { sdkConfig } from "./config";
@@ -259,9 +260,7 @@ export const schedules = {
         minIntervalMs: sdkConfig().scheduleMinIntervalMs,
       }
     );
-    if (opts.externalId !== undefined && (typeof opts.externalId !== "string" || opts.externalId === "")) {
-      throw new EngineError(`schedules.create("${handle.id}"): externalId must be a non-empty string`);
-    }
+    validateScheduleIds({ id, externalId: opts.externalId }, `schedules.create("${handle.id}")`);
     validateRunLabels(opts.tags, opts.concurrencyKey);
     // A schedule's payload is checked once, here, the way a trigger checks
     // its own, rather than failing every tick that enqueues it.

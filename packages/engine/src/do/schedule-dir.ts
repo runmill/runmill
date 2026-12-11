@@ -123,6 +123,40 @@ export function nextScheduleTick(
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
 }
 
+/** Longest `id` or `externalId` a dynamic schedule takes, in characters. */
+export const SCHEDULE_ID_MAX = 256;
+
+/**
+ * Check a dynamic schedule's `id` and `externalId` before anything is stored,
+ * throwing an `EngineError` that says what is wrong. `id` is non-empty, at
+ * most `SCHEDULE_ID_MAX` characters, without `::` (the separator in the
+ * schedule's key, `taskId::id`) and without control characters. `externalId`,
+ * when given, is non-empty and at most `SCHEDULE_ID_MAX` characters.
+ */
+export function validateScheduleIds(
+  ids: { id: unknown; externalId?: unknown },
+  what: string
+): void {
+  const { id, externalId } = ids;
+  if (typeof id !== "string" || id.length === 0) {
+    throw new EngineError(`${what}: id must be a non-empty string`);
+  }
+  if ([...id].length > SCHEDULE_ID_MAX) {
+    throw new EngineError(`${what}: id must be at most ${SCHEDULE_ID_MAX} characters (got ${[...id].length})`);
+  }
+  if (id.includes("::")) throw new EngineError(`${what}: id must not contain "::"`);
+  if (/\p{Cc}/u.test(id)) throw new EngineError(`${what}: id must not contain control characters`);
+  if (externalId === undefined) return;
+  if (typeof externalId !== "string" || externalId.length === 0) {
+    throw new EngineError(`${what}: externalId must be a non-empty string`);
+  }
+  if ([...externalId].length > SCHEDULE_ID_MAX) {
+    throw new EngineError(
+      `${what}: externalId must be at most ${SCHEDULE_ID_MAX} characters (got ${[...externalId].length})`
+    );
+  }
+}
+
 /** Due ticks a wake walks one by one before it jumps to the latest. */
 export const DUE_TICKS_WALKED = 1_000;
 

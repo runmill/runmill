@@ -188,6 +188,7 @@ import {
   SCHEDULE_LIST_LIMIT_MAX,
   clampLimit,
   dueScheduleTicks,
+  validateScheduleIds,
   type DueTicks,
   nextScheduleTick,
   scheduleDirPage,
@@ -8885,9 +8886,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
       if (args.id !== undefined) {
         validateRunLabels(args.tags, args.concurrencyKey);
-        if (args.externalId !== undefined && args.externalId.length === 0) {
-          throw new EngineError(`schedule "${args.key}": externalId must not be empty`);
-        }
+        validateScheduleIds({ id: args.id, externalId: args.externalId }, `schedule "${args.key}"`);
       }
       // The payload is stored before anything else is read, because storing
       // a large one awaits R2 and other calls run meanwhile: what this call

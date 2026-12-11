@@ -494,6 +494,41 @@ describe("the interval floor", () => {
   });
 });
 
+describe("ids", () => {
+  const make = (id: string, externalId?: string) =>
+    schedules.create(schedEcho, { id, externalId, every: "1h", payload: { userId: "x" }, env: freshVars().vars });
+
+  it.each([
+    ["an id with ::", "a::b", undefined, /must not contain "::"/],
+    ["an id with a control character", "a\u0007b", undefined, /control characters/],
+    ["an id with a newline", "a\nb", undefined, /control characters/],
+    ["an id longer than 256 characters", "x".repeat(257), undefined, /at most 256 characters \(got 257\)/],
+    ["an empty externalId", "ok", "", /externalId must be a non-empty string/],
+    ["an externalId longer than 256 characters", "ok", "u".repeat(257), /externalId must be at most 256/],
+  ])("refuses %s with an EngineError, storing nothing", async (_what, id, externalId, message) => {
+    const err = await make(id, externalId).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EngineError);
+    expect((err as Error).message).toMatch(message);
+  });
+
+  it("takes 256 characters, astral ones counted once, and a lone colon", async () => {
+    expect((await make("x".repeat(256), "u".repeat(256))).id).toHaveLength(256);
+    const astral = "\u{1F600}".repeat(256);
+    expect((await make(astral)).id).toBe(astral);
+    expect((await make("a:b")).id).toBe("a:b");
+  });
+
+  it("answers 400 over HTTP", async () => {
+    const res = await SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${encodeURIComponent("a::b")}`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ every: "1h", payload: { userId: "x" } }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/::/);
+  });
+});
+
 describe("recurrence validation", () => {
   const bad = [
     { what: "a cron that does not parse", cron: "61 * * * *", error: /invalid cron "61 \* \* \* \*"/ },

@@ -168,7 +168,10 @@ await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 ### Keys and owners
 
 `id` is the schedule's key. It is unique within its task and environment, not
-across tasks: the same `id` on two tasks names two schedules. Creating with an
+across tasks: the same `id` on two tasks names two schedules. It is at most
+256 characters, with no `::` and no control characters; `externalId` is at
+most 256 characters. Either one out of bounds throws an `EngineError`, and
+`PUT /api/schedules/:task/:id` answers 400. Creating with an
 `id` that exists updates that schedule instead of adding another. `get`,
 `pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
 on an `id` that does not exist stores nothing. A deleted schedule's object

@@ -223,6 +223,8 @@ export {
   compareCursor as compareScheduleCursor,
   nextScheduleTick,
   validateRecurrence,
+  validateScheduleIds,
+  SCHEDULE_ID_MAX,
   scheduleDirNextRun,
   scheduleDirStatement,
   type ScheduleDirCursor,
