@@ -5,19 +5,25 @@
  */
 import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  chaosFaults,
+  deriveChildRunId,
+  hashStepId,
   HEADERS,
   protocolSecret,
   readFrames,
+  runDOName,
+  setChaosInjector,
   signPayload,
   type AppManifest,
   type PassBegin,
   type PassFrame,
+  type RunId,
   type RunSnapshot,
   type RunTrace,
 } from "@runmill/engine";
-import { appControl, appEcho, appHandler, appParent } from "./fixtures/worker";
+import { appControl, appEcho, appHandler, appParent, receipts } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -52,6 +58,12 @@ beforeAll(() => {
 beforeEach(() => {
   appControl.passes = 0;
 });
+afterEach(() => {
+  setChaosInjector(DO_ENV, undefined);
+});
+
+/** The environment name this deployment serves, which is what names its objects. */
+const DO_ENV = "sdktest";
 
 describe("the serve route", () => {
   it("serves its manifest and refuses an unsigned pass", async () => {
@@ -197,6 +209,45 @@ describe("an app registered with the engine", () => {
     const fired = await waitRun(output.fired, (r) => r.status === "completed", "child completed");
     expect(fired.parentRunId).toBe(runId);
     expect(fired.rootRunId).toBe(runId);
+  });
+
+  it("retries a child spawn whose reply was lost onto the same child", async () => {
+    // The enqueue behind the app's `/children` call lands and its reply is
+    // replaced with an error, so the app's `$spawn` step fails with the child
+    // already running. The retry derives the same child id, so the receipt
+    // task runs once and the parent waits on that one run.
+    setChaosInjector(DO_ENV, {
+      seed: 21,
+      rate: 1,
+      roles: ["queue"],
+      methods: ["enqueueMany"],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    const orderId = `o-lost-${Date.now()}`;
+    const triggered = await api("/api/tasks/app-parent/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { orderId } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: RunId };
+    await waitRun(
+      runId,
+      (r) => r.steps.some((e) => e.id === "$spawn" && e.attempts >= 1 && e.status === "pending"),
+      "a failed spawn attempt"
+    );
+    expect(chaosFaults(DO_ENV).map((f) => f.method)).toEqual(["enqueueMany"]);
+    const runStub = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(DO_ENV, runId))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    await runStub.advanceClock(6_000);
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    const output = superjson.parse(done.output!) as { child: { ok: boolean; output: unknown } };
+    expect(output.child).toEqual({ ok: true, output: { sent: true, to: "a@b.c" } });
+    expect(receipts.filter((r) => r === orderId)).toHaveLength(1);
+    const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
+    expect(trace.children.filter((c) => c.waited).map((c) => c.runId)).toEqual([
+      await deriveChildRunId(runId, `${hashStepId("$spawn")}#0`, 0),
+    ]);
   });
 
   it("registers a deployment it has not seen when that app triggers a task", async () => {
