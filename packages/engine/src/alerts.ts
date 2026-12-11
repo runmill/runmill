@@ -184,6 +184,20 @@ export function alertGroupKey(event: AlertEvent): string {
   }
 }
 
+/**
+ * The identity of one occurrence, for an event its sender can send twice.
+ *
+ * A run emits `run.failed` from its terminal duty list, which is at least
+ * once: two drives of the list can overlap (a queue lease that expires while
+ * the run is failing sends a `resume`, and a terminal run answers one by
+ * driving its duties), and an alert call whose reply is lost is sent again.
+ * The hub drops a repeat of a key it has already taken. Other events are
+ * paced or grouped where they are raised and carry no key.
+ */
+export function alertOccurrenceKey(event: AlertEvent): string | undefined {
+  return event.type === "run.failed" ? `run.failed:${event.runId}` : undefined;
+}
+
 /** Reject rule shapes the engine cannot act on. Runs when the engine is built. */
 export function validateAlertRules(rules: AlertRule[]): void {
   for (const rule of rules) {

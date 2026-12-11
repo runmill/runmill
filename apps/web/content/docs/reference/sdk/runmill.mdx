@@ -2166,7 +2166,9 @@ function queryRuns(
 Queries the sharded run index. It reads each time bucket and shard in
 the requested window, removes duplicate rows, sorts by `updatedAt` descending,
 and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 1,024 bucket and shard combinations. Pass the `index`
+window spans more than 500 bucket and shard combinations, which keeps one
+listing inside half the 1,000 Durable Object calls a request can count on (see
+[Limits](/docs/reference/limits#fan-out-on-a-single-request)). Pass the `index`
 you gave `createRunmill` as `config`: without it the default layout is read,
 which misses rows written under any other layout. `runs.list` provides the
 same rows without requiring a namespace and index configuration.

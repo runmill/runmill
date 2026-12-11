@@ -3,6 +3,7 @@ import { Cron } from "croner";
 import superjson from "superjson";
 import {
   alertGroupKey,
+  alertOccurrenceKey,
   validateAlertRules,
   type AlertActivityRow,
   type AlertChannel,
@@ -1426,6 +1427,15 @@ const ALERT_RETRY_BASE_MS = 30_000;
 const ALERT_RETRY_MAX_MS = 3_600_000;
 /** Window an ack or snooze opens for a rule that has no throttle of its own. */
 const ALERT_CONTROL_WINDOW_MS = 3_600_000;
+/**
+ * How long the hub remembers an occurrence key (see `alertOccurrenceKey`). A
+ * repeat comes from the sender's own retries, whose ladder tops out at five
+ * minutes (`RUN_RETRY_BACKOFF_MS`), so an hour covers a dozen of its slowest
+ * steps.
+ */
+const ALERT_SEEN_MS = 3_600_000;
+/** How often the hub clears expired occurrence keys, at most. */
+const ALERT_SEEN_SWEEP_MS = 60_000;
 /**
  * How long a token directory holds a completion that arrived before any run
  * waited on the token. Rows past this age count as absent.
@@ -3787,6 +3797,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
      *
+     * Two of these can be out at once: `start` awaits its first write while a
+     * repeated start or a rescue resume runs the pass and settles the run. The
+     * index object orders writes within one bucket, but it cannot see across
+     * buckets, so a slow write into an older bucket can land after a newer one
+     * moved the row on and deleted the old one. The run is the only party that
+     * knows which bucket is current, so it records the target before sending
+     * (`index_at`, with every bucket it leaves on `index_old`) and checks again
+     * once the write returns: a write whose bucket is no longer current removes
+     * the row it put there, and the current one removes the rows left behind.
+     * Recording first also covers a write that landed while its caller saw a
+     * failure, which would otherwise leave a row no one knows about.
+     *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
      * the terminal duty list is what acts on a false, by keeping the write on
@@ -3834,39 +3856,93 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
+      const prev = metaGet(this.#sql, "index_at");
+      if (prev !== name) {
+        if (prev !== undefined) this.#indexOldEdit((old) => [...old, prev]);
+        this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        metaSet(this.#sql, "index_at", name);
+      }
       let landed = true;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
           return stub.upsertIndexRun({ env, key: `${bucket}:${shard}`, row });
         });
-        const prev = metaGet(this.#sql, "index_at");
-        if (prev && prev !== name) {
-          await retryDOCall(() => {
-            const old = this.#stubFor(prev) as IndexStubApi;
-            return old.deleteIndexRun(run.id);
-          });
-        }
-        if (prev !== name) metaSet(this.#sql, "index_at", name);
       } catch (err) {
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
+      // The run may have moved on while the write was out. A run that was
+      // deleted meanwhile has no current bucket at all.
+      const gone = this.#indexGone();
+      const current = gone ? undefined : metaGet(this.#sql, "index_at");
+      try {
+        if (current !== name) {
+          // A newer write has a newer bucket, so the row this one just put
+          // here is abandoned. Whatever it carried is older than that write's.
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
+          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        } else if (landed) {
+          // This is the current row, so every bucket the run left can go.
+          for (const old of this.#indexOld()) {
+            await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
+            this.#indexOldEdit((list) => list.filter((n) => n !== old));
+          }
+        }
+      } catch (err) {
+        // A bucket left on the list is retried by the next write, and the
+        // terminal duty retries a false.
+        console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+        landed = false;
+      }
       // Write the same status row to one object per tag. A run's tags do not
-      // change, so every pass updates the same objects.
+      // change, so every pass updates the same objects, and the tag object
+      // drops a write older than the row it holds. The one case it cannot
+      // order is a write that lands after the run was deleted, which the run
+      // undoes the same way.
       for (const tag of run.tags) {
         try {
           await retryDOCall(() => {
             const stub = this.#stubFor(tagDOName(env, tag)) as TagStubApi;
             return stub.upsertTagRun({ env, key: tag, row });
           });
+          if (this.#indexGone()) {
+            await retryDOCall(() =>
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id)
+            );
+          }
         } catch (err) {
           console.error(`[runmill] tag write "${tag}" for ${run.id} failed`, err);
           landed = false;
         }
       }
       return landed;
+    }
+
+    /** Buckets the run's index row has left and not yet been deleted from. */
+    #indexOld(): string[] {
+      const raw = metaGet(this.#sql, "index_old");
+      return raw === undefined ? [] : (JSON.parse(raw) as string[]);
+    }
+
+    #indexOldEdit(edit: (old: string[]) => string[]): void {
+      const next = [...new Set(edit(this.#indexOld()))];
+      if (next.length === 0) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'index_old'`);
+      else metaSet(this.#sql, "index_old", JSON.stringify(next));
+    }
+
+    /**
+     * True once the run has been deleted (retention or `destroy`), which can
+     * happen while one of its index writes is out. Its storage is then gone,
+     * and a read of it either finds no identity or throws.
+     */
+    #indexGone(): boolean {
+      try {
+        return metaGet(this.#sql, "do_role") === undefined;
+      } catch {
+        return true;
+      }
     }
 
     // Terminal duties
@@ -4147,10 +4223,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
         }
         // Delete index rows first because `deleteAll` removes the run identity.
+        // That is the current bucket and any older one not yet cleared.
         const prev = metaGet(this.#sql, "index_at");
-        if (prev !== undefined) {
+        for (const at of [...(prev === undefined ? [] : [prev]), ...this.#indexOld()]) {
           try {
-            await retryDOCall(() => (this.#stubFor(prev) as IndexStubApi).deleteIndexRun(run.id));
+            await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id));
           } catch (err) {
             console.error(`[runmill] index cleanup for ${run.id} failed`, err);
           }
@@ -8287,33 +8364,41 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // An empty shard is a valid read, so adopt the identity here too.
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexMetrics");
-      const buckets = this.#sql
+      // The series and the per-task totals come from one pass over the rows
+      // in the window, counted here rather than with GROUP BY. SQLite groups
+      // through a temporary B-tree, and every row it puts there is read again
+      // and billed as a read, so a grouped query costs two reads per row and
+      // the two it took (series, then tasks) cost four. The range itself is
+      // one read per row through the `updated_at` index, and the groups are
+      // few (series buckets × statuses × tasks), so counting them here costs
+      // little.
+      const width = Math.max(1, args.bucketMs);
+      // Series bucket, then status, to a count.
+      const byBucket = new Map<number, Map<RunStatus, number>>();
+      const byTask = new Map<string, number>();
+      for (const row of this.#sql
         .exec(
-          `SELECT CAST((updated_at - ?) / ? AS INTEGER) AS b, status, COUNT(*) AS n
-           FROM index_run WHERE updated_at >= ? AND updated_at <= ?
-           GROUP BY b, status`,
-          args.since,
-          Math.max(1, args.bucketMs),
+          `SELECT updated_at, status, task_id FROM index_run
+           WHERE updated_at >= ? AND updated_at <= ?`,
           args.since,
           args.until
         )
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return { bucket: Number(r.b), status: r.status as RunStatus, count: Number(r.n) };
-        });
-      const tasks = this.#sql
-        .exec(
-          `SELECT task_id, COUNT(*) AS n FROM index_run
-           WHERE updated_at >= ? AND updated_at <= ? GROUP BY task_id`,
-          args.since,
-          args.until
-        )
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return { taskId: String(r.task_id), runs: Number(r.n) };
-        });
+        .raw()) {
+        // The same bucket SQLite's CAST(... AS INTEGER) gave: truncation, and
+        // never negative since every row is at or after `since`.
+        const bucket = Math.trunc((Number(row[0]) - args.since) / width);
+        const status = row[1] as RunStatus;
+        let statuses = byBucket.get(bucket);
+        if (statuses === undefined) byBucket.set(bucket, (statuses = new Map()));
+        statuses.set(status, (statuses.get(status) ?? 0) + 1);
+        const taskId = row[2] as string;
+        byTask.set(taskId, (byTask.get(taskId) ?? 0) + 1);
+      }
+      const buckets: IndexMetricsSlice["buckets"] = [];
+      for (const [bucket, statuses] of byBucket) {
+        for (const [status, count] of statuses) buckets.push({ bucket, status, count });
+      }
+      const tasks = [...byTask].map(([taskId, runs]) => ({ taskId, runs }));
 
       // Newest finished rows first, so the sample is a recency slice when the
       // shard holds more finished runs than the caps allow.
@@ -8588,7 +8673,43 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      await this.#routeAlert(args.env, args.event);
+      const seen = this.#takeOccurrence(args.event);
+      if (seen === false) return;
+      try {
+        await this.#routeAlert(args.env, args.event);
+      } catch (err) {
+        // Not taken after all, so the sender's retry is not a repeat.
+        if (seen !== undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, seen);
+        throw err;
+      }
+    }
+
+    /**
+     * Record an event's occurrence key before routing it. Returns false for a
+     * repeat, which the hub drops, the stored key for a first occurrence, and
+     * undefined for an event that carries no key.
+     *
+     * The keys are `_rm_meta` rows, one per occurrence, kept for
+     * `ALERT_SEEN_MS` and cleared at most once per `ALERT_SEEN_SWEEP_MS`.
+     */
+    #takeOccurrence(event: AlertEvent): string | false | undefined {
+      const occurrence = alertOccurrenceKey(event);
+      if (occurrence === undefined) return undefined;
+      const now = this.#now();
+      const swept = Number(metaGet(this.#sql, "alert_seen_sweep") ?? 0);
+      if (now - swept >= ALERT_SEEN_SWEEP_MS) {
+        // A range over the key prefix: ';' is the character after ':'.
+        this.#sql.exec(
+          `DELETE FROM _rm_meta WHERE key >= 'alert_seen:' AND key < 'alert_seen;'
+             AND CAST(value AS INTEGER) <= ?`,
+          now - ALERT_SEEN_MS
+        );
+        metaSet(this.#sql, "alert_seen_sweep", String(now));
+      }
+      const key = `alert_seen:${occurrence}`;
+      if (metaGet(this.#sql, key) !== undefined) return false;
+      metaSet(this.#sql, key, String(now));
+      return key;
     }
 
     /**

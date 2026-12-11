@@ -10,6 +10,9 @@ import superjson from "superjson";
 import { describe, expect, it, vi } from "vitest";
 import { type RunId,
   alertDOName,
+  chaosFaults,
+  chaosMethodCounts,
+  setChaosInjector,
   parseDuration,
   queueDOName,
   scheduleDOName,
@@ -174,6 +177,48 @@ describe("alerting", () => {
       () => forEnv(envName).filter((x) => x.delivery.kind === "alert"),
       (a) => a.length === 2
     );
+  });
+
+  it("run.failed is delivered once when a lease expires while the run is failing", async () => {
+    // The digest test's intermittent count. A run that fails drives its duty
+    // list: index, queue finish, parent notify, alert, retention. If the
+    // queue finish is slow, the queue still holds the run as executing, its
+    // 1 s lease expires, and it re-dispatches the run. A settled run answers
+    // the re-dispatch by driving its duties again, and the first drive is
+    // still out, so both send the alert. Holding the finish call is what
+    // makes the drive slow here; machine load did it in the flaky run.
+    const envName = `alert-lease-${Date.now()}`;
+    setChaosInjector(envName, {
+      seed: 1,
+      rate: 1,
+      methods: ["finish"],
+      modes: ["delay"],
+      delayMs: 2_500,
+      maxFaults: 1,
+    });
+    try {
+      await queueStub(envName, "boomq").enqueue({
+        env: envName,
+        queue: "boomq",
+        taskId: "boom",
+        payload: superjson.stringify({ n: 1 }),
+      });
+      await until(() => chaosFaults(envName), (f) => f.length === 1);
+      // The lease expires and the run is re-dispatched (start, then resume),
+      // well before the held finish call is sent.
+      await until(
+        () => chaosMethodCounts(envName),
+        (seen) => (seen["run.resume"] ?? 0) >= 1,
+        8_000
+      );
+      // Past the held finish, the first drive's own alert, and the 400 ms
+      // throttle window, so a duplicate would show up as a digest.
+      await new Promise((r) => setTimeout(r, 3_500));
+      const failed = forEnv(envName).filter((x) => x.delivery.event.type === "run.failed");
+      expect(failed.map((x) => x.delivery.kind)).toEqual(["alert"]);
+    } finally {
+      setChaosInjector(envName, undefined);
+    }
   });
 
   it("schedule.missed reports expired ticks to every rule channel", async () => {

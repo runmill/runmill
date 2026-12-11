@@ -20,6 +20,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts index.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts queue.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts migrate.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set
@@ -60,6 +61,14 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
 - `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
   rows in each of `index_run`, `idem` and `queue_item` to storage v26, and the
   extra rows a new object writes when it bootstraps to v26 rather than v25.
+
+- `metrics.measure.ts`: `metrics.runs` over 24 hours with N runs spread over
+  the default layout (100 index objects), rows read summed over every object
+  and wall time for the whole fan-out (median of five, after one warm read).
+  N comes from `METRICS_SIZES`, default `100000,1000000`, rather than
+  `BENCH_SIZES`, because it counts runs in the window, not rows in one object.
+  Locally every object runs in one process, so the time is the sum of the
+  objects' work; deployed, they run side by side.
 
 `worker.ts` defines the Worker and the queues the cases use: `narrow` with
 one slot, `lanes` with one slot per concurrency key, and `rated` with a budget

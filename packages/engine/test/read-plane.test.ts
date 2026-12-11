@@ -5,9 +5,14 @@
  */
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { type RunId,
+  chaosFaults,
   DEFAULT_INDEX_BUCKET_MS,
+  DEFAULT_INDEX_SHARDS,
+  newRunId,
+  setChaosInjector,
+  shardOf,
   indexDOName,
   parseDuration,
   tagDOName,
@@ -36,6 +41,7 @@ interface QueueStub {
 }
 
 interface RunStub {
+  start(opts: { env: string; runId: RunId; taskId: string; payload: string; tags?: string[] }): Promise<unknown>;
   getState(): Promise<RunSnapshot>;
   completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
   advanceClock(ms: number): Promise<void>;
@@ -45,6 +51,9 @@ let uniq = 0;
 let testEnv = "";
 beforeEach(() => {
   testEnv = `rp${++uniq}`;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
 });
 
 const stub = <T>(name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as T;
@@ -222,4 +231,72 @@ describe("index and tag rows under out-of-order writes", () => {
       }
     });
   }
+});
+
+describe("index rows across a bucket move under a slow write", () => {
+  // `start` awaits its first index write. If that write is slow, a repeated
+  // start runs the pass meanwhile and settles the run, and when the clock has
+  // crossed a bucket by then, the settle writes into a newer bucket. The slow
+  // `running` write then lands in the older bucket after the run moved on.
+  // The index object orders writes inside one bucket; it cannot see across
+  // buckets, so the run has to clean up behind it.
+  it("leaves one finished row in the newer bucket and nothing in the older one", async () => {
+    const runId = newRunId();
+    const tag = `xb-${testEnv}`;
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    // Exactly the run's first index write, held back before it reaches the
+    // index object.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    const startArgs = { env: testEnv, runId, taskId: "simple", payload: payload({ n: 1 }), tags: [tag] };
+    const first = run.start(startArgs);
+    // Let the first start reach its index write.
+    const deadline = Date.now() + 5_000;
+    while (chaosFaults(testEnv).length === 0) {
+      if (Date.now() > deadline) throw new Error("the first index write was never sent");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const slowBucket = chaosFaults(testEnv)[0]!.target;
+    // Two buckets later, a repeated start runs the pass and settles the run.
+    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
+    await run.start(startArgs);
+    expect((await run.getState()).status).toBe("completed");
+    await first;
+
+    const shard = shardOf(runId, DEFAULT_INDEX_SHARDS);
+    const rowsIn = (name: string) =>
+      runInDurableObject(
+        stub<DurableObjectStub>(name),
+        async (_i, state) => {
+          try {
+            return state.storage.sql
+              .exec(`SELECT status FROM index_run WHERE run_id = ?`, runId)
+              .toArray()
+              .map((r) => String(r.status));
+          } catch {
+            return []; // An object that never took a row has no table.
+          }
+        }
+      );
+    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
+    const listed = (await queryRuns(env.RUNMILL, { env: testEnv, ...win })).filter((r) => r.runId === runId);
+    expect(listed.map((r) => r.status)).toEqual(["completed"]);
+    const finishedBucket = indexDOName(testEnv, Math.floor(listed[0]!.updatedAt / DEFAULT_INDEX_BUCKET_MS), shard);
+    expect(finishedBucket).not.toBe(slowBucket);
+    expect(await rowsIn(finishedBucket)).toEqual(["completed"]);
+    // Whatever the slow write put in the older bucket is gone.
+    expect(await rowsIn(slowBucket)).toEqual([]);
+    // The tag object orders its own writes, so the late `running` row never
+    // replaces the finished one there.
+    const tagged = await runInDurableObject(stub<DurableObjectStub>(tagDOName(testEnv, tag)), async (_i, state) =>
+      state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
+    );
+    expect(tagged.map((r) => String(r.status))).toEqual(["completed"]);
+  });
 });

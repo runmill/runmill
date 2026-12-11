@@ -35,7 +35,9 @@ Five event types exist:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
-  emit this event.
+  emit this event. It fires once per run: the alert hub drops a repeat for the
+  same run that arrives within an hour, which is what a retried or overlapping
+  report from the run looks like.
 - **`schedule.missed`.** Reports schedule ticks that Runmill dropped from an
   overdue backlog, and schedules the watchdog found overdue. This event does
   not require a run to exist.
