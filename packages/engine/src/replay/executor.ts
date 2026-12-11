@@ -23,6 +23,8 @@ import {
   type ReplayOptions,
   type ReplayOutcome,
   type ResolvedRetry,
+  type ScheduleInfo,
+  type ScheduleTickInfo,
   type RetryOptions,
   type SpanEvent,
   type StepOptions,
@@ -913,6 +915,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       name: info?.env ?? "local",
       isProduction: (info?.env ?? "local") === "production",
     },
+    schedule: scheduleInfoOf(info?.schedule),
     logger: { debug: logAt("debug"), info: logAt("info"), warn: logAt("warn"), error: logAt("error") },
     signal: opts.signal,
     metadata: metadataApi,
@@ -1084,4 +1087,22 @@ function isSpawnedWait(entry: MemoEntry): boolean {
     entry.kind === "token" &&
     (entry.id.startsWith("$token:$child:") || entry.id.startsWith("$token:$batch:"))
   );
+}
+
+/**
+ * `ctx.schedule` from the tick a pass was given. Anything that is not a
+ * well-formed tick reads as no schedule, so a malformed field from a
+ * mismatched engine or app can never fail a run.
+ */
+function scheduleInfoOf(tick: ScheduleTickInfo | undefined): ScheduleInfo | undefined {
+  if (tick === undefined || tick === null || typeof tick !== "object") return undefined;
+  if (typeof tick.id !== "string" || typeof tick.scheduledAt !== "number") return undefined;
+  return {
+    id: tick.id,
+    externalId: typeof tick.externalId === "string" ? tick.externalId : undefined,
+    scheduledAt: new Date(tick.scheduledAt),
+    lastScheduledAt:
+      typeof tick.lastScheduledAt === "number" ? new Date(tick.lastScheduledAt) : undefined,
+    timezone: typeof tick.timezone === "string" ? tick.timezone : undefined,
+  };
 }

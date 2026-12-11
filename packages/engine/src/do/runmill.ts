@@ -146,6 +146,9 @@ import {
   queueShardKey,
   runDOName,
   scheduleDOName,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
+  SCHEDULE_DIR_SHARDS,
   tagDOName,
   tokenDirDOName,
   tokenDOName,
@@ -179,6 +182,18 @@ import {
   type RunnerMessage,
 } from "../protocol";
 import { shardIndexFor } from "../hash";
+import {
+  SCHEDULE_LIST_LIMIT_MAX,
+  clampLimit,
+  nextScheduleTick,
+  scheduleDirPage,
+  scheduleDirPut,
+  scheduleDirRemove,
+  type ScheduleDirCursor,
+  type ScheduleDirEntry,
+  type ScheduleDirRow,
+  type ScheduleTick,
+} from "./schedule-dir";
 import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, metaGet, metaSet } from "./schema";
 import {
   byteLength,
@@ -576,6 +591,8 @@ export interface ReplaySource {
   payload: string;
   tags: string[];
   queue?: string;
+  /** The schedule tick the source run was for, which a replay keeps. */
+  scheduleTick?: ScheduleTick;
 }
 
 export interface LogLine {
@@ -656,6 +673,26 @@ export interface ScheduleSpec {
    * schedules leave this unset and receive `{ scheduledAt }`.
    */
   payloadJson?: string;
+  /**
+   * The dynamic schedule's own id, unique within its task. Code-defined
+   * schedules leave it unset. A dynamic schedule stored before v28 has none
+   * either, and gains it (from its key) the first time it wakes.
+   */
+  id?: string;
+  /** Owner label of a dynamic schedule. Not unique. */
+  externalId?: string;
+  /** Tags and fairness lane applied to every run the schedule creates. */
+  tags?: string[];
+  concurrencyKey?: string;
+  /** First configuration of this schedule since it was last deleted. */
+  createdAt?: number;
+  /** Last create, change, pause or resume. */
+  updatedAt?: number;
+  /**
+   * Order of this schedule's configurations, sent with every directory write
+   * so a directory can drop one that arrives after a newer one.
+   */
+  version?: number;
 }
 
 export interface ScheduleState {
@@ -665,6 +702,23 @@ export interface ScheduleState {
   cron?: string;
   everyMs?: number;
   timezone?: string;
+  /** Dynamic schedule id. Absent on a code-defined schedule. */
+  id?: string;
+  externalId?: string;
+  tags?: string[];
+  concurrencyKey?: string;
+  /** SuperJSON payload of a dynamic schedule. */
+  payloadJson?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  /** The last tick that fired. */
+  lastTick?: number;
+  /**
+   * True while the schedule still owes one of its directories a write: the
+   * listing may not show its latest state yet. The schedule retries on its
+   * alarm until the write lands.
+   */
+  directoryPending?: boolean;
 }
 
 interface RunRow {
@@ -725,6 +779,8 @@ interface QueueRow {
   batchId?: BatchId;
   /** True when the item's run settles against its batch object. */
   batchSettle?: boolean;
+  /** The schedule tick this item was enqueued for, when a schedule made it. */
+  scheduleTick?: ScheduleTick;
   /** Trigger time, passed to the run so `createdAt` is not the dispatch time. */
   enqueuedAt: number;
   /**
@@ -822,6 +878,21 @@ function scheduleKeyOf(key: string | undefined): string | undefined {
  */
 function nullableText(value: unknown): string | undefined {
   return value === null || value === undefined ? undefined : String(value);
+}
+
+/**
+ * Read a stored schedule tick. Absent on items and runs no schedule made, and
+ * on any stored before v28. A value that does not parse is treated as absent:
+ * `ctx.schedule` is information for the task, not something to fail a run on.
+ */
+function parseScheduleTick(value: unknown): ScheduleTick | undefined {
+  if (value === null || value === undefined) return undefined;
+  try {
+    const tick = JSON.parse(String(value)) as ScheduleTick;
+    return typeof tick?.id === "string" && typeof tick.scheduledAt === "number" ? tick : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -1180,7 +1251,37 @@ interface QueueEnqueueStubApi {
     runId?: RunId;
     tags?: string[];
     replayOf?: RunId;
+    scheduleTick?: ScheduleTick;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
+}
+
+/**
+ * A dynamic schedule directory, an owner's or a shard, seen from the schedule
+ * object that keeps its row there and from the destroyer that walks it.
+ */
+interface ScheduleDirStubApi {
+  scheduleDirPut(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    entry: ScheduleDirEntry;
+  }): Promise<{ applied: boolean }>;
+  scheduleDirRemove(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    taskId: string;
+    id: string;
+    version: number;
+  }): Promise<{ applied: boolean }>;
+  scheduleDirList(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    taskId?: string;
+    after?: ScheduleDirCursor;
+    limit?: number;
+  }): Promise<ScheduleDirRow[]>;
 }
 
 /** The environment's bulk action directory, seen from a bulk action. */
@@ -1213,7 +1314,7 @@ interface QueuePauseStubApi {
   pauseQueue(): Promise<QueueStats>;
 }
 interface ScheduleDeleteStubApi {
-  deleteSchedule(): Promise<boolean>;
+  forgetSchedule(): Promise<{ owners: string[] }>;
 }
 interface AlertScheduleListStubApi {
   listSchedules(args: { env: string }): Promise<string[]>;
@@ -1377,6 +1478,63 @@ const PARKED_SWEEP_LIMIT = 20;
 const MAX_TAGS_PER_RUN = 10;
 const MAX_TAG_LENGTH = 128;
 const MAX_CONCURRENCY_KEY_LENGTH = 128;
+
+/**
+ * The checks a trigger's tags and concurrency key pass. A dynamic schedule
+ * applies the same ones when it is created, so a bad value is refused there
+ * rather than failing every tick.
+ */
+function validateRunLabels(tags: string[] | undefined, concurrencyKey: string | undefined): void {
+  if (concurrencyKey !== undefined) {
+    if (concurrencyKey.length === 0 || concurrencyKey.length > MAX_CONCURRENCY_KEY_LENGTH) {
+      throw new EngineError(
+        `invalid concurrencyKey ${JSON.stringify(concurrencyKey)}; expected 1 to ${MAX_CONCURRENCY_KEY_LENGTH} characters`
+      );
+    }
+  }
+  if (tags !== undefined) {
+    if (tags.length > MAX_TAGS_PER_RUN) {
+      throw new EngineError(`too many tags (${tags.length}); max ${MAX_TAGS_PER_RUN}`);
+    }
+    for (const tag of tags) {
+      if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) {
+        throw new EngineError(
+          `invalid tag ${JSON.stringify(tag)}; expected 1 to ${MAX_TAG_LENGTH} characters`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * One directory write a dynamic schedule owes. A put sends the schedule's row
+ * as it stands when sent; a removal carries what it needs to name the row,
+ * because the schedule it belonged to may be gone by then. `v` is the version
+ * the write was owed at, which is how a write that a newer change replaced
+ * while it was out is told apart from the one that replaced it.
+ */
+type ScheduleDirOp =
+  | { op: "put"; v: number }
+  | { op: "del"; taskId: string; id: string; v: number };
+
+/**
+ * Everything a schedule owes its directories, by target: `shard`, or
+ * `owner:<externalId>`. One write per target, the latest, because each one
+ * replaces the row the one before it would have written. `a` counts failed
+ * rounds for the backoff and `at` is when the alarm retries.
+ */
+interface ScheduleDirOwed {
+  ops: Record<string, ScheduleDirOp>;
+  a: number;
+  at?: number;
+}
+
+/**
+ * Delay before the alarm retries a directory write just owed. The write is
+ * sent at once, before the call that owed it returns; this alarm is only the
+ * net under an object reset while it was out.
+ */
+const SCHEDULE_DIR_FIRST_RETRY_MS = 1_000;
 const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
 /**
  * Depth readings kept per queue shard. Samples are written on the dispatch
@@ -2094,7 +2252,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
-      else if (role === "schedule") await this.#scheduleTick();
+      else if (role === "schedule") await this.#scheduleWake();
       else if (role === "alert") await this.#alertAlarm();
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "bulk") await this.#bulkAlarm();
@@ -2159,7 +2317,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (pending !== null) await this.ctx.storage.deleteAlarm();
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
-      else if (role === "schedule") await this.#scheduleTick();
+      else if (role === "schedule") await this.#scheduleWake();
       // The hub keeps digest windows, outbox retries, and watchdog sweeps on
       // its own clock, so an advance runs all three and rebuilds the alarm.
       else if (role === "alert") await this.#alertAlarm();
@@ -2190,7 +2348,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (delta > 0) return this.advanceClock(delta);
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
-      else if (role === "schedule") await this.#scheduleTick();
+      else if (role === "schedule") await this.#scheduleWake();
       else if (role === "alert") await this.#alertAlarm();
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "destroyer") await this.#destroyAlarm();
@@ -2223,6 +2381,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * recorded.
        */
       scheduleKey?: string;
+      /** The schedule tick this run is for, reported as `ctx.schedule`. */
+      scheduleTick?: ScheduleTick;
       /**
        * Run that triggered this one without awaiting it. An awaited child
        * carries the same link inside `parent`, so either one stamps the run.
@@ -2294,6 +2454,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (startOpts.replayOf) metaSet(this.#sql, "replay_of", startOpts.replayOf);
       if (startOpts.concurrencyKey) metaSet(this.#sql, "concurrency_key", startOpts.concurrencyKey);
       if (startOpts.scheduleKey) metaSet(this.#sql, "schedule_key", startOpts.scheduleKey);
+      if (startOpts.scheduleTick) {
+        metaSet(this.#sql, "schedule_tick", JSON.stringify(startOpts.scheduleTick));
+      }
       // An awaited child reports its parent inside `parent`; a fire-and-forget
       // child reports it on its own. Either way the run stores one link.
       const parentRunId = startOpts.parentRunId ?? startOpts.parent?.runId;
@@ -2417,6 +2580,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         payload: run.payload,
         tags: run.tags,
         queue: this.#baseQueue(),
+        scheduleTick: parseScheduleTick(metaGet(this.#sql, "schedule_tick")),
       };
     }
 
@@ -4679,6 +4843,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         concurrencyKey: metaGet(this.#sql, "concurrency_key"),
         rootId: this.#rootRunId(run.id),
         env: testEnvName(who.env) ?? who.env,
+        schedule: parseScheduleTick(metaGet(this.#sql, "schedule_tick")),
       };
     }
 
@@ -6267,6 +6432,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * one batch call, which is what groups them in listings.
        */
       batchId?: BatchId;
+      /**
+       * The schedule tick this item is for, which the run reports as
+       * `ctx.schedule`. A schedule sends it with each tick; a replay sends the
+       * source run's, so the replay reports the same tick.
+       */
+      scheduleTick?: ScheduleTick;
     }): Promise<{ runId: RunId; deduplicated: boolean }> {
       this.#ensure();
       this.#adopt({ env: item.env, role: "queue", key: item.queue });
@@ -6319,6 +6490,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         recordOnParent?: boolean;
         /** Record the child as one its parent parks on. */
         waited?: boolean;
+        scheduleTick?: ScheduleTick;
       }>;
     }): Promise<{ runIds: RunId[] }> {
       this.#ensure();
@@ -6451,27 +6623,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       rootRunId?: RunId;
       batchId?: BatchId;
       batchSettle?: boolean;
+      scheduleTick?: ScheduleTick;
     }): { runId: RunId; deduplicated: boolean } {
-      if (item.concurrencyKey !== undefined) {
-        const key = item.concurrencyKey;
-        if (key.length === 0 || key.length > MAX_CONCURRENCY_KEY_LENGTH) {
-          throw new EngineError(
-            `invalid concurrencyKey ${JSON.stringify(key)}; expected 1 to ${MAX_CONCURRENCY_KEY_LENGTH} characters`
-          );
-        }
-      }
-      if (item.tags !== undefined) {
-        if (item.tags.length > MAX_TAGS_PER_RUN) {
-          throw new EngineError(`too many tags (${item.tags.length}); max ${MAX_TAGS_PER_RUN}`);
-        }
-        for (const tag of item.tags) {
-          if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) {
-            throw new EngineError(
-              `invalid tag ${JSON.stringify(tag)}; expected 1 to ${MAX_TAG_LENGTH} characters`
-            );
-          }
-        }
-      }
+      validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
       if (item.idempotencyKey !== undefined) {
         const hit = this.#dedupRun(item.idempotencyKey);
@@ -6502,8 +6656,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
         this.#sql.exec(
-          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle)
-           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick)
+           VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           runId,
           item.taskId,
           item.payload,
@@ -6516,7 +6670,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           item.parentRunId ?? null,
           item.rootRunId ?? null,
           item.batchId ?? null,
-          item.batchSettle ? "1" : null
+          item.batchSettle ? "1" : null,
+          item.scheduleTick === undefined ? null : JSON.stringify(item.scheduleTick)
         );
       });
       return { runId, deduplicated: false };
@@ -7218,6 +7373,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         rootRunId: nullableText(r.root_run_id) as RunId | undefined,
         batchId: nullableText(r.batch_id) as BatchId | undefined,
         batchSettle: nullableText(r.batch_settle) === "1",
+        scheduleTick: parseScheduleTick(r.schedule_tick),
         enqueuedAt: Number(r.enqueued_at),
         resumeAt: r.resume_at === null || r.resume_at === undefined ? undefined : Number(r.resume_at),
       };
@@ -7386,6 +7542,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         replayOf: row.replayOf,
         concurrencyKey: row.concurrencyKey,
         scheduleKey: scheduleKeyOf(key),
+        scheduleTick: row.scheduleTick,
         parentRunId: row.parentRunId,
         rootRunId: row.rootRunId,
         batchId: row.batchId,
@@ -8354,11 +8511,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     // Schedule methods
+    //
+    // A schedule object holds one recurrence and fires it on its alarm. A
+    // dynamic schedule (one created at runtime, with an `id`) also keeps a row
+    // on two directories: its owner's `schedowner` object, when it has an
+    // `externalId`, and the `schedshard` object its key hashes to. Those rows
+    // are how `schedules.list` finds it.
+    //
+    // The schedule owes the directories every change of its state, the way a
+    // run owes its terminal duties. A change records what is owed in the same
+    // transaction as the change itself, sends it before the call returns, and
+    // keeps whatever did not land on its alarm until it does. The alarm is
+    // shared with the ticks: `#armScheduleAlarm` sets it for whichever is due
+    // first, and every wake does both. A tick never writes to a directory.
 
     /**
-     * Apply a schedule specification idempotently on each deployment.
-     * `active: false` disables the schedule in this environment but retains
-     * its specification.
+     * Apply a schedule specification.
+     *
+     * Code-defined schedules call this on every deployment with `active` set:
+     * `active: false` disables the schedule in this environment but retains its
+     * specification. A dynamic schedule (one with an `id`) is replaced whole by
+     * each call, except that leaving `active` unset keeps the schedule as it
+     * was, so a paused schedule stays paused.
      */
     async configureSchedule(args: {
       env: string;
@@ -8368,43 +8542,105 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       cron?: string;
       everyMs?: number;
       timezone?: string;
-      active: boolean;
+      active?: boolean;
       payloadJson?: string;
+      /** Dynamic schedule id. Its presence is what makes a schedule dynamic. */
+      id?: string;
+      externalId?: string;
+      tags?: string[];
+      concurrencyKey?: string;
     }): Promise<ScheduleState> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
+      if (args.id !== undefined) {
+        validateRunLabels(args.tags, args.concurrencyKey);
+        if (args.externalId !== undefined && args.externalId.length === 0) {
+          throw new EngineError(`schedule "${args.key}": externalId must not be empty`);
+        }
+      }
+      this.#adoptLegacyDynamic();
+      const prev = this.#loadScheduleSpec();
       const now = this.#now();
+      const active = args.active ?? prev?.active ?? true;
       const spec: ScheduleSpec = {
         taskId: args.taskId,
         queue: args.queue,
         cron: args.cron,
         everyMs: args.everyMs,
         timezone: args.timezone,
-        active: args.active,
+        active,
         anchor: now,
         payloadJson: args.payloadJson,
       };
       if (spec.active && spec.cron === undefined && spec.everyMs === undefined) {
         throw new EngineError(`schedule "${args.key}" needs a cron expression or an interval`);
       }
-      metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
-      const base = {
-        taskId: spec.taskId,
-        cron: spec.cron,
-        everyMs: spec.everyMs,
-        timezone: spec.timezone,
-      };
-      if (!spec.active) {
-        await this.ctx.storage.deleteAlarm();
-        await this.#unregisterWithHub();
-        return { active: false, ...base };
+      if (args.id !== undefined) {
+        spec.id = args.id;
+        if (args.externalId !== undefined) spec.externalId = args.externalId;
+        if (args.tags !== undefined && args.tags.length > 0) spec.tags = args.tags;
+        if (args.concurrencyKey !== undefined) spec.concurrencyKey = args.concurrencyKey;
+        spec.createdAt = prev?.createdAt ?? prev?.anchor ?? now;
+        spec.updatedAt = now;
       }
-      const next = this.#nextTick(spec, now);
-      metaSet(this.#sql, "next_tick", String(next));
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next - this.#clockOffset));
-      await this.#registerWithHub(spec.taskId, next);
-      return { active: true, nextTick: next, ...base };
+      // Worked out before anything is stored, so a cron with no future run is
+      // refused rather than saved.
+      const next = spec.active ? this.#nextTick(spec, now) : undefined;
+      this.ctx.storage.transactionSync(() => {
+        if (spec.id !== undefined) {
+          spec.version = this.#nextScheduleVersion(now);
+          this.#oweDirectoryState(spec, prev);
+        }
+        metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
+        if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+        else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+      });
+      if (next === undefined) await this.#unregisterWithHub();
+      else await this.#registerWithHub(spec.taskId, next);
+      await this.#settleScheduleDirectory();
+      return this.#scheduleStateNow();
+    }
+
+    /**
+     * Pause or resume a dynamic schedule. A paused schedule fires nothing and
+     * has no next tick, so the time it spends paused is never reported as
+     * missed. Resuming restarts the recurrence from now: an interval counts
+     * from the moment of the resume, and a cron fires at its next match after
+     * it. Asking for the state the schedule is already in changes nothing.
+     */
+    async setScheduleActive(args: { active: boolean }): Promise<ScheduleState> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      this.#assertRole("schedule", "setScheduleActive");
+      this.#adoptLegacyDynamic();
+      const prev = this.#loadScheduleSpec();
+      if (prev === undefined) return this.#scheduleStateNow();
+      if (prev.id === undefined) {
+        throw new EngineError(
+          `schedule "${this.#who().key}" is defined in code; use its \`enabled\` option to turn it off`
+        );
+      }
+      if (prev.active === args.active) return this.#scheduleStateNow();
+      const now = this.#now();
+      const spec: ScheduleSpec = {
+        ...prev,
+        active: args.active,
+        anchor: args.active ? now : prev.anchor,
+        updatedAt: now,
+      };
+      const next = spec.active ? this.#nextTick(spec, now) : undefined;
+      this.ctx.storage.transactionSync(() => {
+        spec.version = this.#nextScheduleVersion(now);
+        this.#oweDirectoryState(spec, prev);
+        metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
+        if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+        else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+      });
+      if (next === undefined) await this.#unregisterWithHub();
+      else await this.#registerWithHub(spec.taskId, next);
+      await this.#settleScheduleDirectory();
+      return this.#scheduleStateNow();
     }
 
     async scheduleState(): Promise<ScheduleState> {
@@ -8412,31 +8648,86 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A schedule absent from this environment has no stored state or ticks.
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "scheduleState");
+      // A read is a wake too. A schedule stored before the directories existed
+      // writes down what it owes them here and leaves the sending to its alarm,
+      // so the read stays a read of this object.
+      if (this.#adoptLegacyDynamic()) await this.#armScheduleAlarm();
+      return this.#scheduleStateNow();
+    }
+
+    #scheduleStateNow(): ScheduleState {
       const spec = this.#loadScheduleSpec();
-      if (!spec) return { active: false };
+      const pending = this.#loadDirOwed() !== undefined;
+      if (!spec) return pending ? { active: false, directoryPending: true } : { active: false };
       const nextRaw = metaGet(this.#sql, "next_tick");
+      const lastRaw = metaGet(this.#sql, "last_tick");
       return {
         active: spec.active,
         taskId: spec.taskId,
         cron: spec.cron,
         everyMs: spec.everyMs,
         timezone: spec.timezone,
-        nextTick: nextRaw === undefined ? undefined : Number(nextRaw),
+        nextTick: spec.active && nextRaw !== undefined ? Number(nextRaw) : undefined,
+        id: spec.id,
+        externalId: spec.externalId,
+        tags: spec.tags,
+        concurrencyKey: spec.concurrencyKey,
+        payloadJson: spec.id !== undefined ? spec.payloadJson : undefined,
+        createdAt: spec.createdAt,
+        updatedAt: spec.updatedAt,
+        lastTick: lastRaw === undefined ? undefined : Number(lastRaw),
+        ...(pending ? { directoryPending: true } : {}),
       };
     }
 
     /**
-     * Delete a dynamic schedule and its stored specification. This differs
-     * from deactivation, which retains the specification.
+     * Delete a schedule and its stored specification. This differs from
+     * deactivation, which retains the specification.
+     *
+     * A dynamic schedule stops at once, and still owes its directories the
+     * removal: it keeps just enough to send it (the task, the id, the owner and
+     * the version) until both land, and only then holds nothing.
      */
     async deleteSchedule(): Promise<boolean> {
       this.#assertRole("schedule", "deleteSchedule");
       this.#ensure();
-      const existed = this.#loadScheduleSpec() !== undefined;
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick')`);
-      await this.ctx.storage.deleteAlarm();
+      this.#adoptLegacyDynamic();
+      const spec = this.#loadScheduleSpec();
+      const existed = spec !== undefined;
+      const now = this.#now();
+      this.ctx.storage.transactionSync(() => {
+        if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, this.#nextScheduleVersion(now));
+        this.#sql.exec(
+          `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
+        );
+      });
       await this.#unregisterWithHub();
+      await this.#settleScheduleDirectory();
       return existed;
+    }
+
+    /**
+     * Stop a schedule for the environment destroyer, which wipes the
+     * directories itself and so sends them nothing. Reports every owner
+     * directory this schedule has a row on or still owes a write, including
+     * one it moved away from whose removal never landed, so the destroyer
+     * wipes those too.
+     */
+    async forgetSchedule(): Promise<{ owners: string[] }> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { owners: [] };
+      this.#assertRole("schedule", "forgetSchedule");
+      const spec = this.#loadScheduleSpec();
+      const owners = new Set<string>();
+      if (spec?.externalId !== undefined) owners.add(spec.externalId);
+      for (const target of Object.keys(this.#loadDirOwed()?.ops ?? {})) {
+        if (target.startsWith("owner:")) owners.add(target.slice("owner:".length));
+      }
+      this.#sql.exec(
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed')`
+      );
+      await this.ctx.storage.deleteAlarm();
+      return { owners: [...owners] };
     }
 
     /**
@@ -8450,8 +8741,212 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // longer configures. Report it as inactive instead of throwing.
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "kickSchedule");
-      await this.#scheduleTick({ viaHub: true });
-      return this.scheduleState();
+      await this.#scheduleWake({ viaHub: true });
+      return this.#scheduleStateNow();
+    }
+
+    /**
+     * Everything a schedule's alarm does: adopt the directories if this
+     * schedule predates them, send whatever it still owes them, fire the tick
+     * if one is due, and set the alarm for whichever comes next.
+     */
+    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<void> {
+      this.#adoptLegacyDynamic();
+      await this.#driveScheduleDirectory();
+      await this.#scheduleTick(tickOpts);
+      await this.#armScheduleAlarm();
+    }
+
+    /**
+     * Set the one alarm for the earliest of the next tick and the directory
+     * retry. Ticks are kept in this object's virtual time; the retry is real
+     * time, because it only paces calls.
+     */
+    async #armScheduleAlarm(): Promise<void> {
+      let at: number | undefined;
+      const spec = this.#loadScheduleSpec();
+      const nextRaw = metaGet(this.#sql, "next_tick");
+      if (spec?.active && nextRaw !== undefined) at = Number(nextRaw) - this.#clockOffset;
+      const owed = this.#loadDirOwed();
+      if (owed !== undefined) {
+        const retry = owed.at ?? Date.now();
+        at = at === undefined ? retry : Math.min(at, retry);
+      }
+      if (at === undefined) {
+        await this.ctx.storage.deleteAlarm();
+        return;
+      }
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, at));
+    }
+
+    /**
+     * Arm the alarm, send what the directories are owed, and arm again for
+     * whatever is left. The first arm is what makes the owed writes survive
+     * this object being reset while the sends are out.
+     */
+    async #settleScheduleDirectory(): Promise<void> {
+      await this.#armScheduleAlarm();
+      if (this.#loadDirOwed() === undefined) return;
+      await this.#driveScheduleDirectory();
+      await this.#armScheduleAlarm();
+    }
+
+    /** The next version of this schedule's directory rows. Never goes back. */
+    #nextScheduleVersion(now: number): number {
+      const prev = Number(metaGet(this.#sql, "sched_version") ?? "0");
+      const version = Math.max(now, prev + 1);
+      metaSet(this.#sql, "sched_version", String(version));
+      return version;
+    }
+
+    /**
+     * Owe the directories this schedule's current state: its row on its shard
+     * and on its owner, and a removal from the owner it had before, when that
+     * changed. Only ever called inside the transaction that stores `spec`.
+     */
+    #oweDirectoryState(spec: ScheduleSpec, prev: ScheduleSpec | undefined): void {
+      const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
+      const v = spec.version!;
+      owed.ops.shard = { op: "put", v };
+      if (spec.externalId !== undefined) owed.ops[`owner:${spec.externalId}`] = { op: "put", v };
+      const before = prev?.externalId;
+      if (before !== undefined && before !== spec.externalId) {
+        owed.ops[`owner:${before}`] = { op: "del", taskId: spec.taskId, id: spec.id!, v };
+      }
+      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS });
+    }
+
+    /** Owe the directories this schedule's removal. Inside the delete's transaction. */
+    #oweDirectoryRemoval(spec: ScheduleSpec, v: number): void {
+      const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
+      const del = { op: "del" as const, taskId: spec.taskId, id: spec.id!, v };
+      owed.ops.shard = del;
+      if (spec.externalId !== undefined) owed.ops[`owner:${spec.externalId}`] = del;
+      this.#saveDirOwed({ ...owed, a: 0, at: Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS });
+    }
+
+    #loadDirOwed(): ScheduleDirOwed | undefined {
+      const raw = metaGet(this.#sql, "sched_dir_owed");
+      return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleDirOwed);
+    }
+
+    #saveDirOwed(owed: ScheduleDirOwed): void {
+      if (Object.keys(owed.ops).length === 0) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_dir_owed'`);
+      } else {
+        metaSet(this.#sql, "sched_dir_owed", JSON.stringify(owed));
+      }
+    }
+
+    /**
+     * Send every directory write this schedule owes, clearing each as it
+     * lands, and back off while any remain. A write that a newer change
+     * replaced while it was out is not cleared: the newer one is still owed.
+     */
+    async #driveScheduleDirectory(): Promise<void> {
+      const owed = this.#loadDirOwed();
+      if (owed === undefined) return;
+      const env = this.#who().env;
+      let failed = false;
+      for (const [target, op] of Object.entries(owed.ops)) {
+        try {
+          await this.#sendDirectoryWrite(env, target, op);
+        } catch (err) {
+          failed = true;
+          console.error(
+            `[runmill] schedule ${this.#who().key}: directory write to ${target} failed`,
+            err
+          );
+          continue;
+        }
+        const now = this.#loadDirOwed();
+        const current = now?.ops[target];
+        if (now && current && current.op === op.op && current.v === op.v) {
+          delete now.ops[target];
+          this.#saveDirOwed(now);
+        }
+      }
+      const left = this.#loadDirOwed();
+      if (left === undefined || !failed) return;
+      const attempts = left.a + 1;
+      this.#saveDirOwed({ ...left, a: attempts, at: Date.now() + runRetryBackoff(attempts) });
+    }
+
+    /** One owed directory write. Throws when it did not land. */
+    async #sendDirectoryWrite(env: string, target: string, op: ScheduleDirOp): Promise<void> {
+      const role = target === "shard" ? "schedshard" : "schedowner";
+      const owner = role === "schedowner" ? target.slice("owner:".length) : undefined;
+      if (op.op === "del") {
+        const key = owner ?? String(shardIndexFor(`${op.taskId}::${op.id}`, SCHEDULE_DIR_SHARDS));
+        const name =
+          owner !== undefined ? scheduleOwnerDOName(env, owner) : scheduleShardDOName(env, Number(key));
+        await retryDOCall(() =>
+          (this.#stubFor(name) as ScheduleDirStubApi).scheduleDirRemove({
+            env,
+            role,
+            key,
+            taskId: op.taskId,
+            id: op.id,
+            version: op.v,
+          })
+        );
+        return;
+      }
+      // A row is always sent as the schedule is now, whatever version the
+      // write was owed at: the directory keeps the newest, so a newer row
+      // discharges an older debt too.
+      const spec = this.#loadScheduleSpec();
+      // A put outlives its schedule only if the delete forgot to replace it,
+      // which it does not; nothing to send either way.
+      if (spec?.id === undefined) return;
+      if (owner !== undefined && owner !== spec.externalId) return;
+      const entry: ScheduleDirEntry = {
+        taskId: spec.taskId,
+        id: spec.id,
+        externalId: spec.externalId,
+        active: spec.active,
+        cron: spec.cron,
+        everyMs: spec.everyMs,
+        timezone: spec.timezone,
+        anchor: spec.anchor,
+        createdAt: spec.createdAt ?? spec.anchor,
+        updatedAt: spec.updatedAt ?? spec.anchor,
+        version: spec.version ?? op.v,
+      };
+      const key = owner ?? String(shardIndexFor(`${spec.taskId}::${spec.id}`, SCHEDULE_DIR_SHARDS));
+      const name =
+        owner !== undefined ? scheduleOwnerDOName(env, owner) : scheduleShardDOName(env, Number(key));
+      await retryDOCall(() =>
+        (this.#stubFor(name) as ScheduleDirStubApi).scheduleDirPut({ env, role, key, entry })
+      );
+    }
+
+    /**
+     * Bring a dynamic schedule stored before v28 into the directories. Such a
+     * schedule has a payload and a `${taskId}::${id}` key but no id of its
+     * own and no row anywhere. It takes its id from its key, counts its last
+     * configuration as its creation, and owes its shard its row. Returns
+     * whether it did anything, which it does once.
+     */
+    #adoptLegacyDynamic(): boolean {
+      const spec = this.#loadScheduleSpec();
+      if (spec === undefined || spec.id !== undefined || spec.payloadJson === undefined) return false;
+      const prefix = `${spec.taskId}::`;
+      const key = this.#who().key;
+      if (!key.startsWith(prefix) || key.length === prefix.length) return false;
+      const now = this.#now();
+      const adopted: ScheduleSpec = {
+        ...spec,
+        id: key.slice(prefix.length),
+        createdAt: spec.anchor,
+        updatedAt: spec.anchor,
+      };
+      this.ctx.storage.transactionSync(() => {
+        adopted.version = this.#nextScheduleVersion(now);
+        this.#oweDirectoryState(adopted, undefined);
+        metaSet(this.#sql, "schedule_spec", JSON.stringify(adopted));
+      });
+      return true;
     }
 
     /**
@@ -8488,20 +8983,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #nextTick(spec: ScheduleSpec, from: number): number {
-      if (spec.cron !== undefined) {
-        const next = new Cron(spec.cron, { timezone: spec.timezone }).nextRun(new Date(from));
-        if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
-        return next.getTime();
-      }
-      const every = spec.everyMs!;
-      const elapsed = Math.max(0, from - spec.anchor);
-      return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
+      return nextScheduleTick(spec, from);
     }
 
     /**
      * Fire the latest due tick and expire older ticks when the object wakes
      * late. A deterministic idempotency key prevents duplicate runs if an
-     * alarm fires twice.
+     * alarm fires twice. The caller arms the alarm afterwards.
      *
      * `viaHub` marks a tick the alert hub started. The hub is awaiting this
      * call, so calling back into it would deadlock: it keeps its own registry
@@ -8525,34 +9013,122 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (!tickOpts.viaHub) await this.#alertScheduleMissed(spec, due);
       }
       if (due.length > 0) {
+        const who = this.#who();
         const tick = due[due.length - 1]!;
-        // The tick's idempotency key also routes it, so a repeated alarm
-        // reaches the shard that already holds the key and deduplicates.
-        const idempotencyKey = `sched:${this.#who().key}:${tick}`;
+        const idempotencyKey = `sched:${who.key}:${tick}`;
+        // The tick's key routes it, so a repeated alarm reaches the shard that
+        // already holds the key and deduplicates. A schedule with a fairness
+        // lane routes by the lane instead, exactly as a trigger with one does,
+        // so the lane never spans shards; the lane is part of the schedule, so
+        // a repeat of the tick still reaches the same shard.
         const shardKey = queueShardKey(
           spec.queue,
-          shardIndexFor(idempotencyKey, shardsOf(spec.queue))
+          shardIndexFor(spec.concurrencyKey ?? idempotencyKey, shardsOf(spec.queue))
         );
-        const queue = this.#stubFor(queueDOName(this.#who().env, shardKey)) as {
+        const lastRaw = metaGet(this.#sql, "last_tick");
+        const scheduleTick: ScheduleTick = {
+          id: spec.id ?? who.key,
+          scheduledAt: tick,
+          ...(spec.externalId !== undefined ? { externalId: spec.externalId } : {}),
+          ...(lastRaw !== undefined ? { lastScheduledAt: Number(lastRaw) } : {}),
+          ...(spec.timezone !== undefined ? { timezone: spec.timezone } : {}),
+        };
+        const queue = this.#stubFor(queueDOName(who.env, shardKey)) as {
           enqueue(item: {
             env: string;
             queue: string;
             taskId: string;
             payload: string;
             idempotencyKey: string;
+            tags?: string[];
+            concurrencyKey?: string;
+            scheduleTick?: ScheduleTick;
           }): Promise<{ runId: RunId }>;
         };
         await queue.enqueue({
-          env: this.#who().env,
+          env: who.env,
           queue: shardKey,
           taskId: spec.taskId,
           payload: spec.payloadJson ?? superjson.stringify({ scheduledAt: new Date(tick) }),
           idempotencyKey,
+          tags: spec.tags,
+          concurrencyKey: spec.concurrencyKey,
+          scheduleTick,
         });
+        metaSet(this.#sql, "last_tick", String(tick));
       }
       metaSet(this.#sql, "next_tick", String(next));
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, next - this.#clockOffset));
       if (!tickOpts.viaHub) await this.#registerWithHub(spec.taskId, next);
+    }
+
+    // Schedule directory methods (the `schedowner` and `schedshard` roles)
+
+    /** Write one dynamic schedule's row, unless this directory holds a newer one. */
+    async scheduleDirPut(args: {
+      env: string;
+      role: "schedowner" | "schedshard";
+      key: string;
+      entry: ScheduleDirEntry;
+    }): Promise<{ applied: boolean }> {
+      this.#adoptScheduleDir(args, "scheduleDirPut");
+      let applied = false;
+      this.ctx.storage.transactionSync(() => {
+        applied = scheduleDirPut(this.#sql, args.entry, Date.now());
+      });
+      return { applied };
+    }
+
+    /** Remove one dynamic schedule's row, unless this directory holds a newer one. */
+    async scheduleDirRemove(args: {
+      env: string;
+      role: "schedowner" | "schedshard";
+      key: string;
+      taskId: string;
+      id: string;
+      version: number;
+    }): Promise<{ applied: boolean }> {
+      this.#adoptScheduleDir(args, "scheduleDirRemove");
+      let applied = false;
+      this.ctx.storage.transactionSync(() => {
+        applied = scheduleDirRemove(
+          this.#sql,
+          { taskId: args.taskId, id: args.id, version: args.version },
+          Date.now()
+        );
+      });
+      return { applied };
+    }
+
+    /**
+     * One page of this directory in (task id, schedule id) order, after
+     * `after`, optionally within one task. A directory nothing ever wrote to
+     * answers with nothing, and asking does not create it.
+     */
+    async scheduleDirList(args: {
+      env: string;
+      role: "schedowner" | "schedshard";
+      key: string;
+      taskId?: string;
+      after?: ScheduleDirCursor;
+      limit?: number;
+    }): Promise<ScheduleDirRow[]> {
+      if (!this.#hasStorage()) return [];
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      this.#adoptScheduleDir(args, "scheduleDirList");
+      return scheduleDirPage(
+        this.#sql,
+        { taskId: args.taskId, after: args.after, limit: clampLimit(args.limit) },
+        this.#now()
+      );
+    }
+
+    #adoptScheduleDir(args: { env: string; role: string; key: string }, method: string): void {
+      if (args.role !== "schedowner" && args.role !== "schedshard") {
+        throw new EngineError(`${method}() needs a schedule directory role, got "${args.role}"`);
+      }
+      this.#ensure();
+      this.#adopt({ env: args.env, role: args.role, key: args.key });
     }
 
     /** Emit `schedule.missed` without allowing alert errors to block the tick. */
@@ -11308,6 +11884,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           runId: replayRunId,
           tags: source.tags,
           replayOf: runId,
+          scheduleTick: source.scheduleTick,
         });
       });
       return { outcome: "done", taskId: source.taskId, createdRunId: enqueued.runId };
@@ -11858,7 +12435,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`DELETE FROM destroy_target`);
         this.#sql.exec(
           `DELETE FROM _rm_meta WHERE key IN
-             ('destroy_schedules_listed', 'destroy_objects_at', 'destroy_fail_attempts')`
+             ('destroy_schedules_listed', 'destroy_schedshard_at', 'destroy_objects_at',
+              'destroy_fail_attempts')`
         );
         this.#sql.exec(
           `INSERT INTO destroy_meta
@@ -12185,8 +12763,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Deactivate and wipe every schedule, including the dynamic ones no
-     * deployment can name from its code. The hub's registry is the only
-     * enumeration of those, which is why the hub itself is wiped later.
+     * deployment can name from its code. Two enumerations find those: the
+     * hub's registry, which holds every active schedule that ever reached it,
+     * and the directory shards, which hold every dynamic schedule, paused or
+     * not, and name the owner directories the last phase wipes. The hub
+     * itself is wiped later.
      */
     async #destroySchedules(budget: DestroyBudget): Promise<boolean> {
       const env = this.#who().env;
@@ -12205,18 +12786,62 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         for (const key of keys) this.#addDestroyTarget("schedule", key);
         metaSet(this.#sql, "destroy_schedules_listed", "1");
       }
+      if (!(await this.#listScheduleShards(budget))) return false;
       return this.#drainDestroyTargets("schedule", budget, async (key) => {
         const name = scheduleDOName(env, key);
-        try {
-          await retryDOCall(() =>
-            (this.#stubFor(name) as ScheduleDeleteStubApi).deleteSchedule()
-          );
-        } catch (err) {
-          // A schedule this environment never reconciled has no state.
-          if (!isUninitializedError(err)) throw err;
-        }
+        const { owners } = await retryDOCall(() =>
+          (this.#stubFor(name) as ScheduleDeleteStubApi).forgetSchedule()
+        );
+        for (const owner of owners) this.#addDestroyTarget("schedowner", owner);
         return this.#wipeObject(name, "schedules");
       }, 2);
+    }
+
+    /**
+     * Walk every directory shard a page at a time, adding each schedule and
+     * each owner directory it names to the work list. The position is written
+     * down after every page, so a tick that ends partway resumes it.
+     */
+    async #listScheduleShards(budget: DestroyBudget): Promise<boolean> {
+      const env = this.#who().env;
+      for (;;) {
+        const raw = metaGet(this.#sql, "destroy_schedshard_at");
+        if (raw === "done") return true;
+        if (raw === undefined) {
+          for (let i = 0; i < SCHEDULE_DIR_SHARDS; i++) this.#addDestroyTarget("schedshard", String(i));
+        }
+        const at = (raw === undefined ? { s: 0 } : JSON.parse(raw)) as {
+          s: number;
+          after?: ScheduleDirCursor;
+        };
+        if (at.s >= SCHEDULE_DIR_SHARDS) {
+          metaSet(this.#sql, "destroy_schedshard_at", "done");
+          return true;
+        }
+        if (!destroyBudgetLeft(budget)) return false;
+        budget.calls -= 1;
+        const rows = await retryDOCall(() =>
+          (this.#stubFor(scheduleShardDOName(env, at.s)) as ScheduleDirStubApi).scheduleDirList({
+            env,
+            role: "schedshard",
+            key: String(at.s),
+            after: at.after,
+            limit: SCHEDULE_LIST_LIMIT_MAX,
+          })
+        );
+        const last = rows[rows.length - 1];
+        const next =
+          rows.length < SCHEDULE_LIST_LIMIT_MAX || last === undefined
+            ? { s: at.s + 1 }
+            : { s: at.s, after: { taskId: last.taskId, id: last.id } };
+        this.ctx.storage.transactionSync(() => {
+          for (const row of rows) {
+            this.#addDestroyTarget("schedule", `${row.taskId}::${row.id}`);
+            if (row.externalId !== undefined) this.#addDestroyTarget("schedowner", row.externalId);
+          }
+          metaSet(this.#sql, "destroy_schedshard_at", JSON.stringify(next));
+        });
+      }
     }
 
     /**
@@ -12309,6 +12934,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // so it goes with them.
             budget.calls -= 1;
             await this.#wipeObject(queueDirDOName(env));
+            break;
+          case 9:
+            // The dynamic schedule directories, which list schedules wiped in
+            // the schedules phase: each owner's, then the shards.
+            if (
+              !(await this.#drainDestroyTargets("schedowner", budget, (key) =>
+                this.#wipeObject(scheduleOwnerDOName(env, key))
+              ))
+            ) {
+              return false;
+            }
+            break;
+          case 10:
+            if (
+              !(await this.#drainDestroyTargets("schedshard", budget, (key) =>
+                this.#wipeObject(scheduleShardDOName(env, Number(key)))
+              ))
+            ) {
+              return false;
+            }
             break;
           default:
             return true;

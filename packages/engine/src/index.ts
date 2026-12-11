@@ -149,6 +149,8 @@ export type {
   TaskContext,
   RunInfo,
   EnvironmentInfo,
+  ScheduleInfo,
+  ScheduleTickInfo,
   ChildResult,
   LogLevel,
   LoggerApi,
@@ -206,6 +208,17 @@ export {
   type SpanRow,
 } from "./do/trace";
 export {
+  SCHEDULE_LIST_LIMIT_DEFAULT,
+  SCHEDULE_LIST_LIMIT_MAX,
+  compareCursor as compareScheduleCursor,
+  nextScheduleTick,
+  scheduleDirStatement,
+  type ScheduleDirCursor,
+  type ScheduleDirEntry,
+  type ScheduleDirRow,
+  type ScheduleTick,
+} from "./do/schedule-dir";
+export {
   parseDOName,
   runDOName,
   queueDOName,
@@ -214,6 +227,9 @@ export {
   baseQueueName,
   indexDOName,
   scheduleDOName,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
+  SCHEDULE_DIR_SHARDS,
   tagDOName,
   tokenDOName,
   batchDirDOName,

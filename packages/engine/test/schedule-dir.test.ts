@@ -1,0 +1,483 @@
+/**
+ * Dynamic schedule directories: the rows a schedule keeps on its owner's
+ * directory and on its shard, and the guarantees around them.
+ *
+ * The schedule owes those rows every change of its state and retries on its
+ * alarm until each lands, so a write that fails is not lost. Writes carry the
+ * schedule's version, so one that arrives late or twice cannot replace a newer
+ * row or bring a deleted one back. A schedule stored before the directories
+ * existed registers itself the first time it wakes. And no list query reads
+ * past the rows it returns.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  alertDOName,
+  chaosFaults,
+  chaosMethodCounts,
+  parseDuration,
+  scheduleDOName,
+  scheduleDirStatement,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
+  setChaosInjector,
+  shardIndexFor,
+  SCHEDULE_DIR_SHARDS,
+  type AlertDelivery,
+  type ScheduleDirCursor,
+  type ScheduleDirEntry,
+  type ScheduleDirRow,
+  type ScheduleState,
+} from "../src/index";
+import { alertDeliveries } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ALERT: DurableObjectNamespace;
+  }
+}
+
+interface ScheduleStub {
+  configureSchedule(args: {
+    env: string;
+    key: string;
+    taskId: string;
+    queue: string;
+    cron?: string;
+    everyMs?: number;
+    timezone?: string;
+    active?: boolean;
+    payloadJson?: string;
+    id?: string;
+    externalId?: string;
+    tags?: string[];
+    concurrencyKey?: string;
+  }): Promise<ScheduleState>;
+  scheduleState(): Promise<ScheduleState>;
+  setScheduleActive(args: { active: boolean }): Promise<ScheduleState>;
+  deleteSchedule(): Promise<boolean>;
+  advanceClock(ms: number): Promise<void>;
+  dropAlarm(): Promise<boolean>;
+}
+
+interface DirStub {
+  scheduleDirPut(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    entry: ScheduleDirEntry;
+  }): Promise<{ applied: boolean }>;
+  scheduleDirRemove(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    taskId: string;
+    id: string;
+    version: number;
+  }): Promise<{ applied: boolean }>;
+  scheduleDirList(args: {
+    env: string;
+    role: "schedowner" | "schedshard";
+    key: string;
+    taskId?: string;
+    after?: ScheduleDirCursor;
+    limit?: number;
+  }): Promise<ScheduleDirRow[]>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `sdir${++uniq}-${crypto.randomUUID().slice(0, 6)}`;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
+});
+
+const TASK = "tick-log";
+const ns = () => env.RUNMILL;
+const scheduleStub = (id: string, n: DurableObjectNamespace = ns()) =>
+  n.get(n.idFromName(scheduleDOName(testEnv, `${TASK}::${id}`))) as unknown as ScheduleStub;
+const shardOf = (id: string, taskId = TASK) => shardIndexFor(`${taskId}::${id}`, SCHEDULE_DIR_SHARDS);
+const shardStub = (i: number) =>
+  ns().get(ns().idFromName(scheduleShardDOName(testEnv, i))) as unknown as DirStub;
+const ownerStub = (owner: string) =>
+  ns().get(ns().idFromName(scheduleOwnerDOName(testEnv, owner))) as unknown as DirStub;
+
+const shardRows = (id: string) =>
+  shardStub(shardOf(id)).scheduleDirList({
+    env: testEnv,
+    role: "schedshard",
+    key: String(shardOf(id)),
+    taskId: TASK,
+  });
+const ownerRows = (owner: string) =>
+  ownerStub(owner).scheduleDirList({ env: testEnv, role: "schedowner", key: owner });
+
+const create = (
+  id: string,
+  extra: Partial<Parameters<ScheduleStub["configureSchedule"]>[0]> = {},
+  n?: DurableObjectNamespace
+) =>
+  scheduleStub(id, n).configureSchedule({
+    env: testEnv,
+    key: `${TASK}::${id}`,
+    taskId: TASK,
+    queue: TASK,
+    everyMs: parseDuration("1h"),
+    payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+    id,
+    ...extra,
+  });
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() > deadline) throw new Error(`${what} never happened; last ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+const entry = (over: Partial<ScheduleDirEntry>): ScheduleDirEntry => ({
+  taskId: TASK,
+  id: "x",
+  active: true,
+  everyMs: 60_000,
+  anchor: 0,
+  createdAt: 0,
+  updatedAt: 0,
+  version: 1,
+  ...over,
+});
+
+describe("directory rows", () => {
+  it("a create lands on the shard and the owner before it returns", async () => {
+    const state = await create("a", { externalId: "u1" });
+    expect(state).toMatchObject({ id: "a", externalId: "u1", active: true });
+    expect(state.directoryPending).toBeUndefined();
+    expect((await shardRows("a")).map((r) => [r.id, r.externalId])).toEqual([["a", "u1"]]);
+    expect((await ownerRows("u1")).map((r) => r.id)).toEqual(["a"]);
+  });
+
+  it("an owner change moves the row, and clearing the owner removes it", async () => {
+    await create("a", { externalId: "u1" });
+    await create("a", { externalId: "u2" });
+    expect(await ownerRows("u1")).toEqual([]);
+    expect((await ownerRows("u2")).map((r) => r.id)).toEqual(["a"]);
+    await create("a");
+    expect(await ownerRows("u2")).toEqual([]);
+    expect((await shardRows("a")).map((r) => r.externalId)).toEqual([undefined]);
+  });
+
+  it("works out the next run when read, and shows none while paused", async () => {
+    const created = await create("a", { externalId: "u1" });
+    const [row] = await shardRows("a");
+    expect(row!.nextRunAt).toBe(created.nextTick);
+    await scheduleStub("a").setScheduleActive({ active: false });
+    const [paused] = await ownerRows("u1");
+    expect(paused).toMatchObject({ active: false, nextRunAt: undefined });
+  });
+
+  it("a code-defined schedule writes no directory", async () => {
+    const s = ns().get(ns().idFromName(scheduleDOName(testEnv, "beat"))) as unknown as ScheduleStub;
+    await s.configureSchedule({
+      env: testEnv,
+      key: "beat",
+      taskId: TASK,
+      queue: TASK,
+      everyMs: parseDuration("1h"),
+      active: true,
+    });
+    const all = await Promise.all(
+      Array.from({ length: SCHEDULE_DIR_SHARDS }, (_, i) =>
+        shardStub(i).scheduleDirList({ env: testEnv, role: "schedshard", key: String(i) })
+      )
+    );
+    expect(all.flat()).toEqual([]);
+  });
+
+  it("a tick writes to no directory", async () => {
+    await create("a", { externalId: "u1" });
+    // Armed with no faults, chaos only counts the calls each object makes.
+    setChaosInjector(testEnv, { seed: 1, rate: 0 });
+    await scheduleStub("a").advanceClock(parseDuration("61m"));
+    const counts = chaosMethodCounts(testEnv);
+    expect(Object.keys(counts).filter((k) => k.startsWith("sched"))).toEqual([]);
+    expect(counts["queue.enqueue"]).toBe(1);
+  });
+});
+
+describe("reliable registration", () => {
+  it("a write that fails is retried on the alarm until it lands", async () => {
+    // Every attempt the create makes fails before it reaches the shard:
+    // `retryDOCall` tries three times.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["scheduleDirPut"],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+    const state = await create("a");
+    expect(chaosFaults(testEnv)).toHaveLength(3);
+    expect(state.directoryPending).toBe(true);
+    expect(await shardRows("a")).toEqual([]);
+    // The schedule's own alarm sends it again.
+    await until(() => shardRows("a"), (rows) => rows.length === 1, "the retried write");
+    const after = await until(
+      () => scheduleStub("a").scheduleState(),
+      (s) => s.directoryPending === undefined,
+      "the debt clearing"
+    );
+    expect(after.active).toBe(true);
+  });
+
+  it("a removal that fails finishes later, and the deleted schedule then holds nothing", async () => {
+    await create("a", { externalId: "u1" });
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["scheduleDirRemove"],
+      modes: ["before"],
+      maxFaults: 6,
+    });
+    expect(await scheduleStub("a").deleteSchedule()).toBe(true);
+    const pending = await scheduleStub("a").scheduleState();
+    expect(pending).toEqual({ active: false, directoryPending: true });
+    expect((await shardRows("a")).map((r) => r.id)).toEqual(["a"]);
+    expect((await ownerRows("u1")).map((r) => r.id)).toEqual(["a"]);
+    await until(
+      async () => [...(await shardRows("a")), ...(await ownerRows("u1"))],
+      (rows) => rows.length === 0,
+      "the retried removal"
+    );
+    await until(
+      () => scheduleStub("a").scheduleState(),
+      (s) => s.directoryPending === undefined,
+      "the debt clearing"
+    );
+    expect(await scheduleStub("a").scheduleState()).toEqual({ active: false });
+  });
+
+  it("an older write that arrives after a newer one does not replace it", async () => {
+    // The first create's shard write is held back; the second create's lands
+    // first, then the first one arrives.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["scheduleDirPut"],
+      modes: ["delay"],
+      delayMs: 600,
+      targets: [scheduleShardDOName(testEnv, shardOf("a"))],
+      maxFaults: 1,
+    });
+    const first = create("a", { everyMs: parseDuration("1h") });
+    await new Promise((r) => setTimeout(r, 100));
+    await create("a", { everyMs: parseDuration("2h") });
+    expect((await shardRows("a")).map((r) => r.everyMs)).toEqual([parseDuration("2h")]);
+    await first;
+    expect(chaosFaults(testEnv).map((f) => f.mode)).toEqual(["delay"]);
+    expect((await shardRows("a")).map((r) => r.everyMs)).toEqual([parseDuration("2h")]);
+  });
+
+  it("an older write that arrives after a removal does not bring the row back", async () => {
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["scheduleDirPut"],
+      modes: ["delay"],
+      delayMs: 600,
+      targets: [scheduleShardDOName(testEnv, shardOf("a"))],
+      maxFaults: 1,
+    });
+    const first = create("a");
+    await new Promise((r) => setTimeout(r, 100));
+    expect(await scheduleStub("a").deleteSchedule()).toBe(true);
+    await first;
+    expect(chaosFaults(testEnv).map((f) => f.mode)).toEqual(["delay"]);
+    expect(await shardRows("a")).toEqual([]);
+  });
+});
+
+describe("the directory's version check", () => {
+  const key = () => String(shardOf("x"));
+  const put = (e: ScheduleDirEntry) =>
+    shardStub(shardOf("x")).scheduleDirPut({ env: testEnv, role: "schedshard", key: key(), entry: e });
+  const remove = (version: number) =>
+    shardStub(shardOf("x")).scheduleDirRemove({
+      env: testEnv,
+      role: "schedshard",
+      key: key(),
+      taskId: TASK,
+      id: "x",
+      version,
+    });
+  const rows = () =>
+    shardStub(shardOf("x")).scheduleDirList({ env: testEnv, role: "schedshard", key: key() });
+
+  it("keeps the newest of two puts whatever their order", async () => {
+    expect(await put(entry({ version: 2, everyMs: 120_000 }))).toEqual({ applied: true });
+    expect(await put(entry({ version: 1, everyMs: 60_000 }))).toEqual({ applied: false });
+    expect((await rows()).map((r) => r.everyMs)).toEqual([120_000]);
+    // A duplicate of the current version changes nothing.
+    expect(await put(entry({ version: 2, everyMs: 999_000 }))).toEqual({ applied: false });
+    expect((await rows()).map((r) => r.everyMs)).toEqual([120_000]);
+  });
+
+  it("does not let an older removal delete a newer row", async () => {
+    await put(entry({ version: 5 }));
+    expect(await remove(4)).toEqual({ applied: false });
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it("does not let an older put revive a removed row, and lets a newer one", async () => {
+    await put(entry({ version: 1 }));
+    expect(await remove(3)).toEqual({ applied: true });
+    expect(await put(entry({ version: 2 }))).toEqual({ applied: false });
+    expect(await rows()).toEqual([]);
+    expect(await put(entry({ version: 4 }))).toEqual({ applied: true });
+    expect(await rows()).toHaveLength(1);
+  });
+
+  it("answers an unknown directory with nothing and does not create it", async () => {
+    const stub = ownerStub("nobody");
+    expect(await stub.scheduleDirList({ env: testEnv, role: "schedowner", key: "nobody" })).toEqual([]);
+    const tables = await runInDurableObject(stub as unknown as DurableObjectStub, async (_i, state) =>
+      state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()
+    );
+    expect(tables).toEqual([]);
+  });
+});
+
+describe("a schedule stored before the directories", () => {
+  /**
+   * The shape an older engine stored: a payload and a `${taskId}::${id}` key,
+   * but no id field. Configuring without `id` writes exactly that.
+   */
+  const legacy = (id: string) =>
+    scheduleStub(id).configureSchedule({
+      env: testEnv,
+      key: `${TASK}::${id}`,
+      taskId: TASK,
+      queue: TASK,
+      everyMs: parseDuration("1h"),
+      active: true,
+      payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+    });
+
+  it("registers itself the first time its alarm fires", async () => {
+    await legacy("old");
+    expect(await shardRows("old")).toEqual([]);
+    await scheduleStub("old").advanceClock(parseDuration("61m"));
+    const [row] = await until(() => shardRows("old"), (r) => r.length === 1, "registration");
+    expect(row).toMatchObject({ id: "old", taskId: TASK, active: true });
+  });
+
+  it("registers itself after a read, through its alarm", async () => {
+    await legacy("read");
+    const state = await scheduleStub("read").scheduleState();
+    expect(state.id).toBe("read");
+    await until(() => shardRows("read"), (r) => r.length === 1, "registration");
+  });
+});
+
+describe("list queries", () => {
+  it("are ranges of the primary key with a limit", async () => {
+    await create("a");
+    const shapes = [
+      scheduleDirStatement({ limit: 100 }),
+      scheduleDirStatement({ limit: 100, after: { taskId: TASK, id: "a" } }),
+      scheduleDirStatement({ limit: 100, taskId: TASK }),
+      scheduleDirStatement({ limit: 100, taskId: TASK, after: { taskId: TASK, id: "a" } }),
+    ];
+    const plans = await runInDurableObject(
+      shardStub(shardOf("a")) as unknown as DurableObjectStub,
+      async (_i, state) =>
+        shapes.map((stmt) =>
+          state.storage.sql
+            .exec(`EXPLAIN QUERY PLAN ${stmt.sql}`, ...stmt.params)
+            .toArray()
+            .map((r) => String((r as { detail: string }).detail))
+            .join(" | ")
+        )
+    );
+    for (const plan of plans) {
+      // A seek or an ordered walk of the primary key index, never a sort.
+      expect(plan).toMatch(/sqlite_autoindex_sched_dir_1/);
+      expect(plan).not.toMatch(/TEMP B-TREE/);
+    }
+    // The cursor and the task are seeks, not a walk from the top.
+    expect(plans[1]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(\(task_id,schedule_id\)>\(\?,\?\)\)/);
+    expect(plans[2]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(task_id=\? AND schedule_id>\?\)/);
+    expect(plans[3]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(task_id=\? AND schedule_id>\?\)/);
+  });
+});
+
+describe("pause and resume", () => {
+  const alertNs = () => env.RUNMILL_ALERT;
+  const forEnv = () => alertDeliveries.filter((d) => d.delivery.env === testEnv);
+
+  it("fires nothing while paused and reports no missed ticks for the span", async () => {
+    const s = scheduleStub("p", alertNs());
+    const created = await create("p", { everyMs: parseDuration("15m") }, alertNs());
+    expect(created.nextTick).toBeDefined();
+    const paused = await s.setScheduleActive({ active: false });
+    expect(paused).toMatchObject({ active: false, nextTick: undefined });
+    // Eight intervals pass while paused.
+    await s.advanceClock(parseDuration("2h") + 1000);
+    expect((await s.scheduleState()).lastTick).toBeUndefined();
+    const resumed = await s.setScheduleActive({ active: true });
+    // The next tick is a whole interval after the resume, not the backlog.
+    const resumedAt = resumed.updatedAt!;
+    expect(resumed.nextTick).toBe(resumedAt + parseDuration("15m"));
+    await s.advanceClock(parseDuration("16m"));
+    const fired = await until(() => s.scheduleState(), (st) => st.lastTick !== undefined, "a tick");
+    expect(fired.lastTick).toBe(resumed.nextTick);
+    // Give a missed-tick alert time to arrive, then check there is none.
+    await new Promise((r) => setTimeout(r, 300));
+    const missed = forEnv().filter((d) => (d.delivery as AlertDelivery).event.type === "schedule.missed");
+    expect(missed).toEqual([]);
+    // Nor did the hub's watchdog keep a row for it while it was paused.
+    const registry = await runInDurableObject(
+      alertNs().get(alertNs().idFromName(alertDOName(testEnv))) as unknown as DurableObjectStub,
+      async (_i, state) =>
+        state.storage.sql.exec(`SELECT key FROM schedule_registry`).toArray().map((r) => r.key)
+    );
+    expect(registry).toEqual([`${TASK}::p`]);
+  });
+
+  it("a create on a paused schedule keeps it paused unless active is passed", async () => {
+    await create("q");
+    await scheduleStub("q").setScheduleActive({ active: false });
+    expect((await create("q", { everyMs: parseDuration("2h") })).active).toBe(false);
+    expect((await create("q", { active: true })).active).toBe(true);
+    expect((await create("r", { active: false })).active).toBe(false);
+  });
+
+  it("refuses to pause a code-defined schedule", async () => {
+    const s = ns().get(ns().idFromName(scheduleDOName(testEnv, "beat"))) as unknown as ScheduleStub;
+    await s.configureSchedule({
+      env: testEnv,
+      key: "beat",
+      taskId: TASK,
+      queue: TASK,
+      everyMs: parseDuration("1h"),
+      active: true,
+    });
+    await expect(s.setScheduleActive({ active: false })).rejects.toThrow(/defined in code/);
+  });
+});
+
+describe("labels", () => {
+  it("validates tags and the concurrency key the way a trigger does", async () => {
+    await expect(create("bad", { tags: Array.from({ length: 11 }, (_, i) => `t${i}`) })).rejects.toThrow(
+      /too many tags/
+    );
+    await expect(create("bad", { concurrencyKey: "" })).rejects.toThrow(/invalid concurrencyKey/);
+    await expect(create("bad", { tags: [""] })).rejects.toThrow(/invalid tag/);
+  });
+});
