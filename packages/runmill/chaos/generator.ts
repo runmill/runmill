@@ -37,6 +37,7 @@ import {
   cxBatchWait,
   cxChain,
   cxFail,
+  cxFire,
   cxGate,
   cxLeaf,
   cxNoop,
@@ -70,6 +71,7 @@ export const ACTION_NAMES = [
   "trigger-gate",
   "trigger-timed-wait",
   "trigger-chain",
+  "trigger-fire",
   "batch-trigger-and-wait",
   "batch-fire-and-forget",
   "batch-from-outside",
@@ -326,6 +328,25 @@ const ACTIONS: Action[] = [
       recordRun(ctx.model, {
         runId: run.runId as RunId,
         taskId: "cx-chain",
+        queue: "cx-main",
+        tags: [],
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    name: "trigger-fire",
+    weight: 3,
+    async go(ctx) {
+      const count = between(ctx.rand, 1, 3);
+      const run = await attempt(ctx, "trigger cx-fire", () =>
+        ctx.engine.trigger(cxFire, { count })
+      );
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fire",
         queue: "cx-main",
         tags: [],
         canceled: false,

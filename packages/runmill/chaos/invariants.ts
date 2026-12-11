@@ -365,23 +365,62 @@ export async function checkInvariants(
       )
     );
   }
-  if (chainParents.size > 0) {
+  // 3c. Fire-and-forget children: a completed parent has one child per
+  // trigger it made.
+  //
+  // A `cx-fire` parent starts its children with a plain `trigger` and waits
+  // after each, so every trigger line is replayed on later passes. The memo
+  // records each call's child under a `$trigger:` entry, and a replay, a lost
+  // enqueue reply, or a reset before the entry was written must all come back
+  // to that child. A run naming the parent that no entry records is a trigger
+  // that made a second child. The same index caveat as above applies.
+  const fireParents = new Map<RunId, Set<string>>();
+  for (const [runId, record] of model.runs) {
+    if (record.taskId !== "cx-fire") continue;
+    const snapshot = snapshots.get(runId);
+    if (snapshot?.status !== "completed") continue;
+    const recorded = new Set<string>();
+    for (const e of snapshot.steps) {
+      if (!e.id.startsWith("$trigger:") || e.result === undefined) continue;
+      try {
+        recorded.add((superjson.parse(e.result) as { runId: string }).runId);
+      } catch {
+        // An unreadable entry records nothing; its child is then flagged.
+      }
+    }
+    fireParents.set(runId, recorded);
+  }
+  if (chainParents.size > 0 || fireParents.size > 0) {
     try {
       const listed = await runs.list({ env, limit: 10_000, since: "24h" });
       for (const row of listed) {
         if (row.parentRunId === undefined) continue;
         const waited = chainParents.get(row.parentRunId);
-        if (waited === undefined || waited.has(row.runId)) continue;
-        checks.fail(
-          "child-not-awaited",
-          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain), ` +
-            `which never waited on it: a spawn made a second child`,
-          {
-            child: row,
-            parent: dumpRun(snapshots.get(row.parentRunId)),
-            waited: [...waited],
-          }
-        );
+        if (waited !== undefined && !waited.has(row.runId)) {
+          checks.fail(
+            "child-not-awaited",
+            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain), ` +
+              `which never waited on it: a spawn made a second child`,
+            {
+              child: row,
+              parent: dumpRun(snapshots.get(row.parentRunId)),
+              waited: [...waited],
+            }
+          );
+        }
+        const fired = fireParents.get(row.parentRunId);
+        if (fired !== undefined && !fired.has(row.runId)) {
+          checks.fail(
+            "child-not-recorded",
+            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-fire), ` +
+              `whose memo records no trigger of it: a trigger made a second child`,
+            {
+              child: row,
+              parent: dumpRun(snapshots.get(row.parentRunId)),
+              recorded: [...fired],
+            }
+          );
+        }
       }
     } catch (err) {
       checks.warn("index-query-failed", `index query for children threw: ${String(err)}`);

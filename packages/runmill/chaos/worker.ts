@@ -22,6 +22,7 @@ import {
   wait,
   WaitpointTimeoutError,
 } from "../src/worker";
+import { chaosArmed, chaosWrap, parseDOName } from "@runmill/engine";
 
 /** Main work queue. Wide enough that a campaign is not serialized by it. */
 export const cxMain = queue({ name: "cx-main", concurrency: 8 });
@@ -140,6 +141,61 @@ export const cxChain = task({
 });
 
 /**
+ * The run's bindings with the engine namespace's stubs wrapped by the chaos
+ * injector. The engine wraps every stub it makes itself, but a task body's
+ * `trigger` enqueues through the SDK's own stub, so this is how that enqueue
+ * meets the campaign's faults: a lost reply, a reset, a delay.
+ */
+function chaosEnv(env: unknown): Record<string, unknown> {
+  const vars = env as Record<string, unknown>;
+  const ns = vars.RUNMILL as DurableObjectNamespace;
+  const names = new WeakMap<DurableObjectId, string>();
+  const wrapped = new Proxy(ns, {
+    get(target, prop) {
+      if (prop === "idFromName") {
+        return (name: string) => {
+          const id = target.idFromName(name);
+          names.set(id, name);
+          return id;
+        };
+      }
+      if (prop === "get") {
+        return (id: DurableObjectId) => {
+          const stub = target.get(id);
+          const name = names.get(id);
+          if (name === undefined || !chaosArmed()) return stub;
+          const parsed = parseDOName(name);
+          return chaosWrap(name, stub as object, parsed.env, parsed.role);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { ...vars, RUNMILL: wrapped };
+}
+
+/**
+ * Starts its children without waiting for them, a timed wait after each, so
+ * every trigger line is replayed on the passes that follow it. Each trigger
+ * is recorded in the run's memo; the checker holds the children it finds
+ * against those records.
+ */
+export const cxFire = task({
+  id: "cx-fire",
+  queue: cxMain,
+  run: async (payload: { count: number }, ctx) => {
+    const started: string[] = [];
+    for (let i = 0; i < payload.count; i++) {
+      const handle = await cxLeaf.trigger({ n: i }, { env: chaosEnv(ctx.env) });
+      started.push(handle.runId);
+      await ctx.wait.for("1s");
+    }
+    return { started };
+  },
+});
+
+/**
  * Waits on a whole batch and reports the totals it woke with. The checker
  * reads this output to prove the parent was woken exactly once and with the
  * batch's own summary rather than with a partial count.
@@ -201,6 +257,7 @@ export const Runmill = createRunmill({
     cxFail,
     cxLeaf,
     cxChain,
+    cxFire,
     cxBatchWait,
     cxBatchFire,
     cxBeat,
