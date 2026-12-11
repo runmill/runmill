@@ -220,6 +220,7 @@ export {
   SCHEDULE_LIST_LIMIT_MAX,
   compareCursor as compareScheduleCursor,
   nextScheduleTick,
+  validateRecurrence,
   scheduleDirStatement,
   type ScheduleDirCursor,
   type ScheduleDirEntry,

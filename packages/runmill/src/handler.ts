@@ -1499,6 +1499,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) {
+        return json({ error: "request body must be a JSON object" }, 400);
+      }
       for (const key of ["externalId", "cron", "every", "timezone", "concurrencyKey"] as const) {
         if (body[key] !== undefined && typeof body[key] !== "string") {
           return json({ error: `${key} must be a string` }, 400);

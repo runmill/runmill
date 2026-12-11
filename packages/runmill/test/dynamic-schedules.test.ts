@@ -8,10 +8,10 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { scheduleDOName, type ScheduleState } from "@runmill/engine";
 import { createClient } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
+import { EngineError, scheduleDOName, type ScheduleState } from "@runmill/engine";
 import { runs, schedules, type DynamicSchedule } from "../src/index";
 import {
   appControl,
@@ -454,6 +454,58 @@ describe("the interval floor", () => {
   });
 });
 
+describe("recurrence validation", () => {
+  const bad = [
+    { what: "a cron that does not parse", cron: "61 * * * *", error: /invalid cron "61 \* \* \* \*"/ },
+    { what: "a cron with too few fields", cron: "* * * *", error: /invalid cron/ },
+    { what: "an unknown time zone", cron: "0 9 * * *", timezone: "Mars/Base", error: /unknown time zone "Mars\/Base"/ },
+    { what: "a cron that never fires", cron: "0 0 30 2 *", error: /never fires/ },
+  ];
+
+  it.each(bad)("refuses $what with an EngineError, before storing anything, active or paused", async (c) => {
+    const { vars } = freshVars();
+    for (const active of [undefined, false]) {
+      const err = await schedules
+        .create(schedEcho, { id: "bad", cron: c.cron, timezone: c.timezone, payload: { userId: "b" }, active, env: vars })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngineError);
+      expect((err as Error).message).toMatch(c.error);
+    }
+    expect(await schedules.get(schedEcho, { id: "bad", env: vars })).toBeUndefined();
+  });
+
+  it("an interval with a time zone it does not know is refused too", async () => {
+    const { vars } = freshVars();
+    await expect(
+      schedules.create(schedEcho, { id: "tz", every: "1h", timezone: "Nowhere/Land", payload: { userId: "b" }, env: vars })
+    ).rejects.toThrow(/unknown time zone/);
+  });
+
+  it("the schedule object refuses the same, whatever the caller checked", async () => {
+    const { name } = freshVars();
+    const obj = scheduleObj(name, "sched-echo::direct");
+    for (const args of [
+      { cron: "61 * * * *" },
+      { cron: "0 9 * * *", timezone: "Mars/Base" },
+      { cron: "0 0 30 2 *" },
+      { cron: "0 9 * * *", active: false, timezone: "Mars/Base" },
+    ]) {
+      await expect(
+        obj.configureSchedule({
+          env: name,
+          key: "sched-echo::direct",
+          taskId: "sched-echo",
+          queue: "sched-echo",
+          id: "direct",
+          payloadJson: JSON.stringify({ json: { userId: "d" } }),
+          ...args,
+        })
+      ).rejects.toThrow(/invalid cron|unknown time zone|never fires/);
+    }
+    expect((await obj.scheduleState()).taskId).toBeUndefined();
+  });
+});
+
 describe("HTTP routes and the client", () => {
   const client = (name: string) =>
     createClient({
@@ -564,8 +616,32 @@ describe("HTTP routes and the client", () => {
     const res = await SELF.fetch("https://app/admin/runmill/api/schedules/sched-echo/x", {
       method: "PUT",
       headers: { Authorization: "Bearer rm_test_key" },
-      body: JSON.stringify({ every: 5, payload: {} }),
+      body: JSON.stringify({ every: true, payload: {} }),
     });
     expect(res.status).toBe(400);
+  });
+
+  it("answers 400 with the reason for a recurrence it cannot run, and for a body that is not an object", async () => {
+    const put = (body: string) =>
+      SELF.fetch("https://app/admin/runmill/api/schedules/sched-echo/x", {
+        method: "PUT",
+        headers: { Authorization: "Bearer rm_test_key" },
+        body,
+      });
+    for (const [body, error] of [
+      [{ cron: "61 * * * *", payload: { userId: "x" } }, /invalid cron/],
+      [{ cron: "0 9 * * *", timezone: "Mars/Base", payload: { userId: "x" } }, /unknown time zone/],
+      [{ cron: "0 0 30 2 *", payload: { userId: "x" } }, /never fires/],
+      [{ cron: "61 * * * *", active: false, payload: { userId: "x" } }, /invalid cron/],
+    ] as const) {
+      const res = await put(JSON.stringify(body));
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(error);
+    }
+    for (const body of ["null", "[]", "3"]) {
+      const res = await put(body);
+      expect(res.status, body).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(/JSON object/);
+    }
   });
 });

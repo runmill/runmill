@@ -124,6 +124,74 @@ export function nextScheduleTick(
 }
 
 /**
+ * Check a schedule's recurrence before anything is stored, and throw an
+ * `EngineError` that says what is wrong. Everything that stores a recurrence
+ * calls this, whether the schedule is active or paused, so a paused schedule
+ * cannot be stored with a recurrence that would make its resume fail.
+ *
+ * - Exactly one of `cron` and `everyMs` when `exactlyOne` is set (a dynamic
+ *   schedule); at least one otherwise.
+ * - `timezone`, when set, is an IANA time zone this runtime knows.
+ * - `everyMs` is a whole number of milliseconds, at least `minIntervalMs`.
+ * - `cron` parses and has a run in the future.
+ */
+export function validateRecurrence(
+  r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
+  opts: { what: string; exactlyOne?: boolean; minIntervalMs?: number }
+): void {
+  const { what } = opts;
+  const hasCron = r.cron !== undefined;
+  const hasEvery = r.everyMs !== undefined;
+  if (opts.exactlyOne ? hasCron === hasEvery : !hasCron && !hasEvery) {
+    throw new EngineError(`${what}: pass exactly one of cron or every`);
+  }
+  if (r.timezone !== undefined) {
+    if (typeof r.timezone !== "string" || r.timezone === "") {
+      throw new EngineError(`${what}: timezone must be a non-empty string`);
+    }
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: r.timezone });
+    } catch {
+      throw new EngineError(`${what}: unknown time zone "${r.timezone}"`);
+    }
+  }
+  const floor = opts.minIntervalMs;
+  if (hasEvery && !hasCron) {
+    const every = r.everyMs;
+    if (typeof every !== "number" || !Number.isSafeInteger(every) || every < 1) {
+      throw new EngineError(`${what}: every must be a whole number of milliseconds, at least 1 (got ${String(every)})`);
+    }
+    if (floor !== undefined && every < floor) {
+      throw new EngineError(
+        `${what}: every must be at least ${floor} ms (got ${every} ms). ` +
+          `Set schedules.minInterval on createRunmill to change the floor; it cannot go below 1s.`
+      );
+    }
+    return;
+  }
+  if (typeof r.cron !== "string" || r.cron.trim() === "") {
+    throw new EngineError(`${what}: cron must be a non-empty string`);
+  }
+  let cron: Cron;
+  try {
+    cron = new Cron(r.cron, { timezone: r.timezone as string | undefined });
+  } catch (err) {
+    throw new EngineError(
+      `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  let runs: Date[];
+  try {
+    runs = cron.nextRuns(1);
+  } catch (err) {
+    throw new EngineError(
+      `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (runs.length === 0) throw new EngineError(`${what}: cron "${r.cron}" never fires`);
+}
+
+/**
  * Write a row unless this directory already holds the same schedule at the
  * same or a newer version, or removed it at one. Returns whether it applied.
  * The caller runs it inside one transaction.

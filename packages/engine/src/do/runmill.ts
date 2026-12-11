@@ -190,6 +190,7 @@ import {
   scheduleDirPage,
   scheduleDirPut,
   scheduleDirRemove,
+  validateRecurrence,
   type ScheduleDirCursor,
   type ScheduleDirEntry,
   type ScheduleDirRow,
@@ -8864,6 +8865,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
+      // Before anything is stored, whether or not the schedule is to be
+      // active: a paused schedule with a recurrence that cannot run would
+      // fail every later resume.
+      validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
       if (args.id !== undefined) {
         validateRunLabels(args.tags, args.concurrencyKey);
         if (args.externalId !== undefined && args.externalId.length === 0) {
@@ -8884,9 +8889,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         anchor: now,
         payloadJson: args.payloadJson,
       };
-      if (spec.active && spec.cron === undefined && spec.everyMs === undefined) {
-        throw new EngineError(`schedule "${args.key}" needs a cron expression or an interval`);
-      }
       if (args.id !== undefined) {
         spec.id = args.id;
         if (args.externalId !== undefined) spec.externalId = args.externalId;

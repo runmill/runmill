@@ -22,6 +22,7 @@ import {
   type ScheduleDirCursor,
   type ScheduleDirRow,
   type ScheduleState,
+  validateRecurrence,
   validateRunLabels,
 } from "@runmill/engine";
 import { resolveTarget } from "./env";
@@ -241,20 +242,18 @@ export const schedules = {
     opts: DynamicScheduleOptions<P>
   ): Promise<DynamicScheduleDetail<P>> {
     const id = requireId("create", handle.id, opts as { id?: unknown; externalId?: unknown });
-    if ((opts.cron === undefined) === (opts.every === undefined)) {
-      throw new EngineError(`schedules.create("${handle.id}"): pass exactly one of cron or every`);
-    }
-    let everyMs: number | undefined;
-    if (opts.every !== undefined) {
-      everyMs = parseDuration(opts.every);
-      const floor = sdkConfig().scheduleMinIntervalMs;
-      if (everyMs < floor) {
-        throw new EngineError(
-          `schedules.create("${handle.id}"): every must be at least ${floor} ms (got ${everyMs} ms). ` +
-            `Set schedules.minInterval on createRunmill to change the floor; it cannot go below 1s.`
-        );
+    const everyMs = opts.every === undefined ? undefined : parseDuration(opts.every);
+    // The same check the schedule object makes before it stores anything,
+    // made here first so its error is an `EngineError` in the caller's hands
+    // rather than one that lost its class crossing to the object.
+    validateRecurrence(
+      { cron: opts.cron, everyMs, timezone: opts.timezone },
+      {
+        what: `schedules.create("${handle.id}")`,
+        exactlyOne: true,
+        minIntervalMs: sdkConfig().scheduleMinIntervalMs,
       }
-    }
+    );
     if (opts.externalId !== undefined && (typeof opts.externalId !== "string" || opts.externalId === "")) {
       throw new EngineError(`schedules.create("${handle.id}"): externalId must be a non-empty string`);
     }
