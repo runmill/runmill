@@ -45,6 +45,33 @@ interface RunStub {
   getState(): Promise<RunSnapshot>;
   completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
   advanceClock(ms: number): Promise<void>;
+  destroy(): Promise<unknown>;
+}
+
+/** The statuses one index or tag object holds for `runId`. */
+const rowsIn = (name: string, runId: RunId) =>
+  runInDurableObject(
+    env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as DurableObjectStub,
+    async (_i, state) => {
+      try {
+        return state.storage.sql
+          .exec(`SELECT status FROM index_run WHERE run_id = ?`, runId)
+          .toArray()
+          .map((r) => String(r.status));
+      } catch {
+        return []; // An object that never took a row has no table.
+      }
+    }
+  );
+
+/** Wait until the chaos log holds `n` faults. */
+async function faults(n: number): Promise<ReturnType<typeof chaosFaults>> {
+  const deadline = Date.now() + 5_000;
+  while (chaosFaults(testEnv).length < n) {
+    if (Date.now() > deadline) throw new Error(`only ${chaosFaults(testEnv).length} faults`);
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  return chaosFaults(testEnv);
 }
 
 let uniq = 0;
@@ -298,5 +325,110 @@ describe("index rows across a bucket move under a slow write", () => {
       state.storage.sql.exec(`SELECT status FROM index_run WHERE run_id = ?`, runId).toArray()
     );
     expect(tagged.map((r) => String(r.status))).toEqual(["completed"]);
+  });
+});
+
+describe("index rows the run must not lose or leave behind", () => {
+  it("a failed write into a newer bucket leaves the older row standing for a slow write that returns after it", async () => {
+    // Two writes overlap across a bucket boundary: the start's first write is
+    // slow, and a repeated start parks the run two buckets later, where every
+    // write fails. When the slow write returns, the run must still have a row.
+    const runId = newRunId();
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 2_500,
+      maxFaults: 1,
+    });
+    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `lost-${testEnv}` }) };
+    const first = run.start(startArgs);
+    const slowBucket = (await faults(1))[0]!.target;
+    // From here every index write fails, retries included.
+    setChaosInjector(testEnv, { seed: 2, rate: 1, methods: ["upsertIndexRun"], modes: ["before"] });
+    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
+    await run.start(startArgs);
+    expect((await run.getState()).status).toBe("waiting");
+    expect(chaosFaults(testEnv).length).toBeGreaterThan(0);
+    setChaosInjector(testEnv, undefined);
+    await first;
+
+    // The parked run is still listed, from the older bucket, until its next
+    // write moves it on.
+    expect(await rowsIn(slowBucket, runId)).toHaveLength(1);
+    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
+    expect((await queryRuns(env.RUNMILL, { env: testEnv, ...win })).map((r) => r.runId)).toContain(runId);
+
+    // That next write lands in the newer bucket and clears the older one.
+    await run.completeWaitpoint(`lost-${testEnv}`, payload({ done: true }));
+    const done = await pollQuery({ env: testEnv, ...win }, (rows) =>
+      rows.some((r) => r.runId === runId && r.status === "completed")
+    );
+    expect(done.filter((r) => r.runId === runId)).toHaveLength(1);
+    expect(await rowsIn(slowBucket, runId)).toEqual([]);
+  });
+
+  it("a clock that steps back does not leave a finished run listed as live", async () => {
+    const runId = newRunId();
+    const token = `back-${testEnv}`;
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    await run.start({ env: testEnv, runId, taskId: "gate", payload: payload({ token }) });
+    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + parseDuration("2h") };
+    const [parked] = await pollQuery({ env: testEnv, ...win }, (rows) =>
+      rows.some((r) => r.runId === runId && r.status === "waiting")
+    );
+    // Back, but inside the same bucket, so the finished row goes to the object
+    // that holds the live one, stamped earlier than it.
+    const intoBucket = parked!.updatedAt % DEFAULT_INDEX_BUCKET_MS;
+    const back = Math.max(1, Math.min(60_000, Math.floor(intoBucket / 2)));
+    await run.advanceClock(-back);
+    await run.completeWaitpoint(token, payload({ done: true }));
+    expect((await run.getState()).status).toBe("completed");
+
+    const rows = await pollQuery({ env: testEnv, ...win }, (r) =>
+      r.some((x) => x.runId === runId && x.status === "completed")
+    );
+    const row = rows.find((r) => r.runId === runId)!;
+    // Stamped no earlier than the row it replaced.
+    expect(row.updatedAt).toBeGreaterThanOrEqual(parked!.updatedAt);
+  });
+
+  it("a write that returns while the run is being deleted leaves no index or tag row", async () => {
+    const runId = newRunId();
+    const tag = `wipe-${testEnv}`;
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    // The start's first index write is slow.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 400,
+      maxFaults: 1,
+    });
+    const first = run
+      .start({ env: testEnv, runId, taskId: "gate", payload: payload({ token: `wipe-${testEnv}` }), tags: [tag] })
+      .catch(() => undefined);
+    const indexName = (await faults(1))[0]!.target;
+    // The deletion's tag cleanup is slower still, so the slow index write
+    // returns after the deletion removed the index row and before it clears
+    // storage.
+    setChaosInjector(testEnv, {
+      seed: 2,
+      rate: 1,
+      methods: ["deleteTagRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    await run.destroy();
+    setChaosInjector(testEnv, undefined);
+    await first;
+    // Let anything the start had out finish.
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await rowsIn(indexName, runId)).toEqual([]);
+    expect(await rowsIn(tagDOName(testEnv, tag), runId)).toEqual([]);
   });
 });

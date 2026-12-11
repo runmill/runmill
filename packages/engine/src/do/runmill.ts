@@ -2068,6 +2068,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * completion hands its result to them instead of starting a pass.
      */
     #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
+    /** Set once `#wipeRun` starts; see there. */
+    #wiping = false;
+    /** Index writes out per index object name, see `#indexWrite`. */
+    #indexWritesOut = new Map<string, number>();
     /** The duty pass in flight on this run, see `#driveDuties`. */
     #dutyPass?: Promise<boolean>;
     /** A re-drive arrived while the pass was out: run one more after it. */
@@ -4046,11 +4050,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the list and retrying it on the run's own alarm.
      */
     async #indexWrite(): Promise<boolean> {
+      // A run being deleted writes no rows; see `#wipeRun`.
+      if (this.#wiping) return true;
       const run = this.#loadRun();
       if (!run) return true;
       const shards = opts.index?.shards ?? DEFAULT_INDEX_SHARDS;
       const bucketMs = opts.index?.bucketMs ?? DEFAULT_INDEX_BUCKET_MS;
-      const updatedAt = this.#now();
+      // Never below a stamp this run already sent. The index and tag objects
+      // keep a row only against a write stamped at or after it, so a write
+      // stamped earlier (a clock that stepped back) would be dropped there,
+      // the duty would count it as landed, and a finished run would list as
+      // live for good, because live rows never expire. The bucket follows
+      // from the same stamp, so a row still sits in the bucket of its own
+      // `updatedAt`, which the listing relies on (see `queryRuns`).
+      const updatedAt = Math.max(this.#now(), Number(metaGet(this.#sql, "index_stamp") ?? 0));
+      metaSet(this.#sql, "index_stamp", String(updatedAt));
       const env = this.#who().env;
       const bucket = Math.floor(updatedAt / bucketMs);
       const shard = shardOf(run.id, shards);
@@ -4094,6 +4108,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "index_at", name);
       }
       let landed = true;
+      this.#indexWritesOut.set(name, (this.#indexWritesOut.get(name) ?? 0) + 1);
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
@@ -4103,17 +4118,45 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
+      } finally {
+        const out = (this.#indexWritesOut.get(name) ?? 1) - 1;
+        if (out === 0) this.#indexWritesOut.delete(name);
+        else this.#indexWritesOut.set(name, out);
       }
       // The run may have moved on while the write was out. A run that was
       // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
+      if (
+        !landed &&
+        !gone &&
+        prev !== undefined &&
+        prev !== name &&
+        metaGet(this.#sql, "index_at") === name &&
+        this.#indexOld().includes(prev)
+      ) {
+        // This write moved the row to a new bucket and failed, and nothing
+        // newer has been sent since. The row it meant to replace is still in
+        // the bucket before, so that one is current again: an older write
+        // returning there now keeps its row instead of deleting the only one
+        // the run has. The new bucket stays on the list, because a write
+        // reported as failed may still have landed.
+        metaSet(this.#sql, "index_at", prev);
+        this.#indexOldEdit((old) => [...old.filter((n) => n !== prev), name]);
+      }
       const current = gone ? undefined : metaGet(this.#sql, "index_at");
       try {
         if (current !== name) {
-          // A newer write has a newer bucket, so the row this one just put
-          // here is abandoned. Whatever it carried is older than that write's.
-          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
-          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+          if (current !== undefined && this.#indexWritesOut.has(current)) {
+            // The write to the current bucket has not returned, and it may yet
+            // fail, which makes this bucket current again (above). So the row
+            // stays, on the list of buckets left behind, and that write
+            // clears it once it lands.
+          } else {
+            // A newer write has a newer bucket, so the row this one just put
+            // here is abandoned. Whatever it carried is older than that write's.
+            await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
+            if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+          }
         } else if (landed) {
           // This is the current row, so every bucket the run left can go.
           for (const old of this.#indexOld()) {
@@ -4169,6 +4212,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and a read of it either finds no identity or throws.
      */
     #indexGone(): boolean {
+      if (this.#wiping) return true;
       try {
         return metaGet(this.#sql, "do_role") === undefined;
       } catch {
@@ -4498,6 +4542,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * behind would only strand it.
      */
     async #wipeRun(env: string, run: RunRow | undefined): Promise<void> {
+      // From here the run counts as gone to its own index writes, before the
+      // rows below are deleted. A write that returned between those deletes
+      // and `deleteAll` used to find the run's identity still in storage,
+      // take its row for the current one, and leave it behind for good. It
+      // now deletes what it wrote instead. In memory, for this instance's
+      // life: the storage it would be kept in is about to go.
+      this.#wiping = true;
       if (run) {
         // Spilled objects outlive Durable Object storage unless they are
         // deleted here. An archive already holds the resolved values.
