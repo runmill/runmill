@@ -166,7 +166,7 @@ class TaskHandle<P, O, Id extends string = string> {
   constructor(readonly def: TaskDef<P, O, Id>);
   get id(): Id;
   trigger(payload: P, opts?: TriggerOptions): Promise<RunHandle<O>>;
-  triggerAndWait(payload: P): Promise<ChildOutcome<O>>;
+  triggerAndWait(payload: P, opts?: TriggerAndWaitOptions): Promise<ChildOutcome<O>>;
   with(payload: P): BoundInvocation<P, O>;
 }
 ```
@@ -184,10 +184,14 @@ When the payload type is `void`, omit the payload argument. For example, call
   the same `RunHandle` and starts nothing, and the child's id is derived from
   the parent run and the call. Outside a task every call starts a run. See
   [Child runs](/docs/concepts/child-runs#trigger-inside-a-task).
-- `triggerAndWait(payload)` starts this task as a child from inside another
-  task and waits for it. It returns `{ ok: false, error }` for a failed child
-  rather than throwing that child error. The parent releases its queue slot
-  while waiting. Calling this method outside a running task throws.
+- `triggerAndWait(payload, opts?)` starts this task as a child from inside
+  another task and waits for it. It returns `{ ok: false, error }` for a failed
+  child rather than throwing that child error. The parent releases its queue
+  slot while waiting. Calling this method outside a running task throws. The
+  call is identified by `opts.idempotencyKey` when given, otherwise by its
+  payload, never by its order. A payload that changes on every pass fails the
+  run after a few children. See
+  [Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
 - `with(payload, options?)` binds a payload, and optionally per-member trigger
   options, for [`batch.triggerAndWait`](#batch) and [`batch.trigger`](#batch).
 
@@ -2466,7 +2470,11 @@ interface TaskContext<Env = unknown> {
   logger: LoggerApi;
   metadata: MetadataApi;
   stream(name: string, source: StreamSource): Promise<number>;
-  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  triggerAndWait(
+    taskId: string,
+    payload: unknown,
+    options?: { idempotencyKey?: string }
+  ): Promise<ChildResult>;
   batchTriggerAndWait(
     items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
   ): Promise<BatchResult<unknown>>;
