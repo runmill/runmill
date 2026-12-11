@@ -4,7 +4,7 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 28;
+export const ENGINE_FORMAT_VERSION = 29;
 
 /**
  * Run behavior version stored when a run is created. Only one value has ever
@@ -79,6 +79,7 @@ export const MIGRATIONS: Migration[] = [
   },
   { to: 27, describe: "child and batch completions kept for a wait not registered yet", up: () => {} },
   { to: 28, describe: "the dispatch lease a queue item is executing under", up: () => {} },
+  { to: 29, describe: "a record per queue lane, kept by triggers, for admission", up: () => {} },
 ];
 
 /**
