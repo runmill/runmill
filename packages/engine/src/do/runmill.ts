@@ -912,11 +912,16 @@ interface CompleteWaitpointOptions {
  * holds one only for the time between a spawn landing and the spawn's reply,
  * per child in flight, so this is far above anything a healthy run reaches.
  *
- * What does reach it is orphans. A spawn whose call landed and then threw,
- * or a `triggerAndWait` raced against a wait that parked first, leaves a
- * child whose completion is kept for an entry the run will never write: the
- * next pass spawns again under new ids. A long-lived run collects those, so
- * at the cap the oldest row goes to make room. A real kept row is applied
+ * What could reach it is orphans: a child whose completion is kept for an
+ * entry the run will never write. A spawn whose call landed and then threw,
+ * or whose pass ended before the entry was written, used to make one,
+ * because the next pass spawned again under new ids. Child ids are now
+ * derived from the run and the spawn's memo key, so that pass asks for the
+ * same child and its kept row is applied when the run parks on it. What is
+ * left is a spawn the next pass never reaches again, such as one a deploy
+ * removed, and a run that spawned under an engine that minted ids. A
+ * long-lived run could still collect those, so at the cap the oldest row
+ * goes to make room. A real kept row is applied
  * when the run parks on its wait, which for the wait a pass parks on is the
  * end of the pass that spawned it, so the oldest rows are usually orphans.
  * Not always: a pass that starts many children at once parks on one wait at

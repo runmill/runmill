@@ -779,6 +779,43 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /**
+   * Await one child that counts its own executions, so a test can tell one
+   * child from two however the spawn was interrupted.
+   */
+  "spawn-counted": {
+    id: "spawn-counted",
+    run: async (payload: { tag: string }, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("count-only", { tag: payload.tag });
+      return result.ok ? result.output : `err:${result.error.name}`;
+    },
+  },
+
+  /** The same, failing the body once outside any step after the child returned. */
+  "spawn-then-throw": {
+    id: "spawn-then-throw",
+    retry: { maxAttempts: 2, minDelay: "50ms" },
+    run: async (payload: { tag: string }, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("count-only", { tag: payload.tag });
+      if (ctx.run.attempt === 1) throw new Error("body outage");
+      return result.ok ? result.output : `err:${result.error.name}`;
+    },
+  },
+
+  /** A waited batch of counted members, tagged `<tag>-<i>`. */
+  "batch-counted": {
+    id: "batch-counted",
+    run: async (payload: { tag: string; size: number }, ctx: TaskContext) => {
+      const result = await ctx.batchTriggerAndWait(
+        Array.from({ length: payload.size }, (_, i) => ({
+          taskId: "count-only",
+          payload: { tag: `${payload.tag}-${i}` },
+        }))
+      );
+      return { total: result.total, succeeded: result.succeeded };
+    },
+  },
+
   /** Await one child, for the smallest parent-child trace. */
   "parent-one": {
     id: "parent-one",
@@ -1228,6 +1265,14 @@ export const appRegistry: TaskRegistry = {
       return [a, b];
     },
   },
+  /** One counted child in the Worker's registry, awaited from the app. */
+  "app-spawn-counted": {
+    id: "app-spawn-counted",
+    run: async (payload: { tag: string }, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("count-only", { tag: payload.tag });
+      return result.ok ? result.output : `err:${result.error.name}`;
+    },
+  },
   "app-fails": {
     id: "app-fails",
     retry: { maxAttempts: 1 },
@@ -1324,7 +1369,7 @@ export async function appFetch(url: string, init: RequestInit): Promise<Response
  * lost in a test's lifetime.
  */
 export const TestRunmillApps = defineRunmill(
-  { simple: registry.simple! },
+  { simple: registry.simple!, "count-only": registry["count-only"]! },
   {
     binding: "RUNMILL_APPS",
     leaseTimeoutMs: 1_000,

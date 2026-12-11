@@ -11,6 +11,7 @@ import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
   completeToken,
+  deriveChildRunId,
   executeReplay,
   hashStepId,
   MemoryMemoStore,
@@ -1218,5 +1219,99 @@ describe("a batch or child wait a deploy removed", () => {
         expect(outcomes.flatMap((o) => o.drift ?? []), `${style} ${order}`).toEqual([]);
       }
     }
+  });
+});
+
+describe("a child spawned by an engine that minted its id", () => {
+  // Engines before derived child ids minted a fresh run id inside the spawn
+  // step. A run in flight across the deploy holds that id in its memo, in the
+  // same `{ runIds }` shape a derived id is stored in, so the replay returns
+  // it, waits on it, and reports nothing.
+  const body: Body = async (_p, ctx) => {
+    const child = await ctx.triggerAndWait("leaf", 1);
+    return child.ok ? child.output : "failed";
+  };
+  const spawnKey = `${hashStepId("$spawn")}#0`;
+
+  it("replays onto the minted child without spawning or reporting drift", async () => {
+    for (const store of [new MemoryMemoStore(), new StickySeqStore()]) {
+      const minted = newRunId();
+      const childStep = `$token:$child:${minted}`;
+      store.put({
+        key: spawnKey,
+        id: "$spawn",
+        kind: "step",
+        seq: 0,
+        status: "completed",
+        attempts: 1,
+        result: superjson.stringify({ runIds: [minted] }),
+        createdAt: 1,
+        bodyAttempt: 0,
+      });
+      store.put({
+        key: `${hashStepId(childStep)}#0`,
+        id: childStep,
+        kind: "token",
+        seq: -1,
+        status: "pending",
+        attempts: 0,
+        tokenId: `$child:${minted}`,
+        createdAt: 1,
+        bodyAttempt: 0,
+      });
+      const d = driver(store, body);
+      const parked = await d.pass();
+      expect(parked.type).toBe("suspended");
+      d.complete(`$child:${minted}`, { ok: true, output: "from-minted" });
+      const done = await d.pass();
+      expect(done.type).toBe("completed");
+      expect(superjson.parse((done as { output: string }).output)).toBe("from-minted");
+      expect(d.spawned).toEqual([]);
+      expect(d.drift()).toEqual([]);
+    }
+  });
+
+  it("retries a spawn the old engine left pending onto a derived id", async () => {
+    // The first attempt's minted id was never recorded, so it cannot be
+    // recovered: the retry is the first attempt this engine makes, and it
+    // asks for the id it will keep asking for.
+    const store = new StickySeqStore();
+    store.put({
+      key: spawnKey,
+      id: "$spawn",
+      kind: "step",
+      seq: 0,
+      status: "pending",
+      attempts: 1,
+      resumeAt: 1,
+      error: { name: "Error", message: "reply lost" },
+      createdAt: 1,
+      bodyAttempt: 0,
+    });
+    const d = driver(store, body);
+    expect((await d.pass()).type).toBe("suspended");
+    expect(d.spawned).toEqual([await deriveChildRunId("run_drift", spawnKey, 0)]);
+    expect(d.drift()).toEqual([]);
+  });
+
+  it("asks for the same ids on every pass that reaches an unrecorded spawn", async () => {
+    // What the derivation is for: a pass whose spawn left no entry behind
+    // spawns again with the ids the first pass used. Two children in one
+    // spawn get two ids.
+    const pairs: RunId[][] = [];
+    for (let i = 0; i < 2; i++) {
+      const store = new MemoryMemoStore();
+      const d = driver(store, async (_p, ctx) => {
+        await ctx.triggerAndWait("leaf", 1);
+        await ctx.triggerAndWait("leaf", 2);
+        return "done";
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      d.complete(`$child:${d.spawned[0]}`, { ok: true, output: 1 });
+      expect((await d.pass()).type).toBe("suspended");
+      pairs.push([...d.spawned]);
+    }
+    expect(pairs[0]).toEqual(pairs[1]);
+    expect(new Set(pairs[0]).size).toBe(2);
   });
 });

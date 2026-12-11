@@ -337,6 +337,57 @@ export async function checkInvariants(
     checkOneBatch(checks, record, progress, snapshots);
   }
 
+  // 3b. Awaited children: a completed parent has no child it did not wait on.
+  //
+  // A `cx-chain` parent awaits its children one at a time, each through a
+  // `$spawn` step whose memo entry is written after the queue answers. A
+  // lost answer, or a parent reset before the write, sends the next pass
+  // into the spawn again, and it must ask for the child that already exists
+  // rather than make a second one. A second one shows up as a run naming the
+  // parent that the parent's memo never waits on: the customer's task ran
+  // twice. Only completed parents are judged, because a parent that was
+  // canceled or failed mid-spawn can leave one behind legitimately.
+  //
+  // The children come from the index, which is best effort, so a lost row
+  // can hide a duplicate but never invent one. A row is written only by a run
+  // that exists, so every row this flags is a real extra run.
+  const chainParents = new Map<RunId, Set<string>>();
+  for (const [runId, record] of model.runs) {
+    if (record.taskId !== "cx-chain") continue;
+    const snapshot = snapshots.get(runId);
+    if (snapshot?.status !== "completed") continue;
+    chainParents.set(
+      runId,
+      new Set(
+        snapshot.steps
+          .filter((e) => e.kind === "token" && e.tokenId?.startsWith("$child:"))
+          .map((e) => e.tokenId!.slice("$child:".length))
+      )
+    );
+  }
+  if (chainParents.size > 0) {
+    try {
+      const listed = await runs.list({ env, limit: 10_000, since: "24h" });
+      for (const row of listed) {
+        if (row.parentRunId === undefined) continue;
+        const waited = chainParents.get(row.parentRunId);
+        if (waited === undefined || waited.has(row.runId)) continue;
+        checks.fail(
+          "child-not-awaited",
+          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain), ` +
+            `which never waited on it: a spawn made a second child`,
+          {
+            child: row,
+            parent: dumpRun(snapshots.get(row.parentRunId)),
+            waited: [...waited],
+          }
+        );
+      }
+    } catch (err) {
+      checks.warn("index-query-failed", `index query for children threw: ${String(err)}`);
+    }
+  }
+
   // 4. Bulk actions.
   for (const record of model.bulks) {
     if (record.error !== undefined || record.bulkId === undefined) continue;

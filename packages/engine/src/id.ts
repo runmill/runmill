@@ -2,7 +2,9 @@
 // lowercase type prefix, an underscore, and a UUIDv7 in Crockford base32. The
 // prefix makes an id self-describing wherever it appears (logs, URLs, support
 // requests), and the UUIDv7 suffix sorts ids of the same type by creation
-// time at millisecond granularity. Implemented here rather than via the
+// time at millisecond granularity. The derived ids below
+// (a run's batches and `triggerAndWait` children) keep the shape and give up
+// that ordering; see `deriveBatchId`. Implemented here rather than via the
 // typeid-js package because its transitive ESM imports do not resolve under
 // vitest-pool-workers, which runmill/test users depend on.
 
@@ -131,8 +133,39 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
   // The prefix keeps this derivation from ever colliding with some other use of
   // a SHA-256 over the same two values, and gives the scheme a version to move
   // if the inputs ever change.
-  const input = new TextEncoder().encode(`runmill/batch/v1\n${runId}\n${memoKey}`);
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", input));
+  return `batch_${await derivedSuffix(`runmill/batch/v1\n${runId}\n${memoKey}`)}`;
+}
+
+/**
+ * Derive the run id of one child a `triggerAndWait` starts, from the run that
+ * made the call, the memo key of its `$spawn` step, and the child's position
+ * in that spawn.
+ *
+ * The spawn's memo entry is written after the queue answers. A reply lost on
+ * the way back, or a reset of the parent before the write, sends the next
+ * pass into the same spawn with nothing recorded. A minted id made that a
+ * second child, and the first one ran on with nobody waiting for it. A
+ * derived id makes the second spawn ask for the run that already exists, and
+ * the queue's `child:<runId>` key answers it with that run.
+ *
+ * The inputs are the ones `deriveBatchId` uses, for the same reasons, and the
+ * suffix is shaped the same way, so the result is an ordinary run id
+ * everywhere: `isRunId` accepts it and it names a Durable Object. What it
+ * gives up is the creation-time ordering of a minted id. Nothing reads time
+ * out of a run id: the index buckets and orders by `updated_at`, shards by a
+ * hash of the id, and pages a shard in id order only as a stable cursor.
+ */
+export async function deriveChildRunId(
+  parentRunId: string,
+  memoKey: string,
+  position: number
+): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/child/v1\n${parentRunId}\n${memoKey}\n${position}`)}`;
+}
+
+/** 128 bits of SHA-256 over `input`, shaped as a TypeID suffix. */
+async function derivedSuffix(input: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input)));
   const bytes = digest.slice(0, 16);
   // The leading base32 character is the top three bits of the first byte, so it
   // lands in `[0-7]` on its own. These two writes only restore the version and
@@ -140,7 +173,7 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
   // sixteen arbitrary bytes wearing the same encoding.
   bytes[6] = (bytes[6]! & 0x0f) | 0x70;
   bytes[8] = (bytes[8]! & 0x3f) | 0x80;
-  return `batch_${encodeSuffix(bytes)}`;
+  return encodeSuffix(bytes);
 }
 
 /** Mints a bulk action id, `bulk_` followed by a base32 UUIDv7. */

@@ -955,9 +955,11 @@ type RunId = `run_${string}`;
 function isRunId(value: string): value is RunId;
 ```
 
-Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. The `RunId` type
-keeps a waitpoint id or an arbitrary string from compiling where a run id
-belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
+Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. A child started by
+`triggerAndWait` is the exception: its suffix has the same shape but is derived
+from the parent run and the call, so it does not sort by creation time. The
+`RunId` type keeps a waitpoint id or an arbitrary string from compiling where a
+run id belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
 no cast. Narrow an untrusted string, such as a URL segment or a value from
 your own database, with `isRunId`. Both are exported from `runmill` and
 `runmill/client`.

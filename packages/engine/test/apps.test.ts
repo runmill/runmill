@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
   chaosFaults,
+  deriveChildRunId,
+  hashStepId,
   queueDOName,
   runDOName,
   setChaosInjector,
@@ -22,7 +24,7 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
-import { appControl, appCounters, appHold, appRegistry } from "./fixtures/worker";
+import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -263,6 +265,38 @@ describe("a pass that runs in an app", () => {
       expect(early).toEqual([true]);
     });
   }
+
+  // The spawn lands and its reply is lost, so the app's `$spawn` step fails
+  // with the child already enqueued and is retried on a later pass. That pass
+  // derives the same child id the first one did, so the retry finds the child
+  // rather than starting a second one.
+  it("retries a spawn whose reply was lost onto the same child", async () => {
+    await registerApp();
+    setChaosInjector(testEnv, {
+      seed: 8,
+      rate: 1,
+      roles: ["queue"],
+      methods: ["enqueueMany"],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    const tag = `${testEnv}-app-lost`;
+    const runId = await trigger("app-spawn-counted", { tag });
+    await waitFor(
+      runId,
+      (s) => s.steps.some((e) => e.id === "$spawn" && e.attempts >= 1 && e.status === "pending"),
+      "a failed spawn attempt"
+    );
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+    await run(runId).advanceClock(6_000);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toBe(tag);
+    expect(counters[`count-only.${tag}`]).toBe(1);
+    const trace = await run(runId).getTrace();
+    expect(trace.children.map((c) => c.runId)).toEqual([
+      await deriveChildRunId(runId, `${hashStepId("$spawn")}#0`, 0),
+    ]);
+  });
 
   it("runs a batch from an app pass", async () => {
     await registerApp();
