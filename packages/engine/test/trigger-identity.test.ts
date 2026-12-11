@@ -341,3 +341,51 @@ describe("a body trigger whose payload changes on every pass", () => {
     expect(d.drift()).toEqual([]);
   });
 });
+
+describe("a payload built from a step's result", () => {
+  class Invoice {
+    constructor(
+      readonly id: string,
+      readonly due: Date
+    ) {}
+  }
+
+  it("names the same call on the pass that ran the step and on every pass after it", async () => {
+    // A class instance's `Date` comes back from the memo as a string, and an
+    // `Error`'s own fields do not come back at all. The trigger is made beside
+    // a wait, where only an identical payload finds the child again.
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const invoice = await ctx.step.do("load", () => new Invoice("inv-1", new Date(0)));
+      const failure = await ctx.step.do("probe", () => Object.assign(new Error("down"), { code: 503 }));
+      await Promise.all([
+        ctx.wait.for(100),
+        d.fire(ctx, undefined, {
+          taskId: "leaf",
+          payload: { due: invoice.due, code: (failure as Error & { code?: number }).code },
+        }),
+      ]);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    for (let i = 0; i < 3; i++) {
+      await d.pass();
+      d.advance(100);
+    }
+    expect(d.ran()).toHaveLength(1);
+  });
+
+  it("is not the object the callback returned, on any pass", async () => {
+    const returned = { n: 1 };
+    const same: boolean[] = [];
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const got = await ctx.step.do("make", () => returned);
+      same.push(got === returned);
+      await ctx.wait.for(100);
+      return got;
+    });
+    await d.pass();
+    d.advance(100);
+    expect((await d.pass()).type).toBe("completed");
+    expect(same).toEqual([false, false]);
+  });
+});
