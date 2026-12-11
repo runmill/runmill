@@ -52,6 +52,13 @@ with daylight saving time. Around a change:
   that time happens twice, it fires the first time. If it does not exist that
   day, such as `30 2 * * *` in `America/New_York` in March, it fires when the
   missing hour ends (03:00 local).
+- An expression that lists several hours or minutes, such as `0 2,14 * * *` or
+  `0,30 1 * * *`, does not get that rule. A listed time that does not exist
+  that day is skipped: `0 2,14 * * *` in `America/New_York` fires only at
+  14:00 on the March change, and `0,30 2 * * *` does not fire that day. A
+  listed time in a repeated hour fires in both occurrences: `0 1,13 * * *`
+  fires three times on the November change. If that matters, use one
+  schedule per time of day, or run the schedule in UTC.
 
 The next tick is always after the moment it is worked out from, so a schedule
 created, updated or resumed inside a repeated hour never fires at once for an
