@@ -204,6 +204,7 @@ import {
   validateScheduleIds,
   type DueTicks,
   nextScheduleTick,
+  ScheduleEndedError,
   scheduleDirPage,
   scheduleDirPut,
   scheduleDirRemove,
@@ -10120,6 +10121,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
+     * The next tick, or `Infinity` for a cron that has none. Validation
+     * refuses such a cron, so only one stored before it did gets here.
+     */
+    #nextTickOrEnd(spec: ScheduleSpec, from: number): number {
+      try {
+        return nextScheduleTick(spec, from);
+      } catch (err) {
+        if (err instanceof ScheduleEndedError) return Number.POSITIVE_INFINITY;
+        throw err;
+      }
+    }
+
+    /**
      * Fire the latest due tick and expire older ticks when the object wakes
      * late. A deterministic idempotency key prevents duplicate runs if an
      * alarm fires twice. The caller arms the alarm afterwards.
@@ -10134,11 +10148,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       if (!spec?.active) return undefined;
       const now = this.#now();
-      const stored = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
+      const nextOf = (from: number) => this.#nextTickOrEnd(spec, from);
+      const storedRaw = metaGet(this.#sql, "next_tick");
+      const stored = storedRaw !== undefined ? Number(storedRaw) : nextOf(now);
       // However far behind, one run fires, for the latest due tick, and the
       // rest expire: a schedule woken days late does not fire once per
       // thousand ticks until it catches up.
-      const due = dueScheduleTicks(spec, stored, now, (from) => this.#nextTick(spec, from));
+      const due = dueScheduleTicks(spec, stored, now, nextOf);
       const next = due?.next ?? stored;
       if (due !== undefined && due.count > 1) {
         console.warn(
@@ -10220,6 +10236,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         return undefined;
       }
+      if (next === Number.POSITIVE_INFINITY) {
+        await this.#endSchedule(spec, due?.last, tickOpts);
+        return undefined;
+      }
       this.ctx.storage.transactionSync(() => {
         if (due !== undefined) metaSet(this.#sql, "last_tick", String(due.last));
         metaSet(this.#sql, "next_tick", String(next));
@@ -10233,6 +10253,35 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // less is a schedule that is alive and only failed to renew.
       if (due === undefined || now - due.first < SCHEDULE_GRACE_MS) return undefined;
       return { ticks: due.count, first: due.first, last: due.last };
+    }
+
+    /**
+     * Stop a schedule whose cron has no run left, after its last due tick
+     * fired: it is paused, with nothing armed and no lease, and a dynamic
+     * one's directories list it paused. Only a cron stored before the year
+     * field was refused can get here.
+     */
+    async #endSchedule(
+      spec: ScheduleSpec,
+      lastTick: number | undefined,
+      tickOpts: { viaHub?: boolean }
+    ): Promise<void> {
+      console.warn(`[runmill] schedule ${this.#who().key}: cron "${spec.cron}" has no run left; paused it`);
+      const now = this.#now();
+      const ended: ScheduleSpec = { ...spec, active: false, updatedAt: spec.id !== undefined ? now : spec.updatedAt };
+      this.ctx.storage.transactionSync(() => {
+        if (ended.id !== undefined) {
+          ended.version = this.#nextScheduleVersion(now);
+          this.#oweDirectoryState(ended, spec);
+        }
+        metaSet(this.#sql, "schedule_spec", JSON.stringify(ended));
+        if (lastTick !== undefined) metaSet(this.#sql, "last_tick", String(lastTick));
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+      });
+      await this.#armScheduleAlarm();
+      // A kick from the hub learns it from the answer, and drops the row.
+      if (!tickOpts.viaHub) await this.#dropHubLease();
+      await this.#settleScheduleDirectory();
     }
 
     // Schedule directory methods (the `schedowner` and `schedshard` roles)

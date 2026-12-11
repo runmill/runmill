@@ -110,7 +110,7 @@ export function nextScheduleTick(
     let probe = from;
     for (const step of [1_000, 60_000, 3_600_000]) {
       const next = cron.nextRun(new Date(probe));
-      if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+      if (!next) throw new ScheduleEndedError(`cron "${spec.cron}" has no future run`);
       if (next.getTime() > from) return next.getTime();
       probe = Math.max(probe, next.getTime()) + step;
     }
@@ -121,6 +121,15 @@ export function nextScheduleTick(
   const every = spec.everyMs!;
   const elapsed = Math.max(0, from - spec.anchor);
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
+}
+
+/**
+ * A cron with no run after the time asked about. Validation refuses every
+ * expression that can end (see `validateRecurrence`), so only a schedule
+ * stored before it did can meet this; its tick fires what is due and stops.
+ */
+export class ScheduleEndedError extends EngineError {
+  override readonly name = "ScheduleEndedError";
 }
 
 /** Longest `id` or `externalId` a dynamic schedule takes, in characters. */
@@ -298,6 +307,15 @@ export function validateRecurrence(
   }
   if (typeof r.cron !== "string" || r.cron.trim() === "") {
     throw new EngineError(`${what}: cron must be a non-empty string`);
+  }
+  // A seventh field is a year, which is how an expression stops recurring.
+  // A schedule recurs: a schedule whose last run has passed would hold a
+  // lease, an alarm and a directory row for nothing, so the year is refused.
+  if (r.cron.trim().split(/\s+/).length >= 7) {
+    throw new EngineError(
+      `${what}: cron "${r.cron}" has a year field. A schedule recurs and cannot end; ` +
+        `for a one-off run, trigger the task with a \`delay\` instead.`
+    );
   }
   let cron: Cron;
   try {

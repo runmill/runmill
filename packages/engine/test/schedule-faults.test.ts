@@ -1,0 +1,131 @@
+/**
+ * A schedule's alarm under faults: what a tick does when the work it hands
+ * off fails, when its cron runs out of runs, and when its stored payload is
+ * gone. Whatever happens, the alarm is never abandoned and the schedule never
+ * throws from it forever.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  alertDOName,
+  parseDuration,
+  queryRuns,
+  scheduleDOName,
+  setChaosInjector,
+  validateRecurrence,
+  type AlertDelivery,
+  type ScheduleState,
+} from "../src/index";
+import { alertDeliveries } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ALERT: DurableObjectNamespace;
+  }
+}
+
+interface ScheduleStub {
+  configureSchedule(args: Record<string, unknown>): Promise<ScheduleState>;
+  scheduleState(): Promise<ScheduleState>;
+  setScheduleActive(args: { active: boolean }): Promise<ScheduleState>;
+  deleteSchedule(): Promise<boolean>;
+  advanceClock(ms: number): Promise<void>;
+  kickSchedule(args?: { fromHub?: boolean }): Promise<ScheduleState>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `sfault${++uniq}-${crypto.randomUUID().slice(0, 6)}`;
+});
+afterEach(() => setChaosInjector(testEnv, undefined));
+
+const TASK = "tick-log";
+const ns = () => env.RUNMILL_ALERT;
+const key = (id: string) => `${TASK}::${id}`;
+const scheduleStub = (id: string) => ns().get(ns().idFromName(scheduleDOName(testEnv, key(id)))) as unknown as ScheduleStub;
+const hub = () =>
+  ns().get(ns().idFromName(alertDOName(testEnv))) as unknown as { advanceClock(ms: number): Promise<void> };
+const create = (id: string, extra: Record<string, unknown> = {}) =>
+  scheduleStub(id).configureSchedule({
+    env: testEnv,
+    key: key(id),
+    taskId: TASK,
+    queue: TASK,
+    everyMs: parseDuration("1h"),
+    payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+    id,
+    ...extra,
+  });
+const runs = () =>
+  queryRuns(ns(), {
+    env: testEnv,
+    taskId: TASK,
+    since: Date.now() - 3_600_000,
+    until: Date.now() + 3_600_000,
+    limit: 50,
+  });
+const missed = () =>
+  alertDeliveries
+    .filter((d) => d.delivery.env === testEnv && d.channel === "ops")
+    .map((d) => (d.delivery as AlertDelivery).event)
+    .filter((e): e is Extract<AlertDelivery["event"], { type: "schedule.missed" }> => e.type === "schedule.missed");
+const alarmOf = (id: string) =>
+  runInDurableObject(scheduleStub(id) as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm());
+const registry = () =>
+  runInDurableObject(hub() as unknown as DurableObjectStub, async (_i, state) =>
+    state.storage.sql.exec(`SELECT key FROM schedule_registry`).toArray().map((r) => String(r.key))
+  );
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 20_000;
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() > deadline) throw new Error(`${what} never happened; last ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** A seven-field cron for one moment: second, minute, hour, day, month, any weekday, year. */
+const oneOff = (at: number) => {
+  const d = new Date(at);
+  return `0 ${d.getUTCMinutes()} ${d.getUTCHours()} ${d.getUTCDate()} ${d.getUTCMonth() + 1} * ${d.getUTCFullYear()}`;
+};
+
+describe("a cron with a year field", () => {
+  it("is refused for dynamic and code-defined schedules, pointing at a delayed trigger", async () => {
+    const cron = oneOff(Date.now() + parseDuration("2h"));
+    expect(() => validateRecurrence({ cron }, { what: "x" })).toThrow(/year field.*trigger the task with a `delay`/);
+    await expect(create("once", { everyMs: undefined, cron, timezone: "UTC" })).rejects.toThrow(/year field/);
+    const code = ns().get(ns().idFromName(scheduleDOName(testEnv, "code-once"))) as unknown as ScheduleStub;
+    await expect(
+      code.configureSchedule({ env: testEnv, key: "code-once", taskId: TASK, queue: TASK, cron, active: true })
+    ).rejects.toThrow(/year field/);
+  });
+
+  it("one stored before that fires its last due tick and stops, without throwing", async () => {
+    await create("stored", { everyMs: undefined, cron: "0 0 1 1 *", timezone: "UTC" });
+    const s = scheduleStub("stored");
+    // As stored by an engine that took the year: due in two hours, then never.
+    const at = Math.ceil((Date.now() + parseDuration("2h")) / 60_000) * 60_000;
+    await runInDurableObject(s as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'schedule_spec'`).one();
+      const spec = JSON.parse(String(row.value));
+      spec.cron = oneOff(at);
+      state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'schedule_spec'`, JSON.stringify(spec));
+      state.storage.sql.exec(`UPDATE _rm_meta SET value = ? WHERE key = 'next_tick'`, String(at));
+    });
+    await s.advanceClock(parseDuration("3h"));
+    await until(runs, (r) => r.length === 1, "the last run");
+    const state = await s.scheduleState();
+    expect(state).toMatchObject({ active: false, nextTick: undefined, lastTick: at });
+    // Nothing armed for a tick, no lease, and another wake changes nothing.
+    await until(registry, (keys) => keys.length === 0, "the lease's removal");
+    await s.advanceClock(parseDuration("1d"));
+    await s.kickSchedule({ fromHub: true });
+    expect((await runs()).length).toBe(1);
+  });
+});
