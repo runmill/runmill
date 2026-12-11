@@ -4547,6 +4547,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const record = this.#loadDuties();
       if (record.p.length === 0) return false;
       const status = run.status as "completed" | "failed" | "canceled";
+      // Arm the retry before the work, not after it. The alarm that started
+      // this pass is already spent, and a re-drive returns before the pass
+      // ends, so an object reset while a duty is out would otherwise leave
+      // the run owing it with no alarm to bring it back.
+      const retryAt = Date.now() + runRetryBackoff(record.a + 1);
+      await this.#armAlarmAt(retryAt);
       const remaining: RunDuty[] = [];
       for (let i = 0; i < record.p.length; i++) {
         const duty = record.p[i]!;
@@ -4576,6 +4582,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (remaining.length === 0) {
         metaSet(this.#sql, "duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
+        // Nothing is owed, so the retry armed above goes, if it is still the
+        // alarm, and retention takes its place.
+        if ((await this.ctx.storage.getAlarm()) === retryAt) {
+          await this.ctx.storage.deleteAlarm();
+          await this.#armPruneAlarm();
+        }
         return false;
       }
       const attempts = record.a + 1;

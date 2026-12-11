@@ -22,10 +22,11 @@
  * `maxFaults` cap makes it deterministic: exactly the first N calls to exactly
  * that RPC fail, and nothing else does.
  */
-import { env } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
+  chaosFaults,
   queueDOName,
   runDOName,
   setChaosInjector,
@@ -225,6 +226,66 @@ describe("terminal finalization as a duty list", () => {
     setChaosInjector(testEnv, undefined);
     await waitDrained("parent-one");
     await waitDrained("simple");
+  });
+});
+
+describe("a duty pass in flight", () => {
+  it("keeps an alarm armed, so a reset mid-pass cannot leave an owed duty with none", async () => {
+    // The queue finish hangs and then fails without reaching the queue: the
+    // terminal pass is out, past its index write, with the finish owed.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["finish"], modes: ["timeout"], delayMs: 3_000, maxFaults: 1 });
+    const { runId } = await queue("strand-reset").enqueue({
+      env: testEnv,
+      queue: "strand-reset",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 3 }),
+    });
+    const deadline = Date.now() + 10_000;
+    while (chaosFaults(testEnv).length === 0) {
+      if (Date.now() > deadline) throw new Error("the finish was never sent");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    const runStub = run(runId) as unknown as DurableObjectStub;
+    // Whatever woke the pass, an alarm stands for the duties it has not landed.
+    const alarm = await runInDurableObject(runStub, (_i, state) => state.storage.getAlarm());
+    expect(alarm).not.toBeNull();
+    expect(alarm!).toBeLessThan(Date.now() + 60_000);
+
+    // The object resets with the pass out. Nothing touches the run after
+    // this: only its alarm can bring the finish back.
+    await runInDurableObject(runStub, async (_i, state) => {
+      state.abort("deploy");
+    }).catch(() => {});
+    setChaosInjector(testEnv, undefined);
+    // A fresh stub: the old one went with the instance.
+    expect(await runDurableObjectAlarm(run(runId) as unknown as DurableObjectStub)).toBe(true);
+    await waitDrained("strand-reset");
+  });
+
+  it("takes the retry back once every duty landed, leaving retention as the run's alarm", async () => {
+    const { runId } = await queue("strand-clean").enqueue({
+      env: testEnv,
+      queue: "strand-clean",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 4 }),
+    });
+    await waitFor(runId, (s) => s.status === "completed", "completed");
+    const read = () =>
+      runInDurableObject(run(runId) as unknown as DurableObjectStub, async (_i, state) => ({
+        alarm: await state.storage.getAlarm(),
+        duties: state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'duties'`).toArray()[0]?.value,
+        pruneAt: Number(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'prune_at'`).toArray()[0]?.value),
+      }));
+    const deadline = Date.now() + 10_000;
+    while (JSON.parse(String((await read()).duties ?? "{}")).p?.length !== 0) {
+      if (Date.now() > deadline) throw new Error("the duties never drained");
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    // A retry left armed would be due within 200ms of the pass and fire then;
+    // read well inside that.
+    await new Promise((r) => setTimeout(r, 30));
+    const { alarm, pruneAt } = await read();
+    expect(alarm).toBe(pruneAt);
   });
 });
 
