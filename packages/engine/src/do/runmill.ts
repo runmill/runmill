@@ -2614,7 +2614,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that opens for it writes the stamp down (`#noteDispatch`), and this
      * compares. A pass in flight that still holds its slot answers yes
      * whatever it was started by: it parks or finishes on its own, and the
-     * resume it would be sent is one `#replayPass` turns away. A local pass
+     * resume it would be sent is one `#replayPass` turns away. That yes is
+     * the dispatch reaching the pass, so the pass takes its lease, exactly as
+     * it would from the resume (`#raisePassLease`): the queue never sends
+     * that resume once it hears yes, and a park under the replaced lease
+     * would be set aside as a late copy. A local pass
      * that has already sent its release does no more of the run's work, so
      * it is held to the stamp like an idle run: the queue may have admitted
      * the run again behind it, and the resume a "no" brings is kept as a
@@ -2627,7 +2631,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run) throw new EngineError("run not started");
       this.#assertRole("run", "checkDispatch");
       if (isTerminalStatus(run.status)) return true;
-      if ((this.#localPass && !this.#passReleased) || this.#activeSession()) return true;
+      if ((this.#localPass && !this.#passReleased) || this.#activeSession()) {
+        this.#raisePassLease(args.lease);
+        return true;
+      }
       const noted = metaGet(this.#sql, "dispatch_lease");
       return noted !== undefined && Number(noted) >= args.lease;
     }

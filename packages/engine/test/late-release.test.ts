@@ -86,7 +86,7 @@ const RELEASE_TAIL_MS = 4_000;
 const ns = () => env.RUNMILL_LOST;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const payload = (v: unknown) => superjson.stringify(v);
-const queue = () => stub<QueueStub>(touchQueue(queueDOName(testEnv, "solo")));
+const queue = () => stub<QueueStub>(touchQueue(queueDOName(testEnv, "solo"), ns()));
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
@@ -420,6 +420,11 @@ describe("a late release from an earlier lease", () => {
         pendingVersion: num(row.pending_version) === 1,
       };
     });
+  /** Whether the queue has acknowledged the item's current dispatch. */
+  const ackOf = (runId: RunId) =>
+    runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) =>
+      num(state.storage.sql.exec(`SELECT dispatch_ack FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.dispatch_ack)
+    );
   /** The highest lease the run has noted a dispatch for. */
   const notedOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
@@ -593,6 +598,56 @@ describe("a late release from an earlier lease", () => {
     await waitFor(async () => passHold.passes.get(runId), (n) => n === 2, LEASE_MS / 2);
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0);
     expect(Date.now() - openedAt).toBeLessThan(LEASE_MS / 2);
+
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await drained();
+  });
+
+  it("parks a slow pass under the lease the lost-dispatch sweep asked about", { timeout: 60_000 }, async () => {
+    // As above, but the sweep asks while the slow pass is still running. The
+    // run answers that the dispatch reached a pass, so the queue never sends
+    // the resume that would have told the pass its new lease: the answer has
+    // to raise the pass's lease itself, or its park is set aside and the item
+    // stays executing with nothing running it until the lease runs out again.
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(1);
+    const { runId } = await enqueue("gate-hold", { token });
+    await hold.reached;
+    const first = (await itemOf(runId))!;
+    setChaosInjector(testEnv, {
+      seed: 7,
+      rate: 1,
+      methods: ["resume"],
+      targets: [runDOName(testEnv, runId)],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(
+        `UPDATE queue_item SET leased_at = leased_at - ? WHERE run_id = ?`,
+        2 * LEASE_MS,
+        runId
+      );
+    });
+    expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3);
+    const second = (await itemOf(runId))!;
+    expect(second.lease).toBeGreaterThan(first.lease!);
+
+    // The sweep reads the run about a second later and acknowledges the
+    // dispatch, with the pass still held.
+    await waitFor(() => ackOf(runId), (a) => a === 1, LEASE_MS / 2);
+    expect(passHold.passes.get(runId)).toBe(1);
+
+    const openedAt = Date.now();
+    hold.open();
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);
+    expect(Date.now() - openedAt).toBeLessThan(LEASE_MS / 2);
+    // The park came from the slow pass itself, not from one a lease
+    // re-dispatch ran after it.
+    expect(passHold.passes.get(runId)).toBe(1);
+    expect((await itemOf(runId))!.lease).toBe(second.lease);
 
     await complete(token);
     await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");

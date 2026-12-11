@@ -33,6 +33,7 @@ export default defineWorkersConfig({
             RUNMILL_DESTROY: { className: "TestRunmillDestroy", useSQLite: true },
             RUNMILL_ALERT: { className: "TestRunmillAlert", useSQLite: true },
             RUNMILL_APPS: { className: "TestRunmillApps", useSQLite: true },
+            RUNMILL_APPS_LOST: { className: "TestRunmillAppsLost", useSQLite: true },
             RUNMILL_PENDING: { className: "TestRunmillPending", useSQLite: true },
             RUNMILL_SPILL: { className: "TestRunmillSpill", useSQLite: true },
             RUNMILL_SPILL_PRUNE: { className: "TestRunmillSpillPrune", useSQLite: true },
