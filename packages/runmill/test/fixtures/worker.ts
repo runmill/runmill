@@ -633,25 +633,30 @@ export const trigTwice = task({
   },
 });
 
-/** Runs this isolate has given a pass of `spawnFork`, and each one's pass count. */
-const forkPasses = new Map<string, number>();
+/** Runs whose second branch has had its call return in an earlier pass in this isolate. */
+const forkBReturned = new Set<string>();
 
 /**
  * Two branches that each make a call of trig-leaf; the second also waits
- * after its call, so the first pass ends there. On the run's first pass the
- * first-listed branch is held outside the engine until the second branch's
- * child has run and a moment more, so the second branch makes its call first
- * and the pass parks before the first branch makes its own (two spawns that
- * are both new in one pass may not overlap); on every later pass the first
- * branch reaches its call first. `mode` picks the call: `wait` and `keyed` are `triggerAndWait`
- * (`keyed` with a key per branch and a payload that changes on every pass),
- * `batch` and `batch-wait` are one-member batches.
+ * after its call. Until the second branch's call has returned in an earlier
+ * pass, the first branch holds until that call returns in this pass and a
+ * moment more, so the pass parks before the first branch makes its own call
+ * (two spawns that are both new in one pass may not overlap). Once it has,
+ * which means its spawn is recorded, the first branch reaches its call first.
+ * The rule reads only this isolate's memory, so a run that moves to a fresh
+ * isolate holds again rather than risk two new spawns at once. `mode` picks
+ * the call: `wait` and `keyed` are `triggerAndWait` (`keyed` with a key per
+ * branch and a payload that changes on every pass), `batch` and `batch-wait`
+ * are one-member batches.
  */
 export const spawnFork = task({
   id: "spawn-fork",
   run: async (payload: { tag: string; mode: "wait" | "keyed" | "batch" | "batch-wait" }, ctx) => {
-    const pass = (forkPasses.get(ctx.run.id) ?? 0) + 1;
-    forkPasses.set(ctx.run.id, pass);
+    const runId = ctx.run.id;
+    const bFirst = !forkBReturned.has(runId);
+    let bReturned!: () => void;
+    const bCalled = new Promise<void>((resolve) => (bReturned = resolve));
+    const stamp = Date.now();
     const call = async (item: "a" | "b"): Promise<string> => {
       const tag = `${payload.tag}:${item}`;
       switch (payload.mode) {
@@ -660,7 +665,7 @@ export const spawnFork = task({
           return r.ok ? r.output : "failed";
         }
         case "keyed": {
-          const r = await trigLeaf.triggerAndWait({ tag, pass } as { tag: string }, { idempotencyKey: tag });
+          const r = await trigLeaf.triggerAndWait({ tag, stamp } as { tag: string }, { idempotencyKey: tag });
           return r.ok ? r.output : "failed";
         }
         case "batch":
@@ -674,15 +679,16 @@ export const spawnFork = task({
     };
     const [a, b] = await Promise.all([
       (async () => {
-        if (pass === 1) {
-          const deadline = Date.now() + 5_000;
-          while (!trigCounts[`${payload.tag}:b`] && Date.now() < deadline) await pause(10);
+        if (bFirst) {
+          await bCalled;
           await pause(200);
         }
         return call("a");
       })(),
       (async () => {
         const out = await call("b");
+        forkBReturned.add(runId);
+        bReturned();
         await wait.for("50ms");
         return out;
       })(),
