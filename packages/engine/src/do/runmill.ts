@@ -401,6 +401,14 @@ export interface RunmillOptions {
    * `advanceClock` on the queue rather than waiting it out.
    */
   pendingVersion?: { firstCheck?: DurationInput; maxCheck?: DurationInput };
+  /**
+   * Dynamic schedules. `minIntervalMs` is the shortest gap between two of a
+   * dynamic schedule's ticks that the schedule object accepts (see
+   * `validateRecurrence`); unset, it accepts any. It is read on every
+   * create and change, not once, so it may be a getter over the instance's
+   * live setting. Schedules defined in code are not held to it.
+   */
+  schedules?: { readonly minIntervalMs?: number };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -2088,6 +2096,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   const spill = opts.payloads
     ? { binding: opts.payloads.spillTo, threshold: spillThreshold }
     : undefined;
+  // Kept whole and read at each use: `minIntervalMs` may be a live getter.
+  const scheduleSettings = opts.schedules;
   const logCap = opts.logs?.keep ?? DEFAULT_LOG_CAP;
   if (!Number.isInteger(logCap) || logCap < 1) {
     throw new EngineError(
@@ -9541,18 +9551,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           tags: changes.tags ?? prev.tags,
           concurrencyKey: keep(changes.concurrencyKey, prev.concurrencyKey),
         };
-        this.#validateScheduleArgs(merged);
+        this.#validateScheduleArgs(merged, {
+          keepsRecurrence: changes.cron === undefined && changes.everyMs === undefined,
+        });
         return await this.#configureScheduleStored(merged, merged.payloadJson, () => (committed = true));
       } finally {
         this.#payloadSettled(payloadJson, committed);
       }
     }
 
-    /** Everything `configureSchedule` checks before it stores anything. */
-    #validateScheduleArgs(args: ConfigureScheduleArgs): void {
+    /**
+     * Everything `configureSchedule` checks before it stores anything. A
+     * dynamic schedule is held to the instance's interval floor whatever
+     * called it, unless `keepsRecurrence` says the call leaves a recurrence
+     * already accepted as it was.
+     */
+    #validateScheduleArgs(args: ConfigureScheduleArgs, opts: { keepsRecurrence?: boolean } = {}): void {
       // Whether or not the schedule is to be active: a paused schedule with a
       // recurrence that cannot run would fail every later resume.
-      validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
+      validateRecurrence(args, {
+        what: `schedule "${args.key}"`,
+        exactlyOne: args.id !== undefined,
+        minIntervalMs: args.id !== undefined && !opts.keepsRecurrence ? scheduleSettings?.minIntervalMs : undefined,
+      });
       if (args.id !== undefined) {
         validateRunLabels(args.tags, args.concurrencyKey);
         validateScheduleIds({ id: args.id, externalId: args.externalId }, `schedule "${args.key}"`);

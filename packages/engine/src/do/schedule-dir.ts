@@ -254,8 +254,13 @@ export function dueScheduleTicks(
   };
 }
 
-/** Upcoming runs a cron's gaps are checked over when a floor applies. */
+/** Runs a cron's gaps are checked over when a floor applies. */
 const CRON_GAP_SAMPLE = 100;
+/**
+ * Where that check starts: a fixed moment rather than now, so whether an
+ * expression is accepted does not depend on the day it is asked.
+ */
+const CRON_GAP_FROM = Date.UTC(2001, 0, 1);
 
 /**
  * Check a schedule's recurrence before anything is stored, and throw an
@@ -267,14 +272,20 @@ const CRON_GAP_SAMPLE = 100;
  *   schedule); at least one otherwise.
  * - `timezone`, when set, is an IANA time zone this runtime knows.
  * - `everyMs` is a whole number of milliseconds, at least `minIntervalMs`.
- * - `cron` parses, has a run in the future, and, when `minIntervalMs` is set,
- *   never fires two runs closer together than that. A five-field expression
- *   never fires closer than a minute apart; one with a seconds field can, and
- *   any seconds field that matches two seconds shows it within its first three
- *   runs, which is all the default floor of exactly one minute needs. Any
- *   other floor is checked over the next hundred runs: a gap that first shows
- *   up later than that is not seen. A thousand runs would cost 40 to 80 ms of
- *   CPU per create.
+ * - `cron` parses, has no year field, fires at all, and, when `minIntervalMs`
+ *   is set, never fires two runs closer together than that on its own clock.
+ *   The gaps are measured between the expression's wall-clock times, as if
+ *   its zone kept no daylight saving (its runs worked out in UTC), so the hour
+ *   a daylight-saving change takes out of one day does not count against it:
+ *   `0 0 * * *` is a day apart every day, whatever the zone. And they are
+ *   checked from a fixed moment (`CRON_GAP_FROM`), not from now, so the same
+ *   expression gets the same answer every day of the year. A five-field
+ *   expression never fires closer than a minute apart; one with a seconds
+ *   field can, and any seconds field that matches two seconds shows it within
+ *   its first three runs, which is all the default floor of exactly one minute
+ *   needs. Any other floor is checked over the first hundred runs: a gap that
+ *   first shows up later than that is not seen. A thousand runs would cost 40
+ *   to 80 ms of CPU per create.
  */
 export function validateRecurrence(
   r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
@@ -332,7 +343,10 @@ export function validateRecurrence(
   }
   let cron: Cron;
   try {
-    cron = new Cron(r.cron, { timezone: r.timezone as string | undefined });
+    // Parsed in its zone to check the expression and the zone together, but
+    // its runs are worked out in UTC: see the function's comment.
+    new Cron(r.cron, { timezone: r.timezone as string | undefined });
+    cron = new Cron(r.cron, { timezone: "UTC" });
   } catch (err) {
     throw new EngineError(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
@@ -341,7 +355,7 @@ export function validateRecurrence(
   const sample = floor === undefined ? 1 : floor === 60_000 ? 3 : CRON_GAP_SAMPLE;
   let runs: Date[];
   try {
-    runs = cron.nextRuns(sample);
+    runs = cron.nextRuns(sample, new Date(CRON_GAP_FROM));
   } catch (err) {
     throw new EngineError(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
@@ -353,7 +367,7 @@ export function validateRecurrence(
     const gap = runs[i]!.getTime() - runs[i - 1]!.getTime();
     if (gap < floor) {
       throw new EngineError(
-        `${what}: cron "${r.cron}" fires ${gap} ms apart (at ${runs[i]!.toISOString()}), ` +
+        `${what}: cron "${r.cron}" fires ${gap} ms apart on its own clock, ` +
           `closer than the ${floor} ms floor. Set schedules.minInterval on createRunmill to change it.`
       );
     }

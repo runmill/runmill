@@ -11,7 +11,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createClient } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
-import { EngineError, MAX_INLINE_BYTES, PayloadTooLargeError, scheduleDOName, type ScheduleState } from "@runmill/engine";
+import {
+  EngineError,
+  MAX_INLINE_BYTES,
+  PayloadTooLargeError,
+  scheduleDOName,
+  validateRecurrence,
+  type ScheduleState,
+} from "@runmill/engine";
 import { runs, ScheduleNotFoundError, schedules, type DynamicSchedule } from "../src/index";
 import {
   appControl,
@@ -464,6 +471,39 @@ describe("the interval floor", () => {
     await expect(create("secs", "*/2 * * * * *")).rejects.toThrow(/fires 2000 ms apart/);
     await expect(create("uneven", "0,10,20,30,40,43 * * * * *")).rejects.toThrow(/fires 3000 ms apart/);
     await create("five-secs", "*/5 * * * * *");
+  });
+
+  it("judges a cron's gaps on its own clock, so the answer does not depend on the date", async () => {
+    const { vars } = freshVars();
+    configureSdk({ scheduleMinIntervalMs: 86_400_000 });
+    const create = (id: string, cron: string, timezone?: string) =>
+      schedules.create(schedEcho, { id, cron, timezone, payload: { userId: "f" }, env: vars });
+    // A spring-forward day is 23 hours long, but a daily cron is a day apart
+    // on its own clock, every day of the year.
+    expect((await create("daily-ny", "0 0 * * *", "America/New_York")).cron).toBe("0 0 * * *");
+    expect((await create("daily-lon", "30 1 * * *", "Europe/London")).cron).toBe("30 1 * * *");
+    await expect(create("twice", "0 0,12 * * *", "America/New_York")).rejects.toThrow(/43200000 ms apart/);
+    // Asked in December, the next hundred runs take in a spring-forward day,
+    // which measured in elapsed time is 23 hours.
+    expect(() =>
+      validateRecurrence({ cron: "0 0 * * *", timezone: "America/New_York" }, { what: "x", minIntervalMs: 86_400_000 })
+    ).not.toThrow();
+  });
+
+  it("is held by the schedule object too, at the instance's floor, for dynamic schedules", async () => {
+    const { name } = freshVars();
+    const obj = scheduleObj(name, "sched-echo::direct-floor");
+    const args = { env: name, key: "sched-echo::direct-floor", taskId: "sched-echo", queue: "sched-echo", id: "direct-floor", payloadJson: "{}" };
+    await expect(obj.configureSchedule({ ...args, everyMs: 1_000 })).rejects.toThrow(/at least 60000 ms/);
+    await expect(obj.configureSchedule({ ...args, cron: "*/10 * * * * *" })).rejects.toThrow(/closer than the 60000 ms floor/);
+    await obj.configureSchedule({ ...args, everyMs: 60_000 });
+    // An update that leaves the recurrence alone is not held to a floor raised since.
+    configureSdk({ scheduleMinIntervalMs: 5 * 60_000 });
+    const stub = obj as unknown as { updateSchedule(a: Record<string, unknown>): Promise<ScheduleState> };
+    expect((await stub.updateSchedule({ env: name, key: args.key, changes: { tags: ["t"] } })).tags).toEqual(["t"]);
+    await expect(stub.updateSchedule({ env: name, key: args.key, changes: { everyMs: 120_000 } })).rejects.toThrow(
+      /at least 300000 ms/
+    );
   });
 
   it("leaves schedules defined in code unrestricted", async () => {

@@ -239,9 +239,16 @@ floor. A cron expression may not fire two runs closer together than the
 floor: Runmill accepts five-field expressions, which fire at most once a
 minute, and six-field ones whose seconds field matches one second of the
 minute (`30 * * * * *`), and refuses one such as `* * * * * *` that would fire
-every second. Under a floor other than one minute, Runmill checks
-the gaps between the expression's next 100 runs. Schedules defined in code are
-not held to the floor.
+every second. Under a floor other than one minute, Runmill checks the gaps
+between the expression's first 100 runs, counted from a fixed date rather than
+from the day you ask, so an expression accepted once is accepted every day of
+the year. Gaps are measured on the schedule's own clock, between the
+wall-clock times the expression names, so the hour a daylight-saving change
+takes out of a day does not count against it: `0 0 * * *` in
+`America/New_York` is a day apart every day and passes a one-day floor. The
+schedule's object holds dynamic schedules to the same floor, whatever called
+it; an `update` that leaves the recurrence alone is not held to a floor raised
+since. Schedules defined in code are not held to the floor.
 
 The recurrence and the `timezone` are checked before anything is stored,
 paused or not: a cron that does not parse, one that never fires (such as
