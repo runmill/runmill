@@ -543,8 +543,14 @@ export const trigThenWait = task({
       }
     );
     (trigSeen[payload.tag] ??= []).push(handle.runId);
+    try {
+      void handle.publicAccessToken;
+      (trigSeen[`${payload.tag}/token`] ??= []).push("eager");
+    } catch {
+      (trigSeen[`${payload.tag}/token`] ??= []).push("on demand");
+    }
     for (let i = 0; i < payload.waits; i++) await wait.for(30);
-    return { runId: handle.runId, deduplicated: handle.deduplicated, token: handle.publicAccessToken };
+    return { runId: handle.runId, deduplicated: handle.deduplicated, token: await handle.publicToken() };
   },
 });
 
@@ -673,7 +679,10 @@ export const appControl: {
   dropTriggerReply?: boolean;
   /** Strip the child key from the app's trigger calls, as an engine before it would ignore it. */
   oldEngine?: boolean;
+  /** Calls the app made to the engine to mint a token. */
+  tokenCalls: number;
 } = {
+  tokenCalls: 0,
   passes: 0,
   approvalPasses: 0,
   schedules: new Map(),
@@ -771,6 +780,7 @@ const APP_URL = "https://bots.local/api/runmill";
 const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
   const isTrigger = /\/api\/tasks\/[^/]+\/trigger$/.test(new URL(url).pathname);
+  if (new URL(url).pathname.endsWith("/api/tokens")) appControl.tokenCalls += 1;
   if (isTrigger && appControl.oldEngine && typeof init?.body === "string") {
     const body = JSON.parse(init.body) as Record<string, unknown>;
     delete body.childKey;

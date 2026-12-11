@@ -273,7 +273,10 @@ describe("an app registered with the engine", () => {
 
   it("starts a plain trigger's child once across the passes of an app run", async () => {
     const tag = `app-trig-${Date.now()}`;
+    appControl.tokenCalls = 0;
     const { runId, done, out } = await trigRetry(tag);
+    // The passes that read the trigger back from the memo minted nothing.
+    expect(appControl.tokenCalls).toBe(0);
     expect(done.runAttempts).toBe(2);
     expect(digests.filter((d) => d === tag)).toHaveLength(1);
     expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);

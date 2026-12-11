@@ -97,6 +97,8 @@ describe("a trigger in a task body", () => {
     expect(new Set(trigSeen[tag])).toEqual(new Set([out.runId]));
     expect(out.runId).toBe(await deriveTriggeredRunId(parentId, "trig-leaf", firstTrigger({ tag })));
     expect(out.deduplicated).toBe(false);
+    // A handle from inside a task body mints its token when asked, on every pass.
+    expect(trigSeen[`${tag}/token`]).toEqual(["on demand", "on demand", "on demand", "on demand"]);
     expect(out.token).toMatch(/^eyJ/);
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);

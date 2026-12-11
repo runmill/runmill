@@ -227,7 +227,7 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
     token: async (expiresIn) => {
       const res = await engineFetch(app, "/api/tokens", {
         method: "POST",
-        body: JSON.stringify({ scope: `run:${runId}`, expiresIn }),
+        body: JSON.stringify({ scope: `run:${runId}`, expiresIn: durationString(expiresIn) }),
       });
       if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
       return ((await res.json()) as { token: string }).token;
@@ -247,19 +247,43 @@ export class RunHandle<O = unknown> {
      * reads back from the run's memo reports what the first call was told.
      */
     readonly deduplicated: boolean,
-    /**
-     * JWT that grants read access to this run. In keyless non-production
-     * deployments, Runmill still returns a token but does not require it.
-     */
-    readonly publicAccessToken: string
-  ) {}
+    token: string | undefined,
+    /** Lifetime `publicToken()` mints with when it is given none. */
+    private readonly tokenExpiresIn?: DurationInput
+  ) {
+    this.#token = token;
+  }
+
+  readonly #token: string | undefined;
+
+  /**
+   * JWT that grants read access to this run, minted with the trigger. In
+   * keyless non-production deployments, Runmill still returns a token but
+   * does not require it.
+   *
+   * A handle that `trigger` returns inside a task body has none. A replay
+   * hands that handle back on every pass, and a token minted on every pass
+   * for every recorded child would cost a signature each time, and in an
+   * app a call to the engine. Reading it there throws: call
+   * `await handle.publicToken()`, which mints one when it is needed.
+   */
+  get publicAccessToken(): string {
+    if (this.#token === undefined) {
+      throw new Error(
+        `run ${this.runId}: a handle that trigger() returned inside a task body carries no ` +
+          `publicAccessToken. Call await handle.publicToken() to mint one.`
+      );
+    }
+    return this.#token;
+  }
 
   /**
    * Mint a JWT that grants read access to this run. Return it with `runId`
-   * when a browser needs to subscribe through `runmill/react`.
+   * when a browser needs to subscribe through `runmill/react`. Without
+   * `expiresIn` it lasts as long as the trigger's `publicTokenExpiresIn`.
    */
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
-    return this.backend.token(opts.expiresIn);
+    return this.backend.token(opts.expiresIn ?? this.tokenExpiresIn);
   }
 
   async state(): Promise<RunSnapshot> {
@@ -377,7 +401,7 @@ export class TaskHandle<P, O, Id extends string = string> {
       const owner = { parentRunId: ctx.run.id, rootRunId: ctx.run.rootId };
       const fresh: { handle?: RunHandle<O> } = {};
       const child = await ctx.recordTrigger(this.id, identity, async (key) => {
-        fresh.handle = await this.#start(rawPayload, opts, { ...owner, key });
+        fresh.handle = await this.#start(rawPayload, opts, { ...owner, key }, true);
         return { runId: fresh.handle.runId, deduplicated: fresh.handle.deduplicated };
       });
       return fresh.handle ?? this.#recorded(child, opts);
@@ -434,31 +458,46 @@ export class TaskHandle<P, O, Id extends string = string> {
    * The handle for a run a trigger recorded on an earlier pass. Nothing is
    * enqueued and nothing is checked again: the task may since have been
    * disabled, or its schema changed, and neither unmakes the run that exists.
-   * Only the read token is new.
+   * Nothing is minted either (see `RunHandle.publicAccessToken`), so a pass
+   * pays nothing per recorded child until a token is asked for.
    */
-  async #recorded(child: TriggeredChild, opts: TriggerOptions): Promise<RunHandle<O>> {
+  #recorded(child: TriggeredChild, opts: TriggerOptions): RunHandle<O> {
     const { vars, ns, app } = this.#target(opts);
     if (ns) {
       const envName = resolveEnvInfo(vars).name;
-      const token = await mintPublicToken(
-        { run: child.runId },
-        { secret: signingSecretOrFallback(vars), env: envName, expiresIn: opts.publicTokenExpiresIn }
+      return new RunHandle<O>(
+        doBackend(ns, envName, child.runId, vars),
+        child.runId,
+        this.id,
+        child.deduplicated,
+        undefined,
+        opts.publicTokenExpiresIn
       );
-      return new RunHandle<O>(doBackend(ns, envName, child.runId, vars), child.runId, this.id, child.deduplicated, token);
     }
     const engine = app ?? resolveAppConfig(vars);
     if (!engine) throw this.#missingBinding();
-    const backend = httpBackend(engine, child.runId);
-    const token = await backend.token(durationString(opts.publicTokenExpiresIn));
-    return new RunHandle<O>(backend, child.runId, this.id, child.deduplicated, token);
+    return new RunHandle<O>(
+      httpBackend(engine, child.runId),
+      child.runId,
+      this.id,
+      child.deduplicated,
+      undefined,
+      opts.publicTokenExpiresIn
+    );
   }
 
   /**
    * Start a run. `derived` names the run a trigger inside a task body records
    * it under: its id derives from that run, this task, and the call's key, and
-   * that run is its parent.
+   * that run is its parent. `inTask` is a call a task body made, whose
+   * handle mints its token on demand (see `RunHandle.publicAccessToken`).
    */
-  async #start(rawPayload: P, opts: TriggerOptions, derived?: DerivedChild): Promise<RunHandle<O>> {
+  async #start(
+    rawPayload: P,
+    opts: TriggerOptions,
+    derived?: DerivedChild,
+    inTask = false
+  ): Promise<RunHandle<O>> {
     assertCallerKey(opts.idempotencyKey);
     const ambient = ambientContext();
     // A trigger from inside a task body names its run as the parent, so the
@@ -479,11 +518,13 @@ export class TaskHandle<P, O, Id extends string = string> {
     if (!ns) {
       const engine = app ?? resolveAppConfig(vars);
       if (!engine) throw this.#missingBinding();
-      return this.#triggerThroughEngine(engine, payload, opts, {
-        parentRunId,
-        rootRunId: parentRootId,
-        childKey: derived?.key,
-      });
+      return this.#triggerThroughEngine(
+        engine,
+        payload,
+        opts,
+        { parentRunId, rootRunId: parentRootId, childKey: derived?.key },
+        inTask
+      );
     }
     const queue = resolveTriggerQueue(opts.queue, this.def, this.id);
     // A trigger a run records derives its run id from that run, this task,
@@ -544,18 +585,22 @@ export class TaskHandle<P, O, Id extends string = string> {
     // step that made it was retried) or another trigger did under the
     // caller's key.
     const deduplicated = reply.deduplicated;
-    // Always return a string token. Keyless open mode uses a fallback value
-    // that the authenticated handler never accepts.
-    const publicAccessToken = await mintPublicToken(
-      { run: runId },
-      { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
-    );
+    // Return a string token from every trigger outside a task body. Keyless
+    // open mode uses a fallback value that the authenticated handler never
+    // accepts.
+    const publicAccessToken = inTask
+      ? undefined
+      : await mintPublicToken(
+          { run: runId },
+          { secret: signingSecretOrFallback(vars), env: envInfo.name, expiresIn: opts.publicTokenExpiresIn }
+        );
     return new RunHandle<O>(
       doBackend(ns, envInfo.name, runId, vars),
       runId,
       this.id,
       deduplicated,
-      publicAccessToken
+      publicAccessToken,
+      opts.publicTokenExpiresIn
     );
   }
 
@@ -568,7 +613,8 @@ export class TaskHandle<P, O, Id extends string = string> {
     app: AppConfig,
     payload: P,
     opts: TriggerOptions,
-    parent: { parentRunId?: string; rootRunId?: string; childKey?: string }
+    parent: { parentRunId?: string; rootRunId?: string; childKey?: string },
+    inTask: boolean
   ): Promise<RunHandle<O>> {
     const duration = durationString;
     const res = await engineFetch(app, `/api/tasks/${encodeURIComponent(this.id)}/trigger`, {
@@ -601,7 +647,16 @@ export class TaskHandle<P, O, Id extends string = string> {
       throw new Error(`trigger "${this.id}" failed (${res.status}): ${body.error ?? res.statusText}`);
     }
     const body = (await res.json()) as { runId: RunId; deduplicated: boolean; token: string };
-    return new RunHandle<O>(httpBackend(app, body.runId), body.runId, this.id, body.deduplicated, body.token);
+    // A task body's handle mints on demand on every pass, the first one too,
+    // so what it offers does not depend on which pass made the call.
+    return new RunHandle<O>(
+      httpBackend(app, body.runId),
+      body.runId,
+      this.id,
+      body.deduplicated,
+      inTask ? undefined : body.token,
+      opts.publicTokenExpiresIn
+    );
   }
 }
 
