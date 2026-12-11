@@ -481,6 +481,8 @@ describe("upgrading a run stored at v22", () => {
       ]) {
         sql.exec(`DROP INDEX ${index}`);
       }
+      // Nor v28's.
+      sql.exec(`ALTER TABLE queue_item DROP COLUMN dispatch_lease`);
       // Nor v25's.
       sql.exec(`DROP INDEX queue_item_metered`);
       for (const column of ["token_at", "metered"]) sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);

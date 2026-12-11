@@ -735,6 +735,11 @@ interface QueueRow {
    * nothing, because there is no time at which it becomes late.
    */
   resumeAt?: number;
+  /**
+   * The lease number of the item's latest admission, re-dispatch, or granted
+   * slot. Unset on an item admitted before storage v28. See `release`.
+   */
+  dispatchLease?: number;
 }
 
 /** The single row a batch object keeps about itself, decoded. */
@@ -1014,12 +1019,18 @@ interface QueueReleaseReply {
 }
 
 interface QueueStubApi {
-  acquire(runId: RunId): Promise<boolean>;
+  /**
+   * The lease number of the slot granted, or false for a denial. A queue on
+   * code from before storage v28 answers true for a grant, and so does any
+   * queue for a run it holds no item for.
+   */
+  acquire(runId: RunId): Promise<number | boolean>;
   release(
     runId: RunId,
     resumeAt?: number,
     pendingVersion?: boolean,
-    pass?: QueuePassReport
+    pass?: QueuePassReport,
+    lease?: number
   ): Promise<QueueReleaseReply | undefined>;
   requeuePendingVersion(runId: RunId): Promise<{ tracked: boolean }>;
   finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
@@ -2477,6 +2488,41 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       metaSet(this.#sql, "dispatch_lease", String(lease));
     }
 
+    /**
+     * The queue lease the pass numbered `pass` holds its slot under, which its
+     * release carries so the queue can tell it from a release sent for an
+     * earlier pass. Undefined when the pass opened without one (a dispatch
+     * from the parked sweep or an older queue, or a slot an older queue
+     * granted) or when a later pass has opened since.
+     *
+     * Kept in storage rather than on the instance, because an app pass
+     * outlives the instance that opened it: a connected runner's socket
+     * hibernates, and the outcome is settled by whichever instance wakes.
+     */
+    #passLease(pass: number): number | undefined {
+      const held = metaGet(this.#sql, "pass_lease");
+      if (held === undefined) return undefined;
+      const [at, lease] = held.split(":");
+      return Number(at) === pass && lease ? Number(lease) : undefined;
+    }
+
+    /**
+     * A queue dispatch the pass in flight serves, because it still holds its
+     * slot: the queue has replaced the lease it gave that pass (a lease that
+     * expired on a pass that was only slow, or a lost dispatch it sent
+     * again), and the pass now holds the slot under the new one. Without this
+     * its release would carry the lease the queue has since replaced, the
+     * queue would take it for a late copy, and the item would stay executing
+     * with nothing running it until the lease timed out.
+     */
+    #raisePassLease(lease: number): void {
+      const held = metaGet(this.#sql, "pass_lease");
+      if (held === undefined) return;
+      const [at, current] = held.split(":");
+      if (current && Number(current) >= lease) return;
+      metaSet(this.#sql, "pass_lease", `${at}:${lease}`);
+    }
+
     async completeWaitpoint(
       tokenId: string,
       resultJson: string,
@@ -3302,8 +3348,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // rather than handing it a slot. See `#pendingVersionWake`.
       if (run.status === "pending-version" && !(await this.#pendingVersionWake(run))) return;
       const queue = this.#queueStub();
+      // The lease of the slot the queue grants, for the pass that runs on it.
+      let lease: number | undefined;
       if (queue) {
-        let granted: boolean;
+        let granted: number | boolean;
         try {
           // A fresh stub per attempt, because a reset invalidates the old one.
           granted = await retryDOCall(() => this.#queueStub()!.acquire(run.id));
@@ -3326,13 +3374,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // The item stays in line because `release` never parks a pending
         // item, and a resume that is lost on its way here is caught by the
         // queue's lost-dispatch sweep (see `checkDispatch`).
-        if (!granted) {
+        if (granted === false) {
           this.#clearResumeRetry();
           return; // surfaced as queued-mid-run; queue will resume()
         }
+        if (typeof granted === "number") lease = granted;
       }
       this.#clearResumeRetry();
-      await this.#replayPass({ requested: true });
+      await this.#replayPass({ requested: true, lease });
     }
 
     /**
@@ -4407,8 +4456,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // a dispatch that was superseded costs one replay and nothing more. A
         // dispatch with no lease (the parked sweep, an older queue) is left as
         // it was: it has a keeper in the sweep that sent it.
+        //
+        // A wake carries the lease of the slot it was granted, which is not
+        // the pass in flight's: the pass it asks for runs under it later.
         if (opts.requested || (opts.lease !== undefined && this.#passReleased)) {
           this.#rewakeRequested = true;
+        } else if (opts.lease !== undefined) {
+          this.#raisePassLease(opts.lease);
         }
         this.#noteDispatch(opts.lease);
         return true;
@@ -4420,7 +4474,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#passAbort = abort;
       let rewake = false;
       try {
-        rewake = await this.#localPassRun(run, task, abort.signal);
+        rewake = await this.#localPassRun(run, task, abort.signal, opts.lease);
       } finally {
         this.#localPass = false;
         this.#passReleased = false;
@@ -4444,10 +4498,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #localPassRun(
       run: RunRow,
       task: TaskDefinition<any, any>,
-      signal: AbortSignal
+      signal: AbortSignal,
+      lease: number | undefined
     ): Promise<boolean> {
       const who = this.#who();
-      const { pass, attempt, initialMetadata } = this.#openPass(run);
+      const { pass, attempt, initialMetadata } = this.#openPass(run, lease);
       const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
       this.#recordPassVersion(pass, workerCodeVersion(env, opts.versionBinding));
@@ -4486,9 +4541,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and read the metadata the body starts from. Shared by passes that run
      * here and passes an app runs.
      */
-    #openPass(run: RunRow): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
+    #openPass(
+      run: RunRow,
+      lease: number | undefined
+    ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
       const pass = Number(metaGet(this.#sql, "pass_count") ?? 0) + 1;
       metaSet(this.#sql, "pass_count", String(pass));
+      metaSet(this.#sql, "pass_lease", `${pass}:${lease ?? ""}`);
       this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
       // The attempt spans every pass it takes, so a run that parks and wakes
       // stays inside the record opened here until the body settles or retries.
@@ -4905,6 +4964,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       pass: number
     ): Promise<boolean> {
       const who = this.#who();
+      // The lease this pass holds its slot under, read before anything here
+      // waits. An app pass is marked ended just before it is settled, so a
+      // dispatch that arrives while this settle waits opens the next pass,
+      // which records a lease of its own; this one must keep its own.
+      const heldLease = this.#passLease(pass);
       // This pass may not have been the only one.
       //
       // Nothing serializes replay passes: `resume` (ordinary dispatch and the
@@ -5065,8 +5129,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             // From here the slot is the queue's again, and a dispatch the
             // queue sends this run is one this pass will not serve.
             if (this.#localPass) this.#passReleased = true;
+            // Read once, outside the retry, so every copy of this release
+            // carries the lease of the pass that sent it. A local pass may
+            // have served a dispatch since the settle began; nothing else
+            // raises it, and once a later pass opens the read falls back.
+            //
+            // The queue ignores a park carrying an older lease than the one
+            // its item is now executing (or parked) under: that is a copy
+            // delivered late, after the queue let this run in again, and
+            // parking on it would free the slot of the pass running now, or
+            // overwrite the park that pass recorded.
+            const lease = this.#passLease(pass) ?? heldLease;
             try {
-              await retryDOCall(() => this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport()));
+              await retryDOCall(() =>
+                this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport(), lease)
+              );
             } catch (err) {
               console.error(`[runmill] slot release for ${run.id} failed`, err);
             }
@@ -5362,12 +5439,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<boolean> {
       if (this.#activeSession()) {
         if (requested) this.#rewakeRequested = true;
+        else if (lease !== undefined) this.#raisePassLease(lease);
         this.#noteDispatch(lease);
         return true;
       }
       const who = this.#who();
       this.#noteDispatch(lease);
-      const { pass, attempt } = this.#openPass(run);
+      const { pass, attempt } = this.#openPass(run, lease);
       const ticket = newTicket();
       const now = this.#now();
       this.#sql.exec(
@@ -6659,20 +6737,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * no rate token and ignores the paused flag: the rate limit meters new
      * work, and a queue full of parked runs would otherwise never drain.
      */
-    async acquire(runId: RunId): Promise<boolean> {
+    async acquire(runId: RunId): Promise<number | boolean> {
       this.#assertRole("queue", "acquire");
       this.#ensure();
       const row = this.#loadItem(runId);
       if (!row) return true; // An untracked run does not need a queue lease.
-      if (row.state === "executing") return true;
+      // The slot is held already, by this run's pass in flight or by a grant
+      // whose reply was lost and is asked for again.
+      if (row.state === "executing") return row.dispatchLease ?? true;
       // A resuming run competes only inside its own lane.
       if (this.#laneExecuting(row.concurrencyKey) < this.#concurrency()) {
         this.#setState(runId, "executing");
         // The lease starts now. The stamp left from the item's last admission
         // can be hours old, and the next dispatch would read it as an expired
-        // lease and send this run a start and a resume it does not need.
-        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, this.#now(), runId);
-        return true;
+        // lease and send this run a start and a resume it does not need. The
+        // run's pass carries the number back on its release (see `release`).
+        // A run on older code reads any truthy answer as a grant.
+        const now = this.#now();
+        const lease = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          now,
+          lease,
+          runId
+        );
+        return lease;
       }
       // Keep the original score so a resumed run retains its queue position.
       this.#setState(runId, "pending");
@@ -6710,18 +6799,40 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * parked one: a run re-kicked by the parked sweep runs its pass without
      * leaving `parked`, and a `pending-version` run releases again until a
      * queue confirms the mark.
+     *
+     * `lease` is the lease number the parking pass held its slot under. A
+     * late copy can also find the item executing again, or parked by a newer
+     * pass: the queue admitted the run again after the first copy landed. A
+     * release that carries a lease older than the item's is that copy, and
+     * parking on it would give back the slot of the pass running now (the
+     * lane then runs one over its limit) or overwrite the resume time the
+     * newer park recorded. So it parks nothing. A run on code from before
+     * storage v28 sends no lease, and an item admitted before then holds
+     * none; either parks as it always did. A `pending-version` release is
+     * never set aside: its run waits for the confirmation in the reply.
      */
     async release(
       runId: RunId,
       resumeAt?: number,
       pendingVersion?: boolean,
-      pass?: QueuePassReport
+      pass?: QueuePassReport,
+      lease?: number
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#ensure();
       const item = this.#loadItem(runId);
       const tracked = item !== undefined;
-      if (item !== undefined && item.state !== "pending") {
+      const superseded =
+        lease !== undefined &&
+        pendingVersion !== true &&
+        item?.dispatchLease !== undefined &&
+        item.dispatchLease > lease;
+      if (superseded) {
+        console.warn(
+          `[runmill] queue ${this.#who().key}: release of ${runId} from lease ${lease} arrived after ` +
+            `lease ${item!.dispatchLease}; ignoring it`
+        );
+      } else if (item !== undefined && item.state !== "pending") {
         this.#park(runId, resumeAt, pendingVersion === true, pass);
       }
       await this.#dispatch();
@@ -7297,7 +7408,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         batchSettle: nullableText(r.batch_settle) === "1",
         enqueuedAt: Number(r.enqueued_at),
         resumeAt: r.resume_at === null || r.resume_at === undefined ? undefined : Number(r.resume_at),
+        dispatchLease:
+          r.dispatch_lease === null || r.dispatch_lease === undefined ? undefined : Number(r.dispatch_lease),
       };
+    }
+
+    /**
+     * The lease number for a new dispatch or grant of an item. It is the time,
+     * as the lease stamps always were, so a run can compare it with stamps an
+     * older queue sent; but it always moves forward, so two leases given in
+     * the same millisecond are still told apart. Read from storage rather
+     * than from a row the caller holds: the lost-dispatch sweep waits on the
+     * run between reading the item and re-dispatching it, and a slot granted
+     * meanwhile has moved the number on.
+     */
+    #nextLease(runId: RunId, now: number): number {
+      const held = this.#sql
+        .exec(`SELECT dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
+        .toArray()[0]?.dispatch_lease;
+      return held !== null && held !== undefined && Number(held) >= now ? Number(held) + 1 : now;
     }
 
     /**
@@ -7519,7 +7648,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<void> {
       const overdue = this.#sql
         .exec(
-          `SELECT run_id, leased_at FROM queue_item
+          `SELECT run_id, COALESCE(dispatch_lease, leased_at) AS lease FROM queue_item
              WHERE state = 'executing' AND dispatch_ack = 0
                AND leased_at IS NOT NULL AND leased_at + ? <= ?
              ORDER BY leased_at ASC LIMIT ?`,
@@ -7530,7 +7659,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()
         .map((raw) => {
           const r = raw as Record<string, unknown>;
-          return { runId: String(r.run_id) as RunId, lease: Number(r.leased_at) };
+          return { runId: String(r.run_id) as RunId, lease: Number(r.lease) };
         });
       if (overdue.length === 0) return;
       for (const { runId, lease } of overdue) {
@@ -7550,14 +7679,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // that never arrived, or a start whose row landed without its
           // pass. Either way the run needs a pass, which `resume` runs, or
           // which the run keeps for when the pass in flight yields. The lease is
-          // refreshed so a second loss is caught one interval later.
-          this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+          // refreshed so a second loss is caught one interval later, and it
+          // is a new one, which a release from a pass before it cannot park.
+          const fresh = this.#nextLease(runId, now);
+          this.#sql.exec(
+            `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+            now,
+            fresh,
+            runId
+          );
           console.warn(
             `[runmill] queue ${this.#who().key}: dispatch of ${runId} reached no pass; resuming it again`
           );
           const kick = retryDOCall(async () => {
             const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-            await stub.resume({ lease: now });
+            await stub.resume({ lease: fresh });
           });
           this.ctx.waitUntil(
             kick.catch((err) =>
@@ -7571,13 +7707,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // the run and runs its first pass, exactly as the lost call would
         // have. Refresh the lease so a second loss is caught one interval
         // later rather than immediately.
-        this.#sql.exec(`UPDATE queue_item SET leased_at = ? WHERE run_id = ?`, now, runId);
+        const fresh = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          now,
+          fresh,
+          runId
+        );
         console.warn(
           `[runmill] queue ${this.#who().key}: dispatch of ${runId} never landed; starting it again`
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
+          await stub.start({ ...this.#startArgs(runId, row, now), lease: fresh });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -7671,18 +7813,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // start: a run that waited in line after its wake was denied had
         // acknowledged its earlier dispatch, and that acknowledgement says
         // nothing about this one.
+        const lease = this.#nextLease(runId, now);
         this.#sql.exec(
-          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, resume_at = NULL,
-               token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
+          `UPDATE queue_item SET state = 'executing', started = 1, leased_at = ?, dispatch_lease = ?,
+               resume_at = NULL, token_at = ?, dispatch_ack = 0 WHERE run_id = ?`,
           now,
+          lease,
           rate && spent ? now : null,
           runId
         );
         // Create a stub for each attempt because a reset invalidates the old stub.
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          if (row.started) return stub.resume({ lease: now });
-          await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
+          if (row.started) return stub.resume({ lease });
+          await stub.start({ ...this.#startArgs(runId, row, now), lease });
         });
         this.ctx.waitUntil(
           kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
@@ -7709,14 +7853,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // A dispatch a whole lease old may have run task code before its
         // object reset, so its token is no longer one a later park as
         // `pending-version` may give back.
-        this.#sql.exec(`UPDATE queue_item SET leased_at = ?, token_at = NULL WHERE run_id = ?`, now, runId);
+        //
+        // The re-dispatch is a new lease, so a late release from the pass
+        // that went quiet cannot park it. That makes it a dispatch the
+        // lost-dispatch sweep watches, like an admission: when this kick is
+        // lost and the old pass's release is set aside, the sweep finds the
+        // run without a pass well before another whole lease goes by.
+        const lease = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ?, token_at = NULL, dispatch_ack = 0
+             WHERE run_id = ?`,
+          now,
+          lease,
+          runId
+        );
         console.warn(`[runmill] queue ${this.#who().key}: lease for ${runId} expired; re-dispatching`);
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           // A start that ran a pass for this lease (the run's first pass
           // never opened) has done what the resume would do.
-          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease: now });
-          if (reply?.dispatchServed !== true) await stub.resume({ lease: now });
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease });
+          if (reply?.dispatchServed !== true) await stub.resume({ lease });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>

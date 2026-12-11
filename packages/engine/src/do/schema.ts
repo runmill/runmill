@@ -985,6 +985,20 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
         )`);
     },
   },
+  {
+    to: 28,
+    describe: "the dispatch lease a queue item is executing under",
+    up: (sql) => {
+      // The number the queue gave the item's latest admission, re-dispatch,
+      // or granted slot, handed to the run with it. A release carries the
+      // number of the pass that parks, so a late copy of an earlier pass's
+      // release, delivered after the queue let the run in again, is told
+      // apart and does not park the newer one. `leased_at` cannot serve:
+      // a renewal moves it. Items admitted before v28 hold NULL, which
+      // accepts any release, as every release was accepted before.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {
