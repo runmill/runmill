@@ -101,10 +101,10 @@ describe("a trigger in a task body", () => {
     // The lost reply failed the first body attempt; the retry reached the
     // same call and was answered with the run the first one created.
     expect(snap.runAttempts).toBe(1);
-    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
-    expect(out.deduplicated).toBe(false);
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
+    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
+    expect(out.deduplicated).toBe(false);
     const trace = await runStub(parentId).getTrace();
     expect(trace.children.map((c) => c.runId)).toEqual([out.runId]);
   });
@@ -132,9 +132,9 @@ describe("a trigger in a task body", () => {
     // The queue's lease watchdog dispatches the parent again, and that pass
     // replays the body into the trigger.
     const out = (await parent.result({ timeoutMs: 25_000 })) as Out;
-    expect(out.runId).toBe(await deriveTriggeredRunId(parent.runId, firstTrigger));
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
+    expect(out.runId).toBe(await deriveTriggeredRunId(parent.runId, firstTrigger));
     expect(new Set(trigSeen[tag])).toEqual(new Set([out.runId]));
   });
 });
@@ -148,11 +148,11 @@ describe("a trigger inside a step", () => {
     expect(snap.steps.find((e) => e.id === "send")?.attempts).toBe(2);
     // The step's own result is the memo; the trigger records nothing of its own.
     expect(snap.steps.some((e) => e.id.startsWith("$trigger:"))).toBe(false);
-    const stepKey = `${hashStepId("send")}#0`;
-    expect(childId).toBe(await deriveTriggeredRunId(parent.runId, `${stepKey}/${firstTrigger}`));
-    expect(trigSeen[tag]).toEqual([childId, childId]);
     await leafSettled(childId);
     expect(trigCounts[tag]).toBe(1);
+    expect(trigSeen[tag]).toEqual([childId, childId]);
+    const stepKey = `${hashStepId("send")}#0`;
+    expect(childId).toBe(await deriveTriggeredRunId(parent.runId, `${stepKey}/${firstTrigger}`));
   });
 });
 
@@ -195,9 +195,9 @@ describe("trigger options inside a run", () => {
       waits: 2,
       opts: { delay: "300ms", tags: ["memo", tag], concurrencyKey: "lane-a", queue: "spread" },
     });
-    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
     const child = await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
+    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
     expect(child.tags).toEqual(["memo", tag]);
     expect(child.concurrencyKey).toBe("lane-a");
     expect(child.queueName?.startsWith("spread")).toBe(true);

@@ -273,9 +273,9 @@ describe("an app registered with the engine", () => {
     const tag = `app-trig-${Date.now()}`;
     const { runId, done, out } = await trigRetry(tag);
     expect(done.runAttempts).toBe(2);
-    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
-    expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
     expect(digests.filter((d) => d === tag)).toHaveLength(1);
+    expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
     const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
     expect(trace.children.map((c) => [c.runId, c.waited])).toEqual([[out.runId, false]]);
     expect(done.drift ?? []).toEqual([]);
@@ -286,10 +286,10 @@ describe("an app registered with the engine", () => {
     appControl.dropTriggerReply = true;
     const { runId, out } = await trigRetry(tag);
     expect(appControl.dropTriggerReply).toBe(false);
-    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
+    expect(digests.filter((d) => d === tag)).toHaveLength(1);
     // The first attempt threw on the lost reply before it saw a handle.
     expect(trigSeen[tag]).toEqual([out.runId, out.runId]);
-    expect(digests.filter((d) => d === tag)).toHaveLength(1);
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
   });
 
   it("still records the trigger against an engine that ignores the child key", async () => {
