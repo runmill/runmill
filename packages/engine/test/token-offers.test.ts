@@ -1,0 +1,239 @@
+/**
+ * How a token object's offers end, and who a held completion is for.
+ *
+ * Each finding here was a real failure of the delivery code:
+ *
+ * - A run took a completion, and the token object reset (or lost the reply)
+ *   before it recorded that. The offer went out again, the run answered that
+ *   it was not waiting, and the completion was held as well, so the next run
+ *   to park on the id resumed with it at once.
+ * - A held completion whose taker had been wiped made every later completion
+ *   throw, because the hand-back to the taker threw.
+ * - A waiter row for a wiped run kept the delivery open for about sixteen
+ *   minutes: a second completion was refused, and a run waiting on the id
+ *   twice was handed the first result twice after a reset.
+ * - A waiter whose offers failed ten times was dropped, and missed a
+ *   completion its caller had been told was accepted.
+ *
+ * Wiped runs here are real: `destroy()` is what retention does to a run.
+ */
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  chaosFaults,
+  runDOName,
+  setChaosInjector,
+  tokenDOName,
+  type RunId,
+  type RunSnapshot,
+} from "../src/index";
+import { passHold } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+  }
+}
+
+interface RunStub {
+  start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
+  getState(): Promise<RunSnapshot>;
+  destroy(): Promise<unknown>;
+}
+
+interface TokenStub {
+  registerToken(args: { env: string; key: string; runId: RunId; waitKey?: string }): Promise<{ buffered?: string }>;
+  completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `tokoffer${++uniq}`;
+  passHold.holdPass = 0;
+  passHold.passes = new Map();
+  passHold.release = undefined;
+  passHold.reached = undefined;
+});
+afterEach(() => setChaosInjector(testEnv, undefined));
+
+const stub = <T>(name: string) => env.RUNMILL.get(env.RUNMILL.idFromName(name)) as unknown as T;
+const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
+const tokenObj = (key: string) => stub<TokenStub>(tokenDOName(testEnv, key));
+const tokenDO = (key: string) => tokenObj(key) as unknown as DurableObjectStub;
+
+const start = (runId: RunId, key: string, taskId = "gate-echo") =>
+  runStub(runId).start({ env: testEnv, runId, taskId, payload: superjson.stringify({ token: key }) });
+
+const complete = (key: string, payload: unknown): Promise<boolean> =>
+  tokenObj(key).completeTokenById({ env: testEnv, key, resultJson: superjson.stringify(payload) });
+
+const output = (s: RunSnapshot) => (s.output === undefined ? undefined : superjson.parse(s.output));
+const settled = (s: RunSnapshot) => s.status !== "waiting" && s.status !== "running";
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await fn();
+    if (pred(value)) return value;
+    if (Date.now() > deadline) throw new Error(`waitFor timed out; last: ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
+const sql = <T>(key: string, fn: (s: SqlStorage) => T): Promise<T> =>
+  runInDurableObject(tokenDO(key), async (_i, state) => fn(state.storage.sql));
+
+const waiterRows = (key: string) =>
+  sql(key, (s) =>
+    s
+      .exec(`SELECT key FROM _rm_meta WHERE key >= 'token_waiter:' AND key < 'token_waiter;' ORDER BY key`)
+      .toArray()
+      .map((r) => String(r.key).slice("token_waiter:".length))
+  );
+const delivering = (key: string) =>
+  sql(key, (s) => s.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_delivery'`).toArray().length > 0);
+const heldCount = (key: string) => sql(key, (s) => s.exec(`SELECT key FROM token_result`).toArray().length);
+
+async function abort(key: string): Promise<void> {
+  await runInDurableObject(tokenDO(key), async (_i, state) => {
+    state.abort("reset");
+  }).catch(() => undefined);
+}
+
+describe("an offer the run took", () => {
+  it("is not held as well when the token object resets during the run's resumed pass", async () => {
+    const key = "taken-reset";
+    const a = "run_taken-reset" as RunId;
+    let reached!: () => void;
+    const atHold = new Promise<void>((r) => (reached = r));
+    let open!: () => void;
+    passHold.holdPass = 2;
+    passHold.reached = () => reached();
+    passHold.release = new Promise<void>((r) => (open = r));
+
+    expect((await start(a, key, "gate-hold")).status).toBe("waiting");
+    const call = complete(key, { note: "one" }).then(
+      (v) => v,
+      () => "failed"
+    );
+    // The run took the completion and its resumed pass is inside the body.
+    await atHold;
+    await abort(key);
+    await call;
+    open();
+    expect((await waitFor(() => runStub(a).getState(), settled)).status).toBe("completed");
+    // Whatever the token object makes of it after the reset, it must not end
+    // holding the completion the run consumed.
+    await runDurableObjectAlarm(tokenDO(key));
+    await waitFor(() => delivering(key), (d) => !d);
+    expect(await heldCount(key)).toBe(0);
+    const next = await start("run_taken-reset-next" as RunId, key);
+    expect(next.status).toBe("waiting");
+  });
+
+  it("is not held as well when the offer's reply is lost", async () => {
+    const key = "taken-lost";
+    const a = "run_taken-lost" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, a)],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    expect(await complete(key, { note: "one" })).toBe(true);
+    expect(chaosFaults(testEnv)).toHaveLength(1);
+    const done = await waitFor(() => runStub(a).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "one" } });
+    // The offer is made again and answered: the run already took it.
+    await waitFor(
+      async () => (await heldCount(key)) + (await waiterRows(key)).length + ((await delivering(key)) ? 1 : 0),
+      (n) => n === 0
+    );
+    const next = await start("run_taken-lost-next" as RunId, key);
+    expect(next.status).toBe("waiting");
+  });
+});
+
+describe("a wiped run", () => {
+  it("that took a held completion does not make later completions throw", async () => {
+    const key = "wiped-taker";
+    const a = "run_wiped-taker" as RunId;
+    const b = "run_wiped-taker-b" as RunId;
+    expect(await complete(key, { note: "one" })).toBe(true);
+    expect(output(await start(a, key))).toEqual({ token: key, decision: { note: "one" } });
+    expect((await start(b, key)).status).toBe("waiting");
+    await runStub(a).destroy();
+
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const done = await waitFor(() => runStub(b).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "two" } });
+  });
+
+  it("with a waiter row does not keep the delivery open", async () => {
+    const key = "wiped-waiter";
+    const a = "run_wiped-waiter-a" as RunId;
+    const b = "run_wiped-waiter-b" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    expect((await start(b, key)).status).toBe("waiting");
+    await runStub(a).destroy();
+
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const done = await waitFor(() => runStub(b).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "one" } });
+    await waitFor(() => delivering(key), (d) => !d, 3_000);
+    expect(await waiterRows(key)).toEqual([]);
+  });
+
+  it("with a waiter row does not hand a run waiting twice the same result twice", async () => {
+    const key = "wiped-twice";
+    const a = "run_wiped-twice-a" as RunId;
+    const c = "run_wiped-twice-c" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    await runStub(a).destroy();
+    expect((await start(c, key, "gate-twice")).status).toBe("waiting");
+
+    expect(await complete(key, { note: "one" })).toBe(true);
+    // The first wait took it and the run is parked on the second.
+    await waitFor(
+      () => runStub(c).getState(),
+      (s) => s.steps.filter((st) => st.kind === "token").map((st) => st.status).join() === "completed,pending"
+    );
+    await waitFor(() => waiterRows(key), (rows) => rows.includes(c));
+    await abort(key);
+    await runDurableObjectAlarm(tokenDO(key));
+
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const done = await waitFor(() => runStub(c).getState(), settled);
+    expect(output(done)).toEqual([{ note: "one" }, { note: "two" }]);
+  });
+});
+
+describe("an offer that keeps failing", () => {
+  it("is never given up on", async () => {
+    const key = "keeps-failing";
+    const a = "run_keeps-failing" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, a)],
+      modes: ["before"],
+      maxFaults: 12,
+    });
+    expect(await complete(key, { note: "eventually" })).toBe(true);
+    // Each alarm is a retry, run at once rather than on its ladder.
+    for (let i = 0; i < 20 && chaosFaults(testEnv).length < 12; i++) {
+      await runDurableObjectAlarm(tokenDO(key));
+    }
+    expect(chaosFaults(testEnv)).toHaveLength(12);
+    await runDurableObjectAlarm(tokenDO(key));
+    const done = await waitFor(() => runStub(a).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "eventually" } });
+  });
+});

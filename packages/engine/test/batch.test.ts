@@ -99,9 +99,12 @@ describe("batchTriggerAndWait", () => {
     );
     expect(snap.status).toBe("completed");
     expect(superjson.parse(snap.output!)).toEqual(["gated:ta", "gated:tb", "gated:tc"]);
+    // A run reports its terminal status just before the queue clears its
+    // item, so poll.
     const empty = { pending: 0, executing: 0, parked: 0, duePending: 0, lanes: 0, paused: false };
-    expect(await q.stats()).toEqual(empty);
-    expect(await gateQ.stats()).toEqual(empty);
+    const drained = (s: QueueStats) => JSON.stringify(s) === JSON.stringify(empty);
+    expect(await waitFor(() => q.stats(), drained)).toEqual(empty);
+    expect(await waitFor(() => gateQ.stats(), drained)).toEqual(empty);
   });
 
   it("accepts a completion with no waiter and refuses a second one", async () => {

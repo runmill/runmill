@@ -88,6 +88,17 @@ const complete = (key: string, payload: unknown): Promise<boolean> =>
   tokenDir(key).completeTokenById({ env: testEnv, key, resultJson: superjson.stringify(payload) });
 
 const output = (s: RunSnapshot) => (s.output === undefined ? undefined : superjson.parse(s.output));
+const settled = (s: RunSnapshot) => s.status !== "waiting" && s.status !== "running";
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const value = await fn();
+    if (pred(value)) return value;
+    if (Date.now() > deadline) throw new Error(`waitFor timed out; last: ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
 
 describe("waitpoint token directory", () => {
   it("buffers a completion that arrives before any run waits", async () => {
@@ -131,7 +142,7 @@ describe("waitpoint token directory", () => {
     // Registration removed the expired row, so a fresh completion reaches the
     // waiting run instead of buffering behind it.
     expect(await complete(key, { note: "fresh" })).toBe(true);
-    expect(output(await runStub("run_run-stale").getState())).toEqual({
+    expect(output(await waitFor(() => runStub("run_run-stale").getState(), settled))).toEqual({
       token: key,
       decision: { note: "fresh" },
     });
@@ -147,7 +158,7 @@ describe("waitpoint token directory", () => {
     // meant for a later run on the id that has not parked yet, so it is held
     // for the next one rather than refused.
     expect(await complete(key, { note: "two" })).toBe(true);
-    expect(output(await runStub("run_run-consumed").getState())).toEqual({
+    expect(output(await waitFor(() => runStub("run_run-consumed").getState(), settled))).toEqual({
       token: key,
       decision: { note: "one" },
     });
