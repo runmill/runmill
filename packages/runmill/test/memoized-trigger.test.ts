@@ -12,6 +12,7 @@ import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  ReservedIdempotencyKeyError,
   deriveTriggeredRunId,
   digest128,
   hashStepId,
@@ -337,5 +338,29 @@ describe("a trigger outside a run", () => {
     expect([first.deduplicated, repeat.deduplicated]).toEqual([false, false]);
     await leafSettled(expected);
     expect(trigCounts[tag]).toBe(3);
+  });
+});
+
+describe("reserved idempotency keys", () => {
+  it("refuses a caller's key that starts with an engine prefix, at every entry point", async () => {
+    const tag = tagFor("reserved");
+    // A caller who knows a parent run id can compute the child id the parent
+    // will derive, and would otherwise take its `child:` key first.
+    for (const key of ["child:run_0000000000000000000000000", "sched:nightly:1"]) {
+      await expect(trigLeaf.trigger({ tag }, { env: vars(), idempotencyKey: key })).rejects.toBeInstanceOf(
+        ReservedIdempotencyKeyError
+      );
+      const res = await SELF.fetch("https://app/admin/runmill/api/tasks/trig-leaf/trigger", {
+        method: "POST",
+        headers: { Authorization: "Bearer rm_test_key" },
+        body: JSON.stringify({ payload: { tag }, idempotencyKey: key }),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("reserves");
+    }
+    // A key that only contains a prefix further in is the caller's own.
+    const ok = await trigLeaf.trigger({ tag }, { env: vars(), idempotencyKey: `order:child:${tag}` });
+    await leafSettled(ok.runId);
+    expect(trigCounts[tag]).toBe(1);
   });
 });

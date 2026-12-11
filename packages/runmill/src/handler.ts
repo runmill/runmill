@@ -37,7 +37,13 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
-import { HEADERS, PREFLIGHT_PAGE_MAX, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import {
+  HEADERS,
+  PREFLIGHT_PAGE_MAX,
+  ReservedIdempotencyKeyError,
+  type AppManifest,
+  type BatchMemberSpec,
+} from "@runmill/engine";
 import {
   appTaskHandle,
   listApps,
@@ -494,6 +500,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
         if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        if (err instanceof ReservedIdempotencyKeyError) return json({ error: err.message }, 400);
         throw err;
       }
     }

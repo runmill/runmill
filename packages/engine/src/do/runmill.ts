@@ -15,7 +15,7 @@ import {
 import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
-import { CHILD_KEY_PREFIX, childIdemKey } from "../keys";
+import { CHILD_KEY_PREFIX, SCHEDULE_KEY_PREFIX, childIdemKey } from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import { admitDue, countWaiting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "./admission";
 import { completeToken } from "../replay/memory-store";
@@ -863,7 +863,7 @@ interface BulkMetaRow {
  * not "user data".
  */
 function userIdemKey(key: string | undefined): string | undefined {
-  if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || key.startsWith("sched:")) return undefined;
+  if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || key.startsWith(SCHEDULE_KEY_PREFIX)) return undefined;
   return key;
 }
 
@@ -875,9 +875,9 @@ function userIdemKey(key: string | undefined): string | undefined {
  * contain colons.
  */
 function scheduleKeyOf(key: string | undefined): string | undefined {
-  if (key === undefined || !key.startsWith("sched:")) return undefined;
+  if (key === undefined || !key.startsWith(SCHEDULE_KEY_PREFIX)) return undefined;
   const end = key.lastIndexOf(":");
-  return end <= "sched:".length - 1 ? undefined : key.slice("sched:".length, end);
+  return end <= SCHEDULE_KEY_PREFIX.length - 1 ? undefined : key.slice(SCHEDULE_KEY_PREFIX.length, end);
 }
 
 /**
@@ -9367,7 +9367,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (due.length > 0) {
         const who = this.#who();
         const tick = due[due.length - 1]!;
-        const idempotencyKey = `sched:${who.key}:${tick}`;
+        const idempotencyKey = `${SCHEDULE_KEY_PREFIX}${who.key}:${tick}`;
         // The tick's key routes it, so a repeated alarm reaches the shard that
         // already holds the key and deduplicates. A schedule with a fairness
         // lane routes by the lane instead, exactly as a trigger with one does,

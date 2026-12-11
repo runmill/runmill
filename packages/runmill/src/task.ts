@@ -1,5 +1,6 @@
 import superjson from "superjson";
 import { type RunId,
+  assertCallerKey,
   childIdemKey,
   deriveTriggeredRunId,
   parseDuration,
@@ -120,7 +121,10 @@ export interface TriggerOptions {
   /**
    * Deduplicate within a task and environment. Reusing an active key returns
    * the original run with `deduplicated` set to true. Failed runs release
-   * their key.
+   * their key. Inside a task body the key is also what identifies the call,
+   * so a replay finds the same child whatever the payload. Keys starting
+   * with an engine prefix (`child:`, `sched:`) are refused with
+   * `ReservedIdempotencyKeyError`.
    */
   idempotencyKey?: string;
   /** Labels used for filtering and subscriptions. A run accepts at most 10. */
@@ -352,6 +356,7 @@ export class TaskHandle<P, O, Id extends string = string> {
    */
   async trigger(...args: PayloadArgs<P, [opts?: TriggerOptions]>): Promise<RunHandle<O>> {
     const [rawPayload, opts = {}] = args as [P, TriggerOptions?];
+    assertCallerKey(opts.idempotencyKey);
     const ctx = currentTaskContext();
     // A call that already carries a child key is the engine's route starting
     // a child an app pass recorded, and is not a call of the body around it,
@@ -443,6 +448,7 @@ export class TaskHandle<P, O, Id extends string = string> {
    * that run is its parent.
    */
   async #start(rawPayload: P, opts: TriggerOptions, derived?: DerivedChild): Promise<RunHandle<O>> {
+    assertCallerKey(opts.idempotencyKey);
     const ambient = ambientContext();
     // A trigger from inside a task body names its run as the parent, so the
     // run detail view can list children it never waits for. The engine records
