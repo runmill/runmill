@@ -114,6 +114,14 @@ deterministic idempotency key, so two alarms for the same tick cannot create
 duplicate runs. The missed count is exact, except for a cron more than 1,000
 ticks behind, whose count past those is worked out from their spacing.
 
+A tick that cannot be handed to its queue (the queue shard or R2 is down)
+is tried again on the schedule's own alarm, backing off to once every five
+minutes, for as long as it takes. When it goes through, the same rule
+applies: one run for the latest tick then due, and the ticks that came due
+meanwhile reported as missed. A schedule whose tick has been failing for 15
+minutes is reported once, as `schedule.missed` with `overdueMs`, and not
+again until a tick has gone through.
+
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator
 attention:

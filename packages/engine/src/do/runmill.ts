@@ -1607,6 +1607,25 @@ interface ScheduleDirOwed {
 }
 
 /**
+ * A schedule's tick that keeps failing: `a` attempts so far, `since` the
+ * first failure (virtual time), `at` the retry (real time), and `alerted` once
+ * it has been reported. Cleared by the first tick that goes through, and by
+ * any change that sets a new next tick.
+ */
+interface ScheduleTickFail {
+  a: number;
+  since: number;
+  at: number;
+  alerted?: boolean;
+}
+
+/** What a schedule's wake did: ticks it found late, or why its tick failed. */
+interface ScheduleWake {
+  late?: ScheduleKick["late"];
+  error?: unknown;
+}
+
+/**
  * Delay before the alarm retries a directory write just owed. The write is
  * sent at once, before the call that owed it returns; this alarm is only the
  * net under an object reset while it was out.
@@ -9574,6 +9593,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
+        // A tick that was failing is one this change replaced, unless it kept it.
+        if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
       });
       onCommit();
       if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
@@ -9679,6 +9700,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
       });
       await this.#armScheduleAlarm();
       if (next === undefined) await this.#dropHubLease();
@@ -9746,7 +9768,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const version = this.#nextScheduleVersion(now);
         if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
         this.#sql.exec(
-          `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
+          `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail')`
         );
         // What is left is the version a later create must stay above, for as
         // long as a directory may hold this removal's tombstone. After that
@@ -9778,7 +9800,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (target.startsWith("owner:")) owners.add(target.slice("owner:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail')`
       );
       this.#dropSchedulePayload(spec?.payloadJson);
       await this.ctx.storage.deleteAlarm();
@@ -9804,10 +9826,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "kickSchedule");
       const fromHub = args.fromHub === true;
-      const late = await this.#scheduleWake({ viaHub: fromHub });
+      const { late, error } = await this.#scheduleWake({ viaHub: fromHub });
       // The wake may have found a long-deleted schedule and cleared it.
       if (this.#neverStored()) return { active: false };
-      if (!fromHub) return this.#scheduleStateRead();
+      if (!fromHub) {
+        // A kick by hand says why the tick failed; its retry is armed.
+        if (error !== undefined) throw error;
+        return this.#scheduleStateRead();
+      }
       // The hub has no use for the payload, so it is not sent.
       const { payloadJson: _payload, ...state } = this.#scheduleStateNow();
       if (!state.active || state.nextTick === undefined) {
@@ -9824,13 +9850,84 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * schedule predates them, send whatever it still owes them, fire the tick
      * if one is due, and set the alarm for whichever comes next.
      */
-    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
-      this.#adoptLegacyDynamic();
-      await this.#driveScheduleDirectory();
-      if (await this.#clearIfLongGone()) return undefined;
-      const late = await this.#scheduleTick(tickOpts);
+    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleWake> {
+      let late: ScheduleKick["late"];
+      try {
+        this.#adoptLegacyDynamic();
+        await this.#driveScheduleDirectory();
+        if (await this.#clearIfLongGone()) return {};
+        late = await this.#scheduleTick(tickOpts);
+        this.#tickRecovered();
+      } catch (err) {
+        // Never out of the alarm: the platform retries a throwing alarm a
+        // handful of times and then drops it until something sets another,
+        // which for a schedule is nothing. The schedule keeps its own retry
+        // instead, and the tick's idempotency key makes a retry of a tick
+        // whose enqueue landed a no-op.
+        await this.#tickFailed(err, tickOpts);
+        await this.#armScheduleAlarm();
+        return { error: err };
+      }
       await this.#armScheduleAlarm();
-      return late;
+      return { late };
+    }
+
+    /**
+     * Record a tick that threw and set when it is tried again, on the run
+     * retry ladder (at most five minutes apart). Ticks that come due while it
+     * retries are treated as any late wake treats them: the retry that lands
+     * fires one run, for the latest due tick, and reports the rest missed. A
+     * schedule failing for longer than the hub's grace is reported once, as
+     * missed ticks with how overdue the first is, and not again until a tick
+     * has gone through.
+     */
+    async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
+      const key = this.#who().key;
+      const prev = this.#loadTickFail();
+      const now = this.#now();
+      const fail: ScheduleTickFail = {
+        a: (prev?.a ?? 0) + 1,
+        since: prev?.since ?? now,
+        at: Date.now() + runRetryBackoff((prev?.a ?? 0) + 1),
+        ...(prev?.alerted ? { alerted: true } : {}),
+      };
+      console.error(
+        `[runmill] schedule ${key}: tick failed (attempt ${fail.a}); retrying in ${fail.at - Date.now()} ms`,
+        err
+      );
+      const spec = this.#loadScheduleSpec();
+      const nextRaw = metaGet(this.#sql, "next_tick");
+      const alert =
+        !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
+        now - fail.since >= SCHEDULE_GRACE_MS;
+      if (alert) fail.alerted = true;
+      metaSet(this.#sql, "sched_tick_fail", JSON.stringify(fail));
+      if (!alert) return;
+      const first = Number(nextRaw);
+      let due: DueTicks | undefined;
+      try {
+        due = dueScheduleTicks(spec, first, now, (from) => this.#nextTickOrEnd(spec, from));
+      } catch {
+        // Reported on what is stored.
+      }
+      await this.#alertScheduleMissed(spec, {
+        missedTicks: due?.count ?? 1,
+        lastMissedAt: due?.last ?? first,
+        overdueMs: now - first,
+      });
+    }
+
+    /** A tick went through: forget the failures before it. */
+    #tickRecovered(): void {
+      const fail = this.#loadTickFail();
+      if (fail === undefined) return;
+      console.warn(`[runmill] schedule ${this.#who().key}: tick went through after ${fail.a} failed attempt(s)`);
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+    }
+
+    #loadTickFail(): ScheduleTickFail | undefined {
+      const raw = metaGet(this.#sql, "sched_tick_fail");
+      return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleTickFail);
     }
 
     /**
@@ -9871,7 +9968,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let at: number | undefined;
       const spec = this.#loadScheduleSpec();
       const nextRaw = metaGet(this.#sql, "next_tick");
-      if (spec?.active && nextRaw !== undefined) at = Number(nextRaw) - this.#clockOffset;
+      if (spec?.active && nextRaw !== undefined) {
+        // A tick that failed is due already; its retry is what comes next.
+        at = this.#loadTickFail()?.at ?? Number(nextRaw) - this.#clockOffset;
+      }
       const owed = this.#loadDirOwed();
       if (owed !== undefined) {
         const retry = owed.at ?? Date.now();
@@ -10156,13 +10256,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // thousand ticks until it catches up.
       const due = dueScheduleTicks(spec, stored, now, nextOf);
       const next = due?.next ?? stored;
-      if (due !== undefined && due.count > 1) {
-        console.warn(
-          `[runmill] schedule ${this.#who().key}: ${due.count - 1}${due.exact ? "" : " (about)"} stale tick(s) expired`
-        );
-        // Report expired ticks because no run will exist for them.
-        if (!tickOpts.viaHub) await this.#alertScheduleMissed(spec, due);
-      }
       if (due !== undefined) {
         const who = this.#who();
         const tick = due.last;
@@ -10222,6 +10315,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           scheduleTick,
         });
       }
+      // Reported once the run for the latest is in, so a tick that fails and
+      // is retried reports its expired ticks once, when it goes through.
+      if (due !== undefined && due.count > 1) {
+        console.warn(
+          `[runmill] schedule ${this.#who().key}: ${due.count - 1}${due.exact ? "" : " (about)"} stale tick(s) expired`
+        );
+        // Report expired ticks because no run will exist for them.
+        if (!tickOpts.viaHub) {
+          await this.#alertScheduleMissed(spec, { missedTicks: due.count - 1, lastMissedAt: due.beforeLast! });
+        }
+      }
       // A pause, delete or update can land while the tick awaits the queue
       // or the hub. The run it enqueued stands, but the tick times worked out
       // from the spec it started with must not overwrite what that change
@@ -10276,7 +10380,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         metaSet(this.#sql, "schedule_spec", JSON.stringify(ended));
         if (lastTick !== undefined) metaSet(this.#sql, "last_tick", String(lastTick));
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('next_tick', 'sched_tick_fail')`);
       });
       await this.#armScheduleAlarm();
       // A kick from the hub learns it from the answer, and drops the row.
@@ -10363,15 +10467,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Emit `schedule.missed` without allowing alert errors to block the tick. */
-    async #alertScheduleMissed(spec: ScheduleSpec, due: DueTicks): Promise<void> {
+    async #alertScheduleMissed(
+      spec: ScheduleSpec,
+      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number }
+    ): Promise<void> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return;
       const who = this.#who();
       const event: AlertEvent = {
         type: "schedule.missed",
         scheduleId: who.key,
         taskId: spec.taskId,
-        missedTicks: due.count - 1,
-        lastMissedAt: due.beforeLast!,
+        ...missed,
         at: this.#now(),
       };
       try {

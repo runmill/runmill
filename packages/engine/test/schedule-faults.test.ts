@@ -4,7 +4,7 @@
  * gone. Whatever happens, the alarm is never abandoned and the schedule never
  * throws from it forever.
  */
-import { env, runInDurableObject } from "cloudflare:test";
+import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
@@ -127,5 +127,51 @@ describe("a cron with a year field", () => {
     await s.advanceClock(parseDuration("1d"));
     await s.kickSchedule({ fromHub: true });
     expect((await runs()).length).toBe(1);
+  });
+});
+
+describe("a tick whose enqueue keeps failing", () => {
+  it("keeps its own retry armed, reports once, and fires the latest tick when the queue is back", async () => {
+    await create("flaky", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("flaky");
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["enqueue"], modes: ["before"], maxFaults: 100_000 });
+    // Twenty-five minutes of wakes whose enqueue fails. The platform gives a
+    // throwing alarm six retries over about 2.5 minutes and then drops it;
+    // every one of these returns and leaves the schedule's own retry armed,
+    // a few minutes out at most.
+    for (let i = 0; i < 25; i++) {
+      await s.advanceClock(parseDuration("1m"));
+      const alarm = await alarmOf("flaky");
+      expect(alarm, `no alarm after failing wake ${i + 1}`).not.toBeNull();
+      expect(alarm! - Date.now()).toBeLessThanOrEqual(parseDuration("5m"));
+    }
+    // The alarm itself returns too.
+    expect(await runDurableObjectAlarm(s as unknown as DurableObjectStub)).toBe(true);
+    expect(await alarmOf("flaky")).not.toBeNull();
+    expect(await runs()).toEqual([]);
+    // Failing past the hub's grace is reported, once.
+    const failing = await until(async () => missed(), (m) => m.length === 1, "the failing schedule's report");
+    expect(failing[0]!.overdueMs).toBeGreaterThanOrEqual(parseDuration("15m"));
+    expect(failing[0]!.missedTicks).toBeGreaterThanOrEqual(15);
+
+    // The queue is back: one run, for the latest due tick, and the ticks that
+    // came due meanwhile reported as any late wake reports them.
+    setChaosInjector(testEnv, undefined);
+    await s.advanceClock(parseDuration("1m"));
+    await until(runs, (r) => r.length === 1, "the run for the latest tick");
+    const state = await s.scheduleState();
+    const all = await until(async () => missed(), (m) => m.length === 2, "the report of the expired ticks");
+    expect(all[1]!.missedTicks).toBe(25);
+    expect(all[1]!.lastMissedAt).toBe(state.lastTick! - parseDuration("1m"));
+    // Back on its ticks, and the failures forgotten.
+    const offset = await runInDurableObject(s as unknown as DurableObjectStub, async (_i, st) => ({
+      clock: Number(st.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).one().value),
+      fail: st.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'sched_tick_fail'`).toArray().length,
+    }));
+    expect(offset.fail).toBe(0);
+    expect(await alarmOf("flaky")).toBe(state.nextTick! - offset.clock);
+    await s.advanceClock(parseDuration("1m"));
+    await until(runs, (r) => r.length === 2, "the next tick");
+    expect(missed()).toHaveLength(2);
   });
 });
