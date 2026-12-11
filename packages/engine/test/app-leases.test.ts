@@ -44,6 +44,10 @@ interface QueueStub {
 interface RunStub {
   getState(): Promise<RunSnapshot>;
   checkDispatch(args: { lease: number }): Promise<boolean>;
+  resume(args?: { lease?: number }): Promise<void>;
+}
+interface QueueGrant {
+  acquire(runId: RunId): Promise<number | boolean>;
 }
 interface AppsStub {
   registerApp(args: { env: string; manifest: AppManifest; bypass?: string }): Promise<{ changed: boolean }>;
@@ -268,6 +272,56 @@ describe("an app pass whose settle is still out when the next pass opens", () =>
     await new Promise((r) => setTimeout(r, 500));
     expect(await itemOf(runId)).toMatchObject({ state: "executing", lease: second.lease });
     expect(await queue().stats()).toMatchObject({ executing: 1, parked: 0 });
+
+    hold.open();
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);
+    await finish(runId, token);
+  });
+});
+
+describe("an app pass the parked sweep re-kicks", () => {
+  it("holds a lease, so its release cannot park the pass opened after it", { timeout: 60_000 }, async () => {
+    // The parked sweep re-kicks a run past its resume time. The pass it opens
+    // parks again, and its settle waits on the token's registration; a slot
+    // granted meanwhile opens the next pass, because the re-kicked session
+    // has ended. The re-kicked pass's release then reaches the queue under
+    // the newer pass. Carrying no lease, it parked the item and gave the
+    // newer pass's slot away.
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(3);
+    const { runId } = await enqueue("app-gate-hold", { token });
+    await waitFor(async () => await itemOf(runId), (i) => i?.state === "parked");
+    const first = (await itemOf(runId))!;
+
+    setChaosInjector(testEnv, {
+      seed: 3,
+      rate: 1,
+      methods: ["registerToken"],
+      targets: [tokenDOName(testEnv, token)],
+      modes: ["delay"],
+      delayMs: 3_000,
+      maxFaults: 1,
+    });
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, Date.now() - 10 * 60_000, runId);
+    });
+    expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 1);
+    expect(passHold.passes.get(runId)).toBe(2);
+    const swept = (await itemOf(runId))!;
+
+    const granted = await stub<QueueGrant>(queueName()).acquire(runId);
+    expect(typeof granted).toBe("number");
+    await runStub(runId).resume({ lease: granted as number });
+    await hold.reached;
+
+    // The re-kicked pass's release goes out once the registration answers.
+    await waitFor(async () => chaosMethodCounts(testEnv)["queue.release"] ?? 0, (n) => n >= 1, 10_000);
+    await new Promise((r) => setTimeout(r, 500));
+    expect(await itemOf(runId)).toMatchObject({ state: "executing", lease: granted });
+    expect(await queue().stats()).toMatchObject({ executing: 1, parked: 0 });
+    // The sweep gave the re-kick a lease of its own.
+    expect(swept.lease).toBeGreaterThan(first.lease);
 
     hold.open();
     await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);

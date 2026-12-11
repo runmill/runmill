@@ -425,6 +425,14 @@ describe("a late release from an earlier lease", () => {
     runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) =>
       num(state.storage.sql.exec(`SELECT dispatch_ack FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.dispatch_ack)
     );
+  /** The run's `pass_lease` record: the pass number and the lease it holds. */
+  const passLeaseOf = (runId: RunId) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
+      if (v === undefined) return undefined;
+      const [pass, lease] = String(v).split(":");
+      return { pass: Number(pass), lease: lease ? Number(lease) : undefined };
+    });
   /** The highest lease the run has noted a dispatch for. */
   const notedOf = (runId: RunId) =>
     runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) =>
@@ -649,6 +657,40 @@ describe("a late release from an earlier lease", () => {
     expect(passHold.passes.get(runId)).toBe(1);
     expect((await itemOf(runId))!.lease).toBe(second.lease);
 
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await drained();
+  });
+
+  it("a pass the parked sweep re-kicks holds a lease, so its late release cannot park a newer pass", { timeout: 60_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(3);
+    const { runId, lease: first } = await parked("gate-hold", token);
+    // A timed wait whose alarm was lost: the item is past its resume time, and
+    // the parked sweep re-kicks the run. Its pass parks on the token again.
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, Date.now() - 10 * 60_000, runId);
+    });
+    expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    await waitFor(async () => passHold.passes.get(runId), (n) => n === 2);
+    await waitFor(async () => await itemOf(runId), (i) => i?.state === "parked" && i.resumeAt === undefined);
+    const swept = await passLeaseOf(runId);
+    expect(swept?.pass).toBe(2);
+
+    // A newer pass is granted the slot and holds it.
+    const granted = await queue().acquire(runId);
+    expect(typeof granted).toBe("number");
+    const resuming = runStub(runId).resume({ lease: granted as number });
+    await hold.reached;
+
+    // A copy of the re-kicked pass's release, delivered late, carries the
+    // lease that pass held. It parks nothing: the newer pass keeps its slot.
+    await queue().release(runId, undefined, false, undefined, swept?.lease);
+    expect(await itemOf(runId)).toMatchObject({ state: "executing", lease: granted });
+    expect(swept?.lease).toBeGreaterThan(first);
+
+    hold.open();
+    await resuming;
     await complete(token);
     await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
     await drained();

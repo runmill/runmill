@@ -2651,7 +2651,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The queue lease the pass numbered `pass` holds its slot under, which its
      * release carries so the queue can tell it from a release sent for an
      * earlier pass. Undefined when the pass opened without one (a dispatch
-     * from the parked sweep or an older queue, or a slot an older queue
+     * from an older queue, or a slot an older queue
      * granted) or when a later pass has opened since.
      *
      * Kept in storage rather than on the instance, because an app pass
@@ -4613,8 +4613,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // the run again, so it is kept as a pass owed once this one yields.
         // It goes through `#wake`, which asks the queue for the slot first, so
         // a dispatch that was superseded costs one replay and nothing more. A
-        // dispatch with no lease (the parked sweep, an older queue) is left as
-        // it was: it has a keeper in the sweep that sent it.
+        // dispatch with no lease (an older queue) is left as it was: it has a
+        // keeper in the sweep that sent it.
         //
         // A wake carries the lease of the slot it was granted, which is not
         // the pass in flight's: the pass it asks for runs under it later.
@@ -8178,15 +8178,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of overdue) {
         const row = this.#loadItem(runId)!;
-        this.#sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, now, runId);
+        // The re-kick is a dispatch like any other and takes a lease of its
+        // own, which its pass carries back on its release. Without one, a
+        // copy of that release arriving after the run was let in again (an
+        // app pass's settle can still be out when the next pass opens) could
+        // not be told from a current one and would park the newer pass.
+        const lease = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET resume_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          now,
+          lease,
+          runId
+        );
         console.warn(
           `[runmill] queue ${this.#who().key}: parked run ${runId} is past its resume time ` +
             `by ${now - (row.resumeAt ?? now)}ms; re-kicking`
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start(this.#startArgs(runId, row, now));
-          await stub.resume();
+          await stub.start({ ...this.#startArgs(runId, row, now), lease });
+          await stub.resume({ lease });
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
