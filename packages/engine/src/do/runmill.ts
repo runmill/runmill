@@ -5838,6 +5838,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                 const retryAt = this.#now() + runRetryBackoff(streak);
                 if (resumeAt === undefined || retryAt < resumeAt) resumeAt = retryAt;
               }
+              // From the registration on, the token object can offer this run
+              // a completion, and one that landed while the calls above were
+              // out is already committed. Its wake is an alarm, which the
+              // timeout alarm written below would replace, leaving the run
+              // parked on a finished wait until the timeout. So look again,
+              // and owe the pass from here as for one that landed earlier.
+              const after = new SqliteMemoStore(this.#sql).all().find((e) => e.key === outcome.key);
+              if (after?.status === "completed") alreadyDone = true;
             }
           }
           // A completion handed over here is applied only after the slot
