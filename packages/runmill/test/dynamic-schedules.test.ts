@@ -612,6 +612,13 @@ describe("ids", () => {
     ["an id longer than 256 characters", "x".repeat(257), undefined, /at most 256 characters \(got 257\)/],
     ["an empty externalId", "ok", "", /externalId must be a non-empty string/],
     ["an externalId longer than 256 characters", "ok", "u".repeat(257), /externalId must be at most 256/],
+    // A URL path drops `.` and `..` segments, so the client could never reach these.
+    ["the id .", ".", undefined, /id must not be "." or ".."/],
+    ["the id ..", "..", undefined, /id must not be "." or ".."/],
+    // encodeURIComponent throws on half a surrogate pair, and a query string
+    // turns one into U+FFFD, so neither could be named over HTTP.
+    ["an id with half a surrogate pair", "a\uD800b", undefined, /lone surrogate/],
+    ["an externalId with half a surrogate pair", "ok", "\uDC00u", /externalId must not contain a lone surrogate/],
   ])("refuses %s with an EngineError, storing nothing", async (_what, id, externalId, message) => {
     const err = await make(id, externalId).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EngineError);
@@ -623,6 +630,22 @@ describe("ids", () => {
     const astral = "\u{1F600}".repeat(256);
     expect((await make(astral)).id).toBe(astral);
     expect((await make("a:b")).id).toBe("a:b");
+  });
+
+  it("reaches every id it takes over HTTP, dots, slashes and reserved characters included", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const c = createClient({
+      url: "https://app/admin/runmill",
+      apiKey: "rm_test_key",
+      fetch: (input, init) => SELF.fetch(input, { ...init, headers: new Headers(init?.headers) }),
+    });
+    const tag = crypto.randomUUID().slice(0, 6);
+    for (const id of [`...${tag}`, `.${tag}`, `${tag}/..`, `a/./b${tag}`, `%2e%2e${tag}`, `?#${tag}&=`, `\\${tag}`]) {
+      await schedules.create(schedEcho, { id, every: "1h", payload: { userId: "x" }, env: vars });
+      expect((await c.schedules.get("sched-echo", { id }))?.id, id).toBe(id);
+      expect(await c.schedules.delete("sched-echo", { id }), id).toBe(true);
+      expect(await schedules.get(schedEcho, { id, env: vars }), id).toBeUndefined();
+    }
   });
 
   it("answers 400 over HTTP", async () => {

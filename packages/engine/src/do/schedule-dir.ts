@@ -132,6 +132,9 @@ export class ScheduleEndedError extends EngineError {
   override readonly name = "ScheduleEndedError";
 }
 
+/** Half a UTF-16 surrogate pair: a string with one has no UTF-8 form. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /** Longest `id` or `externalId` a dynamic schedule takes, in characters. */
 export const SCHEDULE_ID_MAX = 256;
 
@@ -139,8 +142,9 @@ export const SCHEDULE_ID_MAX = 256;
  * Check a dynamic schedule's `id` and `externalId` before anything is stored,
  * throwing an `EngineError` that says what is wrong. `id` is non-empty, at
  * most `SCHEDULE_ID_MAX` characters, without `::` (the separator in the
- * schedule's key, `taskId::id`) and without control characters. `externalId`,
- * when given, is non-empty and at most `SCHEDULE_ID_MAX` characters.
+ * schedule's key, `taskId::id`), without control characters or half a
+ * surrogate pair, and not `.` or `..`. `externalId`, when given, is non-empty,
+ * at most `SCHEDULE_ID_MAX` characters, and without half a surrogate pair.
  */
 export function validateScheduleIds(
   ids: { id: unknown; externalId?: unknown },
@@ -155,9 +159,18 @@ export function validateScheduleIds(
   }
   if (id.includes("::")) throw new EngineError(`${what}: id must not contain "::"`);
   if (/\p{Cc}/u.test(id)) throw new EngineError(`${what}: id must not contain control characters`);
+  // An id is a path segment over HTTP. A URL drops a `.` or `..` segment,
+  // and half a surrogate pair has no UTF-8 form (`encodeURIComponent` throws
+  // on it), so a schedule under either could be created and never reached.
+  if (id === "." || id === "..") throw new EngineError(`${what}: id must not be "." or ".."`);
+  if (LONE_SURROGATE.test(id)) throw new EngineError(`${what}: id must not contain a lone surrogate`);
   if (externalId === undefined) return;
   if (typeof externalId !== "string" || externalId.length === 0) {
     throw new EngineError(`${what}: externalId must be a non-empty string`);
+  }
+  // A query string carries it, which turns half a surrogate pair into U+FFFD.
+  if (LONE_SURROGATE.test(externalId)) {
+    throw new EngineError(`${what}: externalId must not contain a lone surrogate`);
   }
   if ([...externalId].length > SCHEDULE_ID_MAX) {
     throw new EngineError(

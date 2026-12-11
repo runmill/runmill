@@ -179,8 +179,11 @@ await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 
 `id` is the schedule's key. It is unique within its task and environment, not
 across tasks: the same `id` on two tasks names two schedules. It is at most
-256 characters, with no `::` and no control characters; `externalId` is at
-most 256 characters. Either one out of bounds throws an `EngineError`, and
+256 characters, with no `::`, no control characters and no half of a
+surrogate pair, and is not `.` or `..` (a URL drops those path segments, so
+the HTTP routes could never reach such a schedule); `externalId` is at most
+256 characters, with no half of a surrogate pair. Either one out of bounds
+throws an `EngineError`, and
 `PUT /api/schedules/:task/:id` answers 400. Creating with an
 `id` that exists updates that schedule instead of adding another. `get`,
 `pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
