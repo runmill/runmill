@@ -181,17 +181,23 @@ When the payload type is `void`, omit the payload argument. For example, call
   `TaskDisabledError` unless `opts.force` is true. A schema rejection throws
   `PayloadValidationError` before enqueueing. Inside `withRunmill`, Runmill
   registers the enqueue with `waitUntil` even if the caller does not await it.
-  Inside a task body the call is recorded in the run's memo: a replay returns
-  the same `RunHandle` and starts nothing, and the child's id is derived from
-  the parent run and the call. Outside a task every call starts a run. See
+  Inside a task body the call is recorded in the run's memo: a replay that
+  finds the call's child returns the same `RunHandle` and starts nothing, and
+  the child's id is derived from the parent run and the call. The call finds
+  its child by `opts.idempotencyKey` when given, otherwise by its payload, and,
+  in a run body that does one thing at a time, by its place among the calls of
+  its task, so a payload that changed keeps its child there. Inside a step or
+  concurrent code a changed payload starts a new child, and a call that does
+  so on every pass fails the run. Outside a task every call starts a run. See
   [Child runs](/docs/concepts/child-runs#trigger-inside-a-task).
 - `triggerAndWait(payload, opts?)` starts this task as a child from inside
   another task and waits for it. It returns `{ ok: false, error }` for a failed
   child rather than throwing that child error. The parent releases its queue
   slot while waiting. Calling this method outside a running task throws. The
-  call is identified by `opts.idempotencyKey` when given, otherwise by its
-  payload, never by its order. A payload that changes on every pass fails the
-  run after a few children. See
+  call finds its child the way `trigger` does: by `opts.idempotencyKey`, by
+  its payload, or, in a run body that does one thing at a time, by its place.
+  Inside a step or concurrent code a payload that changes on every pass fails
+  the run after a few children. See
   [Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
 - `with(payload, options?)` binds a payload, and optionally per-member trigger
   options, for [`batch.triggerAndWait`](#batch) and [`batch.trigger`](#batch).
@@ -852,8 +858,13 @@ sealed, without waiting for any of it. The batch object creates the child runs
 in the background, so this returns at the same speed for ten members and ten
 million.
 
-Inside a run the call is memoized, so replay reports the same batch and creates
-nothing twice. Outside one, the environment comes from `withRunmill` or
+Inside a run the call is recorded, so replay reports the same batch and creates
+nothing twice. It finds its batch by its items or, in a run body that does one
+thing at a time, by its place among the body's batch calls; inside a step or
+concurrent code, items that change on every pass start a batch per pass and
+fail the run after a few (see
+[Child runs](/docs/concepts/child-runs#what-identifies-a-batch)). Outside a
+run, the environment comes from `withRunmill` or
 `opts.env`, exactly like `wait.createToken`, so request code and cron code can
 start a batch too.
 
