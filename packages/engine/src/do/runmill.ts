@@ -7331,13 +7331,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the one holding the item, even when the run itself was first started
      * through another shard.
      *
-     * A run that settled during the dispatch's own pass answers the same way,
-     * and its own finish has already come or is on its way; a second one
-     * deletes nothing.
+     * A run that settled during the dispatch's own pass answers the same way.
+     * Its own finish has usually landed by then, and with the item gone there
+     * is nothing to do; one still on its way finds nothing left to delete.
      */
     async #finishSettled(runId: RunId, reply: { status?: RunStatus } | void): Promise<void> {
       const status = reply?.status;
       if (status !== "completed" && status !== "failed" && status !== "canceled") return;
+      if (!this.#loadItem(runId)) return;
       await this.finish(runId, status);
     }
 
