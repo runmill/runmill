@@ -645,6 +645,15 @@ describe("a reset between a change and its alarm", () => {
     expect(await registry()).toEqual([`${TASK}::r`]);
   });
 
+  it("a tick is armed for the next one before it renews its lease", async () => {
+    // Ticks two hours apart, so every tick renews.
+    await create("t", { everyMs: parseDuration("2h") });
+    await resetDuring("t", "registerSchedule", () => scheduleStub("t").advanceClock(parseDuration("2h")));
+    const state = await scheduleStub("t").scheduleState();
+    expect(state.lastTick).toBeDefined();
+    expect(await alarmOf("t")).not.toBeNull();
+  });
+
   it("a delete of a paused schedule is armed for its directory removals before it calls the hub", async () => {
     await create("d", { externalId: "u1" });
     await scheduleStub("d").setScheduleActive({ active: false });

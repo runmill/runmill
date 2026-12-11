@@ -1619,6 +1619,12 @@ interface ScheduleTickFail {
   alerted?: boolean;
 }
 
+/**
+ * What a change of a schedule's state tells the hub: drop its lease, keep it
+ * for the next tick (`force` renews one already held), or nothing.
+ */
+type ScheduleHubPlan = "drop" | { taskId: string; next: number; force?: boolean } | undefined;
+
 /** What a schedule's wake did: ticks it found late, or why its tick failed. */
 interface ScheduleWake {
   late?: ScheduleKick["late"];
@@ -9584,27 +9590,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         : heldRaw !== undefined
           ? Number(heldRaw)
           : this.#nextTick(spec, now);
-      this.ctx.storage.transactionSync(() => {
-        if (spec.id !== undefined) {
-          spec.version = this.#nextScheduleVersion(now);
-          this.#oweDirectoryState(spec, prev);
+      await this.#commitSchedule(
+        () => {
+          if (spec.id !== undefined) {
+            spec.version = this.#nextScheduleVersion(now);
+            this.#oweDirectoryState(spec, prev);
+          }
+          metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
+          if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+          else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
+          // A tick that was failing is one this change replaced, unless it kept it.
+          if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+          return next === undefined
+            ? "drop"
+            : { taskId: spec.taskId, next, force: prev?.active !== true };
+        },
+        {
+          committed: () => {
+            onCommit();
+            if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
+          },
         }
-        metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
-        if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
-        else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
-        // A tick that was failing is one this change replaced, unless it kept it.
-        if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
-      });
-      onCommit();
-      if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
-      // The alarm goes with the state it serves, before anything is awaited:
-      // a reset while the hub call is out leaves a schedule that still fires
-      // and still sends what it owes its directories.
-      await this.#armScheduleAlarm();
-      if (next === undefined) await this.#dropHubLease();
-      else await this.#keepHubLease(spec.taskId, next, { force: prev?.active !== true });
-      await this.#settleScheduleDirectory();
+      );
       return this.#scheduleStateRead();
     }
 
@@ -9679,11 +9687,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // state still owes is settled here: the alarm, the hub's lease and the
         // directories. A reset after that change committed and before it
         // finished leaves them owed, and the caller's retry lands here.
-        await this.#armScheduleAlarm();
         const nextRaw = metaGet(this.#sql, "next_tick");
-        if (!prev.active) await this.#dropHubLease();
-        else if (nextRaw !== undefined) await this.#keepHubLease(prev.taskId, Number(nextRaw));
-        await this.#settleScheduleDirectory();
+        await this.#settleSchedule(
+          !prev.active
+            ? "drop"
+            : nextRaw !== undefined
+              ? { taskId: prev.taskId, next: Number(nextRaw) }
+              : undefined
+        );
         return this.#scheduleStateRead();
       }
       const now = this.#now();
@@ -9694,18 +9705,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         updatedAt: now,
       };
       const next = spec.active ? this.#nextTick(spec, now) : undefined;
-      this.ctx.storage.transactionSync(() => {
+      await this.#commitSchedule(() => {
         spec.version = this.#nextScheduleVersion(now);
         this.#oweDirectoryState(spec, prev);
         metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+        return next === undefined ? "drop" : { taskId: spec.taskId, next, force: true };
       });
-      await this.#armScheduleAlarm();
-      if (next === undefined) await this.#dropHubLease();
-      else await this.#keepHubLease(spec.taskId, next, { force: true });
-      await this.#settleScheduleDirectory();
       return this.#scheduleStateRead();
     }
 
@@ -9764,21 +9772,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const existed = spec !== undefined;
       const now = this.#now();
-      this.ctx.storage.transactionSync(() => {
-        const version = this.#nextScheduleVersion(now);
-        if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
-        this.#sql.exec(
-          `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail')`
-        );
-        // What is left is the version a later create must stay above, for as
-        // long as a directory may hold this removal's tombstone. After that
-        // any version will do, and the object clears its storage.
-        metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
-      });
-      this.#dropSchedulePayload(spec?.payloadJson);
-      await this.#armScheduleAlarm();
-      await this.#dropHubLease();
-      await this.#settleScheduleDirectory();
+      await this.#commitSchedule(
+        () => {
+          const version = this.#nextScheduleVersion(now);
+          if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
+          this.#sql.exec(
+            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail')`
+          );
+          // What is left is the version a later create must stay above, for as
+          // long as a directory may hold this removal's tombstone. After that
+          // any version will do, and the object clears its storage.
+          metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
+          return "drop";
+        },
+        { committed: () => this.#dropSchedulePayload(spec?.payloadJson) }
+      );
       return existed;
     }
 
@@ -9988,13 +9996,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Arm the alarm, send what the directories are owed, and arm again for
-     * whatever is left. The first arm is what makes the owed writes survive
-     * this object being reset while the sends are out.
+     * Commit a change to this schedule's state, then settle what it owes
+     * (`#settleSchedule`). Every change goes through here, so every change
+     * does those steps in the same order. `write` runs inside the transaction
+     * and says what the hub is to be told; `committed` runs once it has
+     * committed, before anything is awaited. A tick owes the directories
+     * nothing, and leaves a write they are owed to the wake's backoff.
      */
-    async #settleScheduleDirectory(): Promise<void> {
+    async #commitSchedule(
+      write: () => ScheduleHubPlan,
+      opts: { committed?: () => void; tick?: boolean } = {}
+    ): Promise<void> {
+      let plan: ScheduleHubPlan = undefined;
+      this.ctx.storage.transactionSync(() => {
+        plan = write();
+      });
+      opts.committed?.();
+      await this.#settleSchedule(plan, { directories: !opts.tick });
+    }
+
+    /**
+     * What every change of a schedule's state does once it has committed:
+     * arm the alarm for the state it serves, tell the hub (`"drop"` the
+     * lease, keep it for a next tick, or nothing), send what the directories
+     * are owed, and arm again for whatever is left. The first arm comes before
+     * anything is awaited, so a reset while the hub or a directory call is out
+     * leaves a schedule that still fires and still sends what it owes.
+     */
+    async #settleSchedule(plan: ScheduleHubPlan, opts: { directories?: boolean } = {}): Promise<void> {
       await this.#armScheduleAlarm();
-      if (this.#loadDirOwed() === undefined) return;
+      if (plan === "drop") await this.#dropHubLease();
+      else if (plan !== undefined) await this.#keepHubLease(plan.taskId, plan.next, { force: plan.force });
+      if (opts.directories === false || this.#loadDirOwed() === undefined) return;
       await this.#driveScheduleDirectory();
       await this.#armScheduleAlarm();
     }
@@ -10344,14 +10377,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#endSchedule(spec, due?.last, tickOpts);
         return undefined;
       }
-      this.ctx.storage.transactionSync(() => {
+      // The hub is awaiting a tick it kicked, so it is told nothing: it reads
+      // the lease from the kick's answer.
+      await this.#commitSchedule(() => {
         if (due !== undefined) metaSet(this.#sql, "last_tick", String(due.last));
         metaSet(this.#sql, "next_tick", String(next));
-      });
-      if (!tickOpts.viaHub) {
-        await this.#keepHubLease(spec.taskId, next);
-        return undefined;
-      }
+        return tickOpts.viaHub ? undefined : { taskId: spec.taskId, next };
+      }, { tick: true });
+      if (!tickOpts.viaHub) return undefined;
       // The hub kicked this schedule because its lease ran out. Ticks a grace
       // period or more overdue are ones its lost alarm never fired; anything
       // less is a schedule that is alive and only failed to renew.
@@ -10373,7 +10406,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       console.warn(`[runmill] schedule ${this.#who().key}: cron "${spec.cron}" has no run left; paused it`);
       const now = this.#now();
       const ended: ScheduleSpec = { ...spec, active: false, updatedAt: spec.id !== undefined ? now : spec.updatedAt };
-      this.ctx.storage.transactionSync(() => {
+      await this.#commitSchedule(() => {
         if (ended.id !== undefined) {
           ended.version = this.#nextScheduleVersion(now);
           this.#oweDirectoryState(ended, spec);
@@ -10381,11 +10414,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "schedule_spec", JSON.stringify(ended));
         if (lastTick !== undefined) metaSet(this.#sql, "last_tick", String(lastTick));
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('next_tick', 'sched_tick_fail')`);
+        // A kick from the hub learns it from the answer, and drops the row.
+        return tickOpts.viaHub ? undefined : "drop";
       });
-      await this.#armScheduleAlarm();
-      // A kick from the hub learns it from the answer, and drops the row.
-      if (!tickOpts.viaHub) await this.#dropHubLease();
-      await this.#settleScheduleDirectory();
     }
 
     // Schedule directory methods (the `schedowner` and `schedshard` roles)
