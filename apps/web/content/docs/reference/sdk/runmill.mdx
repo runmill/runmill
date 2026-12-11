@@ -14,7 +14,8 @@ import {
   publicToken, verifyPublicToken,
   isRunId, isWaitpointId, isBatchId,
   AbortRunError, EngineError, StepError, WaitpointTimeoutError,
-  TaskDisabledError, RunFailedError, PayloadValidationError, EngineQueueUnknownError,
+  TaskDisabledError, RunFailedError, PayloadValidationError, PayloadTooLargeError,
+  EngineQueueUnknownError,
 } from "runmill";
 ```
 
@@ -1838,6 +1839,35 @@ await schedules.create(sendDigest, {
 | `concurrencyKey` | `string` | none | Concurrency key on every run the schedule creates, 1 to 128 characters. Pass the owner's id to give each owner its own lane. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
+### schedules.update
+
+```ts
+schedules.update<P>(
+  task: TaskHandle<P, unknown>,
+  changes: {
+    id: string;
+    externalId?: string | null;
+    cron?: string;
+    every?: DurationInput;
+    timezone?: string | null;
+    payload?: P;
+    active?: boolean;
+    tags?: string[];
+    concurrencyKey?: string | null;
+    env?: unknown;
+  }
+): Promise<DynamicScheduleDetail<P>>
+```
+
+Changes the fields given and keeps the rest, in one step of the schedule's
+object, so two updates of different fields both land. `null` clears
+`externalId`, `timezone` and `concurrencyKey`. Passing `cron` or `every`
+replaces the recurrence, whichever kind the schedule had. Each field is
+checked as `create` checks it. The next tick is kept unless the recurrence or
+the time zone changes, or `active: true` resumes the schedule. Throws
+`ScheduleNotFoundError` (an `EngineError`) when there is no schedule with
+that `id`.
+
 ### schedules.get
 
 ```ts
@@ -1916,6 +1946,7 @@ interface DynamicSchedule {
   externalId?: string;
   active: boolean;
   cron?: string;
+  every?: string;     // the interval as create takes it back, such as "1h"
   everyMs?: number;
   timezone?: string;
   nextRunAt?: Date;   // undefined while paused
@@ -1927,7 +1958,7 @@ interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
   payload: P;
   tags: string[];
   concurrencyKey?: string;
-  lastRunAt?: Date;   // the last tick that fired
+  lastScheduledAt?: Date; // when the last tick that fired was scheduled for
 }
 ```
 

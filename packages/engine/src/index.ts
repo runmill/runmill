@@ -4,6 +4,8 @@ export {
   EngineFormatError,
   FORMAT_REFUSAL_CODE,
   isFormatRefusal,
+  isPayloadTooLarge,
+  PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,
 } from "./errors";
@@ -19,7 +21,7 @@ export {
   type AlertRule,
   type AlertsConfig,
 } from "./alerts";
-export { parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
+export { formatDuration, parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
 export {
   newRunId,
   newWaitpointId,
@@ -210,6 +212,8 @@ export type {
   QueueDepthSample,
   ScheduleSpec,
   ScheduleState,
+  ScheduleKick,
+  ScheduleChanges,
   ParentRef,
   LogLine,
   WaitpointRow,
@@ -231,6 +235,10 @@ export {
   SCHEDULE_LIST_LIMIT_MAX,
   compareCursor as compareScheduleCursor,
   nextScheduleTick,
+  validateRecurrence,
+  validateScheduleIds,
+  SCHEDULE_ID_MAX,
+  scheduleDirNextRun,
   scheduleDirStatement,
   type ScheduleDirCursor,
   type ScheduleDirEntry,

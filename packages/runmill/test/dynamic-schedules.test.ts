@@ -8,11 +8,11 @@
  */
 import { env, SELF } from "cloudflare:test";
 import { afterEach, describe, expect, it } from "vitest";
-import { scheduleDOName, type ScheduleState } from "@runmill/engine";
 import { createClient } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
-import { runs, schedules, type DynamicSchedule } from "../src/index";
+import { EngineError, MAX_INLINE_BYTES, PayloadTooLargeError, scheduleDOName, type ScheduleState } from "@runmill/engine";
+import { runs, ScheduleNotFoundError, schedules, type DynamicSchedule } from "../src/index";
 import {
   appControl,
   appEcho,
@@ -308,6 +308,10 @@ describe("pause and resume", () => {
     const [run] = await until(() => seenFor(`${name}-p`), (s) => s.length === 1, "the tick after resume");
     expect(run!.schedule?.scheduledAt.getTime()).toBe(resumed!.nextRunAt!.getTime());
     expect(await schedules.pause(schedEcho, { id: "missing", env: vars })).toBeUndefined();
+    // The detail names the tick by when it was scheduled for.
+    const after = await schedules.get(schedEcho, { id: "p", env: vars });
+    expect(after!.lastScheduledAt!.getTime()).toBe(run!.schedule!.scheduledAt.getTime());
+    expect(after).not.toHaveProperty("lastRunAt");
   });
 
   it("creates a schedule paused when active is false", async () => {
@@ -431,8 +435,48 @@ describe("the interval floor", () => {
     await expect(
       schedules.create(schedEcho, { id: "fast", every: "30s", payload: { userId: "f" }, env: vars })
     ).rejects.toThrow(/at least 60000 ms/);
-    // Cron is minute-granular and not checked.
     await schedules.create(schedEcho, { id: "cron", cron: "* * * * *", payload: { userId: "f" }, env: vars });
+  });
+
+  it("holds a cron to the same floor: a seconds field may not fire more than once a minute", async () => {
+    const { vars } = freshVars();
+    const create = (id: string, cron: string) =>
+      schedules.create(schedEcho, { id, cron, payload: { userId: "f" }, env: vars });
+    for (const cron of ["* * * * * *", "*/30 * * * * *", "0,1 * * * * *"]) {
+      const err = await create("secs", cron).catch((e: unknown) => e);
+      expect(err, cron).toBeInstanceOf(EngineError);
+      expect((err as Error).message, cron).toMatch(/closer than the 60000 ms floor/);
+    }
+    expect(await schedules.get(schedEcho, { id: "secs", env: vars })).toBeUndefined();
+    // One second of each minute is a minute apart.
+    expect((await create("one-a-minute", "30 * * * * *")).cron).toBe("30 * * * * *");
+  });
+
+  it("holds a cron to a floor the instance raised or lowered", async () => {
+    const { vars } = freshVars();
+    const create = (id: string, cron: string) =>
+      schedules.create(schedEcho, { id, cron, payload: { userId: "f" }, env: vars });
+    configureSdk({ scheduleMinIntervalMs: 5 * 60_000 });
+    await expect(create("two", "*/2 * * * *")).rejects.toThrow(/fires 120000 ms apart/);
+    await expect(create("twice", "0,1 9 * * *")).rejects.toThrow(/fires 60000 ms apart/);
+    await create("five", "*/5 * * * *");
+    configureSdk({ scheduleMinIntervalMs: 5_000 });
+    await expect(create("secs", "*/2 * * * * *")).rejects.toThrow(/fires 2000 ms apart/);
+    await expect(create("uneven", "0,10,20,30,40,43 * * * * *")).rejects.toThrow(/fires 3000 ms apart/);
+    await create("five-secs", "*/5 * * * * *");
+  });
+
+  it("leaves schedules defined in code unrestricted", async () => {
+    const { name } = freshVars();
+    const state = await scheduleObj(name, "every-second").configureSchedule({
+      env: name,
+      key: "every-second",
+      taskId: "sched-echo",
+      queue: "sched-echo",
+      cron: "* * * * * *",
+      active: true,
+    });
+    expect(state.nextTick! - Date.now()).toBeLessThanOrEqual(1_000);
   });
 
   it("follows the instance's setting", async () => {
@@ -451,6 +495,185 @@ describe("the interval floor", () => {
     expect(() => createRunmill({ tasks: [], schedules: { minInterval: "soon" as never } })).toThrow(
       /minInterval/
     );
+  });
+});
+
+describe("every, as a caller passes it back", () => {
+  it.each([
+    ["1h", "1h", 3_600_000],
+    ["90 seconds", "90s", 90_000],
+    [5_400_000, "90m", 5_400_000],
+    ["2 days", "2d", 172_800_000],
+    [61_500, "61500ms", 61_500],
+  ] as const)("%s reads back as %s", async (input, every, everyMs) => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "e", every: input, payload: { userId: "e" }, env: vars });
+    expect([created.every, created.everyMs]).toEqual([every, everyMs]);
+    const [row] = (await schedules.list({ env: vars })).schedules;
+    expect(row!.every).toBe(every);
+    // Passed back in, it is the same schedule: the next tick does not move.
+    const again = await schedules.create(schedEcho, { id: "e", every: created.every, payload: { userId: "e" }, env: vars });
+    expect(again.nextRunAt!.getTime()).toBe(created.nextRunAt!.getTime());
+  });
+
+  it("a cron schedule has none", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "c", cron: "0 9 * * *", payload: { userId: "c" }, env: vars });
+    expect(created.every).toBeUndefined();
+  });
+});
+
+describe("update", () => {
+  it("changes the fields given and keeps the rest, the next tick included", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, {
+      id: "u",
+      externalId: "owner",
+      every: "1h",
+      payload: { userId: "u" },
+      tags: ["a"],
+      concurrencyKey: "lane",
+      env: vars,
+    });
+    const tagged = await schedules.update(schedEcho, { id: "u", tags: ["b"], env: vars });
+    expect(tagged).toMatchObject({ externalId: "owner", every: "1h", tags: ["b"], concurrencyKey: "lane", payload: { userId: "u" } });
+    expect(tagged.nextRunAt!.getTime()).toBe(created.nextRunAt!.getTime());
+
+    const cleared = await schedules.update(schedEcho, { id: "u", externalId: null, concurrencyKey: null, env: vars });
+    expect(cleared.externalId).toBeUndefined();
+    expect(cleared.concurrencyKey).toBeUndefined();
+    expect((await schedules.list({ externalId: "owner", env: vars })).schedules).toEqual([]);
+
+    // A new recurrence replaces the old one, whichever kind, and restarts it.
+    const cron = await schedules.update(schedEcho, { id: "u", cron: "0 9 * * *", env: vars });
+    expect([cron.cron, cron.every]).toEqual(["0 9 * * *", undefined]);
+    const paused = await schedules.update(schedEcho, { id: "u", active: false, env: vars });
+    expect(paused.active).toBe(false);
+    expect((await schedules.update(schedEcho, { id: "u", payload: { userId: "v" }, env: vars })).active).toBe(false);
+    expect((await schedules.get(schedEcho, { id: "u", env: vars }))!.payload).toEqual({ userId: "v" });
+  });
+
+  it("two updates of different fields at once both land", async () => {
+    const { vars } = freshVars();
+    await schedules.create(schedEcho, { id: "both", every: "1h", payload: { userId: "x" }, env: vars });
+    await Promise.all([
+      schedules.update(schedEcho, { id: "both", tags: ["t"], env: vars }),
+      schedules.update(schedEcho, { id: "both", externalId: "o", env: vars }),
+      schedules.update(schedEcho, { id: "both", payload: { userId: "y" }, env: vars }),
+    ]);
+    expect(await schedules.get(schedEcho, { id: "both", env: vars })).toMatchObject({
+      tags: ["t"],
+      externalId: "o",
+      payload: { userId: "y" },
+    });
+  });
+
+  it("throws ScheduleNotFoundError for a schedule that does not exist, and checks what it is given", async () => {
+    const { vars } = freshVars();
+    await expect(schedules.update(schedEcho, { id: "nope", every: "1h", env: vars })).rejects.toBeInstanceOf(
+      ScheduleNotFoundError
+    );
+    await schedules.create(schedStrict, { id: "s", every: "1h", payload: { userId: "ok" }, env: vars });
+    for (const changes of [
+      { every: "1s" },
+      { cron: "0 9 * * *", every: "1h" },
+      { timezone: "Mars/Base" },
+      { externalId: "" },
+      { tags: [""] },
+    ]) {
+      const err = await schedules.update(schedStrict, { id: "s", ...changes, env: vars }).catch((e: unknown) => e);
+      expect(err, JSON.stringify(changes)).toBeInstanceOf(EngineError);
+    }
+    await expect(
+      schedules.update(schedStrict, { id: "s", payload: { userId: "" }, env: vars })
+    ).rejects.toThrow(/invalid payload/i);
+  });
+});
+
+describe("ids", () => {
+  const make = (id: string, externalId?: string) =>
+    schedules.create(schedEcho, { id, externalId, every: "1h", payload: { userId: "x" }, env: freshVars().vars });
+
+  it.each([
+    ["an id with ::", "a::b", undefined, /must not contain "::"/],
+    ["an id with a control character", "a\u0007b", undefined, /control characters/],
+    ["an id with a newline", "a\nb", undefined, /control characters/],
+    ["an id longer than 256 characters", "x".repeat(257), undefined, /at most 256 characters \(got 257\)/],
+    ["an empty externalId", "ok", "", /externalId must be a non-empty string/],
+    ["an externalId longer than 256 characters", "ok", "u".repeat(257), /externalId must be at most 256/],
+  ])("refuses %s with an EngineError, storing nothing", async (_what, id, externalId, message) => {
+    const err = await make(id, externalId).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(EngineError);
+    expect((err as Error).message).toMatch(message);
+  });
+
+  it("takes 256 characters, astral ones counted once, and a lone colon", async () => {
+    expect((await make("x".repeat(256), "u".repeat(256))).id).toHaveLength(256);
+    const astral = "\u{1F600}".repeat(256);
+    expect((await make(astral)).id).toBe(astral);
+    expect((await make("a:b")).id).toBe("a:b");
+  });
+
+  it("answers 400 over HTTP", async () => {
+    const res = await SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${encodeURIComponent("a::b")}`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ every: "1h", payload: { userId: "x" } }),
+    });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { error: string }).error).toMatch(/::/);
+  });
+});
+
+describe("recurrence validation", () => {
+  const bad = [
+    { what: "a cron that does not parse", cron: "61 * * * *", error: /invalid cron "61 \* \* \* \*"/ },
+    { what: "a cron with too few fields", cron: "* * * *", error: /invalid cron/ },
+    { what: "an unknown time zone", cron: "0 9 * * *", timezone: "Mars/Base", error: /unknown time zone "Mars\/Base"/ },
+    { what: "a cron that never fires", cron: "0 0 30 2 *", error: /never fires/ },
+  ];
+
+  it.each(bad)("refuses $what with an EngineError, before storing anything, active or paused", async (c) => {
+    const { vars } = freshVars();
+    for (const active of [undefined, false]) {
+      const err = await schedules
+        .create(schedEcho, { id: "bad", cron: c.cron, timezone: c.timezone, payload: { userId: "b" }, active, env: vars })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(EngineError);
+      expect((err as Error).message).toMatch(c.error);
+    }
+    expect(await schedules.get(schedEcho, { id: "bad", env: vars })).toBeUndefined();
+  });
+
+  it("an interval with a time zone it does not know is refused too", async () => {
+    const { vars } = freshVars();
+    await expect(
+      schedules.create(schedEcho, { id: "tz", every: "1h", timezone: "Nowhere/Land", payload: { userId: "b" }, env: vars })
+    ).rejects.toThrow(/unknown time zone/);
+  });
+
+  it("the schedule object refuses the same, whatever the caller checked", async () => {
+    const { name } = freshVars();
+    const obj = scheduleObj(name, "sched-echo::direct");
+    for (const args of [
+      { cron: "61 * * * *" },
+      { cron: "0 9 * * *", timezone: "Mars/Base" },
+      { cron: "0 0 30 2 *" },
+      { cron: "0 9 * * *", active: false, timezone: "Mars/Base" },
+    ]) {
+      await expect(
+        obj.configureSchedule({
+          env: name,
+          key: "sched-echo::direct",
+          taskId: "sched-echo",
+          queue: "sched-echo",
+          id: "direct",
+          payloadJson: JSON.stringify({ json: { userId: "d" } }),
+          ...args,
+        })
+      ).rejects.toThrow(/invalid cron|unknown time zone|never fires/);
+    }
+    expect((await obj.scheduleState()).taskId).toBeUndefined();
   });
 });
 
@@ -509,28 +732,114 @@ describe("HTTP routes and the client", () => {
     expect(unauth.status).toBe(401);
   });
 
+  it("lists one kind on its own, and never ends with an empty page", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const owner = `kind-${crypto.randomUUID().slice(0, 6)}`;
+    await schedules.create(schedEcho, { id: `${owner}-1`, externalId: owner, every: "1h", payload: { userId: owner }, env: vars });
+    const c = client(owner);
+
+    const code = await c.schedules.list({ kind: "code", limit: 500 });
+    expect(code.schedules.length).toBeGreaterThan(0);
+    expect(new Set(code.schedules.map((s) => s.kind))).toEqual(new Set(["code"]));
+    expect(code.cursor).toBeUndefined();
+
+    const dynamic = [];
+    let cursor: string | undefined;
+    do {
+      const page = await c.schedules.list({ kind: "dynamic", limit: 2, cursor });
+      dynamic.push(...page.schedules);
+      cursor = page.cursor;
+    } while (cursor);
+    expect(new Set(dynamic.map((s) => s.kind))).toEqual(new Set(["dynamic"]));
+    expect(dynamic.map((s) => s.id)).toContain(`${owner}-1`);
+
+    // One code-defined schedule fills a page of one exactly. No dynamic
+    // schedule belongs to that task, so there is no next page to point at.
+    const heartbeat = await c.schedules.list({ task: "heartbeat", limit: 1 });
+    expect(heartbeat.schedules.map((s) => s.id)).toEqual(["heartbeat"]);
+    expect(heartbeat.cursor).toBeUndefined();
+    // With dynamic schedules after it, the page points at them.
+    const echo = await c.schedules.list({ task: "sched-echo", limit: 1 });
+    expect(echo.schedules[0]!.kind).toBe("dynamic");
+
+    const bad = await SELF.fetch("https://app/admin/runmill/api/schedules?kind=other", {
+      headers: { Authorization: "Bearer rm_test_key" },
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it("works out a listed schedule's next run as its object holds it", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "n1", every: "1h", payload: { userId: "n1" }, env: vars });
+    const [row] = (await schedules.list({ env: vars })).schedules;
+    expect(row!.nextRunAt!.getTime()).toBe(created.nextRunAt!.getTime());
+  });
+
   it("creates, reads, pauses, resumes and deletes one dynamic schedule", async () => {
     const id = `http-${crypto.randomUUID().slice(0, 6)}`;
     const c = client(id);
     const at = new Date("2026-01-02T03:04:05Z");
-    const created = await c.schedules.create("sched-echo", id, {
+    const created = await c.schedules.create("sched-echo", {
+      id,
       externalId: "http-owner",
       every: "2h",
       payload: { userId: id, at },
       tags: ["http"],
       concurrencyKey: "http-owner",
     });
-    expect(created).toMatchObject({ kind: "dynamic", id, taskId: "sched-echo", active: true, everyMs: 7_200_000 });
+    expect(created).toMatchObject({ kind: "dynamic", id, taskId: "sched-echo", active: true, every: "2h", everyMs: 7_200_000 });
     expect(created.payload).toEqual({ userId: id, at });
     expect((created.payload as { at: Date }).at).toBeInstanceOf(Date);
 
-    expect(await c.schedules.get("sched-echo", id)).toMatchObject({ id, tags: ["http"], concurrencyKey: "http-owner" });
-    expect((await c.schedules.pause("sched-echo", id))?.active).toBe(false);
-    expect((await c.schedules.resume("sched-echo", id))?.active).toBe(true);
-    expect(await c.schedules.delete("sched-echo", id)).toBe(true);
-    expect(await c.schedules.get("sched-echo", id)).toBeUndefined();
-    expect(await c.schedules.delete("sched-echo", id)).toBe(false);
-    expect(await c.schedules.pause("sched-echo", id)).toBeUndefined();
+    expect(await c.schedules.get("sched-echo", { id })).toMatchObject({ id, tags: ["http"], concurrencyKey: "http-owner" });
+    expect((await c.schedules.pause("sched-echo", { id }))?.active).toBe(false);
+    expect((await c.schedules.resume("sched-echo", { id }))?.active).toBe(true);
+    // An update changes what it names and keeps the rest.
+    const updated = await c.schedules.update("sched-echo", { id, externalId: null, tags: ["patched"] });
+    expect(updated).toMatchObject({ id, tags: ["patched"], every: "2h", concurrencyKey: "http-owner" });
+    expect(updated.externalId).toBeUndefined();
+    expect(updated.payload).toEqual({ userId: id, at });
+    expect(await c.schedules.delete("sched-echo", { id })).toBe(true);
+    expect(await c.schedules.get("sched-echo", { id })).toBeUndefined();
+    expect(await c.schedules.delete("sched-echo", { id })).toBe(false);
+    expect(await c.schedules.pause("sched-echo", { id })).toBeUndefined();
+    await expect(c.schedules.update("sched-echo", { id, every: "3h" })).rejects.toMatchObject({ status: 404 });
+
+    // A missing schedule's DELETE answers 404 in the shape every other 404 has.
+    const del = await SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${id}`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer rm_test_key" },
+    });
+    expect(del.status).toBe(404);
+    expect(await del.json()).toEqual({ error: `unknown schedule "${id}" of task "sched-echo"` });
+  });
+
+  it("PATCH changes the fields its body names, clears with null, and checks them as PUT does", async () => {
+    const id = `patch-${crypto.randomUUID().slice(0, 6)}`;
+    const patch = (body: unknown) =>
+      SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${id}`, {
+        method: "PATCH",
+        headers: { Authorization: "Bearer rm_test_key" },
+        body: JSON.stringify(body),
+      });
+    expect((await patch({ every: "2h" })).status).toBe(404);
+    await client(id).schedules.create("sched-echo", {
+      id,
+      externalId: "o",
+      cron: "0 9 * * *",
+      timezone: "Europe/London",
+      payload: { userId: id },
+    });
+    const res = await patch({ timezone: null, payload: { userId: `${id}-2` } });
+    expect(res.status).toBe(200);
+    const { schedule } = (await res.json()) as { schedule: Record<string, unknown> };
+    expect(schedule).toMatchObject({ cron: "0 9 * * *", externalId: "o", payload: { userId: `${id}-2` } });
+    expect(schedule.timezone).toBeUndefined();
+    for (const body of [{ every: "1s" }, { cron: "0 9 * * *", every: "1h" }, { timezone: "Mars/Base" }, { cron: null }, { payload: { userId: "" } }]) {
+      // sched-echo has no schema, so an empty userId is a valid payload there.
+      if ("payload" in body) continue;
+      expect((await patch(body)).status, JSON.stringify(body)).toBe(400);
+    }
   });
 
   it("kicks a dynamic schedule by the key its row carries, answering in the route's old shape", async () => {
@@ -552,20 +861,71 @@ describe("HTTP routes and the client", () => {
 
   it("answers 400 for a bad schedule and 404 for an unknown task", async () => {
     const c = client("bad");
-    await expect(c.schedules.create("sched-echo", "fast", { every: "1s", payload: { userId: "x" } })).rejects.toMatchObject({
+    await expect(c.schedules.create("sched-echo", { id: "fast", every: "1s", payload: { userId: "x" } })).rejects.toMatchObject({
       status: 400,
     });
     await expect(
-      c.schedules.create("sched-strict", "bad", { every: "1h", payload: { userId: "" } })
+      c.schedules.create("sched-strict", { id: "bad", every: "1h", payload: { userId: "" } })
     ).rejects.toMatchObject({ status: 400 });
-    await expect(c.schedules.create("no-such-task", "x", { every: "1h", payload: {} })).rejects.toMatchObject({
+    await expect(c.schedules.create("no-such-task", { id: "x", every: "1h", payload: {} })).rejects.toMatchObject({
       status: 404,
     });
     const res = await SELF.fetch("https://app/admin/runmill/api/schedules/sched-echo/x", {
       method: "PUT",
       headers: { Authorization: "Bearer rm_test_key" },
-      body: JSON.stringify({ every: 5, payload: {} }),
+      body: JSON.stringify({ every: true, payload: {} }),
     });
     expect(res.status).toBe(400);
+  });
+
+  it("answers 400 with the reason for a recurrence it cannot run, and for a body that is not an object", async () => {
+    const put = (body: string) =>
+      SELF.fetch("https://app/admin/runmill/api/schedules/sched-echo/x", {
+        method: "PUT",
+        headers: { Authorization: "Bearer rm_test_key" },
+        body,
+      });
+    for (const [body, error] of [
+      [{ cron: "61 * * * *", payload: { userId: "x" } }, /invalid cron/],
+      [{ cron: "0 9 * * *", timezone: "Mars/Base", payload: { userId: "x" } }, /unknown time zone/],
+      [{ cron: "0 0 30 2 *", payload: { userId: "x" } }, /never fires/],
+      [{ cron: "* * * * * *", payload: { userId: "x" } }, /floor/],
+      [{ cron: "61 * * * *", active: false, payload: { userId: "x" } }, /invalid cron/],
+    ] as const) {
+      const res = await put(JSON.stringify(body));
+      expect(res.status, JSON.stringify(body)).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(error);
+    }
+    for (const body of ["null", "[]", "3"]) {
+      const res = await put(body);
+      expect(res.status, body).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toMatch(/JSON object/);
+    }
+  });
+
+  it("answers 413 for a payload larger than a trigger may carry, for a schedule and a trigger alike", async () => {
+    // This deployment has no R2 binding for payloads, so the limit is the
+    // inline one.
+    const userId = "x".repeat(MAX_INLINE_BYTES);
+    const id = `big-${crypto.randomUUID().slice(0, 6)}`;
+    const res = await SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${id}`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ every: "1h", payload: { userId } }),
+    });
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as { error: string }).error).toMatch(/exceeds the 1048576 byte limit/);
+    const vars = env as unknown as Record<string, unknown>;
+    expect(await schedules.get(schedEcho, { id, env: vars })).toBeUndefined();
+    await expect(
+      schedules.create(schedEcho, { id, every: "1h", payload: { userId }, env: vars })
+    ).rejects.toBeInstanceOf(PayloadTooLargeError);
+
+    const trigger = await SELF.fetch("https://app/admin/runmill/api/tasks/send-receipt/trigger", {
+      method: "POST",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ payload: { orderId: "o", to: userId } }),
+    });
+    expect(trigger.status).toBe(413);
   });
 });

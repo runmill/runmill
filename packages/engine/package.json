@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "croner": "^10.0.1",
+    "croner": "11.0.1",
     "superjson": "^2.2.2"
   },
   "devDependencies": {

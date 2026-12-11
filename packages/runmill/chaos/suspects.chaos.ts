@@ -368,10 +368,11 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
       },
       drainMs: 60_000,
     }),
-    // Reached, and faulted: each of the three is made several times an
-    // episode (about 15 registrations, 15 notifies and 5 kicks), so at rate
-    // 0.6 over three seeds a method that is reached and never faulted is a
-    // filter that stopped matching, not bad luck (0.4^15 for the kicks).
+    // Reached, and faulted: each of the three is made several times over
+    // the three seeds (about 9 registrations, which a schedule makes only
+    // when its hub lease needs renewing, 45 notifies and 19 kicks), so at
+    // rate 0.6 a method that is reached and never faulted is a filter that
+    // stopped matching, not bad luck (0.4^9 for the registrations).
     ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"],
     ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
   });
@@ -406,7 +407,11 @@ describe("dynamic schedule directories under fault", () => {
       weights,
       drainMs: 30_000,
     }),
-    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove"],
+    // A directory must also have turned a write away (`applied: false`):
+    // the retry of one whose answer was lost, or one overtaken by a newer
+    // version. Faults that never produce a stale write leave the version
+    // check unexercised however many writes they break.
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove", "schedshard.scheduleDirPut:refused"],
     ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut"]);
   });
 });

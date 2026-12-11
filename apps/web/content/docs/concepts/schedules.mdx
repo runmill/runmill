@@ -38,6 +38,26 @@ Each tick receives `{ scheduledAt }`. The value is a `Date` for the intended
 tick time, which can be earlier than the actual start when the schedule wakes
 late. The same tick, and the one before it, are on [`ctx.schedule`](#the-tick-in-ctxschedule).
 
+## Daylight saving time
+
+A cron schedule with a `timezone` follows that zone's wall clock, so it moves
+with daylight saving time. Around a change:
+
+- An expression that fires more often than hourly, such as `*/15 * * * *`,
+  keeps its spacing in real time. It fires through both occurrences of a
+  repeated hour, and straight across a missing one.
+- An hourly expression such as `0 * * * *` fires every real hour, including
+  both occurrences of a repeated hour.
+- An expression for one time of day fires once on the day of the change. If
+  that time happens twice, it fires the first time. If it does not exist that
+  day, such as `30 2 * * *` in `America/New_York` in March, it fires when the
+  missing hour ends (03:00 local).
+
+The next tick is always after the moment it is worked out from, so a schedule
+created, updated or resumed inside a repeated hour never fires at once for an
+earlier tick, and a listing shows the same next run as the schedule fires.
+A schedule without a `timezone` runs in UTC, which has no daylight saving.
+
 ## Environment gating with `enabled`
 
 Schedules run in every environment by default because the default `enabled`
@@ -88,9 +108,11 @@ export default {
 ## Missed ticks
 
 If a schedule's Durable Object wakes with several overdue ticks, Runmill
-enqueues only the latest tick. It marks the older ticks as missed. Each tick
-uses a deterministic idempotency key, so two alarms for the same tick cannot
-create duplicate runs.
+enqueues only the latest tick. It marks the older ticks as missed, however
+many there are: a schedule woken days late fires one run. Each tick uses a
+deterministic idempotency key, so two alarms for the same tick cannot create
+duplicate runs. The missed count is exact, except for a cron more than 1,000
+ticks behind, whose count past those is worked out from their spacing.
 
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator
@@ -117,9 +139,11 @@ import { schedules, task } from "runmill";
 export const weeklyReport = task({
   id: "weekly-report",
   run: async (payload: { userId: string }, ctx) => {
-    // The tick this run is for, and the one before it that fired.
+    // The tick this run is for, and the one before it that fired. A run
+    // triggered by hand rather than by a schedule has no ctx.schedule.
+    const until = ctx.schedule?.scheduledAt ?? new Date();
     const since = ctx.schedule?.lastScheduledAt ?? new Date(0);
-    return buildReport(payload.userId, since, ctx.schedule!.scheduledAt);
+    return buildReport(payload.userId, since, until);
   },
 });
 
@@ -146,9 +170,16 @@ await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 ### Keys and owners
 
 `id` is the schedule's key. It is unique within its task and environment, not
-across tasks: the same `id` on two tasks names two schedules. Creating with an
+across tasks: the same `id` on two tasks names two schedules. It is at most
+256 characters, with no `::` and no control characters; `externalId` is at
+most 256 characters. Either one out of bounds throws an `EngineError`, and
+`PUT /api/schedules/:task/:id` answers 400. Creating with an
 `id` that exists updates that schedule instead of adding another. `get`,
-`pause`, `resume` and `delete` take the task and `{ id }`.
+`pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
+on an `id` that does not exist stores nothing. A deleted schedule's object
+keeps a few rows for seven days, while the listings may still remember the
+deletion, and then clears its storage; a create with the same `id` at any
+point works.
 
 `externalId` is an optional owner label, such as a user or org id. It is not
 unique: many schedules can share one, and `list({ externalId })` returns them.
@@ -163,6 +194,14 @@ something different. Schedules created under the old name keep working under
 
 ### Create and update
 
+`update` changes the fields it is given and keeps the rest; `null` clears
+`externalId`, `timezone` or `concurrencyKey`, and it throws
+`ScheduleNotFoundError` when there is no such schedule:
+
+```ts
+await schedules.update(weeklyReport, { id: `weekly:${userId}`, every: "2w" });
+```
+
 `create` replaces everything about the schedule with what the call passes:
 the recurrence, the payload, `externalId`, `tags` and `concurrencyKey`. The
 one exception is whether it is paused. Left unset, `active` keeps an existing
@@ -171,14 +210,45 @@ schedule as it was, so updating a paused schedule does not resume it. Pass
 schedule creates it paused. `create` returns the schedule as `get` would,
 with its payload.
 
-Pass exactly one of `cron` or `every`. `every` must be at least the
-instance's floor, one minute unless `createRunmill({ schedules: { minInterval } })`
-sets another; it cannot be set below one second. Cron expressions are
-minute-granular already. Schedules defined in code are not held to the floor.
+Creating again with the same `cron` or `every` and the same `timezone` keeps
+the schedule's next tick, whatever else the call changes, so an app can call
+`create` on every boot or login without delaying the schedule. Three things
+restart the recurrence from the moment of the call: a different `cron` or
+`every`, a different `timezone`, and a `create` with `active: true` that
+resumes a paused schedule (as `resume` does). An interval then counts from
+that moment, and a cron fires at its next match after it.
+
+Pass exactly one of `cron` or `every`. Both are held to the instance's floor,
+one minute unless `createRunmill({ schedules: { minInterval } })` sets
+another; it cannot be set below one second. `every` must be at least the
+floor. A cron expression may not fire two runs closer together than the
+floor: Runmill accepts five-field expressions, which fire at most once a
+minute, and six- or seven-field ones whose seconds field matches one second
+of the minute (`30 * * * * *`), and refuses one such as `* * * * * *` that
+would fire every second. Under a floor other than one minute, Runmill checks
+the gaps between the expression's next 100 runs. Schedules defined in code are
+not held to the floor.
+
+The recurrence and the `timezone` are checked before anything is stored,
+paused or not: a cron that does not parse, one that never fires (such as
+`0 0 30 2 *`) and a time zone the runtime does not know each throw an
+`EngineError` that says which, and `PUT /api/schedules/:task/:id` answers 400
+with the same message.
 
 The payload is validated against the task's schema once, when the schedule is
 created, the way a trigger validates its payload. Each tick enqueues the
-stored payload as it is, rather than `{ scheduledAt }`.
+stored payload as it is, rather than `{ scheduledAt }`. A task served by an
+[app](/docs/guides/apps) has no schema in the Worker, so its schedules store
+the payload unchecked, and a payload the task cannot use fails each run
+rather than the create.
+
+A schedule's payload has the size limit a trigger payload has. Without
+[`payloads.spillTo`](/docs/guides/large-payloads) it may be at most 1 MiB
+serialized; a larger one throws `PayloadTooLargeError` (an `EngineError`) and
+`PUT /api/schedules/:task/:id` answers 413. With it, a payload above the
+threshold is kept in R2 for as long as the schedule holds it, and each tick's
+run stores its own copy, so changing or deleting the schedule never takes a
+run's payload with it.
 
 `tags` and `concurrencyKey` are applied to every run the schedule creates,
 with the same limits a trigger has. Pass the owner's id as `concurrencyKey`
@@ -201,9 +271,14 @@ await schedules.list({ task: weeklyReport, limit: 200 });  // one task
 await schedules.list({ cursor });                          // everything, next page
 ```
 
-Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `everyMs`,
-`timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not carry the
-payload; `get` returns it. `limit` defaults to 100 and is at most 500.
+Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `every` (with
+`everyMs`), `timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not
+carry the payload; `get` returns it, with `lastScheduledAt`, the time the last
+tick that fired was scheduled for. `limit` defaults to 100 and is at most 500.
+
+A dynamic schedule created before the listings existed reaches them the
+first time it wakes: at its next tick, or when it is read, changed, paused or
+resumed. Until then `get` finds it and `list` does not.
 
 Each owner has a directory of its own, so listing one owner's schedules reads
 one object however many schedules the environment has. Listing everything,

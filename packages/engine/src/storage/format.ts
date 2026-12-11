@@ -4,7 +4,7 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 30;
+export const ENGINE_FORMAT_VERSION = 31;
 
 /**
  * Run behavior version stored when a run is created. Only one value has ever
@@ -81,6 +81,7 @@ export const MIGRATIONS: Migration[] = [
   { to: 28, describe: "the dispatch lease a queue item is executing under", up: () => {} },
   { to: 29, describe: "dynamic schedule directories and the schedule tick on queue items", up: () => {} },
   { to: 30, describe: "a record per queue lane, kept by triggers, for admission", up: () => {} },
+  { to: 31, describe: "an indexed deadline on the alert hub's schedule registry", up: () => {} },
 ];
 
 /**

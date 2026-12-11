@@ -212,6 +212,18 @@ interface LastRunInfo {
   at?: number;
 }
 
+/** One row's last run. Undefined when the lookup failed, so one row cannot blank the column. */
+async function lastRunOf(s: ScheduleInfo): Promise<LastRunInfo | undefined> {
+  if (s.kind === "dynamic") {
+    const detail = await api.schedules.get(s.taskId ?? "", s.id).catch(() => undefined);
+    return detail === undefined ? undefined : { at: detail.lastScheduledAt };
+  }
+  const runs = await api.runs
+    .list({ scheduleKey: s.key, since: LAST_RUN_WINDOW, limit: 1 })
+    .catch(() => undefined);
+  return runs === undefined ? undefined : { run: runs[0] };
+}
+
 function LastRun({
   schedule,
   info,
@@ -869,7 +881,7 @@ function ScheduleSheet({
               />
             </Field>
             <Field label="Last run">
-              <Time at={detail.lastRunAt} empty="has not fired yet" />
+              <Time at={detail.lastScheduledAt} empty="has not fired yet" />
             </Field>
             <Field label="Concurrency key">
               {detail.concurrencyKey === undefined ? (
@@ -998,10 +1010,23 @@ export function SchedulesPage() {
     schedulesState.data?.requestKey === requestKey ? schedulesState.data : undefined;
 
   const [changes, setChanges] = useState<Map<string, RowChange>>(() => new Map());
+  // A dynamic row's last run read again after an action on it, with when.
+  const [lastRunAfter, setLastRunAfter] = useState<Map<string, { at: number; info: LastRunInfo }>>(
+    () => new Map()
+  );
   const recordChange = (key: string, change: RowChange) => {
     setChanges((prev) => new Map(prev).set(key, change));
-    // A kick may have fired a tick, so the last run column reads again.
-    lastRunsState.refresh();
+    // A kick may have fired a tick, so that row's last run reads again.
+    const row = current?.page.schedules.find((s) => s.key === key);
+    if (row === undefined || change.deleted) return;
+    if (row.kind === "code") {
+      codeLastRuns.refresh();
+      return;
+    }
+    const at = Date.now();
+    void lastRunOf(row).then((info) => {
+      if (info !== undefined) setLastRunAfter((prev) => new Map(prev).set(key, { at, info }));
+    });
   };
 
   const rows = useMemo(() => {
@@ -1015,34 +1040,42 @@ export function SchedulesPage() {
     return out;
   }, [current, changes]);
 
-  // The lookup fans out over the page's rows, so their joined identities are
+  // The lookups fan out over the page's rows, so their joined identities are
   // the cache key rather than the array identity a fresh poll always replaces.
+  // A code-defined schedule's last run is one small run index read, polled
+  // with the list. A dynamic schedule's is its last tick, which only its
+  // object knows and whose read carries the whole payload, so it is read once
+  // per page and again for a row after an action on it, never on a timer.
   const pageRows = current?.page.schedules ?? [];
-  const lookupKey = JSON.stringify(pageRows.map((s) => [s.kind, s.key, s.taskId, s.id]));
-  const lastRunsState = usePoll(
-    async () => {
-      const entries = await Promise.all(
-        pageRows.map(async (s): Promise<readonly [string, LastRunInfo | undefined]> => {
-          // One schedule's lookup failing must not blank the whole column.
-          if (s.kind === "dynamic") {
-            const detail = await api.schedules.get(s.taskId ?? "", s.id).catch(() => undefined);
-            return [s.key, detail === undefined ? undefined : { at: detail.lastRunAt }];
-          }
-          const runs = await api.runs
-            .list({ scheduleKey: s.key, since: LAST_RUN_WINDOW, limit: 1 })
-            .catch(() => undefined);
-          return [s.key, runs === undefined ? undefined : { run: runs[0] }];
-        })
-      );
-      return new Map(entries);
-    },
-    [lookupKey],
+  const codeRows = pageRows.filter((s) => s.kind === "code");
+  const dynamicRows = pageRows.filter((s) => s.kind === "dynamic");
+  const lookupAll = (rows: ScheduleInfo[]) => async () => ({
+    at: Date.now(),
+    byKey: new Map(await Promise.all(rows.map(async (s) => [s.key, await lastRunOf(s)] as const))),
+  });
+  const codeLastRuns = usePoll(
+    lookupAll(codeRows),
+    [JSON.stringify(codeRows.map((s) => s.key))],
     30_000
   );
+  const dynamicLastRuns = usePoll(
+    lookupAll(dynamicRows),
+    [JSON.stringify(dynamicRows.map((s) => [s.key, s.taskId, s.id]))],
+    null
+  );
+  const lastRunOfRow = (key: string) => {
+    if (codeLastRuns.data?.byKey.has(key)) return codeLastRuns.data.byKey.get(key);
+    const after = lastRunAfter.get(key);
+    const loaded = dynamicLastRuns.data;
+    // Whichever was read last.
+    if (after !== undefined && (loaded === undefined || after.at >= loaded.at)) return after.info;
+    return loaded?.byKey.get(key);
+  };
 
   const refreshAll = () => {
     schedulesState.refresh();
-    lastRunsState.refresh();
+    codeLastRuns.refresh();
+    dynamicLastRuns.refresh();
   };
 
   const setTask = (next: string) => void setFilters({ task: next === ANY ? null : next });
@@ -1086,7 +1119,7 @@ export function SchedulesPage() {
 
   const rowProps = (schedule: ScheduleInfo) => ({
     schedule,
-    lastRun: lastRunsState.data?.get(schedule.key),
+    lastRun: lastRunOfRow(schedule.key),
     onChange: recordChange,
     onOpen: openSheet,
     onDelete: askDelete,

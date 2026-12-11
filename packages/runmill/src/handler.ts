@@ -11,7 +11,9 @@ import {
   poolDOName,
   isBatchId,
   isBulkId,
+  formatDuration,
   isFormatRefusal,
+  isPayloadTooLarge,
   isMetricsRange,
   isRunId,
   parseDuration,
@@ -75,7 +77,12 @@ import { queues } from "./queues";
 import { runs } from "./runs";
 import { waitpoints } from "./waitpoints";
 import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
-import { schedules, type DynamicSchedule, type DynamicScheduleDetail } from "./dynamic-schedules";
+import {
+  ScheduleNotFoundError,
+  schedules,
+  type DynamicSchedule,
+  type DynamicScheduleDetail,
+} from "./dynamic-schedules";
 import {
   EngineQueueUnknownError,
   parseTaskPayload,
@@ -256,6 +263,7 @@ async function codeScheduleRow(
       handle.scheduleDef.every !== undefined ? parseDuration(handle.scheduleDef.every) : undefined,
     timezone: handle.scheduleDef.timezone,
   };
+  const every = (ms: number | undefined) => (ms === undefined ? undefined : formatDuration(ms));
   try {
     const stub = ns.get(ns.idFromName(scheduleDOName(envName, handle.id))) as unknown as {
       scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
@@ -266,6 +274,7 @@ async function codeScheduleRow(
       active: state.active,
       nextTick: state.nextTick,
       nextRunAt: state.nextTick,
+      every: every(state.everyMs ?? base.everyMs),
       everyMs: state.everyMs ?? base.everyMs,
     };
   } catch (err) {
@@ -274,7 +283,7 @@ async function codeScheduleRow(
     // looks merely empty.
     if (isFormatRefusal(err)) throw err;
     // A schedule is inactive until this environment reconciles it.
-    return { ...base, active: false };
+    return { ...base, every: every(base.everyMs), active: false };
   }
 }
 
@@ -290,6 +299,7 @@ function dynamicScheduleRow(row: DynamicSchedule): Record<string, unknown> {
     taskId: row.taskId,
     externalId: row.externalId,
     cron: row.cron,
+    every: row.every,
     everyMs: row.everyMs,
     timezone: row.timezone,
     active: row.active,
@@ -308,7 +318,7 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
     payloadSuperjson: superjson.stringify(schedule.payload),
     tags: schedule.tags,
     concurrencyKey: schedule.concurrencyKey,
-    lastRunAt: schedule.lastRunAt?.getTime(),
+    lastScheduledAt: schedule.lastScheduledAt?.getTime(),
   };
 }
 
@@ -508,6 +518,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         }
         if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
         if (err instanceof ReservedIdempotencyKeyError) return json({ error: err.message }, 400);
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         throw err;
       }
     }
@@ -1439,10 +1450,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ destroy });
     }
 
-    // GET /api/schedules?task=&externalId=&limit=&cursor= lists schedules
-    // defined in code and schedules created at runtime together, one page at
-    // a time. `kind` tells them apart. Code-defined schedules come first, in
-    // id order, and then the dynamic ones in task and id order. An
+    // GET /api/schedules?task=&externalId=&kind=&limit=&cursor= lists
+    // schedules defined in code and schedules created at runtime together, one
+    // page at a time. `kind` on each row tells them apart, and `kind=code` or
+    // `kind=dynamic` asks for one of them only. Code-defined schedules come
+    // first, in id order, and then the dynamic ones in task and id order. An
     // `externalId` filter returns dynamic schedules only, because a schedule
     // defined in code has no owner. `nextTick` and `nextRunAt` are the same
     // instant; `nextTick` is the field this route always had.
@@ -1456,14 +1468,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const taskFilter = url.searchParams.get("task") ?? undefined;
       const externalId = url.searchParams.get("externalId") ?? undefined;
       if (externalId === "") return json({ error: "externalId must not be empty" }, 400);
+      const kind = url.searchParams.get("kind") ?? undefined;
+      if (kind !== undefined && kind !== "code" && kind !== "dynamic") {
+        return json({ error: `kind must be "code" or "dynamic"` }, 400);
+      }
       const cursor = url.searchParams.get("cursor") ?? undefined;
       if (cursor !== undefined && !/^[cd]\./.test(cursor)) {
         return json({ error: "cursor is not one this route returned" }, 400);
       }
+      const wantCode = kind !== "dynamic" && externalId === undefined;
+      const wantDynamic = kind !== "code";
       const rows: Array<Record<string, unknown>> = [];
       // Code-defined schedules: the deployment's own list, so they are paged
       // here by id, and each one's state is read from its object.
-      if (externalId === undefined && (cursor === undefined || cursor.startsWith("c."))) {
+      if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
         const after = cursor === undefined ? undefined : cursor.slice(2);
         const code = allRegisteredSchedules()
           .filter((h) => taskFilter === undefined || h.id === taskFilter)
@@ -1475,17 +1493,23 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
         }
       }
+      if (!wantDynamic) return json({ schedules: rows });
       const left = limit - rows.length;
-      if (left === 0) return json({ schedules: rows, cursor: "d." });
+      const dynamicCursor = cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined;
       let dynamic: Awaited<ReturnType<typeof schedules.list>>;
       try {
+        // A page the code-defined rows filled points at the dynamic ones only
+        // when there is one, so the last page is never followed by an empty one.
         dynamic = await schedules.list({
           env: vars,
           externalId,
           task: taskFilter,
-          limit: left,
-          cursor: cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined,
+          limit: left === 0 ? 1 : left,
+          cursor: dynamicCursor,
         });
+        if (left === 0) {
+          return json({ schedules: rows, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
+        }
       } catch (err) {
         if (err instanceof EngineError) return json({ error: err.message }, 400);
         throw err;
@@ -1523,36 +1547,38 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const deleted = await schedules.delete(taskId, { id, env: vars });
-      return json({ deleted }, deleted ? 200 : 404);
+      if (!deleted) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ deleted });
     }
-    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "PUT") {
+    // PUT replaces a dynamic schedule (creating it if need be); PATCH changes
+    // the fields its body names and keeps the rest, where `null` clears
+    // `externalId`, `timezone` and `concurrencyKey`, and answers 404 when
+    // there is no such schedule.
+    if (
+      (m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) &&
+      (req.method === "PUT" || req.method === "PATCH")
+    ) {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const patch = req.method === "PATCH";
       const taskId = decodeURIComponent(m[1]!);
       const id = decodeURIComponent(m[2]!);
       const task = await findTask(taskId);
       if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
-      let body: {
-        payload?: unknown;
-        /** SuperJSON payload sent by `runmill/client`. */
-        payloadSuperjson?: string;
-        externalId?: unknown;
-        cron?: unknown;
-        every?: unknown;
-        timezone?: unknown;
-        active?: unknown;
-        tags?: unknown;
-        concurrencyKey?: unknown;
-      };
+      let body: Record<string, unknown>;
       try {
         const text = await req.text();
         body = text.trim() === "" ? {} : JSON.parse(text);
       } catch {
         return json({ error: "request body is not valid JSON" }, 400);
       }
+      if (typeof body !== "object" || body === null || Array.isArray(body)) {
+        return json({ error: "request body must be a JSON object" }, 400);
+      }
+      const clearable = new Set(patch ? ["externalId", "timezone", "concurrencyKey"] : []);
       for (const key of ["externalId", "cron", "every", "timezone", "concurrencyKey"] as const) {
-        if (body[key] !== undefined && typeof body[key] !== "string") {
-          return json({ error: `${key} must be a string` }, 400);
-        }
+        if (body[key] === undefined || typeof body[key] === "string") continue;
+        if (body[key] === null && clearable.has(key)) continue;
+        return json({ error: `${key} must be a string${clearable.has(key) ? " or null" : ""}` }, 400);
       }
       if (body.active !== undefined && typeof body.active !== "boolean") {
         return json({ error: "active must be a boolean" }, 400);
@@ -1563,31 +1589,44 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       ) {
         return json({ error: "tags must be an array of strings" }, 400);
       }
+      const hasPayload = "payload" in body || body.payloadSuperjson !== undefined;
       let payload: unknown;
       try {
         payload =
-          body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
+          body.payloadSuperjson !== undefined ? superjson.parse(String(body.payloadSuperjson)) : body.payload;
       } catch {
         return json({ error: "payloadSuperjson is not valid SuperJSON" }, 400);
       }
+      const fields = {
+        externalId: body.externalId as string | undefined,
+        cron: body.cron as string | undefined,
+        every: body.every as string | undefined,
+        timezone: body.timezone as string | undefined,
+        active: body.active as boolean | undefined,
+        tags: body.tags as string[] | undefined,
+        concurrencyKey: body.concurrencyKey as string | undefined,
+        env: vars,
+      };
       try {
-        const schedule = await schedules.create(task, {
-          id,
-          payload,
-          externalId: body.externalId as string | undefined,
-          cron: body.cron as string | undefined,
-          every: body.every as string | undefined,
-          timezone: body.timezone as string | undefined,
-          active: body.active as boolean | undefined,
-          tags: body.tags as string[] | undefined,
-          concurrencyKey: body.concurrencyKey as string | undefined,
-          env: vars,
-        });
+        const schedule = patch
+          ? await schedules.update(task, {
+              id,
+              ...fields,
+              externalId: body.externalId as string | null | undefined,
+              timezone: body.timezone as string | null | undefined,
+              concurrencyKey: body.concurrencyKey as string | null | undefined,
+              ...(hasPayload ? { payload } : {}),
+            })
+          : await schedules.create(task, { id, payload, ...fields });
         return json({ schedule: dynamicScheduleDetail(schedule) });
       } catch (err) {
+        if (err instanceof ScheduleNotFoundError) {
+          return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+        }
         if (err instanceof PayloadValidationError) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         if (err instanceof EngineError) return json({ error: err.message }, 400);
         throw err;
       }

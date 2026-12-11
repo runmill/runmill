@@ -499,25 +499,32 @@ earlier completion of that id is still held.
 schedules.list(listOpts?: {
   task?: string;
   externalId?: string;
+  kind?: "code" | "dynamic";
   limit?: number;
   cursor?: string;
 }): Promise<{ schedules: ClientSchedule[]; cursor?: string }>
 
-schedules.get<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
-schedules.create<P>(taskId: string, id: string, opts: ClientScheduleCreateOptions<P>): Promise<ClientScheduleDetail<P>>
-schedules.pause<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
-schedules.resume<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
-schedules.delete(taskId: string, id: string): Promise<boolean>
+schedules.get(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.create(taskId, { id, ...opts }): Promise<ClientScheduleDetail<P>>
+schedules.update(taskId, { id, ...changes }): Promise<ClientScheduleDetail<P>>
+schedules.pause(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.resume(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.delete(taskId, { id }): Promise<boolean>
 ```
 
 The [`/api/schedules` routes](/docs/reference/http-api#get-apischedules) from
 outside the Worker. `list` pages schedules defined in code and dynamic ones
 together; pass the returned `cursor` for the next page. The others act on one
 dynamic schedule, as [`schedules`](/docs/reference/sdk/runmill#dynamic-schedules)
-does inside the Worker. `create` takes the same options as `schedules.create`
-except `every`, which is a duration string such as `"1d"`, and sends the
-payload as SuperJSON so dates and maps survive. `get`, `pause` and `resume`
-return `undefined`, and `delete` returns `false`, on a `404`. Times in
+does inside the Worker, and take the same shape: the task, then `{ id }` and
+the options. On a client created with your task module's type, `taskId` is
+one of its task ids and `P` is that task's payload; on an untyped client
+`taskId` is any string and `P` is `unknown`. `create` and `update` take the
+same options as `schedules.create` and `schedules.update` except `every`,
+which is a duration string such as `"1d"`, and send the payload as SuperJSON
+so dates and maps survive. `get`, `pause` and `resume` return `undefined`,
+and `delete` returns `false`, on a `404`; `update` throws a
+`RunmillClientError` with status 404. Times in
 `ClientSchedule` are epoch ms. Requires the admin API key.
 
 ## RunmillClientError

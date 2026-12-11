@@ -36,7 +36,9 @@ export {
 } from "./schedule";
 export {
   schedules,
+  ScheduleNotFoundError,
   type DynamicSchedule,
+  type DynamicScheduleChanges,
   type DynamicScheduleDetail,
   type DynamicScheduleOptions,
   type ScheduleRef,
@@ -125,6 +127,7 @@ export { resolveEnvInfo, type EnvInfo } from "./env";
 export {
   AbortRunError,
   EngineError,
+  PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,
   queryRuns,

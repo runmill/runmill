@@ -362,6 +362,19 @@ describe("Durable Object migration ladder", () => {
     expect(statements.some((s) => /ALTER TABLE queue_item/.test(s))).toBe(false);
   });
 
+  it("applies only v31 to storage already at v30", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(30);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 31)).toBe(31);
+    // A deadline column on the hub's schedule registry, filled in for the
+    // rows already there, and its index. Nothing else changes.
+    expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
+      "ALTER TABLE schedule_registry ADD COLUMN due_at",
+      "UPDATE schedule_registry SET due_at = next_tick",
+      "CREATE INDEX IF NOT EXISTS schedule_registry_due",
+    ]);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);

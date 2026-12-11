@@ -173,6 +173,8 @@ Errors:
 - `403`. The task's `enabled` predicate rejects this environment and `force`
   is false.
 - `404`. The task id is not in the deployment registry.
+- `413`. The payload is over 1 MiB serialized and the deployment has no
+  `payloads.spillTo`.
 
 ## POST /api/tasks/:id/batch-trigger
 
@@ -1819,6 +1821,7 @@ time. Authentication requires admin credentials.
 |---|---|
 | `task` | Only this task's schedules. |
 | `externalId` | Only the dynamic schedules with this owner label. Code-defined schedules have no owner, so none are listed. |
+| `kind` | `code` for schedules defined in code only, `dynamic` for runtime-created ones only. Anything else answers `400`. |
 | `limit` | Rows per page, 1 to 500. Default 100. |
 | `cursor` | The `cursor` of the previous page. |
 
@@ -1838,7 +1841,7 @@ Response `200`:
   "schedules": [
     {
       "kind": "dynamic", "id": "digest-user_42", "key": "send-digest::digest-user_42",
-      "taskId": "send-digest", "externalId": "user_42", "everyMs": 86400000,
+      "taskId": "send-digest", "externalId": "user_42", "every": "1d", "everyMs": 86400000,
       "active": true, "nextTick": 1756263600000, "nextRunAt": 1756263600000,
       "createdAt": 1756177200000, "updatedAt": 1756177200000
     }
@@ -1857,6 +1860,7 @@ Response `200`:
 | `taskId` | string | Task id |
 | `externalId` | string? | Owner label, dynamic only |
 | `cron` | string? | Cron expression, when cron-based |
+| `every` | string? | Interval as a duration string, such as `"1d"`, that `PUT` takes back, when interval-based |
 | `everyMs` | number? | Interval in ms, when interval-based |
 | `timezone` | string? | Timezone for cron evaluation |
 | `active` | boolean | Whether the schedule fires. A code-defined schedule this environment has not reconciled reports `false` with no `nextTick`. A paused dynamic schedule reports `false` |
@@ -1891,7 +1895,7 @@ with `nextTick` the time the schedule's alarm is set for, plus:
 | `payloadSuperjson` | string | The same payload in SuperJSON, which keeps dates, maps and sets |
 | `tags` | string[] | Tags on every run the schedule creates |
 | `concurrencyKey` | string? | Concurrency key on every run the schedule creates |
-| `lastRunAt` | number? | Epoch ms of the last tick that fired |
+| `lastScheduledAt` | number? | Epoch ms the last tick that fired was scheduled for (its run's `ctx.schedule.scheduledAt`) |
 
 An unknown schedule answers `404`.
 
@@ -1922,8 +1926,28 @@ curl -X PUT "https://example.com/admin/runmill/api/schedules/send-digest/digest-
 
 Response `200` is `{ "schedule": … }` in the shape `GET` returns. A field of
 the wrong type, a payload the task's schema rejects (with `issues`), or a
-schedule `schedules.create` refuses answers `400`. An unknown task answers
-`404`.
+schedule `schedules.create` refuses answers `400`. A payload over 1 MiB on a
+deployment without `payloads.spillTo` answers `413`. An unknown task answers
+`404`. A task served by an app has no schema here, so its payload is stored
+without validation.
+
+## PATCH /api/schedules/:task/:id
+
+Changes the fields the body names and keeps the rest, as
+[`schedules.update`](/docs/reference/sdk/runmill#schedulesupdate) does.
+Authentication requires admin credentials. The body takes the fields `PUT`
+takes, all optional; `null` clears `externalId`, `timezone` and
+`concurrencyKey`, and `cron` or `every` replaces the recurrence.
+
+```bash
+curl -X PATCH "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "every": "12h", "timezone": null }'
+```
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. The errors
+are `PUT`'s, and a schedule that does not exist answers `404`.
 
 ## POST /api/schedules/:task/:id/pause
 
@@ -1942,7 +1966,8 @@ schedule answers `404`. A schedule defined in code is paused with its
 Deletes one dynamic schedule. Authentication requires admin credentials.
 
 Response `200` is `{ "deleted": true }`. A schedule that did not exist answers
-`404` with `{ "deleted": false }`.
+`404` with `{ "error": "unknown schedule … of task …" }`, as the other
+schedule routes do.
 
 ## POST /api/schedules/:id/kick
 

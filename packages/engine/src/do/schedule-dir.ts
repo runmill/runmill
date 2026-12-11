@@ -65,8 +65,8 @@ export interface ScheduleDirRow {
   cron?: string;
   everyMs?: number;
   timezone?: string;
-  /** Next tick, worked out when the listing was read. Absent while paused. */
-  nextRunAt?: number;
+  /** When the schedule was last configured or resumed; see `scheduleDirNextRun`. */
+  anchor: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -93,19 +93,240 @@ const GONE_PRUNE_PER_WRITE = 8;
 /**
  * Next tick strictly after `from`. A cron schedule follows its expression in
  * its time zone; an interval schedule ticks at whole intervals from its anchor.
+ *
+ * Around a daylight-saving change the cron library decides what a local time
+ * that happens twice, or not at all, means (see `test/schedule-dst.test.ts`).
+ * Whatever it decides, the answer here is after `from`: a tick at or before
+ * the time asked about would fire at once for a time before the question, and
+ * report the ticks before it as missed. A library answer that is not is asked
+ * again from a little later, and refused if that does not help either.
  */
 export function nextScheduleTick(
   spec: { cron?: string; everyMs?: number; timezone?: string; anchor: number },
   from: number
 ): number {
   if (spec.cron !== undefined) {
-    const next = new Cron(spec.cron, { timezone: spec.timezone }).nextRun(new Date(from));
-    if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
-    return next.getTime();
+    const cron = new Cron(spec.cron, { timezone: spec.timezone });
+    let probe = from;
+    for (const step of [1_000, 60_000, 3_600_000]) {
+      const next = cron.nextRun(new Date(probe));
+      if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+      if (next.getTime() > from) return next.getTime();
+      probe = Math.max(probe, next.getTime()) + step;
+    }
+    throw new EngineError(
+      `cron "${spec.cron}"${spec.timezone ? ` in ${spec.timezone}` : ""} has no run after ${new Date(from).toISOString()}`
+    );
   }
   const every = spec.everyMs!;
   const elapsed = Math.max(0, from - spec.anchor);
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
+}
+
+/** Longest `id` or `externalId` a dynamic schedule takes, in characters. */
+export const SCHEDULE_ID_MAX = 256;
+
+/**
+ * Check a dynamic schedule's `id` and `externalId` before anything is stored,
+ * throwing an `EngineError` that says what is wrong. `id` is non-empty, at
+ * most `SCHEDULE_ID_MAX` characters, without `::` (the separator in the
+ * schedule's key, `taskId::id`) and without control characters. `externalId`,
+ * when given, is non-empty and at most `SCHEDULE_ID_MAX` characters.
+ */
+export function validateScheduleIds(
+  ids: { id: unknown; externalId?: unknown },
+  what: string
+): void {
+  const { id, externalId } = ids;
+  if (typeof id !== "string" || id.length === 0) {
+    throw new EngineError(`${what}: id must be a non-empty string`);
+  }
+  if ([...id].length > SCHEDULE_ID_MAX) {
+    throw new EngineError(`${what}: id must be at most ${SCHEDULE_ID_MAX} characters (got ${[...id].length})`);
+  }
+  if (id.includes("::")) throw new EngineError(`${what}: id must not contain "::"`);
+  if (/\p{Cc}/u.test(id)) throw new EngineError(`${what}: id must not contain control characters`);
+  if (externalId === undefined) return;
+  if (typeof externalId !== "string" || externalId.length === 0) {
+    throw new EngineError(`${what}: externalId must be a non-empty string`);
+  }
+  if ([...externalId].length > SCHEDULE_ID_MAX) {
+    throw new EngineError(
+      `${what}: externalId must be at most ${SCHEDULE_ID_MAX} characters (got ${[...externalId].length})`
+    );
+  }
+}
+
+/** Due ticks a wake walks one by one before it jumps to the latest. */
+export const DUE_TICKS_WALKED = 1_000;
+
+/** The ticks due when a schedule wakes, summed up rather than listed. */
+export interface DueTicks {
+  /** How many are due. Exact unless `exact` is false. */
+  count: number;
+  /** False for a cron more than `DUE_TICKS_WALKED` ticks behind: past those, the count is estimated from their spacing. */
+  exact: boolean;
+  first: number;
+  /** The latest due tick, the one that fires. */
+  last: number;
+  /** The due tick before `last`, the latest of the ones that expire. */
+  beforeLast?: number;
+  /** The first tick after `now`. */
+  next: number;
+}
+
+/**
+ * The ticks due at `now`, from `next` (the stored next tick), however far
+ * behind the schedule is: the latest fires and the rest expire. The first
+ * `DUE_TICKS_WALKED` are walked one by one with `nextOf`; past those an
+ * interval is counted exactly and a cron jumps to its latest run at or
+ * before `now`, its count estimated from the spacing of the ones walked.
+ * Undefined when nothing is due.
+ */
+export function dueScheduleTicks(
+  spec: { cron?: string; everyMs?: number; timezone?: string; anchor: number },
+  next: number,
+  now: number,
+  nextOf: (from: number) => number
+): DueTicks | undefined {
+  if (next > now) return undefined;
+  const first = next;
+  let count = 0;
+  let last = next;
+  let beforeLast: number | undefined;
+  while (next <= now && count < DUE_TICKS_WALKED) {
+    beforeLast = count === 0 ? undefined : last;
+    last = next;
+    count++;
+    next = nextOf(next);
+  }
+  if (next > now) return { count, exact: true, first, last, beforeLast, next };
+  if (spec.cron === undefined) {
+    const every = spec.everyMs!;
+    const more = Math.floor((now - next) / every) + 1;
+    const latest = next + (more - 1) * every;
+    return {
+      count: count + more,
+      exact: true,
+      first,
+      last: latest,
+      beforeLast: latest - every,
+      next: nextOf(latest),
+    };
+  }
+  const cron = new Cron(spec.cron, { timezone: spec.timezone });
+  const [latest, previous] = cron.previousRuns(2, new Date(now + 1)).map((d) => d.getTime());
+  if (latest === undefined || latest < next) {
+    // The library found nothing later than the walk: carry on from the walk.
+    return { count, exact: true, first, last, beforeLast, next };
+  }
+  const spacing = (last - first) / Math.max(1, count - 1);
+  const more = spacing > 0 ? Math.round((latest - next) / spacing) + 1 : 1;
+  return {
+    count: count + more,
+    exact: false,
+    first,
+    last: latest,
+    beforeLast: previous !== undefined && previous >= next ? previous : last,
+    next: nextOf(latest),
+  };
+}
+
+/** Upcoming runs a cron's gaps are checked over when a floor applies. */
+const CRON_GAP_SAMPLE = 100;
+
+/**
+ * Check a schedule's recurrence before anything is stored, and throw an
+ * `EngineError` that says what is wrong. Everything that stores a recurrence
+ * calls this, whether the schedule is active or paused, so a paused schedule
+ * cannot be stored with a recurrence that would make its resume fail.
+ *
+ * - Exactly one of `cron` and `everyMs` when `exactlyOne` is set (a dynamic
+ *   schedule); at least one otherwise.
+ * - `timezone`, when set, is an IANA time zone this runtime knows.
+ * - `everyMs` is a whole number of milliseconds, at least `minIntervalMs`.
+ * - `cron` parses, has a run in the future, and, when `minIntervalMs` is set,
+ *   never fires two runs closer together than that. A five-field expression
+ *   never fires closer than a minute apart; one with a seconds field can, and
+ *   any seconds field that matches two seconds shows it within its first three
+ *   runs, which is all the default floor of exactly one minute needs. Any
+ *   other floor is checked over the next hundred runs: a gap that first shows
+ *   up later than that is not seen. A thousand runs would cost 40 to 80 ms of
+ *   CPU per create.
+ */
+export function validateRecurrence(
+  r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
+  opts: {
+    what: string;
+    exactlyOne?: boolean;
+    minIntervalMs?: number;
+    /** A change that may leave the recurrence as it is: neither is fine, both is not. */
+    partial?: boolean;
+  }
+): void {
+  const { what } = opts;
+  const hasCron = r.cron !== undefined;
+  const hasEvery = r.everyMs !== undefined;
+  if (opts.partial ? hasCron && hasEvery : opts.exactlyOne ? hasCron === hasEvery : !hasCron && !hasEvery) {
+    throw new EngineError(`${what}: pass exactly one of cron or every`);
+  }
+  if (r.timezone !== undefined) {
+    if (typeof r.timezone !== "string" || r.timezone === "") {
+      throw new EngineError(`${what}: timezone must be a non-empty string`);
+    }
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: r.timezone });
+    } catch {
+      throw new EngineError(`${what}: unknown time zone "${r.timezone}"`);
+    }
+  }
+  // A change that keeps the recurrence has only its time zone to check.
+  if (!hasCron && !hasEvery) return;
+  const floor = opts.minIntervalMs;
+  if (hasEvery && !hasCron) {
+    const every = r.everyMs;
+    if (typeof every !== "number" || !Number.isSafeInteger(every) || every < 1) {
+      throw new EngineError(`${what}: every must be a whole number of milliseconds, at least 1 (got ${String(every)})`);
+    }
+    if (floor !== undefined && every < floor) {
+      throw new EngineError(
+        `${what}: every must be at least ${floor} ms (got ${every} ms). ` +
+          `Set schedules.minInterval on createRunmill to change the floor; it cannot go below 1s.`
+      );
+    }
+    return;
+  }
+  if (typeof r.cron !== "string" || r.cron.trim() === "") {
+    throw new EngineError(`${what}: cron must be a non-empty string`);
+  }
+  let cron: Cron;
+  try {
+    cron = new Cron(r.cron, { timezone: r.timezone as string | undefined });
+  } catch (err) {
+    throw new EngineError(
+      `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  const sample = floor === undefined ? 1 : floor === 60_000 ? 3 : CRON_GAP_SAMPLE;
+  let runs: Date[];
+  try {
+    runs = cron.nextRuns(sample);
+  } catch (err) {
+    throw new EngineError(
+      `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (runs.length === 0) throw new EngineError(`${what}: cron "${r.cron}" never fires`);
+  if (floor === undefined) return;
+  for (let i = 1; i < runs.length; i++) {
+    const gap = runs[i]!.getTime() - runs[i - 1]!.getTime();
+    if (gap < floor) {
+      throw new EngineError(
+        `${what}: cron "${r.cron}" fires ${gap} ms apart (at ${runs[i]!.toISOString()}), ` +
+          `closer than the ${floor} ms floor. Set schedules.minInterval on createRunmill to change it.`
+      );
+    }
+  }
 }
 
 /**
@@ -191,16 +412,30 @@ export function scheduleDirRemove(
 
 /**
  * One page of the directory in key order, after `after`, optionally within
- * one task. `now` is the time next runs are worked out from.
+ * one task. Rows carry no next run: a listing of everything reads one page
+ * from each of sixteen shards and keeps one of them, so the next run is worked
+ * out once, for the rows the merged page returns (`scheduleDirNextRun`).
  */
 export function scheduleDirPage(
   sql: SqlStorage,
-  args: { taskId?: string; after?: ScheduleDirCursor; limit: number },
-  now: number
+  args: { taskId?: string; after?: ScheduleDirCursor; limit: number }
 ): ScheduleDirRow[] {
   return scheduleDirQuery(sql, args)
     .toArray()
-    .map((raw) => toRow(raw as Record<string, unknown>, now));
+    .map((raw) => toRow(raw as Record<string, unknown>));
+}
+
+/**
+ * A listed schedule's next tick after `now`, the same answer its object
+ * holds. Undefined while paused, and for a cron that never fires again.
+ */
+export function scheduleDirNextRun(row: ScheduleDirRow, now: number): number | undefined {
+  if (!row.active) return undefined;
+  try {
+    return nextScheduleTick(row, now);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -310,28 +545,16 @@ function pruneGone(sql: SqlStorage, now: number): void {
   );
 }
 
-function toRow(r: Record<string, unknown>, now: number): ScheduleDirRow {
-  const active = Number(r.active) === 1;
-  const cron = r.cron === null ? undefined : String(r.cron);
-  const everyMs = r.every_ms === null ? undefined : Number(r.every_ms);
-  const timezone = r.timezone === null ? undefined : String(r.timezone);
-  let nextRunAt: number | undefined;
-  if (active) {
-    try {
-      nextRunAt = nextScheduleTick({ cron, everyMs, timezone, anchor: Number(r.anchor) }, now);
-    } catch {
-      // A cron with no future run lists without one.
-    }
-  }
+function toRow(r: Record<string, unknown>): ScheduleDirRow {
   return {
     id: String(r.schedule_id),
     taskId: String(r.task_id),
     externalId: r.external_id === null ? undefined : String(r.external_id),
-    active,
-    cron,
-    everyMs,
-    timezone,
-    nextRunAt,
+    active: Number(r.active) === 1,
+    cron: r.cron === null ? undefined : String(r.cron),
+    everyMs: r.every_ms === null ? undefined : Number(r.every_ms),
+    timezone: r.timezone === null ? undefined : String(r.timezone),
+    anchor: Number(r.anchor),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };

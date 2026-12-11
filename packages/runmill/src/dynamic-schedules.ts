@@ -10,9 +10,12 @@
 import superjson from "superjson";
 import {
   EngineError,
+  MAX_INLINE_BYTES,
+  PayloadTooLargeError,
   SCHEDULE_DIR_SHARDS,
   SCHEDULE_LIST_LIMIT_MAX,
   compareScheduleCursor,
+  formatDuration,
   parseDuration,
   retryDOCall,
   scheduleDOName,
@@ -20,9 +23,13 @@ import {
   scheduleShardDOName,
   type DurationInput,
   type ScheduleDirCursor,
+  scheduleDirNextRun,
+  type ScheduleChanges,
   type ScheduleDirRow,
   type ScheduleState,
+  validateRecurrence,
   validateRunLabels,
+  validateScheduleIds,
 } from "@runmill/engine";
 import { resolveTarget } from "./env";
 import { sdkConfig } from "./config";
@@ -69,6 +76,31 @@ export interface DynamicScheduleOptions<P> {
   env?: unknown;
 }
 
+/**
+ * What `schedules.update` changes. A field left out keeps its value; `null`
+ * clears `externalId`, `timezone` and `concurrencyKey`. Passing `cron` or
+ * `every` replaces the recurrence, whichever of the two the schedule had.
+ */
+export interface DynamicScheduleChanges<P> {
+  /** The schedule to change. */
+  id: string;
+  externalId?: string | null;
+  cron?: string;
+  every?: DurationInput;
+  timezone?: string | null;
+  payload?: P;
+  /** `false` pauses, `true` resumes, as `pause` and `resume` do. */
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string | null;
+  env?: unknown;
+}
+
+/** `schedules.update` found no schedule with that `id`. */
+export class ScheduleNotFoundError extends EngineError {
+  override readonly name = "ScheduleNotFoundError";
+}
+
 /** One dynamic schedule as `list` returns it. */
 export interface DynamicSchedule {
   id: string;
@@ -76,6 +108,9 @@ export interface DynamicSchedule {
   externalId?: string;
   active: boolean;
   cron?: string;
+  /** The interval as a duration string `create` and `update` take back, such as `"1h"`. */
+  every?: string;
+  /** The interval in milliseconds. */
   everyMs?: number;
   timezone?: string;
   /** Next tick. Undefined while paused. */
@@ -90,8 +125,12 @@ export interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
   payload: P;
   tags: string[];
   concurrencyKey?: string;
-  /** The last tick that fired. Undefined until one has. */
-  lastRunAt?: Date;
+  /**
+   * The time of the last tick that fired: when it was scheduled for, which
+   * is what `ctx.schedule.scheduledAt` was in its run, not when the run
+   * started. Undefined until one has.
+   */
+  lastScheduledAt?: Date;
 }
 
 export interface SchedulesListOptions {
@@ -135,6 +174,7 @@ interface DynScheduleStub {
     tags?: string[];
     concurrencyKey?: string;
   }): Promise<ScheduleState>;
+  updateSchedule(args: { env: string; key: string; changes: ScheduleChanges }): Promise<ScheduleState>;
   scheduleState(): Promise<ScheduleState>;
   setScheduleActive(args: { active: boolean }): Promise<ScheduleState>;
   deleteSchedule(): Promise<boolean>;
@@ -192,27 +232,28 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
       cron: state.cron,
       everyMs: state.everyMs,
       timezone: state.timezone,
-      nextRunAt: state.nextTick,
       createdAt: state.createdAt ?? 0,
       updatedAt: state.updatedAt ?? 0,
-    }),
+    }, state.nextTick),
     payload: (state.payloadJson === undefined ? undefined : superjson.parse(state.payloadJson)) as P,
     tags: state.tags ?? [],
     concurrencyKey: state.concurrencyKey,
-    lastRunAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
+    lastScheduledAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
   };
 }
 
-function toRow(row: ScheduleDirRow): DynamicSchedule {
+/** `nextRunAt` is the object's own when it was read, or the listing's working out. */
+function toRow(row: Omit<ScheduleDirRow, "anchor">, nextRunAt: number | undefined): DynamicSchedule {
   return {
     id: row.id,
     taskId: row.taskId,
     externalId: row.externalId,
     active: row.active,
     cron: row.cron,
+    every: row.everyMs === undefined ? undefined : formatDuration(row.everyMs),
     everyMs: row.everyMs,
     timezone: row.timezone,
-    nextRunAt: row.nextRunAt === undefined ? undefined : new Date(row.nextRunAt),
+    nextRunAt: nextRunAt === undefined ? undefined : new Date(nextRunAt),
     createdAt: new Date(row.createdAt),
     updatedAt: new Date(row.updatedAt),
   };
@@ -233,37 +274,31 @@ export const schedules = {
   /**
    * Create a schedule, or update the one with this `id`. Every field is
    * replaced by what this call passes, except `active`: left unset, an
-   * existing schedule keeps its paused or active state. Returns the schedule
-   * as `get` would.
+   * existing schedule keeps its paused or active state. An update with the
+   * same recurrence and time zone keeps the next tick; a new recurrence or
+   * time zone, or a resume through `active: true`, restarts it from now.
+   * Returns the schedule as `get` would.
    */
   async create<P>(
     handle: TaskHandle<P, unknown>,
     opts: DynamicScheduleOptions<P>
   ): Promise<DynamicScheduleDetail<P>> {
     const id = requireId("create", handle.id, opts as { id?: unknown; externalId?: unknown });
-    if ((opts.cron === undefined) === (opts.every === undefined)) {
-      throw new EngineError(`schedules.create("${handle.id}"): pass exactly one of cron or every`);
-    }
-    let everyMs: number | undefined;
-    if (opts.every !== undefined) {
-      everyMs = parseDuration(opts.every);
-      const floor = sdkConfig().scheduleMinIntervalMs;
-      if (everyMs < floor) {
-        throw new EngineError(
-          `schedules.create("${handle.id}"): every must be at least ${floor} ms (got ${everyMs} ms). ` +
-            `Set schedules.minInterval on createRunmill to change the floor; it cannot go below 1s.`
-        );
+    const everyMs = opts.every === undefined ? undefined : parseDuration(opts.every);
+    // The same check the schedule object makes before it stores anything,
+    // made here first so its error is an `EngineError` in the caller's hands
+    // rather than one that lost its class crossing to the object.
+    validateRecurrence(
+      { cron: opts.cron, everyMs, timezone: opts.timezone },
+      {
+        what: `schedules.create("${handle.id}")`,
+        exactlyOne: true,
+        minIntervalMs: sdkConfig().scheduleMinIntervalMs,
       }
-    }
-    if (opts.externalId !== undefined && (typeof opts.externalId !== "string" || opts.externalId === "")) {
-      throw new EngineError(`schedules.create("${handle.id}"): externalId must be a non-empty string`);
-    }
+    );
+    validateScheduleIds({ id, externalId: opts.externalId }, `schedules.create("${handle.id}")`);
     validateRunLabels(opts.tags, opts.concurrencyKey);
-    // A schedule's payload is checked once, here, the way a trigger checks
-    // its own, rather than failing every tick that enqueues it.
-    const payload = handle.def.schema
-      ? await parseTaskPayload(handle.def.schema, opts.payload, handle.id)
-      : opts.payload;
+    const payloadJson = await schedulePayloadJson(handle, opts.payload, "create");
     const { envName, ns } = resolveTarget(opts.env, "schedules");
     const state = await retryDOCall(() =>
       stubFor(ns, envName, handle.id, id).configureSchedule({
@@ -275,13 +310,59 @@ export const schedules = {
         everyMs,
         timezone: opts.timezone,
         active: opts.active,
-        payloadJson: superjson.stringify(payload),
+        payloadJson,
         id,
         externalId: opts.externalId,
         tags: opts.tags,
         concurrencyKey: opts.concurrencyKey,
       })
     );
+    return toDetail<P>(state);
+  },
+
+  /**
+   * Change some of a schedule's fields and keep the rest, in one step of the
+   * schedule's object, so two updates of different fields both land. Fields
+   * are checked as `create` checks them. The next tick is kept unless the
+   * recurrence or the time zone changes, or `active: true` resumes it.
+   * Throws `ScheduleNotFoundError` when there is no schedule with this `id`.
+   */
+  async update<P>(
+    handle: TaskHandle<P, unknown>,
+    changes: DynamicScheduleChanges<P>
+  ): Promise<DynamicScheduleDetail<P>> {
+    const what = `schedules.update("${handle.id}")`;
+    const id = requireId("update", handle.id, changes as { id?: unknown; externalId?: unknown });
+    const everyMs = changes.every === undefined ? undefined : parseDuration(changes.every);
+    validateRecurrence(
+      { cron: changes.cron, everyMs, timezone: changes.timezone ?? undefined },
+      { what, partial: true, minIntervalMs: sdkConfig().scheduleMinIntervalMs }
+    );
+    validateScheduleIds({ id, externalId: changes.externalId ?? undefined }, what);
+    validateRunLabels(changes.tags, changes.concurrencyKey ?? undefined);
+    const scheduleChanges: ScheduleChanges = {
+      cron: changes.cron,
+      everyMs,
+      timezone: changes.timezone,
+      active: changes.active,
+      externalId: changes.externalId,
+      tags: changes.tags,
+      concurrencyKey: changes.concurrencyKey,
+      ...("payload" in changes
+        ? { payloadJson: await schedulePayloadJson(handle, changes.payload, "update") }
+        : {}),
+    };
+    const { envName, ns } = resolveTarget(changes.env, "schedules");
+    const state = await retryDOCall(() =>
+      stubFor(ns, envName, handle.id, id).updateSchedule({
+        env: envName,
+        key: keyOf(handle.id, id),
+        changes: scheduleChanges,
+      })
+    );
+    if (!isLive(state, handle.id)) {
+      throw new ScheduleNotFoundError(`${what}: no schedule with id "${id}"`);
+    }
     return toDetail<P>(state);
   },
 
@@ -382,12 +463,41 @@ export const schedules = {
     }
     const page = rows.slice(0, limit);
     const last = page[page.length - 1];
+    // The next run is worked out here, for the rows this page returns, not by
+    // each shard for every row it sent.
+    const now = Date.now();
     return {
-      schedules: page.map(toRow),
+      schedules: page.map((row) => toRow(row, scheduleDirNextRun(row, now))),
       cursor: rows.length > limit && last ? encodeCursor({ taskId: last.taskId, id: last.id }) : undefined,
     };
   },
 };
+
+/**
+ * A schedule's payload as it is stored: checked once against the task's
+ * schema, the way a trigger checks its own, rather than failing every tick
+ * that enqueues it, and held to a trigger payload's size limit. Without an R2
+ * binding for large payloads that is what the schedule object can store
+ * inline; with one, the object keeps a large payload in R2.
+ */
+async function schedulePayloadJson<P>(
+  handle: TaskHandle<P, unknown>,
+  input: unknown,
+  method: "create" | "update"
+): Promise<string> {
+  const payload = handle.def.schema ? await parseTaskPayload(handle.def.schema, input, handle.id) : input;
+  const payloadJson = superjson.stringify(payload);
+  if (!sdkConfig().payloadSpill) {
+    const bytes = new TextEncoder().encode(payloadJson).byteLength;
+    if (bytes > MAX_INLINE_BYTES) {
+      throw new PayloadTooLargeError(
+        `schedules.${method}("${handle.id}"): payload of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte ` +
+          `limit for inline storage. Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
+      );
+    }
+  }
+  return payloadJson;
+}
 
 async function setActive<P>(
   method: "pause" | "resume",
