@@ -1185,7 +1185,7 @@ describe("a batch or child wait a deploy removed", () => {
     }
   });
 
-  it("reports a child the run waited on whose spawn now feeds a fire-and-forget batch", async () => {
+  it("reports a child the run waited on whose call is now a fire-and-forget batch", async () => {
     const store = new StickySeqStore();
     const d = driver(store, async (_p, ctx) => {
       await ctx.triggerAndWait("leaf", 1);
@@ -1200,7 +1200,11 @@ describe("a batch or child wait a deploy removed", () => {
     });
     const outcome = await d.pass();
     expect(outcome.type).toBe("suspended");
-    expect(finding(outcome, "missing")?.stepIds).toEqual([`$token:$child:${d.spawned[0]}`]);
+    // A batch is a different call from the child it replaced, so it starts a
+    // batch of its own and the spawn that started the child is what this pass
+    // moved on without. The child's token goes with its spawn.
+    expect(finding(outcome, "missing")?.stepIds).toEqual(["$spawn"]);
+    expect(d.batches).toHaveLength(1);
   });
 
   it("says nothing on unchanged code that waits on a batch alongside a token", async () => {

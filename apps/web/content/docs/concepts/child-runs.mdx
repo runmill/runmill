@@ -53,14 +53,43 @@ Runmill stores the child run id before the parent waits. Replay therefore
 returns the same child rather than starting another one. Deploying while the
 parent waits does not create a duplicate child.
 
-The child's id comes from the parent's id, the child's task, and the call's
-place among the body's `triggerAndWait` and batch calls, so a parent
-interrupted after starting the child and before storing its id asks for the
-same child again and gets the one that already exists. That place is a count,
-not a name: if concurrent branches of the body (`Promise.all` over code that
-waits first) reach their `triggerAndWait` or batch calls in a different order
-on a later pass, the calls can trade children. Keep those calls in one branch,
-or put them after the waits that decide their order.
+### What identifies a `triggerAndWait`
+
+A `triggerAndWait` is identified in the run body the way a
+[`trigger`](#what-identifies-a-trigger) is, never by its order:
+
+- **With an `idempotencyKey`**, the call is its task and its key, whatever its
+  payload. The key only names the call: the child is always this run's own,
+  so another run using the same key waits on a child of its own.
+- **Without one**, the call is its task, its payload, and how many identical
+  calls the body made before it in the same pass. Two identical calls are two
+  children, the same two on every pass.
+
+```ts
+const report = await buildReport.triggerAndWait(
+  { accountId, asOf: new Date() },
+  { idempotencyKey: `report-${accountId}` }
+);
+```
+
+So branches of the body that reach their calls in another order on a later
+pass, for example two branches of a `Promise.all` that each wait and then call
+the same task, each get the child they asked for. The child's id is derived
+from the same identity, so a parent interrupted after starting the child and
+before storing its id asks for the same child again and gets the one that
+already exists.
+
+A payload that matches nothing recorded is a new child, and for a call the
+body waits on that costs more than a duplicate: a payload computed afresh on
+every pass (a time, a random value, an id made in the body) names a new child
+on every pass, so the run would start a child, wait for it, wake, and start
+another, forever. Runmill logs a warning when a call misses while a recorded
+call of the same task is still unreached in that pass, and when the same call
+site has missed on three passes in a row without reaching the child it started
+the pass before, the next miss fails the run with an error naming the task
+instead of starting a fifth child. Compute such a value inside a `step.do`, or
+pass an `idempotencyKey`. A deploy that changes the payload of a call the run
+already made costs one new child and nothing more.
 
 ## `trigger` inside a task
 
@@ -191,6 +220,24 @@ member can carry its own tags, delay, priority, or concurrency key:
 ```ts
 resizeImage.with({ imageId: id }, { concurrencyKey: tenantId, tags: ["gallery"] });
 ```
+
+### What identifies a batch
+
+A batch call in the run body, waited or not, is identified by its members in
+order (each member's task and payload) and how many identical batch calls the
+body made before it in the same pass, never by its order among the body's
+other calls. Member options are not part of it. The batch's id is derived from
+that identity, so branches that reach their batch calls in another order on a
+later pass each get their own batch, and a pass that lost the reply asks for
+the batch that already exists.
+
+Each pass that reaches a batch call serializes its members to identify it:
+about 1 to 5 microseconds per member, depending on the payload, so a
+10,000-member batch costs 10 to 50 ms of CPU on every pass that reaches it.
+Items computed afresh on every pass start a new batch on every pass, and a
+`batch.triggerAndWait` that keeps doing so fails the run the way a
+[`triggerAndWait`](#what-identifies-a-triggerandwait) does. Build the items
+from a `step.do` result.
 
 ### The batch is an object
 

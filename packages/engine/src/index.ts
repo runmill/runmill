@@ -86,6 +86,8 @@ export {
   backoffDelay,
   DEFAULT_RETRY,
   stepRecordTrigger,
+  batchIdentity,
+  spawnMemoKey,
 } from "./replay/executor";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
@@ -168,6 +170,7 @@ export type {
   ChildResult,
   TriggeredChild,
   TriggerIdentity,
+  TriggerAndWaitOptions,
   RecordTrigger,
   LogLevel,
   LoggerApi,
@@ -336,7 +339,7 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./do/schema";
-export { MAX_DRIFT_STEP_IDS, UNORDERED_SEQ } from "./replay/types";
+export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
 export {
   appCodeVersion,
   sameCodeVersion,

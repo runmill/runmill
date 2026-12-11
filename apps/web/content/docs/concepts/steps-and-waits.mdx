@@ -422,9 +422,12 @@ Runmill only sees branches through the operations they call. Two branches that
 reach the engine only after awaiting something else, such as a `fetch` outside
 a step, can interleave differently on every pass without either looking
 concurrent, and can read as `reordered` or `missing`. Code like that also risks matching the
-wrong stored result, because `wait.for` and unnamed tokens take their keys in
-call order, so keep engine calls in concurrent branches behind other engine
-calls or give them stable ids.
+wrong stored result, because `wait.for`, `wait.until`, unnamed tokens, and a
+step id used in more than one branch take their keys in call order, so keep
+those calls in concurrent branches behind other engine calls or give them
+stable, distinct ids. Triggers, `triggerAndWait`, and batches are named by
+what they ask for, not their order (see
+[Child runs](/docs/concepts/child-runs#what-identifies-a-triggerandwait)).
 
 Drift without a deploy points at code that is not deterministic between
 steps: a step id built from `Date.now()` or a random value, or a branch that

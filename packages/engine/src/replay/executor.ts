@@ -16,6 +16,7 @@ import {
 } from "../batch";
 import {
   MAX_DRIFT_STEP_IDS,
+  MAX_SPAWN_MISSES,
   UNORDERED_SEQ,
   type ChildResult,
   type MemoEntry,
@@ -32,9 +33,20 @@ import {
   type StepOptions,
   type TaskContext,
   type TokenOptions,
+  type TriggerAndWaitOptions,
   type TriggeredChild,
   type TriggerIdentity,
 } from "./types";
+
+/**
+ * A body call that starts children: what to call it in a message, whether
+ * the body waits on what it starts, and its task, for a single child.
+ */
+interface SpawnCall {
+  label: string;
+  waited: boolean;
+  taskId: string | undefined;
+}
 
 export const DEFAULT_RETRY: ResolvedRetry = {
   maxAttempts: 3,
@@ -76,6 +88,60 @@ const STEP_TRIGGER = Symbol.for("runmill.stepRecordTrigger");
  */
 export function stepRecordTrigger(step: StepContext): RecordTrigger | undefined {
   return (step as { [STEP_TRIGGER]?: RecordTrigger })[STEP_TRIGGER];
+}
+
+/**
+ * What names a batch in a task body: every member's task and serialized
+ * payload, in order, as one string the executor digests once per call. Each
+ * part carries its length, so no two lists of members spell the same string.
+ * Member options are not part of it, as a trigger's options are not.
+ */
+export function batchIdentity(members: ReadonlyArray<{ taskId: string; payload: string }>): string {
+  const parts: string[] = [];
+  for (const m of members) parts.push(`${m.taskId.length}:${m.taskId}${m.payload.length}:${m.payload}`);
+  return parts.join("");
+}
+
+/**
+ * The memo key of a spawn in a task body, which a child's or batch's derived
+ * id is computed from: the scope (`$spawn:<taskId>` for a `triggerAndWait`,
+ * `$spawn:$batch` for a batch) and the call's name in it. `n` counts
+ * identical calls before it in the same pass. For tests and tools that need
+ * to predict an id; the executor names calls with the same rule.
+ */
+export function spawnMemoKey(
+  scope: { taskId: string } | "batch",
+  identity: TriggerIdentity,
+  n = 0
+): string {
+  const tag = identityTag(identity);
+  const name = tag.startsWith("k:") ? tag : `${tag}#${n}`;
+  return `${scope === "batch" ? "$spawn:$batch" : `$spawn:${scope.taskId}`}/${name}`;
+}
+
+/**
+ * `identityTag` of a payload, from the platform's SHA-256, which is native and
+ * asynchronous. A batch's identity string grows with its members (1.7 MB for
+ * 10,000 small objects), and the synchronous `digest128` takes 35 ms over
+ * that where this takes 1. The digest is the same, so the tag is too.
+ */
+async function payloadTagAsync(text: string): Promise<string> {
+  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  let hex = "";
+  for (let i = 0; i < 16; i++) hex += bytes[i]!.toString(16).padStart(2, "0");
+  return `p:${hex}`;
+}
+
+/**
+ * What a call asked for, digested: `k:` and the caller's key, or `p:` and
+ * the serialized payload. A keyed call's name is this alone; a payload's is
+ * this and the call's count among identical ones (see `triggerName`).
+ */
+function identityTag(identity: TriggerIdentity): string {
+  if ("idempotencyKey" in identity && typeof identity.idempotencyKey === "string") {
+    return `k:${digest128(identity.idempotencyKey)}`;
+  }
+  return `p:${digest128((identity as { payload: string }).payload)}`;
 }
 
 /**
@@ -166,6 +232,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   /**
+   * End the pass with a failed run, the way a suspension ends it: the body
+   * cannot catch it and carry on. For a bound the engine enforces, not for an
+   * error the body could handle.
+   */
+  function failRun(err: EngineError): Promise<never> {
+    if (!closed && !done) {
+      closed = true;
+      onSuspend({ type: "failed", error: serializeError(err), aborted: false, runAttempts });
+    }
+    return never();
+  }
+
+  /**
    * Memo key the next call for `id` will take, without consuming it. A caller
    * that has to know an operation's key before performing it reads it here, so
    * the key it derives from is the one the operation actually records.
@@ -175,10 +254,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   function nextKey(id: string): { key: string; mySeq: number } {
-    if (outstanding > 0) concurrent = true;
     const key = peekKey(id);
     counters.set(id, (counters.get(id) ?? 0) + 1);
-    return { key, mySeq: seq++ };
+    return { key, mySeq: takePosition() };
+  }
+
+  /** The position of an operation the body starts now. */
+  function takePosition(): number {
+    if (outstanding > 0) concurrent = true;
+    return seq++;
   }
 
   /** The `seq` a new entry at this position is stored with. */
@@ -387,6 +471,17 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (closedGuard(`step.do("${id}")`)) return never();
 
     const { key, mySeq } = nextKey(id);
+    return stepAt(id, key, mySeq, stepOpts, fn);
+  }
+
+  /** A step under `key`, which the caller took along with its position. */
+  function stepAt(
+    id: string,
+    key: string,
+    mySeq: number,
+    stepOpts: StepOptions,
+    fn: (step: { attempt: number }) => unknown
+  ): Promise<unknown> {
     const existing = entries.get(key);
     if (existing) {
       checkDrift(existing, mySeq);
@@ -617,49 +712,67 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   /**
-   * Create the children of one `triggerAndWait`. A single child is not a batch
-   * and mints no batch id: it keeps the memoized spawn that hands the run ids
-   * back and settles against its parent directly.
+   * The memoized step that starts one `triggerAndWait` child or one batch,
+   * named by what the call asked for rather than by when it was reached.
+   *
+   * `scope` is `$spawn:<taskId>` for a `triggerAndWait` and `$spawn:$batch`
+   * for a batch, and the call's name inside it comes from `triggerName`, the
+   * rule a `trigger` follows: the caller's key, or else the digest of what the
+   * call asks for and its occurrence among identical calls in the run body.
+   * So branches that reach their calls in another order than an earlier pass
+   * each find their own entry, and a call that asks for something no earlier
+   * pass asked for is a new one: at worst a duplicate, never another call's
+   * child. The step's key is that name, and `start` derives the child's run id
+   * (or the batch id) from it, so a pass whose spawn left no entry behind asks
+   * for the run that already exists.
+   *
+   * The position is taken in the turn the body makes the call, so it is
+   * where the body reached it. A batch's name waits for its digest (`tag` is
+   * then a promise); identical calls share a digest, so which of them counts
+   * first does not matter.
+   *
+   * A run recorded by an engine that keyed every spawn by its position holds
+   * `$spawn` entries under `hashStepId("$spawn")#<n>`. Every call still counts
+   * that position, and a call whose own name is not recorded takes the entry
+   * recorded at its position, which is what that engine would have handed it.
+   * A new run has no such entry, so this never applies to it.
+   *
+   * `waited` names a call the body waits on (`triggerAndWait`,
+   * `batchTriggerAndWait`), which a payload that changes on every pass would
+   * keep waiting on a new child forever; see `boundSpawnMiss`.
    */
-  async function spawnMany(
-    items: Array<{ taskId: string; payload: unknown }>
-  ): Promise<RunId[]> {
-    if (!opts.spawnChildren) {
-      throw new EngineError(
-        "triggerAndWait is unavailable because this execution host cannot enqueue child runs"
-      );
-    }
-    const spawn = opts.spawnChildren;
-    // The memo creates each child once across passes that find the spawn
-    // recorded. A pass that does not, because the queue's reply was lost or
-    // the run reset before the entry was written, runs the spawn again, and
-    // the ids are derived so that it asks for the same children: their
-    // `child:<runId>` key makes the repeat a read of the runs that exist.
-    //
-    // The key is read here and taken by `stepDo` in the same turn, so no
-    // other operation can come between them and the ids name the entry that
-    // records them. A host with no run identity is a unit test driving the
-    // executor directly, which mints instead (see `sealBatch`).
-    const runId = opts.runInfo?.id;
-    const key = peekKey("$spawn");
-    const memoized = await stepDo("$spawn", async () => {
-      const generated =
-        runId === undefined
-          ? items.map(() => newRunId())
-          : await Promise.all(items.map((item, i) => deriveChildRunId(runId, item.taskId, key, i)));
-      await spawn(
-        items.map((item, i) => ({
-          childRunId: generated[i]!,
-          taskId: item.taskId,
-          payload: superjson.stringify(item.payload),
-        }))
-      );
-      return { runIds: generated };
-    });
-    noteSpawn(memoized);
-    const runIds = legacySpawn(memoized)?.runIds ?? [];
-    for (const id of runIds) preCreateChildToken(id);
-    return runIds;
+  function spawnStep(
+    scope: string,
+    tag: string | Promise<string>,
+    call: SpawnCall,
+    start: (key: string) => Promise<unknown>
+  ): Promise<unknown> {
+    if (closedGuard(call.label)) return never();
+    const legacy = peekKey("$spawn");
+    counters.set("$spawn", (counters.get("$spawn") ?? 0) + 1);
+    const mySeq = takePosition();
+    const reach = (t: string): Promise<unknown> => {
+      const name = `${scope}/${nameIn(bodySpawnCounts, scope, t)}`;
+      const key = !entries.has(name) && hasLegacySpawns && legacyFits(legacy, call) ? legacy : name;
+      if (entries.has(key)) {
+        if (key === name && recorded.has(key) && !encountered.has(key)) claim(scope);
+      } else {
+        if (call.waited && boundSpawnMiss(scope, call)) return never();
+        warnUnmatched(scope, call);
+        missed.push({ scope, key, waited: call.waited });
+      }
+      return stepAt("$spawn", key, mySeq, {}, () => start(key));
+    };
+    if (typeof tag === "string") return track(reach(tag));
+    // A digest that arrives after the pass ended is a call the engine never
+    // got to: like one `closedGuard` turns away, but nothing the body did.
+    return track(
+      tag.then((t) => {
+        if (!closed && !done) return reach(t);
+        cutOff = true;
+        return never();
+      })
+    );
   }
 
   /**
@@ -681,8 +794,40 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (typeof batchId === "string") spawnedWaits.add(`${hashStepId(`$token:$batch:${batchId}`)}#0`);
   }
 
-  async function triggerAndWait(taskId: string, payload: unknown): Promise<unknown> {
-    const [childRunId] = await spawnMany([{ taskId, payload }]);
+  /**
+   * Start one child and wait for it. A single child is not a batch and mints
+   * no batch id: its spawn hands the run id back and the child settles against
+   * its parent directly, completing the token this waits on.
+   */
+  async function triggerAndWait(
+    taskId: string,
+    payload: unknown,
+    options: TriggerAndWaitOptions = {}
+  ): Promise<unknown> {
+    const spawn = opts.spawnChildren;
+    if (!spawn) {
+      throw new EngineError(
+        "triggerAndWait is unavailable because this execution host cannot enqueue child runs"
+      );
+    }
+    const payloadJson = superjson.stringify(payload);
+    const identity: TriggerIdentity =
+      options.idempotencyKey !== undefined ? { idempotencyKey: options.idempotencyKey } : { payload: payloadJson };
+    // A host with no run identity is a unit test driving the executor
+    // directly, which mints instead (see `sealBatch`).
+    const runId = opts.runInfo?.id;
+    const call = { label: `triggerAndWait of "${taskId}"`, waited: true, taskId };
+    const memoized = await spawnStep(`$spawn:${taskId}`, identityTag(identity), call, async (key) => {
+      const childRunId = runId === undefined ? newRunId() : await deriveChildRunId(runId, taskId, key, 0);
+      await spawn([{ childRunId, taskId, payload: payloadJson }]);
+      return { runIds: [childRunId] };
+    });
+    noteSpawn(memoized);
+    const [childRunId] = legacySpawn(memoized)?.runIds ?? [];
+    if (childRunId === undefined) {
+      throw new EngineError(`triggerAndWait of "${taskId}" found a spawn record with no child in it`);
+    }
+    preCreateChildToken(childRunId);
     // The child's terminal state completes this token (see run DO).
     return forToken({ id: `$child:${childRunId}` });
   }
@@ -712,36 +857,40 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   /** Stream one batch's members into its object and seal it, exactly once. */
-  async function sealBatch(items: BatchItem[], waited: boolean): Promise<unknown> {
-    // The id is derived from this run and the key this step is about to take,
-    // read before the step consumes it. Every attempt of this one spawn
-    // therefore names the same batch object: a first attempt whose seal landed
-    // and whose response was lost is not orphaned, it is the batch the retry
-    // finds and re-seals with the same total.
+  function sealBatch(items: BatchItem[], waited: boolean): Promise<unknown> {
+    // The members are encoded on every pass, because their payloads are what
+    // names the batch; the encoding is then reused by the step that sends them.
+    const members = encodeMembers(items);
+    const call = {
+      label: waited ? "batchTriggerAndWait" : "batchTrigger",
+      waited,
+      taskId: undefined,
+    };
+    const runId = opts.runInfo?.id;
+    // The id is derived from this run and the batch's name, so every attempt
+    // of this one spawn, and every pass that reaches it with nothing recorded,
+    // names the same batch object: a first attempt whose seal landed and whose
+    // response was lost is not orphaned, it is the batch the retry finds and
+    // re-seals with the same total.
     //
     // A host with no run identity has no run to derive from. That is a unit
     // test driving the executor directly, where there is no batch object to
     // strand, so it mints instead.
-    const runId = opts.runInfo?.id;
-    const batchId =
-      runId === undefined ? newBatchId() : await deriveBatchId(runId, peekKey("$spawn"));
+    //
     // The appends and the seal are the side effect the memo guards, so the
     // whole streaming sequence happens inside the step. The memo that survives
     // is a few dozen bytes at any batch size. The host hook is required only
     // when the step actually runs, so a run replaying a batch an older engine
     // already created never needs it.
-    return stepDo("$spawn", async () => {
+    return spawnStep("$spawn:$batch", payloadTagAsync(batchIdentity(members)), call, async (key) => {
       const create = opts.createBatch;
       if (!create) {
         throw new EngineError(
           "batch triggers are unavailable because this execution host cannot create batches"
         );
       }
-      await create({
-        batchId,
-        members: encodeMembers(items),
-        waitToken: waited ? `$batch:${batchId}` : undefined,
-      });
+      const batchId = runId === undefined ? newBatchId() : await deriveBatchId(runId, key);
+      await create({ batchId, members, waitToken: waited ? `$batch:${batchId}` : undefined });
       return { batchId, total: items.length };
     });
   }
@@ -852,15 +1001,18 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * is a new child: at worst a duplicate, never another call's child.
    */
   function triggerName(counts: Map<string, number>, taskId: string, identity: TriggerIdentity): string {
-    if ("idempotencyKey" in identity && typeof identity.idempotencyKey === "string") {
-      return `k:${digest128(identity.idempotencyKey)}`;
-    }
-    const payload = digest128((identity as { payload: string }).payload);
-    const same = `${taskId}\n${payload}`;
+    return nameIn(counts, taskId, identityTag(identity));
+  }
+
+  /** `triggerName` for a call whose `identityTag` is already known. */
+  function nameIn(counts: Map<string, number>, taskId: string, tag: string): string {
+    if (tag.startsWith("k:")) return tag;
+    const same = `${taskId}\n${tag}`;
     const n = counts.get(same) ?? 0;
     counts.set(same, n + 1);
-    return `p:${payload}#${n}`;
+    return `${tag}#${n}`;
   }
+
 
   /**
    * The trigger scope of one step attempt. Nothing is recorded, because the
@@ -873,14 +1025,156 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return (taskId, identity, start) => start(`${stepKey}/${triggerName(counts, taskId, identity)}`);
   }
 
-  /** Trigger entries earlier passes recorded that this pass has not reached, per entry id. */
-  const unclaimedTriggers = new Map<string, number>();
+  /**
+   * The scope a body trigger or spawn entry is named in: its key up to the
+   * call's name, which holds no slash. `$trigger:<taskId>`, `$spawn:<taskId>`
+   * or `$spawn:$batch`. Undefined for any other entry.
+   */
+  function scopeOf(key: string): string | undefined {
+    if (!key.startsWith("$trigger:") && !key.startsWith("$spawn:")) return undefined;
+    const slash = key.lastIndexOf("/");
+    return slash < 0 ? undefined : key.slice(0, slash);
+  }
+
+  /**
+   * Trigger and spawn entries earlier passes recorded that this pass has not
+   * reached, counted per scope.
+   */
+  const unclaimed = new Map<string, number>();
+  /** The spawn entries this body attempt recorded on earlier passes, per scope. */
+  const recordedSpawns = new Map<string, string[]>();
   for (const key of recorded) {
-    const id = entries.get(key)?.id;
-    if (id?.startsWith("$trigger:")) unclaimedTriggers.set(id, (unclaimedTriggers.get(id) ?? 0) + 1);
+    const scope = scopeOf(key);
+    if (scope === undefined) continue;
+    unclaimed.set(scope, (unclaimed.get(scope) ?? 0) + 1);
+    if (scope.startsWith("$spawn:") && ofThisAttempt(entries.get(key)!)) {
+      let list = recordedSpawns.get(scope);
+      if (!list) recordedSpawns.set(scope, (list = []));
+      list.push(key);
+    }
+  }
+  function claim(scope: string): void {
+    unclaimed.set(scope, (unclaimed.get(scope) ?? 1) - 1);
   }
   const bodyTriggerCounts = new Map<string, number>();
+  const bodySpawnCounts = new Map<string, number>();
+  /** Whether the run holds a spawn recorded under its position (see `spawnStep`). */
+  const hasLegacySpawns = [...recorded].some((key) => !key.startsWith("$spawn:") && entries.get(key)?.id === "$spawn");
+
+  /**
+   * Whether a call may take the spawn an older engine recorded at its
+   * position. A `triggerAndWait` never takes a batch's record: that engine
+   * handed it one after a deploy swapped the calls, and it then waited on a
+   * child that does not exist. It starts its own child instead.
+   */
+  function legacyFits(key: string, call: SpawnCall): boolean {
+    if (!recorded.has(key)) return false;
+    if (call.taskId === undefined) return true;
+    const result = entries.get(key)?.result;
+    if (result === undefined) return true;
+    try {
+      return (legacySpawn(superjson.parse(result))?.runIds.length ?? 0) === 1;
+    } catch {
+      return false;
+    }
+  }
+  /** Spawns this pass made that matched no recorded entry. */
+  const missed: Array<{ scope: string; key: string; waited: boolean }> = [];
   const unmatchedWarned = new Set<string>();
+
+  /**
+   * How many passes in a row a spawn entry's call site started something new
+   * without reaching what the pass before it started; stored in the spawn's
+   * own result (see `linkMisses`). Absent reads as 0.
+   */
+  function missesOf(key: string): number {
+    const result = entries.get(key)?.result;
+    if (result === undefined) return 0;
+    try {
+      const misses = (superjson.parse(result) as { misses?: unknown } | null)?.misses;
+      return typeof misses === "number" ? misses : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** The most misses among this attempt's recorded spawns in `scope` this pass has not reached. */
+  function unreachedMisses(scope: string): number | undefined {
+    if ((unclaimed.get(scope) ?? 0) <= 0) return undefined;
+    let most: number | undefined;
+    for (const key of recordedSpawns.get(scope) ?? []) {
+      if (encountered.has(key)) continue;
+      most = Math.max(most ?? 0, missesOf(key));
+    }
+    return most;
+  }
+
+  /**
+   * Fail the run when a waited spawn that matches nothing would start the
+   * same call site's next child after `MAX_SPAWN_MISSES` passes that each
+   * did so already.
+   *
+   * A spawn the body waits on and whose payload is computed afresh on every
+   * pass (a time, a random value, an id made in the body) names a new call on
+   * every pass. Each pass starts a child, parks on it, wakes when it settles,
+   * and starts another: the run never gets past the line and never ends.
+   *
+   * Nothing at the time of one call tells that apart from branches that
+   * reach new calls before recorded ones, so one miss proves nothing. What a
+   * changing payload does that working code does not is leave the child it
+   * started on the pass before unreached on the next pass too, pass after
+   * pass. `linkMisses` counts that on the entries, and this fails the run
+   * when the count on an entry this pass has still not reached is at the
+   * bound. Returns true when it failed the run.
+   */
+  function boundSpawnMiss(scope: string, call: SpawnCall): boolean {
+    const most = unreachedMisses(scope);
+    if (most === undefined || most < MAX_SPAWN_MISSES) return false;
+    const what =
+      call.taskId !== undefined
+        ? `${call.label} started a new child on each of the last ${most + 1} passes without ` +
+          `reaching the child the pass before it started. A triggerAndWait without an ` +
+          `idempotencyKey is identified by its payload, so a payload that changes between passes ` +
+          `(a time, a random value, an id made in the task body) names a new child on every pass, ` +
+          `and the run would wait on a new one forever. Compute such a value inside a step.do, or ` +
+          `pass an idempotencyKey.`
+        : `${call.label} started a new batch on each of the last ${most + 1} passes without ` +
+          `reaching the batch the pass before it started. A batch is identified by its items' ` +
+          `tasks and payloads, so a payload that changes between passes (a time, a random value, ` +
+          `an id made in the task body) names a new batch on every pass, and the run would wait on ` +
+          `a new one forever. Compute such a value inside a step.do.`;
+    failRun(new EngineError(what));
+    return true;
+  }
+
+  /**
+   * After a pass that parked, count on each waited spawn it made that
+   * matched nothing whether the pass also left a spawn of the same scope that
+   * an earlier pass of this attempt recorded unreached: one more than the most
+   * misses among those, stored in the new spawn's result.
+   *
+   * Working code cannot add to the count by itself. On a single chain of
+   * operations every recorded call comes before the first new one. With
+   * branches, a recorded call's branch has everything before the call
+   * recorded and settled, so it reaches the call through memoized results in
+   * the same pass, unless it spends the pass on work the engine does not see
+   * (a fetch outside a step, reading a batch's outcomes) for longer than
+   * another branch takes to start a child and park. A deploy that changes the
+   * payload adds one. A pass the host detached, or one that ends the body
+   * attempt, says nothing and counts nothing.
+   */
+  function linkMisses(o: ReplayOutcome): void {
+    if (o.type !== "suspended" || o.reason === "detach" || o.reason === "run-retry") return;
+    for (const m of missed) {
+      if (!m.waited) continue;
+      const most = unreachedMisses(m.scope);
+      const entry = entries.get(m.key);
+      if (most === undefined || entry?.status !== "completed" || entry.result === undefined) continue;
+      const value = superjson.parse(entry.result) as Record<string, unknown>;
+      entry.result = superjson.stringify({ ...value, misses: most + 1 });
+      persist(entry);
+    }
+  }
 
   /**
    * Record a child the run body started with `trigger`, so a replay that
@@ -918,12 +1212,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (existing?.status === "completed" && existing.result !== undefined) {
       if (!encountered.has(key)) {
         encountered.add(key);
-        if (recorded.has(key)) unclaimedTriggers.set(stepId, (unclaimedTriggers.get(stepId) ?? 1) - 1);
+        if (recorded.has(key)) claim(stepId);
       }
       return Promise.resolve(superjson.parse(existing.result) as TriggeredChild);
     }
     if (closed || done) return start(childKey);
-    warnUnmatched(taskId, stepId);
+    warnUnmatched(stepId, { label: `trigger of "${taskId}"`, waited: false, taskId });
     encountered.add(key);
     const createdAt = now();
     const position = seq;
@@ -946,27 +1240,40 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   };
 
   /**
-   * Warn, once per task and pass, when a body trigger matches nothing
-   * recorded while a trigger of the same task an earlier pass recorded is
-   * still unreached. That is what a payload computed afresh on every pass
+   * Warn, once per scope and pass, when a body trigger or spawn matches
+   * nothing recorded while a call of the same scope an earlier pass recorded
+   * is still unreached. That is what a payload computed afresh on every pass
    * looks like (a time, a random value, an id made in the body): each pass
    * names a new call, and starts a new child. It is also what a pass that
-   * reaches new triggers before recorded ones looks like, which is harmless,
+   * reaches new calls before recorded ones looks like, which is harmless,
    * and nothing at the time of the call tells the two apart, so this warns
    * and changes nothing. The pass that completes reports every entry no
-   * pass reached as drift.
+   * pass reached as drift, and `boundSpawnMiss` ends a run that keeps waiting
+   * on new children.
    */
-  function warnUnmatched(taskId: string, stepId: string): void {
-    const waiting = unclaimedTriggers.get(stepId) ?? 0;
-    if (waiting <= 0 || unmatchedWarned.has(taskId)) return;
-    unmatchedWarned.add(taskId);
+  function warnUnmatched(scope: string, call: SpawnCall): void {
+    const waiting = unclaimed.get(scope) ?? 0;
+    if (waiting <= 0 || unmatchedWarned.has(scope)) return;
+    unmatchedWarned.add(scope);
+    if (call.taskId === undefined) {
+      warn(
+        `${call.label} matched no batch an earlier pass started, while ${waiting} recorded ` +
+          `batch(es) have not been reached yet in this pass. A batch is identified by its items' ` +
+          `tasks and payloads, so a payload that changes between passes (a time, a random value, ` +
+          `an id made in the task body) starts a new batch on every pass. Compute such a value ` +
+          `inside a step.do. If this pass only reached a new batch before recorded ones, nothing ` +
+          `is wrong.`
+      );
+      return;
+    }
+    const kind = call.label.slice(0, call.label.indexOf(" "));
     warn(
-      `trigger of "${taskId}" matched no child an earlier pass started, while ${waiting} ` +
-        `recorded trigger(s) of "${taskId}" have not been reached yet in this pass. A trigger ` +
+      `${call.label} matched no child an earlier pass started, while ${waiting} ` +
+        `recorded ${kind}(s) of "${call.taskId}" have not been reached yet in this pass. A ${kind} ` +
         `without an idempotencyKey is identified by its payload, so a payload that changes between ` +
         `passes (a time, a random value, an id made in the task body) starts a new child on every ` +
         `pass. Compute such a value inside a step.do, or pass an idempotencyKey. If this pass only ` +
-        `reached a new trigger before recorded ones, nothing is wrong.`
+        `reached a new ${kind} before recorded ones, nothing is wrong.`
     );
   }
 
@@ -1169,6 +1476,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
     }
   }
+
+  linkMisses(outcome);
 
   const drift: ReplayDrift[] = [];
   if (reordered.keys.size > 0) {

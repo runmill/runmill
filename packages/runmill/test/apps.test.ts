@@ -11,7 +11,7 @@ import {
   deriveChildRunId,
   deriveTriggeredRunId,
   digest128,
-  hashStepId,
+  spawnMemoKey,
   HEADERS,
   protocolSecret,
   readFrames,
@@ -249,7 +249,15 @@ describe("an app registered with the engine", () => {
     expect(receipts.filter((r) => r === orderId)).toHaveLength(1);
     const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
     expect(trace.children.filter((c) => c.waited).map((c) => c.runId)).toEqual([
-      await deriveChildRunId(runId, "send-receipt", `${hashStepId("$spawn")}#0`, 0),
+      await deriveChildRunId(
+        runId,
+        "send-receipt",
+        spawnMemoKey(
+          { taskId: "send-receipt" },
+          { payload: superjson.stringify({ orderId, to: "a@b.c" }) }
+        ),
+        0
+      ),
     ]);
   });
 

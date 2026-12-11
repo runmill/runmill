@@ -103,7 +103,9 @@ export function newBatchId(): BatchId {
 
 /**
  * Derive the batch id one logical spawn uses, from the run that made the call
- * and the memo key of the step that makes it.
+ * and the memo key of the step that makes it. That key names the call by its
+ * members (see `spawnMemoKey`), not by its place in the body, so branches that
+ * reach their batch calls in another order still each derive their own id.
  *
  * A batch trigger is a step, and a step that throws is retried. Minting a fresh
  * id per attempt means an attempt whose seal landed but whose response was lost
@@ -140,7 +142,9 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
 /**
  * Derive the run id of one child a `triggerAndWait` starts, from the run that
  * made the call, the child's task, the memo key of its `$spawn` step, and the
- * child's position in that spawn.
+ * child's position in that spawn. That key names the call by its key or its
+ * payload (see `spawnMemoKey`), not by its place in the body. A run an older
+ * engine recorded keeps the position key it was recorded under.
  *
  * The spawn's memo entry is written after the queue answers. A reply lost on
  * the way back, or a reset of the parent before the write, sends the next

@@ -157,6 +157,16 @@ export interface TriggerOptions {
   rootRunId?: string;
 }
 
+export interface TriggerAndWaitOptions {
+  /**
+   * Names the call within the run body in place of its payload, so a replay
+   * finds the same child whatever the payload is on that pass. The child
+   * belongs to this run: unlike `trigger`'s key, this one does not reach the
+   * queue, and another run that uses the same key waits on a child of its own.
+   */
+  idempotencyKey?: string;
+}
+
 /**
  * The engine's HTTP route's way to start a run (see `TaskHandle[routeStart]`).
  * Internal: the package does not export it.
@@ -344,9 +354,16 @@ export class TaskHandle<P, O, Id extends string = string> {
    * A failed child returns `{ ok: false }` instead of throwing. The parent
    * releases its queue slot while waiting, so parent and child may share a
    * queue with a low concurrency limit.
+   *
+   * The call is identified in the run body by its `idempotencyKey` when it
+   * has one, and otherwise by its payload and its count among identical
+   * calls, never by its order, so a replay finds the same child however its
+   * branches are reached. A payload that differs from every recorded call is
+   * a new child; one that changes on every pass fails the run after a few
+   * children rather than wait on new ones forever.
    */
-  async triggerAndWait(...args: PayloadArgs<P>): Promise<ChildOutcome<O>> {
-    const rawPayload = args[0] as P;
+  async triggerAndWait(...args: PayloadArgs<P, [opts?: TriggerAndWaitOptions]>): Promise<ChildOutcome<O>> {
+    const [rawPayload, opts = {}] = args as [P, TriggerAndWaitOptions?];
     const ctx = currentTaskContext();
     if (!ctx) {
       throw new Error(
@@ -357,7 +374,7 @@ export class TaskHandle<P, O, Id extends string = string> {
     const payload = this.def.schema
       ? await parsePayload(this.def.schema, rawPayload, this.id)
       : rawPayload;
-    return (await ctx.triggerAndWait(this.id, payload)) as ChildOutcome<O>;
+    return (await ctx.triggerAndWait(this.id, payload, { idempotencyKey: opts.idempotencyKey })) as ChildOutcome<O>;
   }
 
   /**

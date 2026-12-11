@@ -360,9 +360,14 @@ export async function checkInvariants(
   // The children come from the index, which is best effort, so a lost row
   // can hide a duplicate but never invent one. A row is written only by a run
   // that exists, so every row this flags is a real extra run.
+  //
+  // A `cx-fork` parent waits on two children from two branches whose calls a
+  // later pass can reach in another order than the pass that spawned them, so
+  // the same holds for it, and each branch must have got its own child back:
+  // a branch holding the other's output is a call that lost its child.
   const chainParents = new Map<RunId, Set<string>>();
   for (const [runId, record] of model.runs) {
-    if (record.taskId !== "cx-chain") continue;
+    if (record.taskId !== "cx-chain" && record.taskId !== "cx-fork") continue;
     const snapshot = snapshots.get(runId);
     if (snapshot?.status !== "completed") continue;
     chainParents.set(
@@ -373,6 +378,23 @@ export async function checkInvariants(
           .map((e) => e.tokenId!.slice("$child:".length))
       )
     );
+    if (record.taskId === "cx-fork") {
+      let out: unknown;
+      try {
+        out = snapshot.output === undefined ? undefined : superjson.parse(snapshot.output);
+      } catch {
+        out = snapshot.output;
+      }
+      const { a, b } = (out ?? {}) as { a?: number; b?: number };
+      if (a !== 0 || b !== 2) {
+        checks.fail(
+          "child-crossed",
+          `completed cx-fork ${runId} reports ${JSON.stringify(out)}: a branch did not get the ` +
+            `child it asked for, so its call lost its child to the other branch`,
+          { parent: dumpRun(snapshot) }
+        );
+      }
+    }
   }
   // 3c. Fire-and-forget children: a completed parent has one child per
   // trigger it made.
@@ -408,7 +430,7 @@ export async function checkInvariants(
         if (waited !== undefined && !waited.has(row.runId)) {
           checks.fail(
             "child-not-awaited",
-            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain), ` +
+            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain or cx-fork), ` +
               `which never waited on it: a spawn made a second child`,
             {
               child: row,
