@@ -946,13 +946,15 @@ curl https://example.com/admin/runmill/api/environment \
 Response `200`:
 
 ```json
-{ "name": "production", "isProduction": true }
+{ "name": "production", "isProduction": true, "listWindowMs": 712800000, "storageFormat": 31 }
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Resolved environment name. Runmill checks `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, then uses `"production"` |
 | `isProduction` | boolean | `true` when `name` is `"production"` |
+| `listWindowMs` | number | Longest `since` a run listing with the default end can read on this index layout |
+| `storageFormat` | number | Storage format this engine migrates Durable Objects to. A deploy that raises it cannot be rolled back past; see [Storage upgrades](/docs/guides/deploy#storage-upgrades) |
 
 ## GET /api/preflight
 
@@ -1022,6 +1024,7 @@ Response `200`:
 | `knownTasks` | string[]? | Present when the request named tasks: those of them the deployment serves, through the Worker's own tasks or a registered app. A requested id missing here and from `tasks` is most likely misspelled |
 | `shards` | number | Queue shards this page read |
 | `next` | string? | Present when more queue shards remain. Pass it as `cursor` for the next page, and add the pages up. A response with `next` is not the whole environment |
+| `storageFormat` | number | Storage format the deployed engine migrates objects to, as on `GET /api/environment` |
 
 The check reads the queues and never opens a run. Every run that has not
 finished holds an item on the queue shard that dispatched it until it settles,

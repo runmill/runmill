@@ -40,6 +40,7 @@ import {
   type RunStatus,
 } from "@runmill/engine";
 import {
+  ENGINE_FORMAT_VERSION,
   HEADERS,
   MAX_LIST_LIMIT,
   PREFLIGHT_PAGE_MAX,
@@ -1313,11 +1314,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       // `listWindowMs` is the longest `since` a run listing with the default
       // end can read on this index layout, so the dashboard offers only
-      // windows that will be answered.
+      // windows that will be answered. `storageFormat` is the storage format
+      // this engine migrates objects to: an upgrade that raises it cannot be
+      // rolled back past, so a deploy can be checked for it.
       return json({
         name: envInfo.name,
         isProduction: envInfo.isProduction,
         listWindowMs: listWindowMs(sdkConfig().index),
+        storageFormat: ENGINE_FORMAT_VERSION,
       });
     }
 
@@ -1339,14 +1343,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > PREFLIGHT_PAGE_MAX)) {
         return json({ error: `limit must be a whole number from 1 to ${PREFLIGHT_PAGE_MAX}` }, 400);
       }
-      return json(
-        await preflight({
+      return json({
+        ...(await preflight({
           env: vars,
           tasks: tasks.length > 0 ? tasks : undefined,
           cursor: url.searchParams.get("cursor") ?? undefined,
           limit,
-        })
-      );
+        })),
+        // The deployed engine's storage format, which `runmill preflight`
+        // prints, so a deploy can be compared against it before it ships.
+        storageFormat: ENGINE_FORMAT_VERSION,
+      });
     }
 
     // GET /api/queues lists every known queue with its depth and limits.

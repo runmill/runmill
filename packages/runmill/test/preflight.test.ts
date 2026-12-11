@@ -10,7 +10,7 @@
 import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
-import { queueDOName, retryDOCall, type PreflightReport, type RunId, type RunSnapshot } from "@runmill/engine";
+import { ENGINE_FORMAT_VERSION, queueDOName, retryDOCall, type PreflightReport, type RunId, type RunSnapshot } from "@runmill/engine";
 import { appHandler } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
@@ -110,6 +110,10 @@ describe("GET /api/preflight", () => {
     expect(found).toHaveLength(1);
     const drip = found[0]!;
     expect(pages[0]!.env).toBe(env.RUNMILL_ENV);
+    // Every page says which storage format the deployed engine writes.
+    for (const p of pages) {
+      expect((p as PreflightReport & { storageFormat?: number }).storageFormat).toBe(ENGINE_FORMAT_VERSION);
+    }
     expect(drip.inFlight).toBeGreaterThanOrEqual(1);
     expect(drip.waiting).toBeGreaterThanOrEqual(1);
     // The two-day sleep is the longest wait the task has to go.

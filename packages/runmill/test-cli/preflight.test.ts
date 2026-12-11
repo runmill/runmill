@@ -100,6 +100,14 @@ describe("formatPreflight", () => {
     );
   });
 
+  it("names the storage format the deployed engine is at, when the server reports it", () => {
+    expect(formatPreflight({ ...empty, storageFormat: 31 })).toContain(
+      "deployed engine storage format: v31"
+    );
+    expect(formatPreflight(empty)).not.toContain("storage format");
+    expect(mergePreflightPages([{ ...empty, storageFormat: 31 }]).storageFormat).toBe(31);
+  });
+
   it("says when a report is only one page", () => {
     expect(formatPreflight({ ...empty, next: "orders#3" })).toContain(
       "more queue shards remain after orders#3; this is not the whole environment"

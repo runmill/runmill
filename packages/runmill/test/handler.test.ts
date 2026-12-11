@@ -6,6 +6,7 @@ import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  ENGINE_FORMAT_VERSION,
   isBatchId,
   newBatchId,
   newRunId,
@@ -489,6 +490,9 @@ describe("environment endpoint", () => {
       name: "sdktest",
       isProduction: false,
       listWindowMs: 132 * 2 * 3_600_000 - 3_600_000,
+      // The storage format the engine writes, so an upgrade that moves it
+      // (the one-way kind) can be told from one that does not.
+      storageFormat: ENGINE_FORMAT_VERSION,
     });
   });
 

@@ -1476,6 +1476,14 @@ const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery
 const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+
+/**
+ * How far out an alarm puts itself back when it cannot open its object's
+ * storage: written by a newer engine (a rollback), or a migration rung that
+ * failed. Long enough that a refused object costs one short wake a minute,
+ * short enough that its timers are barely late once a readable engine is back.
+ */
+const FORMAT_RETRY_MS = 60_000;
 /**
  * How long an app pass may go without a frame before it counts as lost. The
  * app heartbeats every five seconds while its body is busy, so six missed
@@ -2476,7 +2484,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async alarm(): Promise<void> {
-      this.#ensure();
+      if (!(await this.#openForAlarm())) return;
       // A run canceled before it was ever dispatched has no identity. Its only
       // alarm is the retention sweep of the cancellation record.
       if (metaGet(this.#sql, "do_role") === undefined) {
@@ -2501,6 +2509,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (await this.#sessionWatchdog()) return;
         await this.#wake();
       }
+    }
+
+    /**
+     * Open storage for an alarm, or put the alarm back and report false.
+     *
+     * An alarm that throws is retried a few times by the platform and then
+     * never fires again until something sets one, so an object this engine
+     * refuses (storage a newer engine migrated, after a rollback) or cannot
+     * migrate (a rung that throws) would lose its timer for good: a sleeping
+     * run, a schedule's next tick, a finished run's retention. Instead the
+     * alarm logs the error and puts itself back `FORMAT_RETRY_MS` out, and
+     * does nothing else: no SQL write, so storage a newer engine owns is left
+     * exactly as it was. Once an engine that can open the storage is deployed,
+     * the next firing does the work that was due.
+     *
+     * A rung that runs out of CPU ends the isolate with no chance to catch
+     * anything, so an alarm about to migrate puts itself back before the
+     * ladder runs, makes that durable, and takes it back once the ladder is
+     * through. That costs one alarm write per object per upgrade, and nothing
+     * on a wake that has nothing to migrate.
+     */
+    async #openForAlarm(): Promise<boolean> {
+      const stored = this.#ready ? undefined : metaGet(this.#sql, "format_version");
+      const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
+      if (migrating) {
+        await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        await this.ctx.storage.sync();
+      }
+      try {
+        this.#ensure();
+      } catch (err) {
+        console.error(
+          `[runmill] alarm could not open this object's storage; it fires again in ` +
+            `${FORMAT_RETRY_MS / 1000}s`,
+          err
+        );
+        if (!migrating) await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        return false;
+      }
+      if (migrating) await this.ctx.storage.deleteAlarm();
+      return true;
     }
 
     /**
