@@ -569,7 +569,7 @@ The handler serves these routes relative to its mount path:
 | Method and path | Auth scope | Description |
 | --- | --- | --- |
 | `POST /api/tasks/:id/trigger` | key or `trigger:<taskId>` | Accepts `{ payload?, payloadSuperjson?, idempotencyKey?, delay?, tags?, concurrencyKey?, queue?, publicTokenExpiresIn?, force? }` and returns `{ runId, deduplicated, token? }`. Disabled tasks return `403`. Invalid payloads, unknown queue overrides, and malformed JSON return `400`. Schema failures include `issues`. |
-| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule` (a schedule's key), `scheduleTask` with `scheduleId` (a dynamic schedule), `batch`, `drifted=1`, `version`, `limit`, and `after` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100 and is at most 1,000 (400 above). Returns `{ runs: IndexRow[] }`, plus `next` when the page is full: pass it back as `after` for the rows after it. |
+| `GET /api/runs` | key, or `tag:<tag>` for that tag only | Accepts `task`, `status`, `since`, `until`, `tag`, `root=1`, `ckey`, `schedule` (a schedule's key), `scheduleTask` with `scheduleId` (a dynamic schedule), `batch`, `drifted=1`, `codeVersion`, `limit`, and `after` query parameters. `since` and `until` take a duration window or an absolute datetime; `since` defaults to `24h`; `limit` defaults to 100 and is at most 1,000 (400 above). Returns `{ runs: IndexRow[] }`, plus `next` when the page is full: pass it back as `after` for the rows after it. A window wider than one listing of the index can read, or a schedule filter that cannot match, returns `400`. |
 | `GET /api/runs/:id` | key or `run:<id>` | Returns `{ run: RunSnapshot, logs? }`. Set `logs=1` to include log lines. An unknown run returns `404`. |
 | `GET /api/runs/:id/trace` | key or `run:<id>` | Returns `{ trace: RunTrace }`: lifecycle stamps, a flat span list, log lines, and child runs. `logs` caps the log lines and defaults to 500. An unknown run returns `404` and a malformed run id returns `400`. |
 | `POST /api/runs/:id/cancel` | key only | Stops a queued, running, or waiting run and returns `{ canceled }`. A run that already settled returns `{ canceled: false }`. |
@@ -591,7 +591,7 @@ The handler serves these routes relative to its mount path:
 | `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |
 | `GET /api/metrics/queues` | key only | Returns `{ metrics }`: a depth series per known queue, shards summed. Same `range` handling. |
 | `GET /api/schedules` | key only | Lists code-defined and dynamic schedules together, paged, with `task` and `externalId` filters. Each row has `kind: "code" \| "dynamic"`. |
-| `GET`, `PUT`, `DELETE /api/schedules/:task/:id` | key only | Reads, creates or updates, and deletes one dynamic schedule. |
+| `GET`, `PUT`, `PATCH`, `DELETE /api/schedules/:task/:id` | key only | Reads, creates or replaces (`PUT`), changes the fields the body names (`PATCH`, `404` when there is no such schedule), and deletes one dynamic schedule. |
 | `POST /api/schedules/:task/:id/pause`, `/resume` | key only | Pauses or resumes one dynamic schedule. |
 | `POST /api/schedules/:id/kick` | key only | Runs the schedule's tick now and re-arms its alarm, returning `{ schedule }`. Dynamic schedule keys work too. A schedule this environment never configured returns `404`. |
 | `POST /api/environments/:name/destroy` | key only | Wipes the named environment's stored state. The body must echo the name back as `confirm`, and this deployment's own production environment also needs `iKnowThisIsProduction`. |
@@ -2323,10 +2323,11 @@ function queryRuns(
 
 Queries the sharded run index. It reads each time bucket and shard in
 the requested window, removes duplicate rows, sorts by `updatedAt` descending,
-and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 500 bucket and shard combinations (or
-`config.maxQueryTargets`, when set), which keeps one
-listing inside half the 1,000 Durable Object calls a request can count on (see
+and applies `limit`, which defaults to 100. It throws
+`IndexWindowTooWideError` (an `EngineError`) if the window spans more than 800
+bucket and shard combinations (or `config.maxQueryTargets`, when set), which
+leaves 200 of the 1,000 Durable Object calls a request can count on for retries
+and the request's own calls (see
 [Limits](/docs/reference/limits#fan-out-on-a-single-request)). Pass the `index`
 you gave `createRunmill` as `config`: without it the default layout is read,
 which misses rows written under any other layout. `runs.list` provides the

@@ -1144,6 +1144,8 @@ interface RunStubApi {
    * on older code answers nothing, which leaves the item as it always was.
    */
   resume(args?: { lease?: number }): Promise<SettledReply | void>;
+  /** The result this run's notify would send its parent, once it has settled. */
+  settledOutcome(): Promise<string | undefined>;
   /**
    * Whether the dispatch the queue leased at `lease` reached a pass. The
    * queue asks once per lease, and only when a lease it has no
@@ -3050,7 +3052,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (kept >= MAX_KEPT_COMPLETIONS) {
         // Refusing the new one would lose a completion the run is about to
         // need for the sake of ones it never will (see
-        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead.
+        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead. One of them can
+        // still be a child the run will park on, whose notify is already
+        // spent, so from now on a child wait with nothing kept asks the child
+        // (see `#pullChildCompletion`).
+        metaSet(this.#sql, "kept_evicted", "1");
         const evicted = this.#sql
           .exec(
             `DELETE FROM kept_completion WHERE token_id IN
@@ -3687,6 +3693,40 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           canceled: progress.canceled,
         }),
       };
+    }
+
+    /**
+     * Ask an awaited child for its outcome, for a run that has evicted a kept
+     * completion: the evicted one may be this child's, whose notify was
+     * answered "kept" and so will not come again. Undefined while the child
+     * is still going, whose own notify then wakes this run as usual, and on
+     * a failed read, which leaves the wait as it was.
+     */
+    async #pullChildCompletion(
+      tokenId: string
+    ): Promise<{ tokenId: string; result: string } | undefined> {
+      const childId = tokenId.slice("$child:".length) as RunId;
+      const who = this.#who();
+      try {
+        const result = await retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(who.env, childId)) as RunStubApi;
+          return stub.settledOutcome();
+        });
+        return result === undefined ? undefined : { tokenId, result };
+      } catch (err) {
+        console.error(`[runmill] child ${childId}: parent could not read its outcome`, err);
+        return undefined;
+      }
+    }
+
+    /** The result this run's notify sends its parent, once it has settled. */
+    async settledOutcome(): Promise<string | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#assertRole("run", "settledOutcome");
+      const run = this.#loadRun();
+      if (!run || !isTerminalStatus(run.status)) return undefined;
+      return superjson.stringify(await this.#terminalResult(run));
     }
 
     /**
@@ -5836,6 +5876,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isEngineWaitToken(tokenId)) {
         const kept = this.#keptCompletion(tokenId);
         if (kept !== undefined) return { early: kept };
+      }
+      if (tokenId.startsWith("$child:") && metaGet(this.#sql, "kept_evicted") !== undefined) {
+        return { early: await this.#pullChildCompletion(tokenId) };
       }
       if (tokenId.startsWith("$batch:")) return { early: await this.#pullBatchCompletion(tokenId) };
       return {};

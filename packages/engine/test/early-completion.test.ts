@@ -340,3 +340,56 @@ describe("kept completions at the cap", () => {
     expect(await keptRows(runId)).toEqual(rows);
   });
 });
+
+describe("a kept child completion the cap evicts", () => {
+  /**
+   * A parent awaiting one child has no other way to learn the child's
+   * outcome: the child's notify was answered "kept", so its duty is done.
+   * If the cap then evicts that row before the parent parks, the parent used
+   * to wait forever. It now asks the child when it parks on a child wait
+   * with nothing kept, once it has ever evicted a kept completion.
+   */
+  it("still wakes the parent awaiting that child", { timeout: 60_000 }, async () => {
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueueMany"],
+      modes: ["delay-after"],
+      delayMs: 6_000,
+      maxFaults: 1,
+    });
+    const parentId = await start("chain-mid", null);
+    // The child finished inside the held reply, and its completion was kept.
+    const [real] = await waitFor(
+      () => keptRows(parentId),
+      (rows) => rows.length === 1,
+      5_000
+    );
+    expect(real!.tokenId.startsWith("$child:")).toBe(true);
+    // Fill the cap with newer rows, then one more: the oldest, the real
+    // child's, is the one that goes.
+    await runInDurableObject(runStub(parentId) as unknown as DurableObjectStub, async (_i, state) => {
+      const at = Date.now() + 1_000;
+      for (let i = 0; i < 999; i++) {
+        state.storage.sql.exec(
+          `INSERT INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
+          `$child:orphan-${i}`,
+          superjson.stringify({ ok: true, output: i }),
+          at + i
+        );
+      }
+    });
+    expect(
+      await runStub(parentId).completeWaitpoint(
+        "$child:newest",
+        superjson.stringify({ ok: true, output: "x" }),
+        { keepIfEarly: true }
+      )
+    ).toBe(true);
+    expect((await keptRows(parentId)).some((r) => r.tokenId === real!.tokenId)).toBe(false);
+
+    const parent = await waitFor(() => runStub(parentId).getState(), terminal, 30_000);
+    expect(parent.status).toBe("completed");
+    expect(superjson.parse(parent.output!)).toBe("mid:leaf");
+  });
+});
