@@ -123,6 +123,9 @@ export function nextScheduleTick(
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
 }
 
+/** Upcoming runs a cron's gaps are checked over when a floor applies. */
+const CRON_GAP_SAMPLE = 100;
+
 /**
  * Check a schedule's recurrence before anything is stored, and throw an
  * `EngineError` that says what is wrong. Everything that stores a recurrence
@@ -133,7 +136,14 @@ export function nextScheduleTick(
  *   schedule); at least one otherwise.
  * - `timezone`, when set, is an IANA time zone this runtime knows.
  * - `everyMs` is a whole number of milliseconds, at least `minIntervalMs`.
- * - `cron` parses and has a run in the future.
+ * - `cron` parses, has a run in the future, and, when `minIntervalMs` is set,
+ *   never fires two runs closer together than that. A five-field expression
+ *   never fires closer than a minute apart; one with a seconds field can, and
+ *   any seconds field that matches two seconds shows it within its first three
+ *   runs, which is all the default floor of exactly one minute needs. Any
+ *   other floor is checked over the next hundred runs: a gap that first shows
+ *   up later than that is not seen. A thousand runs would cost 40 to 80 ms of
+ *   CPU per create.
  */
 export function validateRecurrence(
   r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
@@ -180,15 +190,26 @@ export function validateRecurrence(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
     );
   }
+  const sample = floor === undefined ? 1 : floor === 60_000 ? 3 : CRON_GAP_SAMPLE;
   let runs: Date[];
   try {
-    runs = cron.nextRuns(1);
+    runs = cron.nextRuns(sample);
   } catch (err) {
     throw new EngineError(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
     );
   }
   if (runs.length === 0) throw new EngineError(`${what}: cron "${r.cron}" never fires`);
+  if (floor === undefined) return;
+  for (let i = 1; i < runs.length; i++) {
+    const gap = runs[i]!.getTime() - runs[i - 1]!.getTime();
+    if (gap < floor) {
+      throw new EngineError(
+        `${what}: cron "${r.cron}" fires ${gap} ms apart (at ${runs[i]!.toISOString()}), ` +
+          `closer than the ${floor} ms floor. Set schedules.minInterval on createRunmill to change it.`
+      );
+    }
+  }
 }
 
 /**

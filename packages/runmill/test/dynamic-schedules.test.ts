@@ -431,8 +431,48 @@ describe("the interval floor", () => {
     await expect(
       schedules.create(schedEcho, { id: "fast", every: "30s", payload: { userId: "f" }, env: vars })
     ).rejects.toThrow(/at least 60000 ms/);
-    // Cron is minute-granular and not checked.
     await schedules.create(schedEcho, { id: "cron", cron: "* * * * *", payload: { userId: "f" }, env: vars });
+  });
+
+  it("holds a cron to the same floor: a seconds field may not fire more than once a minute", async () => {
+    const { vars } = freshVars();
+    const create = (id: string, cron: string) =>
+      schedules.create(schedEcho, { id, cron, payload: { userId: "f" }, env: vars });
+    for (const cron of ["* * * * * *", "*/30 * * * * *", "0,1 * * * * *"]) {
+      const err = await create("secs", cron).catch((e: unknown) => e);
+      expect(err, cron).toBeInstanceOf(EngineError);
+      expect((err as Error).message, cron).toMatch(/closer than the 60000 ms floor/);
+    }
+    expect(await schedules.get(schedEcho, { id: "secs", env: vars })).toBeUndefined();
+    // One second of each minute is a minute apart.
+    expect((await create("one-a-minute", "30 * * * * *")).cron).toBe("30 * * * * *");
+  });
+
+  it("holds a cron to a floor the instance raised or lowered", async () => {
+    const { vars } = freshVars();
+    const create = (id: string, cron: string) =>
+      schedules.create(schedEcho, { id, cron, payload: { userId: "f" }, env: vars });
+    configureSdk({ scheduleMinIntervalMs: 5 * 60_000 });
+    await expect(create("two", "*/2 * * * *")).rejects.toThrow(/fires 120000 ms apart/);
+    await expect(create("twice", "0,1 9 * * *")).rejects.toThrow(/fires 60000 ms apart/);
+    await create("five", "*/5 * * * *");
+    configureSdk({ scheduleMinIntervalMs: 5_000 });
+    await expect(create("secs", "*/2 * * * * *")).rejects.toThrow(/fires 2000 ms apart/);
+    await expect(create("uneven", "0,10,20,30,40,43 * * * * *")).rejects.toThrow(/fires 3000 ms apart/);
+    await create("five-secs", "*/5 * * * * *");
+  });
+
+  it("leaves schedules defined in code unrestricted", async () => {
+    const { name } = freshVars();
+    const state = await scheduleObj(name, "every-second").configureSchedule({
+      env: name,
+      key: "every-second",
+      taskId: "sched-echo",
+      queue: "sched-echo",
+      cron: "* * * * * *",
+      active: true,
+    });
+    expect(state.nextTick! - Date.now()).toBeLessThanOrEqual(1_000);
   });
 
   it("follows the instance's setting", async () => {
@@ -632,6 +672,7 @@ describe("HTTP routes and the client", () => {
       [{ cron: "61 * * * *", payload: { userId: "x" } }, /invalid cron/],
       [{ cron: "0 9 * * *", timezone: "Mars/Base", payload: { userId: "x" } }, /unknown time zone/],
       [{ cron: "0 0 30 2 *", payload: { userId: "x" } }, /never fires/],
+      [{ cron: "* * * * * *", payload: { userId: "x" } }, /floor/],
       [{ cron: "61 * * * *", active: false, payload: { userId: "x" } }, /invalid cron/],
     ] as const) {
       const res = await put(JSON.stringify(body));

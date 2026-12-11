@@ -191,10 +191,22 @@ schedule as it was, so updating a paused schedule does not resume it. Pass
 schedule creates it paused. `create` returns the schedule as `get` would,
 with its payload.
 
-Pass exactly one of `cron` or `every`. `every` must be at least the
-instance's floor, one minute unless `createRunmill({ schedules: { minInterval } })`
-sets another; it cannot be set below one second. Cron expressions are
-minute-granular already. Schedules defined in code are not held to the floor.
+Pass exactly one of `cron` or `every`. Both are held to the instance's floor,
+one minute unless `createRunmill({ schedules: { minInterval } })` sets
+another; it cannot be set below one second. `every` must be at least the
+floor. A cron expression may not fire two runs closer together than the
+floor: Runmill accepts five-field expressions, which fire at most once a
+minute, and six- or seven-field ones whose seconds field matches one second
+of the minute (`30 * * * * *`), and refuses one such as `* * * * * *` that
+would fire every second. Under a floor other than one minute, Runmill checks
+the gaps between the expression's next 100 runs. Schedules defined in code are
+not held to the floor.
+
+The recurrence and the `timezone` are checked before anything is stored,
+paused or not: a cron that does not parse, one that never fires (such as
+`0 0 30 2 *`) and a time zone the runtime does not know each throw an
+`EngineError` that says which, and `PUT /api/schedules/:task/:id` answers 400
+with the same message.
 
 The payload is validated against the task's schema once, when the schedule is
 created, the way a trigger validates its payload. Each tick enqueues the
