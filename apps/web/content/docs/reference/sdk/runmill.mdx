@@ -452,7 +452,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
-| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `maxQueryTargets` is the most index objects one listing may read, 500 by default and at most 5,000; see [Limits](/docs/reference/limits). Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
 | `pendingVersion` | `{ firstCheck?: DurationInput; maxCheck?: DurationInput }` | `{ firstCheck: "1m", maxCheck: "1h" }` | How often a queue shard holding `pending-version` runs checks whether their task is back. The first check comes `firstCheck` after a task's first run parks on the shard, and the interval doubles up to `maxCheck`, where it stays for as long as such runs remain. A duration shorter than 1ms throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
 | `versionBinding` | `string` | `"CF_VERSION_METADATA"` | Name of the Worker's version metadata binding, which each pass reads to record the code version it ran on. Set it when your Wrangler config already binds version metadata under another name; a Worker can have only one. See [Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs). |
@@ -2166,7 +2166,8 @@ function queryRuns(
 Queries the sharded run index. It reads each time bucket and shard in
 the requested window, removes duplicate rows, sorts by `updatedAt` descending,
 and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 500 bucket and shard combinations, which keeps one
+window spans more than 500 bucket and shard combinations (or
+`config.maxQueryTargets`, when set), which keeps one
 listing inside half the 1,000 Durable Object calls a request can count on (see
 [Limits](/docs/reference/limits#fan-out-on-a-single-request)). Pass the `index`
 you gave `createRunmill` as `config`: without it the default layout is read,

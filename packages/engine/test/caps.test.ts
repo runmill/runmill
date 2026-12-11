@@ -89,7 +89,7 @@ describe("index layout", () => {
     // and 20 do not.
     expect(() => defineRunmill({}, { index: { shards: 19 } })).not.toThrow();
     expect(() => defineRunmill({}, { index: { shards: 20 } })).toThrowError(
-      /index layout of 20 shards and buckets of 1 hour cannot serve the default run listing: its 25 hour window can touch 520 index objects, and one query reads at most 500, half the 1,000 Durable Object calls a Workers request can count on\. index\.shards × \(25 hours ÷ index\.bucketMs \+ 1\) must be at most 500: lower index\.shards \(at most 19 with buckets of 1 hour\) or raise index\.bucketMs/
+      /index layout of 20 shards and buckets of 1 hour cannot serve the default run listing: its 25 hour window can touch 520 index objects, and one query reads at most 500, half the 1,000 Durable Object calls every Workers plan allows a request\. index\.shards × \(25 hours ÷ index\.bucketMs \+ 1\) must be at most 500: lower index\.shards \(at most 19 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets \(up to 5000\)/
     );
     // Five-minute buckets on the default four shards: 301 buckets, 1,204 objects.
     expect(() => defineRunmill({}, { index: { bucketMs: 300_000 } })).toThrowError(
@@ -97,6 +97,22 @@ describe("index layout", () => {
     );
     expect(() => defineRunmill({}, { index: { shards: 0 } })).toThrowError(/index\.shards must be a whole number/);
     expect(() => defineRunmill({}, { index: { bucketMs: 1.5 } })).toThrowError(/index\.bucketMs must be a whole number/);
+  });
+
+  it("accepts a larger layout when the ceiling is raised, and reads by the raised ceiling", () => {
+    expect(() => defineRunmill({}, { index: { shards: 64, maxQueryTargets: 2_000 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { shards: 80, maxQueryTargets: 2_000 } })).toThrowError(
+      /one query reads at most 2000 \(index\.maxQueryTargets\)\. .*at most 76 with buckets of 1 hour/
+    );
+    expect(() => defineRunmill({}, { index: { maxQueryTargets: 5_001 } })).toThrowError(
+      /index\.maxQueryTargets must be a whole number from 1 to 5000/
+    );
+    expect(() => defineRunmill({}, { index: { maxQueryTargets: 0 } })).toThrowError(
+      /index\.maxQueryTargets must be a whole number from 1 to 5000/
+    );
+    // Twelve days on four shards is 1,156 objects: over the default, under 2,000.
+    expect(() => indexTargets(0, 12 * 86_400_000, 4, 3_600_000)).toThrow();
+    expect(indexTargets(0, 12 * 86_400_000, 4, 3_600_000, 2_000)).toHaveLength(1_156);
   });
 
   it("serves the default listing at the widest accepted layout wherever the window falls", () => {

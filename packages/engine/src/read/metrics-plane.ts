@@ -206,7 +206,7 @@ export async function queryRunsMetrics(
   const bucketCount = Math.ceil(metricsRangeMs(range) / bucketMs);
   const since = lastBucketStart - (bucketCount - 1) * bucketMs;
 
-  const targets = indexTargets(since, until, shards, indexBucketMs);
+  const targets = indexTargets(since, until, shards, indexBucketMs, config.maxQueryTargets);
   const slices = await Promise.all(
     targets.map(({ bucket, shard }) =>
       retryDOCall(() => {

@@ -27,8 +27,17 @@ export const DEFAULT_INDEX_BUCKET_MS = 3_600_000; // 1h buckets
  * goes through `retryDOCall`, whose retries are new subrequests, and the
  * request that lists runs may make calls of its own. So a listing spends at
  * most half.
+ *
+ * This is the default. An account on the Paid plan has ten times the room,
+ * and `index.maxQueryTargets` raises the ceiling for it, up to
+ * `MAX_QUERY_TARGETS_LIMIT`: half of the Paid plan's default.
  */
 export const MAX_QUERY_TARGETS = 500;
+export const MAX_QUERY_TARGETS_LIMIT = 5_000;
+
+function queryTargetsOf(config: IndexConfig): number {
+  return config.maxQueryTargets ?? MAX_QUERY_TARGETS;
+}
 
 /**
  * The widest window a reader asks for by default: a run listing with no
@@ -42,9 +51,9 @@ function maxTargets(windowMs: number, shards: number, bucketMs: number): number 
   return (Math.ceil(windowMs / bucketMs) + 1) * shards;
 }
 
-/** The longest window that touches at most `MAX_QUERY_TARGETS` index objects wherever it falls. */
-function maxWindowMs(shards: number, bucketMs: number): number {
-  return (Math.floor(MAX_QUERY_TARGETS / shards) - 1) * bucketMs;
+/** The longest window that touches at most `ceiling` index objects wherever it falls. */
+function maxWindowMs(shards: number, bucketMs: number, ceiling: number): number {
+  return (Math.floor(ceiling / shards) - 1) * bucketMs;
 }
 
 function describeMs(ms: number): string {
@@ -57,7 +66,7 @@ function describeMs(ms: number): string {
 /**
  * Reject an index layout the readers cannot serve. Every listing reads one
  * index object per bucket per shard in its window, at most
- * `MAX_QUERY_TARGETS` of them, so `index.shards` times the buckets in the
+ * `index.maxQueryTargets` of them, so `index.shards` times the buckets in the
  * default 25 hour window has to fit under that. Called where the layout is
  * read at startup, so a layout that would fail every default listing fails
  * the deploy instead.
@@ -71,16 +80,26 @@ export function validateIndexConfig(config: IndexConfig = {}): void {
   if (!Number.isInteger(bucketMs) || bucketMs < 1) {
     throw new EngineError(`index.bucketMs must be a whole number of milliseconds of at least 1 (got ${bucketMs})`);
   }
+  const ceiling = queryTargetsOf(config);
+  if (!Number.isInteger(ceiling) || ceiling < 1 || ceiling > MAX_QUERY_TARGETS_LIMIT) {
+    throw new EngineError(
+      `index.maxQueryTargets must be a whole number from 1 to ${MAX_QUERY_TARGETS_LIMIT} (got ${ceiling})`
+    );
+  }
   const targets = maxTargets(DEFAULT_LIST_WINDOW_MS, shards, bucketMs);
-  if (targets > MAX_QUERY_TARGETS) {
-    const shardCeiling = Math.floor(MAX_QUERY_TARGETS / (Math.ceil(DEFAULT_LIST_WINDOW_MS / bucketMs) + 1));
+  if (targets > ceiling) {
+    const shardCeiling = Math.floor(ceiling / (Math.ceil(DEFAULT_LIST_WINDOW_MS / bucketMs) + 1));
+    const why =
+      config.maxQueryTargets === undefined
+        ? `${ceiling}, half the 1,000 Durable Object calls every Workers plan allows a request`
+        : `${ceiling} (index.maxQueryTargets)`;
     throw new EngineError(
       `index layout of ${shards} shards and buckets of ${describeMs(bucketMs)} cannot serve the default run ` +
         `listing: its 25 hour window can touch ${targets} index objects, and one query reads at most ` +
-        `${MAX_QUERY_TARGETS}, half the 1,000 Durable Object calls a Workers request can count on. ` +
-        `index.shards × (25 hours ÷ index.bucketMs + 1) must be at most ` +
-        `${MAX_QUERY_TARGETS}: lower index.shards (at most ${shardCeiling} with buckets of ${describeMs(bucketMs)}) ` +
-        `or raise index.bucketMs.`
+        `${why}. index.shards × (25 hours ÷ index.bucketMs + 1) must be at most ` +
+        `${ceiling}: lower index.shards (at most ${shardCeiling} with buckets of ${describeMs(bucketMs)}), ` +
+        `raise index.bucketMs, or on the Workers Paid plan raise index.maxQueryTargets ` +
+        `(up to ${MAX_QUERY_TARGETS_LIMIT}).`
     );
   }
 }
@@ -153,6 +172,12 @@ export interface IndexRow {
 export interface IndexConfig {
   shards?: number;
   bucketMs?: number;
+  /**
+   * The most index objects one listing may read. Defaults to
+   * `MAX_QUERY_TARGETS`, which fits any Workers plan. Raise it only on the
+   * Paid plan, and keep it at or under half the account's subrequest limit.
+   */
+  maxQueryTargets?: number;
 }
 
 export interface RunsQuery {
@@ -208,17 +233,18 @@ export function indexTargets(
   since: number,
   until: number,
   shards: number,
-  bucketMs: number
+  bucketMs: number,
+  ceiling: number = MAX_QUERY_TARGETS
 ): IndexTarget[] {
   if (until < since) return [];
   const firstBucket = Math.floor(since / bucketMs);
   const lastBucket = Math.floor(until / bucketMs);
   const targetCount = (lastBucket - firstBucket + 1) * shards;
-  if (targetCount > MAX_QUERY_TARGETS) {
+  if (targetCount > ceiling) {
     throw new EngineError(
       `runs query spans ${targetCount} index objects (${lastBucket - firstBucket + 1} buckets of ` +
-        `${describeMs(bucketMs)} on ${shards} shards), above the maximum of ${MAX_QUERY_TARGETS}. ` +
-        `Narrow the time window (since and until) to at most ${describeMs(maxWindowMs(shards, bucketMs))}.`
+        `${describeMs(bucketMs)} on ${shards} shards), above the maximum of ${ceiling}. ` +
+        `Narrow the time window (since and until) to at most ${describeMs(maxWindowMs(shards, bucketMs, ceiling))}.`
     );
   }
   const targets: IndexTarget[] = [];
@@ -261,7 +287,7 @@ export async function queryRuns(
   const limit = query.limit ?? 100;
   if (query.until < query.since) return [];
 
-  const targets = indexTargets(query.since, query.until, shards, bucketMs);
+  const targets = indexTargets(query.since, query.until, shards, bucketMs, queryTargetsOf(config));
 
   const results = await Promise.all(
     targets.map(({ bucket, shard }) =>

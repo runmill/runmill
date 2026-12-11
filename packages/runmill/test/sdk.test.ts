@@ -157,7 +157,7 @@ describe("payloads config", () => {
     // would otherwise fail every `runs.list` and `GET /api/runs` at runtime.
     const layoutBefore = sdkConfig().index;
     expect(() => createRunmill({ tasks: [], index: { shards: 20 } })).toThrow(
-      /lower index\.shards \(at most 19 with buckets of 1 hour\) or raise index\.bucketMs/
+      /lower index\.shards \(at most 19 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets/
     );
     expect(sdkConfig().index).toEqual(layoutBefore);
 
