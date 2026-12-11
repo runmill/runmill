@@ -65,7 +65,8 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   per enqueue. `full-due`: every lane is at its limit with two due items
   behind it. `delayed`: every lane holds one item that is not due yet.
 - `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
-  rows in each of `index_run`, `idem` and `queue_item` to storage v26; time
+  rows in each of `index_run` (one in ten started by a schedule), `idem` and
+  `queue_item` to storage v26; time
   and rows for upgrading a v29 queue shard holding K items to v30, which
   builds its lane records (`few`: about 100 lanes, `many`: one lane per ten
   items); and the extra rows a new object writes when it bootstraps to v30

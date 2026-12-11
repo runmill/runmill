@@ -916,7 +916,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 26,
-    describe: "indexes for bounded index cleanup, idempotency lookups and expiry, and lane admission",
+    describe: "indexes for bounded index cleanup, schedule listings, idempotency lookups and expiry, and lane admission",
     up: (sql) => {
       // Indexes only: no table changes and no data rewritten. On an object
       // that already holds rows each statement builds its index in one pass
@@ -932,6 +932,14 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(
         `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
            WHERE status IN ('completed', 'canceled', 'failed')`
+      );
+      //    And the runs of one schedule, newest first, which through the
+      //    time index alone read every newer row of every other run. Only
+      //    rows a schedule started are indexed, so a run without one never
+      //    writes to it.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
+           WHERE schedule_key IS NOT NULL`
       );
       // 3. Queue shards. The key a run was admitted under, looked up by run
       //    id when the run is dispatched and when a run that produced no
