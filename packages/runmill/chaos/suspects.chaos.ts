@@ -22,6 +22,7 @@
 import { describe, expect, it } from "vitest";
 import { episodeLine, runEpisodeContained, runEpisode, type EpisodeResult } from "./campaign";
 import { formatReport } from "./invariants";
+import { ACTION_NAMES } from "./generator";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -373,5 +374,39 @@ describe("suspects 6 and 7: sweep guard and alert latch", () => {
     // filter that stopped matching, not bad luck (0.4^15 for the kicks).
     ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"],
     ["alert.registerSchedule", "schedule.kickSchedule", "alert.notifyAlert"]);
+  });
+});
+
+describe("dynamic schedule directories under fault", () => {
+  /**
+   * A dynamic schedule writes its shard and owner directories over a
+   * cross-object hop after its own state has committed, and owes the write
+   * until it lands. Faulting those hops (and delaying them, so an older write
+   * reaches a directory after a newer one) is how a directory would come to
+   * list a deleted schedule, miss a live one, or show a stale owner or state.
+   * The checker holds both directories to every schedule object that owes
+   * nothing once the drain is over.
+   */
+  it("directory writes faulted and reordered", { timeout: 900_000 }, async () => {
+    const weights: Record<string, number> = Object.fromEntries(ACTION_NAMES.map((n) => [n, 0]));
+    weights["dynamic-schedule"] = 12;
+    weights["dynamic-schedule-race"] = 10;
+    weights["trigger-plain"] = 3;
+    weights.settle = 3;
+    await campaign("schedule-directories", [4701, 4702, 4703], (seed) => ({
+      seed,
+      rate: 0.5,
+      steps: 36,
+      scale: 3,
+      chaos: {
+        methods: ["scheduleDirPut", "scheduleDirRemove"],
+        modes: ["before", "after", "delay", "delay-after"],
+        delayMs: 150,
+      },
+      weights,
+      drainMs: 30_000,
+    }),
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove"],
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut"]);
   });
 });

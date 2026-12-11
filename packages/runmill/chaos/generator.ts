@@ -24,12 +24,13 @@ import {
   type RunId,
 } from "@runmill/engine";
 import type { TestEngine } from "../src/test";
-import { batch, bulk, queues, runs } from "../src/index";
+import { batch, bulk, queues, runs, schedules } from "../src/index";
 import {
   recordRun,
   type ChaosModel,
   type ModelBatch,
   type ModelBulk,
+  type ModelDynSchedule,
   type WaitDisposition,
 } from "./model";
 import {
@@ -45,6 +46,7 @@ import {
   cxSteps,
   cxTimed,
   cxBeat,
+  cxDyn,
 } from "./worker";
 
 export interface WorkloadOptions {
@@ -80,6 +82,8 @@ export const ACTION_NAMES = [
   "bulk-filter",
   "schedule-tick",
   "schedule-watchdog",
+  "dynamic-schedule",
+  "dynamic-schedule-race",
   "trigger-failing",
   "pause-and-resume-queue",
   "advance-clock",
@@ -114,6 +118,14 @@ interface Ctx {
    */
   hubOffset: number;
 }
+
+/**
+ * The dynamic schedules a campaign works on, and the owners it labels them
+ * with. Few of each, so creates, updates, owner moves, pauses and deletes
+ * land on the same schedules and race each other's directory writes.
+ */
+export const DYN_SCHEDULE_IDS = ["ds-0", "ds-1", "ds-2", "ds-3"] as const;
+export const DYN_SCHEDULE_OWNERS = ["own-a", "own-b"] as const;
 
 /** The hub's sweep interval plus the grace a tick gets before it counts as missed. */
 const HUB_SWEEP_REACH_MS = 2 * 60 * 60 * 1000;
@@ -617,6 +629,100 @@ const ACTIONS: Action[] = [
           target
         )
       );
+    },
+  },
+  {
+    // Create, update, pause, resume or delete one of a few dynamic schedules.
+    // Each writes the schedule's directories, which is the path this action
+    // is here for: the checker holds the directories to the schedule objects
+    // once the drain is over. Every random draw happens before the call, so
+    // the action sequence does not depend on what the engine answered.
+    name: "dynamic-schedule",
+    weight: 4,
+    async go(ctx) {
+      const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
+      const roll = ctx.rand();
+      const owner = pick(ctx.rand, [...DYN_SCHEDULE_OWNERS, undefined]);
+      const activeRoll = ctx.rand();
+      const n = between(ctx.rand, 0, 999);
+      const env = ctx.engine.bindings;
+      const prev: ModelDynSchedule = ctx.model.dynSchedules.get(id) ?? {
+        id,
+        present: false,
+        active: false,
+        certain: true,
+      };
+      const next: ModelDynSchedule = { ...prev };
+      let ok: unknown;
+      if (roll < 0.5) {
+        const active = activeRoll < 0.2 ? false : activeRoll < 0.3 ? true : undefined;
+        ok = await attempt(ctx, `schedules.create ${id}`, () =>
+          schedules.create(cxDyn, { id, externalId: owner, every: "365d", payload: { n }, active, env })
+        );
+        if (ok !== undefined) {
+          next.present = true;
+          next.externalId = owner;
+          next.active = active ?? (prev.present ? prev.active : true);
+          next.certain = prev.certain || active !== undefined;
+        }
+      } else if (roll < 0.8) {
+        const pause = roll < 0.65;
+        ok = await attempt(ctx, `schedules.${pause ? "pause" : "resume"} ${id}`, async () => {
+          const res = pause
+            ? await schedules.pause(cxDyn, { id, env })
+            : await schedules.resume(cxDyn, { id, env });
+          return res ?? null;
+        });
+        if (ok !== undefined && next.present) next.active = !pause;
+      } else {
+        ok = await attempt(ctx, `schedules.delete ${id}`, () => schedules.delete(cxDyn, { id, env }));
+        if (ok !== undefined) {
+          next.present = false;
+          next.active = false;
+          next.externalId = undefined;
+          next.certain = true;
+        }
+      }
+      if (ok === undefined) next.certain = false;
+      ctx.model.dynSchedules.set(id, next);
+    },
+  },
+  {
+    // Two calls on one dynamic schedule at once: a create racing a delete, a
+    // pause, or another create with a different owner. The schedule object
+    // takes them one at a time, but their directory writes can still be out
+    // together, and under a delayed fault an older write reaches a directory
+    // after a newer one. Which call landed last is not knowable from here, so
+    // the model gives up its claim on this schedule until a later call fixes
+    // it, and the checker holds the directories to the object instead.
+    name: "dynamic-schedule-race",
+    weight: 2,
+    async go(ctx) {
+      const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
+      const other = pick(ctx.rand, ["delete", "pause", "create"] as const);
+      const ownerA = pick(ctx.rand, DYN_SCHEDULE_OWNERS);
+      const ownerB = pick(ctx.rand, [...DYN_SCHEDULE_OWNERS, undefined]);
+      const env = ctx.engine.bindings;
+      const create = (externalId: string | undefined) =>
+        attempt(ctx, `race schedules.create ${id}`, () =>
+          schedules.create(cxDyn, { id, externalId, every: "365d", payload: { n: 0 }, env })
+        );
+      await Promise.all([
+        create(ownerA),
+        other === "delete"
+          ? attempt(ctx, `race schedules.delete ${id}`, () => schedules.delete(cxDyn, { id, env }))
+          : other === "pause"
+            ? attempt(ctx, `race schedules.pause ${id}`, () => schedules.pause(cxDyn, { id, env }))
+            : create(ownerB),
+      ]);
+      const prev = ctx.model.dynSchedules.get(id);
+      ctx.model.dynSchedules.set(id, {
+        id,
+        present: prev?.present ?? false,
+        active: prev?.active ?? false,
+        externalId: prev?.externalId,
+        certain: false,
+      });
     },
   },
   {

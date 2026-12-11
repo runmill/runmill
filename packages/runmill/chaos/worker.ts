@@ -171,6 +171,18 @@ export const cxBatchFire = task({
   },
 });
 
+/**
+ * Target of the dynamic schedules the campaign creates, pauses, resumes and
+ * deletes. Their interval is a year, so none of them ever fires inside an
+ * episode: what the campaign exercises is the schedule object and its
+ * directories, not the tick, which `cx-beat` already covers.
+ */
+export const cxDyn = task({
+  id: "cx-dyn",
+  queue: cxMain,
+  run: async (payload: { n: number }) => ({ n: payload.n }),
+});
+
 export const cxTicks: string[] = [];
 
 /** Recurrence the campaign ticks by hand. */
@@ -204,6 +216,7 @@ export const Runmill = createRunmill({
     cxBatchWait,
     cxBatchFire,
     cxBeat,
+    cxDyn,
   ],
   // Short, so a run stranded in `executing` is recovered inside a drain window
   // rather than after a minute. A campaign that strands a run wants the
