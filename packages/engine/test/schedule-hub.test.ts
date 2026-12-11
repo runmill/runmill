@@ -344,6 +344,17 @@ describe("the lease each schedule holds on the hub", () => {
     expect(events[0]!.lastMissedAt).toBe(after.lastTick! - 60_000);
   }, 120_000);
 
+  it("a change to a shorter recurrence renews the lease for the new next tick", async () => {
+    await create("shorter", parseDuration("1d"));
+    const [before] = await registry();
+    expect(before!.dueAt).toBeGreaterThan(Date.now() + parseDuration("24h"));
+    // Every minute from now on: the lease must not still run a day out, or a
+    // lost alarm goes unseen for most of it.
+    await create("shorter", parseDuration("1m"));
+    const [after] = await registry();
+    expect(after!.dueAt - (await hubNow())).toBeLessThanOrEqual(parseDuration("1h") + parseDuration("30m"));
+  });
+
   it("a schedule stored before leases renews on its next tick", async () => {
     await create("old", parseDuration("1m"));
     const s = scheduleStub("tick-log::old");

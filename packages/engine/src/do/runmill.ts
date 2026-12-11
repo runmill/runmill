@@ -9602,9 +9602,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
           // A tick that was failing is one this change replaced, unless it kept it.
           if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
-          return next === undefined
-            ? "drop"
-            : { taskId: spec.taskId, next, force: prev?.active !== true };
+          // A next tick this change did not keep needs a lease of its own,
+          // whatever the held one says: a shorter recurrence would otherwise
+          // keep a lease taken for a tick a day out.
+          return next === undefined ? "drop" : { taskId: spec.taskId, next, force: heldRaw === undefined };
         },
         {
           committed: () => {
