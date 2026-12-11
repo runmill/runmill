@@ -269,9 +269,11 @@ filters are applied by the API; clicking an owner shows that owner's
 schedules. An owner filter lists dynamic schedules only, because a schedule
 defined in code has no owner.
 
-A dynamic schedule's last run is the last tick its own object recorded. A
-code-defined schedule's is read from the run index by schedule origin over a
-one day window. **Kick** runs the tick and re-arms the alarm, the same recovery
+A dynamic schedule's last run is the last tick its own object recorded, read
+once when the page loads and again after an action on that row, since that
+read carries the schedule's whole payload. A code-defined schedule's is read
+from the run index by schedule origin over a one day window, every 30
+seconds. **Kick** runs the tick and re-arms the alarm, the same recovery
 the alert watchdog performs; a schedule whose next tick is still ahead re-arms
 without producing a run.
 

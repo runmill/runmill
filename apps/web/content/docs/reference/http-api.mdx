@@ -1821,6 +1821,7 @@ time. Authentication requires admin credentials.
 |---|---|
 | `task` | Only this task's schedules. |
 | `externalId` | Only the dynamic schedules with this owner label. Code-defined schedules have no owner, so none are listed. |
+| `kind` | `code` for schedules defined in code only, `dynamic` for runtime-created ones only. Anything else answers `400`. |
 | `limit` | Rows per page, 1 to 500. Default 100. |
 | `cursor` | The `cursor` of the previous page. |
 
