@@ -457,6 +457,12 @@ describe("upgrading a run stored at v22", () => {
     // instance, so the next call migrates the way a fresh deploy would.
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
       const sql = state.storage.sql;
+      // Nor v30's, whose triggers name `queue_item` columns the steps below
+      // drop; SQLite refuses to drop a column a trigger reads.
+      for (const trigger of ["queue_lane_insert", "queue_lane_delete", "queue_lane_update", "queue_lane_move"]) {
+        sql.exec(`DROP TRIGGER ${trigger}`);
+      }
+      sql.exec(`DROP TABLE queue_lane`);
       sql.exec(`DROP TABLE run_version`);
       sql.exec(`DROP TABLE run_drift`);
       sql.exec(`ALTER TABLE index_run DROP COLUMN drifted`);

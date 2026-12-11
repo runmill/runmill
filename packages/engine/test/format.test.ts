@@ -338,6 +338,26 @@ describe("Durable Object migration ladder", () => {
     expect(statements).toEqual(["ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER"]);
   });
 
+  it("applies only v30 to storage already at v29", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(29);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 30)).toBe(30);
+    // A new table and its two indexes, the records of the items already
+    // queued in one statement, and the triggers that keep them. Nothing on
+    // `queue_item` itself changes.
+    expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
+      "CREATE TABLE IF NOT EXISTS queue_lane",
+      "CREATE INDEX IF NOT EXISTS queue_lane_due",
+      "CREATE INDEX IF NOT EXISTS queue_lane_resumable",
+      "INSERT OR REPLACE INTO queue_lane (lane,",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_insert",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_delete",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_update",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_move",
+    ]);
+    expect(statements.some((s) => /ALTER TABLE queue_item|INDEX \S+ ON queue_item/.test(s))).toBe(false);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);

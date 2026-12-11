@@ -1,0 +1,130 @@
+/**
+ * The lane records of storage v30 on a live queue shard: they stay in step
+ * with the items through real enqueues, admissions and finishes across many
+ * keys, and a record that drifts anyway is put right by the shard's own check,
+ * which lets the lane it was holding back run again.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { queueDOName, runDOName, type QueueStats, type RunId, type RunSnapshot } from "../src/index";
+import { expectQueueLanesInStep, storedLanes } from "./lanes";
+
+interface QueueStub {
+  enqueue(item: {
+    env: string;
+    queue: string;
+    taskId: string;
+    payload: string;
+    delay?: number;
+    concurrencyKey?: string;
+  }): Promise<{ runId: RunId }>;
+  stats(): Promise<QueueStats>;
+}
+
+let uniq = 0;
+const ns = () => env.RUNMILL;
+const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
+const payload = (v: unknown) => superjson.stringify(v);
+
+async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
+  const deadline = Date.now() + ms;
+  let last: unknown;
+  for (;;) {
+    try {
+      const v = await fn();
+      last = v;
+      if (pred(v)) return v;
+    } catch (err) {
+      last = err;
+    }
+    if (Date.now() > deadline) throw new Error(`waitFor timed out; last: ${JSON.stringify(last)}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe("lane records on a live queue shard", () => {
+  it("stay in step with the items while many keys run through a one-slot queue", async () => {
+    const e = `lr${++uniq}`;
+    const name = queueDOName(e, "solo");
+    const q = stub<QueueStub>(name);
+    for (let i = 0; i < 36; i++) {
+      await q.enqueue({
+        env: e,
+        queue: "solo",
+        taskId: "lane",
+        payload: payload({ tag: `t${i}`, ms: 5 }),
+        concurrencyKey: i % 3 === 0 ? undefined : `tenant-${i % 12}`,
+      });
+      if (i % 6 === 5) await expectQueueLanesInStep(name);
+    }
+    await waitFor(
+      () => q.stats(),
+      (s) => s.pending + s.executing + s.parked === 0
+    );
+    await expectQueueLanesInStep(name);
+    const left = await runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) =>
+      storedLanes(state.storage.sql)
+    );
+    expect(left).toEqual([]);
+  });
+
+  it("puts right a record that drifted, and the lane it held back runs", async () => {
+    const warnings: string[] = [];
+    vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    });
+    const e = `lr${++uniq}`;
+    const name = queueDOName(e, "solo");
+    const q = stub<QueueStub>(name);
+    const hour = 3_600_000;
+    // Waiting an hour, so nothing starts it yet. This first dispatch also
+    // runs the shard's first check, which finds nothing.
+    const { runId } = await q.enqueue({
+      env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "held" }), delay: hour, concurrencyKey: "held",
+    });
+    // A record that says the lane is full when nothing runs in it, and the
+    // item made due. The triggers carry the bad count along.
+    await runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => {
+      const sql = state.storage.sql;
+      sql.exec(`UPDATE queue_lane SET executing = executing + 1 WHERE lane = '.held'`);
+      sql.exec(`UPDATE queue_item SET score = 0 WHERE run_id = ?`, runId);
+    });
+    await q.enqueue({
+      env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "other" }), delay: hour, concurrencyKey: "other",
+    });
+    // Held back: due, with nothing executing in its lane.
+    expect(await q.stats()).toMatchObject({ executing: 0, duePending: 1 });
+
+    // Bring the next check forward, and drop the instance so it reads that.
+    await runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE _rm_meta SET value = '0' WHERE key = 'lane_check_at'`);
+    });
+    await runInDurableObject(ns().get(ns().idFromName(name)), async (_i, state) => {
+      try {
+        state.abort("next check");
+      } catch {
+        // abort() throws by design once it has scheduled the reset.
+      }
+    }).catch(() => {});
+    // A stub from before the reset stays broken, so each try takes a new one.
+    await waitFor(
+      () =>
+        stub<QueueStub>(name).enqueue({
+          env: e, queue: "solo", taskId: "lane", payload: payload({ tag: "late" }), delay: hour, concurrencyKey: "late",
+        }),
+      () => true
+    );
+    const done = await waitFor(
+      () => stub<{ getState(): Promise<RunSnapshot> }>(runDOName(e, runId)).getState(),
+      (s) => s.status === "completed"
+    );
+    expect(superjson.parse(done.output!)).toBe("held");
+    expect(warnings.some((w) => w.includes("lane record(s) disagreed") && w.includes('"held"'))).toBe(true);
+    await expectQueueLanesInStep(name);
+  });
+});

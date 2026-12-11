@@ -12,6 +12,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import {
   chaosFaults,
   queueDOName,
@@ -68,6 +69,8 @@ beforeEach(() => {
   passHold.release = undefined;
   passHold.reached = undefined;
 });
+// Every queue a test used ends with lane records that agree with its items.
+afterEach(() => expectTouchedQueuesInStep());
 afterEach(() => {
   setChaosInjector(testEnv, undefined);
   slotHold.release?.();
@@ -83,7 +86,7 @@ const RELEASE_TAIL_MS = 4_000;
 const ns = () => env.RUNMILL_LOST;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const payload = (v: unknown) => superjson.stringify(v);
-const queue = () => stub<QueueStub>(queueDOName(testEnv, "solo"));
+const queue = () => stub<QueueStub>(touchQueue(queueDOName(testEnv, "solo")));
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {

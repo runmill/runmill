@@ -530,6 +530,18 @@ export async function checkInvariants(
           { queue: name, shard, stats }
         );
       }
+      // The lane records admission reads (storage v29) agree with the items.
+      // A count too high starves a lane and one too low runs it over its
+      // limit, so a disagreement is a correctness failure even when the
+      // drain happened to finish.
+      const lanes = await laneRecords(engine, queueShardDOName(engine.internalEnv, name, shard));
+      if (lanes && JSON.stringify(lanes.stored) !== JSON.stringify(lanes.expected)) {
+        checks.fail(
+          "queue-lane-records",
+          `queue "${name}" shard ${shard} holds lane records that disagree with its items`,
+          { queue: name, shard, stored: lanes.stored, expected: lanes.expected }
+        );
+      }
     }
   }
 
@@ -910,6 +922,64 @@ async function alertDutyState(
 
 interface StatsStub {
   stats(): Promise<QueueStats>;
+}
+
+interface LaneRow {
+  lane: string;
+  executing: number;
+  head: number | null;
+  rhead: number | null;
+}
+
+/**
+ * A queue shard's lane records next to the ones its items call for, worked
+ * out here from `queue_item` rather than by the engine's own check. Undefined
+ * for a shard with no lane table or one that cannot be read.
+ */
+async function laneRecords(
+  engine: TestEngine,
+  doName: string
+): Promise<{ stored: LaneRow[]; expected: LaneRow[] } | undefined> {
+  const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
+  const byLane = (a: LaneRow, b: LaneRow) => (a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : 0);
+  try {
+    return await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      const table = sql
+        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`)
+        .toArray();
+      if (table.length === 0) return undefined;
+      const expected = new Map<string, LaneRow>();
+      for (const r of sql
+        .exec(`SELECT concurrency_key AS k, state, score, started, metered FROM queue_item`)
+        .toArray()) {
+        if (r.state !== "pending" && r.state !== "executing") continue;
+        const lane = r.k === null ? "" : `.${String(r.k)}`;
+        let row = expected.get(lane);
+        if (!row) expected.set(lane, (row = { lane, executing: 0, head: null, rhead: null }));
+        const score = Number(r.score);
+        if (r.state === "executing") row.executing++;
+        else {
+          if (row.head === null || score < row.head) row.head = score;
+          if (Number(r.started) === 1 && r.metered === null && (row.rhead === null || score < row.rhead)) {
+            row.rhead = score;
+          }
+        }
+      }
+      const stored = sql
+        .exec(`SELECT lane, executing, head, rhead FROM queue_lane`)
+        .toArray()
+        .map((r) => ({
+          lane: String(r.lane),
+          executing: Number(r.executing),
+          head: r.head === null ? null : Number(r.head),
+          rhead: r.rhead === null ? null : Number(r.rhead),
+        }));
+      return { stored: stored.sort(byLane), expected: [...expected.values()].sort(byLane) };
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 /**
