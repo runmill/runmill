@@ -174,6 +174,40 @@ describe("HTTP handler", () => {
     expect(runs.some((r) => r.runId === runId)).toBe(true);
   });
 
+  it("caps the runs list at 1,000 rows a request and pages on with `after`", async () => {
+    for (const limit of ["1001", "0", "2.5", "x"]) {
+      const res = await api(`/api/runs?since=1h&limit=${limit}`);
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
+    }
+    expect((await api(`/api/runs?since=1h&after=nope`)).status).toBe(400);
+
+    const key = `page-${crypto.randomUUID().slice(0, 8)}`;
+    const ids: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const res = await api("/api/tasks/send-receipt/trigger", {
+        method: "POST",
+        body: JSON.stringify({ payload: { orderId: `${key}-${i}`, to: "p@b.c" }, concurrencyKey: key }),
+      });
+      ids.push(((await res.json()) as { runId: string }).runId);
+    }
+    for (const id of ids) await pollRunDetail(id, (r) => r.status === "completed");
+    const all = await pollRunsList(`/api/runs?ckey=${key}&since=1h&status=completed`, (r) => r.length === 3);
+
+    // Two pages of two: the first carries `next`, the second, short, does not.
+    const first = (await (await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2`)).json()) as {
+      runs: IndexRow[];
+      next?: string;
+    };
+    expect(first.runs.map((r) => r.runId)).toEqual(all.slice(0, 2).map((r) => r.runId));
+    expect(first.next).toBe(`${first.runs[1]!.updatedAt}:${first.runs[1]!.runId}`);
+    const second = (await (
+      await api(`/api/runs?ckey=${key}&since=1h&status=completed&limit=2&after=${first.next}`)
+    ).json()) as { runs: IndexRow[]; next?: string };
+    expect(second.runs.map((r) => r.runId)).toEqual([all[2]!.runId]);
+    expect(second.next).toBeUndefined();
+  });
+
   it("filters the runs list by concurrency key", async () => {
     const key = `ckey-${crypto.randomUUID().slice(0, 8)}`;
     const mine = await api("/api/tasks/send-receipt/trigger", {
@@ -423,7 +457,14 @@ describe("environment endpoint", () => {
   it("names the environment this deployment serves", async () => {
     const res = await api("/api/environment");
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ name: "sdktest", isProduction: false });
+    // `listWindowMs` on the fixture's layout of 6 shards and 2 hour buckets:
+    // 132 windows' worth of buckets fit under the 800 index objects a
+    // listing reads (133 buckets on 6 shards is 798), less the hour ahead.
+    expect(await res.json()).toEqual({
+      name: "sdktest",
+      isProduction: false,
+      listWindowMs: 132 * 2 * 3_600_000 - 3_600_000,
+    });
   });
 
   it("requires the API key", async () => {

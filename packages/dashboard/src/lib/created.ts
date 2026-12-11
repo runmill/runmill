@@ -24,7 +24,10 @@ export const UNIT_LABEL: Record<RangeUnit, [string, string]> = {
   d: ["day", "days"],
 };
 
-/** Preset relative windows, mirroring the quick grid in the filter. */
+/**
+ * Preset relative windows, mirroring the quick grid in the filter. The grid
+ * offers only the ones `offeredPresets` keeps.
+ */
 export const RANGE_PRESETS = [
   "1m",
   "5m",
@@ -43,11 +46,31 @@ export const RANGE_PRESETS = [
 const RANGE_RE = /^(\d+)([mhd])$/;
 
 /**
+ * The longest window a run listing reads on the default index layout (four
+ * shards, one hour buckets, 800 index objects per listing), the same figure
+ * `GET /api/environment` reports as `listWindowMs` there: 198 hours. Used
+ * until the server's own figure arrives, and against an older server that
+ * does not send one.
+ */
+export const DEFAULT_LIST_WINDOW_MS = 198 * 3_600_000;
+
+/**
+ * The presets a deployment can answer: a listing reads one index object per
+ * time bucket per shard in its window, a request may read only so many, and
+ * a preset past that would only ever show the server's "narrow the window"
+ * error.
+ */
+export function offeredPresets(listWindowMs: number = DEFAULT_LIST_WINDOW_MS): string[] {
+  return RANGE_PRESETS.filter((preset) => (rangeMs(preset) ?? Infinity) <= listWindowMs);
+}
+
+/**
  * How far back an open-started absolute window reaches. A `to` with no `from`
  * has to start somewhere, because the index is walked bucket by bucket and
- * "since forever" would walk buckets that predate the deployment.
+ * "since forever" would walk buckets that predate the deployment. Seven days
+ * is the longest preset the default layout answers.
  */
-export const OPEN_START_MS = 30 * 86_400_000;
+export const OPEN_START_MS = 7 * 86_400_000;
 
 /** `"7d"` → `{ value: 7, unit: "d" }`, or undefined for anything malformed. */
 export function parseRange(range: string): { value: number; unit: RangeUnit } | undefined {

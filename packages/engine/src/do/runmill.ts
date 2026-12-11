@@ -213,6 +213,7 @@ import {
 import {
   DEFAULT_INDEX_BUCKET_MS,
   DEFAULT_INDEX_SHARDS,
+  MAX_LIST_LIMIT,
   validateIndexConfig,
   shardOf,
   type IndexConfig,
@@ -8680,6 +8681,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchKey?: BatchId;
       drifted?: boolean;
       codeVersion?: string;
+      /**
+       * Only rows below this point: stamped before `at`, or at `at` with a run
+       * id below `runId` ("" takes none at `at`). A listing's next page.
+       */
+      before?: { at: number; runId: string };
       limit: number;
     }): Promise<IndexRow[]> {
       this.#ensure();
@@ -8697,15 +8703,52 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         params.push(args.taskId);
       }
       this.#rowFilters(args, where, params);
-      params.push(args.limit);
-      return this.#sql
-        .exec(
-          `SELECT * FROM index_run WHERE ${where.join(" AND ")}
-           ORDER BY updated_at DESC LIMIT ?`,
-          ...params
-        )
+      return this.#newestRows(where, params, args.before, args.limit);
+    }
+
+    /**
+     * The newest `limit` index rows matching `where`, newest first, and rows
+     * that share a stamp by run id, highest first, so a page boundary inside
+     * one millisecond is a position the next page resumes from (`before`).
+     *
+     * The time index orders by stamp alone, and asking SQLite for the run id
+     * as well puts every row through a sorter, which reads each one twice.
+     * Instead the newest rows come off the index as they are, and only when
+     * the limit cut through a stamp are that stamp's rows read again, all of
+     * them, so the cut falls by run id: a few rows more, not twice as many.
+     */
+    #newestRows(
+      where: string[],
+      params: (string | number)[],
+      before: { at: number; runId: string } | undefined,
+      limit: number
+    ): IndexRow[] {
+      where = [...where];
+      params = [...params];
+      if (before !== undefined) {
+        // The first term is the range the time index serves.
+        where.push(`updated_at <= ?`, `(updated_at < ? OR run_id < ?)`);
+        params.push(before.at, before.at, before.runId);
+      }
+      const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+      let rows = this.#sql
+        .exec(`SELECT * FROM index_run ${clause} ORDER BY updated_at DESC LIMIT ?`, ...params, limit)
         .toArray()
         .map((raw) => this.#readIndexRow(raw));
+      const last = rows[rows.length - 1];
+      if (last !== undefined && rows.length === limit) {
+        const tied = this.#sql
+          .exec(
+            `SELECT * FROM index_run ${clause ? `${clause} AND` : "WHERE"} updated_at = ?`,
+            ...params,
+            last.updatedAt
+          )
+          .toArray()
+          .map((raw) => this.#readIndexRow(raw));
+        rows = rows.filter((r) => r.updatedAt !== last.updatedAt).concat(tied);
+      }
+      rows.sort((a, b) => b.updatedAt - a.updatedAt || (a.runId < b.runId ? 1 : a.runId > b.runId ? -1 : 0));
+      return rows.slice(0, limit);
     }
 
     /**
@@ -12923,6 +12966,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchKey?: BatchId;
       drifted?: boolean;
       codeVersion?: string;
+      /** Only rows below this point, as `indexQuery` takes it. */
+      before?: { at: number; runId: string };
       limit?: number;
     }): Promise<IndexRow[]> {
       this.#ensure();
@@ -12940,6 +12985,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchKey?: BatchId;
       drifted?: boolean;
       codeVersion?: string;
+      before?: { at: number; runId: string };
       limit?: number;
     }): IndexRow[] {
       const where: string[] = [];
@@ -12955,15 +13001,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A tag object stores the same row shape as an index shard, so the same
       // filters apply to it.
       this.#rowFilters(args, where, params);
-      const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-      return this.#sql
-        .exec(
-          `SELECT * FROM index_run ${clause} ORDER BY updated_at DESC LIMIT ?`,
-          ...params,
-          Math.min(args.limit ?? 100, 1000)
-        )
-        .toArray()
-        .map((raw) => this.#readIndexRow(raw));
+      return this.#newestRows(where, params, args.before, Math.min(args.limit ?? 100, MAX_LIST_LIMIT));
     }
 
     // Environment destroyer methods

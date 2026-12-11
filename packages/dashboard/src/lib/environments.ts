@@ -7,7 +7,7 @@
  * switcher is shaped for the day the API can enumerate them.
  */
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { api, authStore } from "@/lib/api";
+import { api, authStore, type EnvironmentInfo } from "@/lib/api";
 
 export interface EnvironmentOption {
   name: string;
@@ -21,11 +21,13 @@ export interface EnvironmentsState {
   /** Undefined until the read resolves, and when the API rejects it. */
   current: EnvironmentOption | undefined;
   environments: EnvironmentOption[];
+  /** The longest relative run-list window the server can read, once known. */
+  listWindowMs?: number;
 }
 
 export function useEnvironments(): EnvironmentsState {
   const auth = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
-  const [info, setInfo] = useState<{ name: string; isProduction: boolean }>();
+  const [info, setInfo] = useState<EnvironmentInfo>();
 
   useEffect(() => {
     let cancelled = false;
@@ -46,5 +48,5 @@ export function useEnvironments(): EnvironmentsState {
     info === undefined
       ? []
       : [{ name: info.name, current: true, isProduction: info.isProduction }];
-  return { current: environments[0], environments };
+  return { current: environments[0], environments, listWindowMs: info?.listWindowMs };
 }

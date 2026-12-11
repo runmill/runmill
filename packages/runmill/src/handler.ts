@@ -37,7 +37,14 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
-import { HEADERS, PREFLIGHT_PAGE_MAX, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import {
+  HEADERS,
+  MAX_LIST_LIMIT,
+  PREFLIGHT_PAGE_MAX,
+  listWindowMs,
+  type AppManifest,
+  type BatchMemberSpec,
+} from "@runmill/engine";
 import {
   appTaskHandle,
   listApps,
@@ -569,7 +576,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
     }
 
-    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&codeVersion=&limit=
+    // GET /api/runs?task=&status=&since=&until=&tag=&root=1&ckey=&schedule=&batch=&drifted=1&codeVersion=&limit=&after=
+    //
+    // `limit` is 100 by default and at most 1,000. A full page carries
+    // `next`, the cursor to pass back as `after` for the rows after it: the
+    // last row's `<updatedAt>:<runId>`.
     if (rest === "/api/runs" && req.method === "GET") {
       const tagParam = url.searchParams.get("tag") ?? undefined;
       // Tag-scoped tokens may list only their tag. Unfiltered and other-tag
@@ -596,6 +607,25 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
       const untilRead = readSince(url, "until");
       if ("error" in untilRead) return json({ error: untilRead.error }, 400);
+      const limitParam = url.searchParams.get("limit");
+      const limit = limitParam === null ? 100 : Number(limitParam);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+        return json(
+          { error: `limit must be a whole number from 1 to ${MAX_LIST_LIMIT}; page with after` },
+          400
+        );
+      }
+      const afterParam = url.searchParams.get("after");
+      let after: { updatedAt: number; runId: RunId } | undefined;
+      if (afterParam !== null) {
+        const sep = afterParam.indexOf(":");
+        const updatedAt = Number(afterParam.slice(0, sep));
+        const runId = afterParam.slice(sep + 1);
+        if (sep < 1 || !Number.isInteger(updatedAt) || !isRunId(runId)) {
+          return json({ error: `malformed cursor "${afterParam}"` }, 400);
+        }
+        after = { updatedAt, runId };
+      }
       const rows = await runs.list({
         env: vars,
         task: url.searchParams.get("task") ?? undefined,
@@ -609,9 +639,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         batchKey: batchParam,
         drifted,
         codeVersion: url.searchParams.get("codeVersion") ?? undefined,
-        limit: Number(url.searchParams.get("limit") ?? 100),
+        limit,
+        after,
       });
-      return json({ runs: rows });
+      const last = rows[rows.length - 1];
+      return json(
+        rows.length === limit && last !== undefined
+          ? { runs: rows, next: `${last.updatedAt}:${last.runId}` }
+          : { runs: rows }
+      );
     }
 
     // GET /api/tags/:tag/stream returns a live run list over WebSocket.
@@ -1257,7 +1293,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     // wide, so it takes the admin key like the other environment wide reads.
     if (rest === "/api/environment" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
-      return json({ name: envInfo.name, isProduction: envInfo.isProduction });
+      // `listWindowMs` is the longest `since` a run listing with the default
+      // end can read on this index layout, so the dashboard offers only
+      // windows that will be answered.
+      return json({
+        name: envInfo.name,
+        isProduction: envInfo.isProduction,
+        listWindowMs: listWindowMs(sdkConfig().index),
+      });
     }
 
     // GET /api/preflight?task=a&task=b&cursor=&limit= reports, per task, the

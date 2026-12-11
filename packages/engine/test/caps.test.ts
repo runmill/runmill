@@ -85,15 +85,15 @@ describe("configurable log and stream caps", () => {
 describe("index layout", () => {
   it("rejects at startup a layout the default run listing cannot read", () => {
     // The default listing reads 25 hours, which touches up to 26 one-hour
-    // buckets, so 19 shards fit under the 500 index objects a query may read
-    // and 20 do not.
-    expect(() => defineRunmill({}, { index: { shards: 19 } })).not.toThrow();
-    expect(() => defineRunmill({}, { index: { shards: 20 } })).toThrowError(
-      /index layout of 20 shards and buckets of 1 hour cannot serve the default run listing: its 25 hour window can touch 520 index objects, and one query reads at most 500, half the 1,000 Durable Object calls every Workers plan allows a request\. index\.shards × \(25 hours ÷ index\.bucketMs \+ 1\) must be at most 500: lower index\.shards \(at most 19 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets \(up to 5000\)/
+    // buckets, so 30 shards fit under the 800 index objects a query may read
+    // and 31 do not.
+    expect(() => defineRunmill({}, { index: { shards: 30 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { shards: 31 } })).toThrowError(
+      /index layout of 31 shards and buckets of 1 hour cannot serve the default run listing: its 25 hour window can touch 806 index objects, and one query reads at most 800, which leaves room under the 1,000 Durable Object calls every Workers plan allows a request\. index\.shards × \(25 hours ÷ index\.bucketMs \+ 1\) must be at most 800: lower index\.shards \(at most 30 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets \(up to 5000\)/
     );
     // Five-minute buckets on the default four shards: 301 buckets, 1,204 objects.
     expect(() => defineRunmill({}, { index: { bucketMs: 300_000 } })).toThrowError(
-      /can touch 1204 index objects.*at most 1 with buckets of 5 minutes/
+      /can touch 1204 index objects.*at most 2 with buckets of 5 minutes/
     );
     expect(() => defineRunmill({}, { index: { shards: 0 } })).toThrowError(/index\.shards must be a whole number/);
     expect(() => defineRunmill({}, { index: { bucketMs: 1.5 } })).toThrowError(/index\.bucketMs must be a whole number/);
@@ -116,7 +116,7 @@ describe("index layout", () => {
   });
 
   it("serves the default listing at the widest accepted layout wherever the window falls", () => {
-    for (const [shards, bucketMs] of [[19, 3_600_000], [1, 300_000], [4, 3_600_000], [1, 180_361]] as const) {
+    for (const [shards, bucketMs] of [[30, 3_600_000], [2, 300_000], [4, 3_600_000], [1, 112_641]] as const) {
       validateIndexConfig({ shards, bucketMs });
       for (let i = 0; i < 200; i++) {
         const now = 1_700_000_000_000 + Math.floor(Math.random() * 30 * 86_400_000);
@@ -127,10 +127,10 @@ describe("index layout", () => {
 
   it("tells a caller with a window too wide how far to narrow it", () => {
     expect(() => indexTargets(0, 12 * 86_400_000, 4, 3_600_000)).toThrowError(
-      "runs query spans 1156 index objects (289 buckets of 1 hour on 4 shards), above the maximum of 500. Narrow the time window (since and until) to at most 124 hours."
+      "runs query spans 1156 index objects (289 buckets of 1 hour on 4 shards), above the maximum of 800. Narrow the time window (since and until) to at most 199 hours."
     );
     // The window it names fits.
-    expect(() => indexTargets(1_800_000, 1_800_000 + 124 * 3_600_000, 4, 3_600_000)).not.toThrow();
+    expect(() => indexTargets(1_800_000, 1_800_000 + 199 * 3_600_000, 4, 3_600_000)).not.toThrow();
   });
 });
 

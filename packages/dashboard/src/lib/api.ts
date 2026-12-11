@@ -353,6 +353,11 @@ export interface SchedulesListParams {
 export interface EnvironmentInfo {
   name: string;
   isProduction: boolean;
+  /**
+   * The longest relative window a run listing can read on this deployment's
+   * index layout. Absent from a server older than the field.
+   */
+  listWindowMs?: number;
 }
 
 export interface AlertChannelInfo {
@@ -574,8 +579,15 @@ export interface RunsListParams {
   drifted?: boolean;
   /** Exact code version id of the run's most recent pass. Sent as `codeVersion`. */
   codeVersion?: string;
+  /**
+   * Rows wanted. The route answers at most `RUNS_PAGE_MAX` per request, so a
+   * larger limit is read as several pages, one after another.
+   */
   limit?: number;
 }
+
+/** The most rows `GET /api/runs` returns per request. */
+export const RUNS_PAGE_MAX = 1_000;
 
 /**
  * Trigger options the HTTP route accepts alongside the payload. Every field is
@@ -594,11 +606,11 @@ export interface TriggerOptions {
 
 export const api = {
   runs: {
-    list: (opts: RunsListParams = {}) => {
+    list: async (opts: RunsListParams = {}) => {
       const params = new URLSearchParams();
       // `root` is a flag the API reads as the literal "1", and the two key
       // filters have shorter names on the wire than in this client.
-      const { root, drifted, concurrencyKey, scheduleKey, ...rest } = opts;
+      const { root, drifted, concurrencyKey, scheduleKey, limit, ...rest } = opts;
       for (const [k, v] of Object.entries(rest)) {
         if (v !== undefined) params.set(k, String(v));
       }
@@ -606,8 +618,23 @@ export const api = {
       if (drifted === true) params.set("drifted", "1");
       if (concurrencyKey !== undefined) params.set("ckey", concurrencyKey);
       if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
-      const qs = params.size > 0 ? `?${params}` : "";
-      return call<{ runs: RunListRow[] }>(`/api/runs${qs}`).then((r) => r.runs);
+      // Pages of at most `RUNS_PAGE_MAX`, each after the last row of the one
+      // before, until `limit` rows or the end. A run whose row moved while the
+      // pages were read can come back twice; the first one counts.
+      const want = limit ?? 100;
+      const rows: RunListRow[] = [];
+      const seen = new Set<string>();
+      for (;;) {
+        params.set("limit", String(Math.min(RUNS_PAGE_MAX, want - rows.length)));
+        const page = await call<{ runs: RunListRow[]; next?: string }>(`/api/runs?${params}`);
+        for (const row of page.runs) {
+          if (seen.has(row.runId)) continue;
+          seen.add(row.runId);
+          rows.push(row);
+        }
+        if (page.next === undefined || rows.length >= want) return rows;
+        params.set("after", page.next);
+      }
     },
     get: (runId: string, withLogs = false) =>
       call<{ run: RunDetail; logs?: LogLine[] }>(
