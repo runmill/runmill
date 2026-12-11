@@ -90,6 +90,11 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   alert hub), one update of it, one tick, one owner page and one page of
   everything, first and from the middle. It fails if a tick touches a
   directory.
+- `sweep.measure.ts`: how long the alert hub's watchdog takes to clear a
+  backlog of overdue leases (`BENCH_SWEEP` schedules, default 500, all made
+  overdue at once): wall time, the time spent sweeping and the time spent
+  waiting for the next sweep. Much above 1,000 the local runtime runs out of
+  memory for the live schedule objects.
 
 `worker.ts` defines the Worker and the queues the cases use: `narrow` with
 one slot, `lanes` with one slot per concurrency key, and `rated` with a budget
