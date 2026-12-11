@@ -16,6 +16,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { expectTouchedQueuesInStep, touchQueue } from "./lanes";
 import {
   appsDOName,
   bulkDOName,
@@ -81,6 +82,8 @@ const deployed: string[] = [];
 beforeEach(() => {
   testEnv = `pv${++uniq}`;
 });
+// Every queue a test used ends with lane records that agree with its items.
+afterEach(() => expectTouchedQueuesInStep());
 afterEach(() => {
   // Leave the shared registry the way the other suites expect it.
   for (const id of deployed.splice(0)) delete registry[id];
@@ -90,7 +93,7 @@ afterEach(() => {
 const ns = () => env.RUNMILL_PENDING;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
-const queue = (name = "solo") => stub<QueueStub>(queueDOName(testEnv, name));
+const queue = (name = "solo") => stub<QueueStub>(touchQueue(queueDOName(testEnv, name)));
 
 async function trigger(
   taskId: string,
