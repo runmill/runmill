@@ -155,14 +155,13 @@ export interface TriggerOptions {
    */
   parentRunId?: string;
   rootRunId?: string;
-  /**
-   * Key of the call inside `parentRunId`, which the child's run id is
-   * derived from (see `deriveTriggeredRunId`). Set by the SDK for a trigger
-   * inside a task body, and passed through by the engine's HTTP route for an
-   * app pass. Ignored without `parentRunId`.
-   */
-  childKey?: string;
 }
+
+/**
+ * The engine's HTTP route's way to start a run (see `TaskHandle[routeStart]`).
+ * Internal: the package does not export it.
+ */
+export const routeStart = Symbol("runmill.routeStart");
 
 /**
  * A trigger a run records: the run whose memo records the call, which is the
@@ -358,10 +357,7 @@ export class TaskHandle<P, O, Id extends string = string> {
     const [rawPayload, opts = {}] = args as [P, TriggerOptions?];
     assertCallerKey(opts.idempotencyKey);
     const ctx = currentTaskContext();
-    // A call that already carries a child key is the engine's route starting
-    // a child an app pass recorded, and is not a call of the body around it,
-    // if there is one.
-    if (ctx?.recordTrigger && opts.childKey === undefined) {
+    if (ctx?.recordTrigger) {
       // The call is named by the caller's key, or else by its payload as the
       // caller passed it (see `RecordTrigger`), and the name is taken before
       // anything here awaits, so it counts in the execution that made it.
@@ -380,11 +376,20 @@ export class TaskHandle<P, O, Id extends string = string> {
       });
       return fresh.handle ?? this.#recorded(child, opts);
     }
-    const routed =
-      opts.childKey !== undefined && opts.parentRunId !== undefined
-        ? { parentRunId: opts.parentRunId, rootRunId: opts.rootRunId, key: opts.childKey }
-        : undefined;
-    return this.#start(rawPayload, opts, routed);
+    return this.#start(rawPayload, opts);
+  }
+
+  /**
+   * Start a run for the engine's HTTP route. Nothing is recorded, even when
+   * the request is served inside a task body's async context (an app that
+   * calls the engine in process): the route is the queue's front door, not a
+   * call of that body. `child` is a trigger an app pass recorded, which only
+   * the route, for an admin caller naming a valid parent, may pass: the
+   * child's id derives from it, so the app's repeat of the call reaches the
+   * same run.
+   */
+  [routeStart](rawPayload: P, opts: TriggerOptions, child?: DerivedChild): Promise<RunHandle<O>> {
+    return this.#start(rawPayload, opts, child);
   }
 
   /**

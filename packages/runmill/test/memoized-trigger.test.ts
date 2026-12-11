@@ -316,6 +316,18 @@ describe("a trigger outside a run", () => {
     expect(trigCounts[tag]).toBe(2);
   });
 
+  it("takes no child key from a caller's own options", async () => {
+    const tag = tagFor("no-key");
+    const parentRunId = (await trigLeaf.trigger({ tag: `${tag}-p` }, { env: vars() })).runId;
+    // `childKey` is not an option any more; one smuggled in is ignored.
+    const opts = { env: vars(), parentRunId, childKey: "k#0" } as Parameters<typeof trigLeaf.trigger>[1];
+    const a = await trigLeaf.trigger({ tag }, opts);
+    const b = await trigLeaf.trigger({ tag }, opts);
+    expect(a.runId).not.toBe(b.runId);
+    expect(a.runId).not.toBe(await deriveTriggeredRunId(parentRunId, "trig-leaf", "k#0"));
+    await Promise.all([leafSettled(a.runId), leafSettled(b.runId)]);
+  });
+
   it("derives an id over HTTP only for an admin caller naming the parent", async () => {
     const tag = tagFor("http");
     const post = (body: Record<string, unknown>, auth = true) =>
