@@ -25,6 +25,7 @@ export {
   newWaitpointId,
   newBatchId,
   deriveBatchId,
+  deriveChildRunId,
   newBulkId,
   newSpillSuffix,
   isRunId,
