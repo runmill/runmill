@@ -370,6 +370,9 @@ export function RunsPage() {
   const navigate = useNavigate();
   const [filters, setFilters] = useQueryStates(runsListParsers);
   const [limit, setLimit] = useState(PAGE_SIZE);
+  // How many requests the read budget may cut short before the list shows
+  // what it has: one per "Load more" on a sparse filter over a long window.
+  const [reads, setReads] = useState(1);
   // Bulk selection is transient and per person, so it stays out of the URL.
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [bulk, setBulk] = useState<BulkIntent | undefined>(undefined);
@@ -403,13 +406,13 @@ export function RunsPage() {
   // `until` are stable strings, so they can key the poll below.
   const created = resolveCreated(filters.range, filters.from, filters.to);
 
-  // The rows come back with the limit they answered, because `usePoll` keeps
-  // the previous page on screen while a wider one loads and the footer has to
-  // know which of the two it is describing.
+  // The rows come back with the limit and reads they answered, because
+  // `usePoll` keeps the previous page on screen while a wider one loads and
+  // the footer has to know which of the two it is describing.
   const runsState = usePoll(
     () =>
       api.runs
-        .list({
+        .page({
           status: serverStatus,
           task: serverTask,
           tag: serverTag,
@@ -422,8 +425,9 @@ export function RunsPage() {
           since: created.since,
           until: created.until,
           limit,
+          reads,
         })
-        .then((runs) => ({ runs, limit })),
+        .then((page) => ({ runs: page.runs, next: page.next, limit, reads })),
     [
       serverStatus,
       serverTask,
@@ -437,6 +441,7 @@ export function RunsPage() {
       created.since,
       created.until,
       limit,
+      reads,
     ],
     POLL_MS
   );
@@ -445,6 +450,7 @@ export function RunsPage() {
   // biome-ignore lint: the server query is the cache key
   useEffect(() => {
     setLimit(PAGE_SIZE);
+    setReads(1);
   }, [
     serverStatus,
     serverTask,
@@ -462,6 +468,7 @@ export function RunsPage() {
   const fetched = runsState.data?.runs;
   /** The limit the rows on screen answered. Behind `limit` while one loads. */
   const loadedLimit = runsState.data?.limit;
+  const loadedReads = runsState.data?.reads;
   const now = Date.now();
 
   // Left over for this page: two or more statuses (the index takes one) and
@@ -521,11 +528,21 @@ export function RunsPage() {
   );
 
   // The footer claims the end only when the rows on screen answered the
-  // current limit and still came up short. Anything else is a load in flight,
-  // and saying "end" over a page that is still filling would be a lie.
-  const answered = fetched !== undefined && loadedLimit === limit;
-  const atEnd = answered && fetched.length < limit;
+  // current limit and still came up short with nothing left to read. Anything
+  // else is a load in flight, and saying "end" over a page that is still
+  // filling would be a lie.
+  const answered = fetched !== undefined && loadedLimit === limit && loadedReads === reads;
+  const atEnd = answered && fetched.length < limit && runsState.data?.next === undefined;
   const atCap = answered && fetched.length >= limit && limit >= MAX_ROWS;
+  // Short, but the window is not read to its start: the read budget ran out
+  // first. The list shows what it found and waits to be asked for more,
+  // rather than reading the rest of the window on its own.
+  const readTo =
+    answered && fetched.length < limit && runsState.data?.next !== undefined
+      ? Number(runsState.data.next.split(":")[0])
+      : undefined;
+  const readingOlder = fetched !== undefined && loadedReads !== undefined && loadedReads < reads;
+  const loadOlder = () => setReads((r) => r + 1);
 
   // Whether "Clear filters" has anything to clear: any non-default control,
   // including a narrowed created window.
@@ -864,6 +881,27 @@ export function RunsPage() {
               </div>
             ))}
           </div>
+        ) : rows.length === 0 && (readTo !== undefined || readingOlder) ? (
+          <EmptyState
+            icon={FileText}
+            title="No runs found yet"
+            description={
+              readTo === undefined
+                ? "Reading older runs…"
+                : `Nothing matched in the runs updated since ${formatAbsoluteTime(readTo)}. Older runs in the window are not read yet.`
+            }
+            action={
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-7 px-3 text-xs"
+                disabled={readTo === undefined}
+                onClick={loadOlder}
+              >
+                Load more
+              </Button>
+            }
+          />
         ) : rows.length === 0 ? (
           <EmptyState
             icon={FileText}
@@ -1164,6 +1202,32 @@ export function RunsPage() {
                       Clear filters
                     </Button>
                   )}
+                </>
+              ) : readTo !== undefined ? (
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    Read back to {formatAbsoluteTime(readTo)}
+                  </span>
+                  <Button variant="outline" size="sm" className="h-7 px-3 text-xs" onClick={loadOlder}>
+                    Load more
+                  </Button>
+                </>
+              ) : runsState.error !== undefined ? (
+                // The wider read failed and the rows on screen are the last
+                // good answer: say so instead of spinning over a request that
+                // may keep failing. The poll still retries on its own.
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    Could not load more runs
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-3 text-xs"
+                    onClick={runsState.refresh}
+                  >
+                    Try again
+                  </Button>
                 </>
               ) : (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">

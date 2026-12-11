@@ -2303,14 +2303,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
     /** Set once `#wipeRun` starts; see there. */
     #wiping = false;
-    /** Index writes out per index object name, see `#indexWrite`. */
-    #indexWritesOut = new Map<string, number>();
     /** The duty pass in flight on this run, see `#driveDuties`. */
     #dutyPass?: Promise<boolean>;
     /** A re-drive arrived while the pass was out: run one more after it. */
     #dutyAgain = false;
-    /** Bumped by `#recordDuties`, so a pass in flight sees a fresh list. */
-    #dutyEpoch = 0;
     /** The token delivery step in progress (see `#stepDelivery`). */
     #deliveryStep?: Promise<DeliveryStep>;
     /** Occurrence keys this hub instance is delivering, see `notifyAlert`. */
@@ -4443,10 +4439,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * moved the row on and deleted the old one. The run is the only party that
      * knows which bucket is current, so it records the target before sending
      * (`index_at`, with every bucket it leaves on `index_old`) and checks again
-     * once the write returns: a write whose bucket is no longer current removes
-     * the row it put there, and the current one removes the rows left behind.
-     * Recording first also covers a write that landed while its caller saw a
-     * failure, which would otherwise leave a row no one knows about.
+     * once the write returns. A write to the current bucket that lands records
+     * so (`index_landed`) and removes the rows left behind; a write whose
+     * bucket is no longer current removes the row it put there, but only once
+     * a write to the current bucket has landed, because until then that row
+     * may be the only one the run has. Only a landed write deletes, so a
+     * failed write, which can fail while another to the same bucket is still
+     * out, never removes anything. Recording first also covers a write that
+     * landed while its caller saw a failure, which would otherwise leave a row
+     * no one knows about.
      *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
@@ -4512,7 +4513,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "index_at", name);
       }
       let landed = true;
-      this.#indexWritesOut.set(name, (this.#indexWritesOut.get(name) ?? 0) + 1);
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
@@ -4522,52 +4522,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
-      } finally {
-        const out = (this.#indexWritesOut.get(name) ?? 1) - 1;
-        if (out === 0) this.#indexWritesOut.delete(name);
-        else this.#indexWritesOut.set(name, out);
       }
       // The run may have moved on while the write was out. A run that was
       // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
-      if (
-        !landed &&
-        !gone &&
-        prev !== undefined &&
-        prev !== name &&
-        metaGet(this.#sql, "index_at") === name &&
-        this.#indexOld().includes(prev)
-      ) {
-        // This write moved the row to a new bucket and failed, and nothing
-        // newer has been sent since. The row it meant to replace is still in
-        // the bucket before, so that one is current again: an older write
-        // returning there now keeps its row instead of deleting the only one
-        // the run has. The new bucket stays on the list, because a write
-        // reported as failed may still have landed.
-        metaSet(this.#sql, "index_at", prev);
-        this.#indexOldEdit((old) => [...old.filter((n) => n !== prev), name]);
-      }
       const current = gone ? undefined : metaGet(this.#sql, "index_at");
       try {
-        if (current !== name) {
-          if (current !== undefined && this.#indexWritesOut.has(current)) {
-            // The write to the current bucket has not returned, and it may yet
-            // fail, which makes this bucket current again (above). So the row
-            // stays, on the list of buckets left behind, and that write
-            // clears it once it lands.
-          } else {
-            // A newer write has a newer bucket, so the row this one just put
-            // here is abandoned. Whatever it carried is older than that write's.
-            await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
-            if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        if (current === name) {
+          if (landed) {
+            // This is the current row, so every bucket the run left can go,
+            // and a write returning to one of them later removes its own row.
+            metaSet(this.#sql, "index_landed", name);
+            for (const old of this.#indexOld()) {
+              await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
+              this.#indexOldEdit((list) => list.filter((n) => n !== old));
+            }
           }
-        } else if (landed) {
-          // This is the current row, so every bucket the run left can go.
-          for (const old of this.#indexOld()) {
-            await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
-            this.#indexOldEdit((list) => list.filter((n) => n !== old));
-          }
+        } else if (current === undefined || metaGet(this.#sql, "index_landed") === current) {
+          // A newer write landed in a newer bucket (or the run is gone), so
+          // the row this one put here is abandoned. Whatever it carried is
+          // older than that write's.
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
+          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
         }
+        // Otherwise no write to the current bucket has landed yet, and it may
+        // never: this row can be the only one the run has, so it stays on the
+        // list of buckets left behind, and the first current write to land
+        // clears it.
       } catch (err) {
         // A bucket left on the list is retried by the next write, and the
         // terminal duty retries a false.
@@ -4642,9 +4623,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Commit a fresh duty list. Only ever called inside the status flip. */
     #recordDuties(duties: readonly RunDuty[]): void {
       metaSet(this.#sql, "duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
-      // A pass in flight read the list before this one: it stops writing its
-      // progress over it, and the next pass picks this list up.
-      this.#dutyEpoch++;
     }
 
     /**
@@ -4684,8 +4662,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `notify` reaches the parent, which re-drives: had that waited for the
      * parent's pass, neither would ever return.
      *
-     * A duty list recorded while the pass is out is not dropped: the pass
-     * stops writing over it and runs once more over the new list.
+     * A list is recorded once, when the run settles, and a pass works only on
+     * a settled run, so no list can arrive under a pass that has read one. A
+     * pass that started on a run still live (a touch) and found nothing can
+     * meet the settle that records it, though: the settle's drive then asks
+     * for one more pass, and the pass goes again whenever one was asked for.
      *
      * Safe to call on any run: a run that has not settled owes nothing here.
      */
@@ -4703,10 +4684,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await undefined;
         try {
           for (;;) {
-            const epoch = this.#dutyEpoch;
             this.#dutyAgain = false;
-            const owes = await this.#dutyPassOnce(epoch);
-            if (this.#dutyEpoch === epoch && !(owes && this.#dutyAgain)) return owes;
+            const owes = await this.#dutyPassOnce();
+            if (!this.#dutyAgain) return owes;
           }
         } finally {
           this.#dutyPass = undefined;
@@ -4717,12 +4697,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** One pass over the duty list, see `#driveDuties`. */
-    async #dutyPassOnce(epoch: number): Promise<boolean> {
+    async #dutyPassOnce(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
       const record = this.#loadDuties();
       if (record.p.length === 0) return false;
       const status = run.status as "completed" | "failed" | "canceled";
+      // Arm the retry before the work, not after it. The alarm that started
+      // this pass is already spent, and a re-drive returns before the pass
+      // ends, so an object reset while a duty is out would otherwise leave
+      // the run owing it with no alarm to bring it back.
+      const retryAt = Date.now() + runRetryBackoff(record.a + 1);
+      await this.#armAlarmAt(retryAt);
       const remaining: RunDuty[] = [];
       for (let i = 0; i < record.p.length; i++) {
         const duty = record.p[i]!;
@@ -4735,9 +4721,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] terminal duty "${duty}" for ${run.id} failed`, err);
         }
         if (!done) remaining.push(duty);
-        // A fresh list was recorded while this duty was out: it is the one
-        // that counts now, and the caller runs another pass over it.
-        if (this.#dutyEpoch !== epoch) return true;
         // Persist after each duty rather than after the list, so an object
         // reset mid-drain keeps the progress it made. What is owed is whatever
         // failed so far plus whatever has not been tried yet.
@@ -4752,6 +4735,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (remaining.length === 0) {
         metaSet(this.#sql, "duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
+        // Nothing is owed, so the retry armed above goes, if it is still the
+        // alarm, and retention takes its place.
+        if ((await this.ctx.storage.getAlarm()) === retryAt) {
+          await this.ctx.storage.deleteAlarm();
+          await this.#armPruneAlarm();
+        }
         return false;
       }
       const attempts = record.a + 1;
@@ -10679,7 +10668,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return rows.length === ALERT_SEEN_EXPIRE_BATCH;
     }
 
-    /** When the oldest stored occurrence key expires, if any is stored. */
+    /**
+     * When the oldest stored occurrence key expires, if any is stored, rounded
+     * up to the minute. Each key expires on its own millisecond, so an exact
+     * alarm under sustained failures woke the hub once per failure; on the
+     * minute, one alarm expires every key that fell due in it.
+     */
     #nextOccurrenceExpiry(): number | undefined {
       const row = this.#sql
         .exec(
@@ -10690,7 +10684,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()[0];
       if (!row) return undefined;
       const at = Number(String(row.key).slice(ALERT_SEEN_AT_PREFIX.length, ALERT_SEEN_AT_PREFIX.length + 15));
-      return at + ALERT_SEEN_MS;
+      return Math.ceil((at + ALERT_SEEN_MS) / 60_000) * 60_000;
     }
 
     /**
@@ -13717,11 +13711,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and run id order inside each shard. Buckets give the members a roughly
      * chronological order; run id order inside a shard is not creation order,
      * because a derived child's id is a hash, but it never changes, which is
-     * what gives the walk a cursor that survives a reset. An arbitrary
-     * time range is legal here in a way it is not for `queryRuns`: that
-     * function fans out to every target at once and caps the count, while this
-     * one reads a bounded number of targets per tick and takes as many ticks as
-     * the range needs.
+     * what gives the walk a cursor that survives a reset. Like a run listing
+     * (`queryRunsPage`), it takes an arbitrary time range by reading a bounded
+     * number of targets per step, here per tick, as many ticks as the range
+     * needs.
      *
      * A shard that cannot be read throws out of the tick rather than being
      * skipped. The runtime retries the alarm, and the snapshot stays honest:

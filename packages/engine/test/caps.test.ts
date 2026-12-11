@@ -4,7 +4,7 @@
  * rejects the config.
  */
 import { defineRunmill } from "../src/do/index";
-import { indexTargets, validateIndexConfig } from "../src/index";
+import { indexTargets, queryRunsMetrics } from "../src/index";
 import {  env } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
@@ -83,26 +83,24 @@ describe("configurable log and stream caps", () => {
 });
 
 describe("index layout", () => {
-  it("rejects at startup a layout the default run listing cannot read", () => {
-    // The default listing reads 25 hours, which touches up to 26 one-hour
-    // buckets, so 30 shards fit under the 800 index objects a query may read
-    // and 31 do not.
-    expect(() => defineRunmill({}, { index: { shards: 30 } })).not.toThrow();
-    expect(() => defineRunmill({}, { index: { shards: 31 } })).toThrowError(
-      /index layout of 31 shards and buckets of 1 hour cannot serve the default run listing: its 25 hour window can touch 806 index objects, and one query reads at most 800, which leaves room under the 1,000 Durable Object calls every Workers plan allows a request\. index\.shards × \(25 hours ÷ index\.bucketMs \+ 1\) must be at most 800: lower index\.shards \(at most 30 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets \(up to 5000\)/
-    );
-    // Five-minute buckets on the default four shards: 301 buckets, 1,204 objects.
-    expect(() => defineRunmill({}, { index: { bucketMs: 300_000 } })).toThrowError(
-      /can touch 1204 index objects.*at most 2 with buckets of 5 minutes/
+  it("rejects at startup only a layout whose one bucket has more shards than a request may read", () => {
+    // A listing pages through any window under the read budget, so the
+    // number of buckets in a window no longer limits the layout. One bucket
+    // is read whole, every shard at once, so the shards must fit.
+    expect(() => defineRunmill({}, { index: { shards: 31 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { bucketMs: 300_000 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { shards: 800 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { shards: 801 } })).toThrowError(
+      "index layout of 801 shards cannot be listed: a listing reads every shard of a bucket at once, and one request reads at most 800 index objects. Lower index.shards to at most 800, or on the Workers Paid plan raise index.maxQueryTargets (up to 5000)."
     );
     expect(() => defineRunmill({}, { index: { shards: 0 } })).toThrowError(/index\.shards must be a whole number/);
     expect(() => defineRunmill({}, { index: { bucketMs: 1.5 } })).toThrowError(/index\.bucketMs must be a whole number/);
   });
 
-  it("accepts a larger layout when the ceiling is raised, and reads by the raised ceiling", () => {
-    expect(() => defineRunmill({}, { index: { shards: 64, maxQueryTargets: 2_000 } })).not.toThrow();
-    expect(() => defineRunmill({}, { index: { shards: 80, maxQueryTargets: 2_000 } })).toThrowError(
-      /one query reads at most 2000 \(index\.maxQueryTargets\)\. .*at most 76 with buckets of 1 hour/
+  it("accepts a larger layout when the budget is raised, and reads by the raised budget", () => {
+    expect(() => defineRunmill({}, { index: { shards: 2_000, maxQueryTargets: 2_000 } })).not.toThrow();
+    expect(() => defineRunmill({}, { index: { shards: 2_001, maxQueryTargets: 2_000 } })).toThrowError(
+      /one request reads at most 2000 index objects \(index\.maxQueryTargets\)\. Lower index\.shards to at most 2000\.$/
     );
     expect(() => defineRunmill({}, { index: { maxQueryTargets: 5_001 } })).toThrowError(
       /index\.maxQueryTargets must be a whole number from 1 to 5000/
@@ -110,19 +108,33 @@ describe("index layout", () => {
     expect(() => defineRunmill({}, { index: { maxQueryTargets: 0 } })).toThrowError(
       /index\.maxQueryTargets must be a whole number from 1 to 5000/
     );
-    // Twelve days on four shards is 1,156 objects: over the default, under 2,000.
+    // Twelve days on four shards is 1,156 objects at once: over the default, under 2,000.
     expect(() => indexTargets(0, 12 * 86_400_000, 4, 3_600_000)).toThrow();
     expect(indexTargets(0, 12 * 86_400_000, 4, 3_600_000, 2_000)).toHaveLength(1_156);
   });
 
-  it("serves the default listing at the widest accepted layout wherever the window falls", () => {
-    for (const [shards, bucketMs] of [[30, 3_600_000], [2, 300_000], [4, 3_600_000], [1, 112_641]] as const) {
-      validateIndexConfig({ shards, bucketMs });
-      for (let i = 0; i < 200; i++) {
-        const now = 1_700_000_000_000 + Math.floor(Math.random() * 30 * 86_400_000);
-        expect(() => indexTargets(now - 24 * 3_600_000, now + 3_600_000, shards, bucketMs)).not.toThrow();
-      }
+  it("metrics read their whole window at once, under the read budget: 24h is 96 objects on the default layout", async () => {
+    let most = 0;
+    for (let i = 0; i < 200; i++) {
+      let calls = 0;
+      const ns = {
+        idFromName: (name: string) => name,
+        get: () => {
+          calls++;
+          return { indexMetrics: async () => ({ buckets: [], tasks: [], samples: [], capped: false }) };
+        },
+      } as unknown as DurableObjectNamespace;
+      const until = 1_765_000_000_000 + Math.floor(Math.random() * 30 * 86_400_000);
+      await queryRunsMetrics(ns, { env: "m", range: "24h", until });
+      most = Math.max(most, calls);
     }
+    // 24 hourly buckets on 4 shards, wherever the window falls.
+    expect(most).toBe(96);
+    // A layout whose 24 hours would pass the budget is told to narrow it:
+    // 34 shards is 816 objects.
+    await expect(
+      queryRunsMetrics({} as DurableObjectNamespace, { env: "m", range: "24h", until: 1_765_000_000_000 }, { shards: 34 })
+    ).rejects.toThrow(/spans 816 index objects .* above the maximum of 800/);
   });
 
   it("tells a caller with a window too wide how far to narrow it", () => {

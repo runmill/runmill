@@ -377,7 +377,7 @@ describe("ctx.schedule", () => {
     const obj = scheduleObj(name, "heartbeat");
     await obj.advanceClock(15 * 60_000 + 1000);
     await obj.advanceClock(15 * 60_000);
-    const listRuns = () => runs.list({ env: vars, task: "heartbeat", since: "2h", limit: 10 });
+    const listRuns = () => runs.list({ env: vars, task: "heartbeat", since: "2h", limit: 10 }).then((p) => p.runs);
     const rows = await until(
       listRuns,
       (r) => r.filter((x) => x.status === "completed").length === 2,
@@ -403,15 +403,15 @@ describe("ctx.schedule", () => {
     const [seen] = await until(() => seenFor(userId), (s) => s.length === 1, "the tick");
     // The run's context carries the key the filter takes.
     expect(seen!.schedule!.key).toBe("sched-echo::f");
-    const byTaskAndId = () =>
-      runs.list({ env: vars, since: "2h", schedule: { task: schedEcho, id: "f" } });
+    const byTaskAndId = async () =>
+      (await runs.list({ env: vars, since: "2h", schedule: { task: schedEcho, id: "f" } })).runs;
     const rows = await until(byTaskAndId, (r) => r.length === 1, "the run listed by schedule");
     expect(rows[0]!.runId).toBe(seen!.runId);
     expect(
-      (await runs.list({ env: vars, since: "2h", schedule: { task: "sched-echo", id: "f" } })).map((r) => r.runId)
+      (await runs.list({ env: vars, since: "2h", schedule: { task: "sched-echo", id: "f" } })).runs.map((r) => r.runId)
     ).toEqual([seen!.runId]);
     expect(
-      (await runs.list({ env: vars, since: "2h", scheduleKey: seen!.schedule!.key })).map((r) => r.runId)
+      (await runs.list({ env: vars, since: "2h", scheduleKey: seen!.schedule!.key })).runs.map((r) => r.runId)
     ).toEqual([seen!.runId]);
 
     // A schedule's runs are its task's runs, so a key for another task, or a
@@ -435,7 +435,7 @@ describe("ctx.schedule", () => {
     await heartbeat.reconcile(vars);
     await scheduleObj(name, "heartbeat").advanceClock(15 * 60_000 + 1000);
     const rows = await until(
-      () => runs.list({ env: vars, since: "2h", scheduleKey: "heartbeat", task: "heartbeat" }),
+      async () => (await runs.list({ env: vars, since: "2h", scheduleKey: "heartbeat", task: "heartbeat" })).runs,
       (r) => r.length === 1,
       "the heartbeat run listed by its schedule"
     );

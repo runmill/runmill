@@ -21,8 +21,6 @@ export interface EnvironmentsState {
   /** Undefined until the read resolves, and when the API rejects it. */
   current: EnvironmentOption | undefined;
   environments: EnvironmentOption[];
-  /** The longest relative run-list window the server can read, once known. */
-  listWindowMs?: number;
 }
 
 export function useEnvironments(): EnvironmentsState {
@@ -48,5 +46,5 @@ export function useEnvironments(): EnvironmentsState {
     info === undefined
       ? []
       : [{ name: info.name, current: true, isProduction: info.isProduction }];
-  return { current: environments[0], environments, listWindowMs: info?.listWindowMs };
+  return { current: environments[0], environments };
 }

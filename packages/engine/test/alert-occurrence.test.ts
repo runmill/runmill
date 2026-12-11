@@ -109,6 +109,31 @@ describe("alert occurrence keys", () => {
     expect(sent()).toEqual(["gate1", "gate2"]);
   });
 
+  it("arms key expiry on a whole minute, so keys delivered within one minute expire on one alarm", async () => {
+    const envName = `occ-minute-${++seq}`;
+    const hub = hubStub(envName);
+    const stub = hub as unknown as DurableObjectStub;
+    await hub.notifyAlert({ env: envName, event: failed() });
+    // Keys delivered a second apart, all expiring inside the minute that
+    // ends at `minute`, a couple of minutes from now.
+    const minute = (Math.floor(Date.now() / 60_000) + 3) * 60_000;
+    await runInDurableObject(stub, async (_i, state) => {
+      const sql = state.storage.sql;
+      for (let k = 1; k <= 30; k++) {
+        const occ = `run.failed:minute-${k}`;
+        const at = minute - 60_000 + k * 1_000 - 3_600_000;
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, `alert_seen:${occ}`, JSON.stringify({ at, done: true }));
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, '')`, `alert_seen_at:${String(at).padStart(15, "0")}:${occ}`);
+      }
+      // The fixture's throttled rule opened a digest window; let it be due.
+      sql.exec(`UPDATE alert_group SET digest_at = 0`);
+    });
+    // The hub's alarm closes that window and re-arms for the oldest key.
+    await runDurableObjectAlarm(stub);
+    const alarm = await runInDurableObject(stub, (_i, state) => state.storage.getAlarm());
+    expect(alarm).toBe(minute);
+  });
+
   it("expiring keys reads a bounded batch per alarm, not every key on each alert", async () => {
     const envName = `occ-sweep-${++seq}`;
     const hub = hubStub(envName);

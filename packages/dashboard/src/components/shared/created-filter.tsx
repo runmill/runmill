@@ -15,8 +15,8 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
   fromDatetimeLocal,
-  offeredPresets,
   parseRange,
+  RANGE_PRESETS,
   RANGE_UNITS,
   rangeLabel,
   resolveCreated,
@@ -24,7 +24,6 @@ import {
   UNIT_LABEL,
   type RangeUnit,
 } from "@/lib/created";
-import { useEnvironments } from "@/lib/environments";
 import { cn } from "@/lib/utils";
 
 export interface CreatedValue {
@@ -120,8 +119,6 @@ export function CreatedFilter({
 }) {
   const [open, setOpen] = useState(false);
   const window = resolveCreated(value.range, value.from, value.to);
-  const { listWindowMs } = useEnvironments();
-  const presets = offeredPresets(listWindowMs);
 
   // The draft, rebuilt from the URL each time the popover opens.
   const [mode, setMode] = useState<"relative" | "absolute">("relative");
@@ -229,7 +226,7 @@ export function CreatedFilter({
               </div>
             </div>
             <div className="grid grid-cols-4 gap-1.5">
-              {presets.map((preset) => {
+              {RANGE_PRESETS.map((preset) => {
                 const parsed = parseRange(preset);
                 const active =
                   mode === "relative" && relativeValid && draftRange === preset;

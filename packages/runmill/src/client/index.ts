@@ -178,7 +178,7 @@ export interface ClientRunsListOptions {
   schedule?: { task: string; id: string };
   /** Rows per page, 100 by default and at most 1,000 (`400` above). */
   limit?: number;
-  /** The `next` of the previous page, to read the rows after it. */
+  /** A page's `next`, to read the rows after it. */
   after?: string;
 }
 
@@ -186,9 +186,10 @@ export interface ClientRunsListOptions {
 export interface ClientRunsPage {
   runs: IndexRow[];
   /**
-   * Present when the page is full: pass it as `after` for the rows after it.
-   * A run whose row moved while you paged can show up on two pages; keep the
-   * first.
+   * Pass it as `after` for the rest. Set on a full page, and on a short or
+   * empty one when the request spent its read budget before reaching the
+   * start of the window. Absent at the end. A run whose row moved while you
+   * paged can show up on two pages, or on none; keep the first.
    */
   next?: string;
 }
@@ -412,6 +413,11 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         return body.runId;
       },
 
+      /**
+       * One page of runs, and `next` to pass as `after` for the rest: set on
+       * a full page, and on a short or empty one when the request spent its
+       * read budget before reaching the start of the window. Absent at the end.
+       */
       async list(listOpts: ClientRunsListOptions = {}): Promise<ClientRunsPage> {
         const params = new URLSearchParams();
         const { scheduleKey, schedule, ...rest } = listOpts;

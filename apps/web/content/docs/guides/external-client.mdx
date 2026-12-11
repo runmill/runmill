@@ -72,12 +72,12 @@ const { runs: rows, next } = await client.runs.list({
   tag: "org:acme",
   limit: 100,
 });
-// rows: IndexRow[] with runId, taskId, status, and timestamps.
-// next: present when the page is full; pass it as `after` for the next page.
+// rows: IndexRow[] with runId, taskId, status, and timestamps
+// next: pass as `after` for the rest; absent at the end
 ```
 
 `runs.get` returns the full run with SuperJSON-decoded output and metadata.
-`runs.list` returns index rows.
+`runs.list` returns a page of index rows and a `next` cursor.
 
 ## Complete waitpoints
 

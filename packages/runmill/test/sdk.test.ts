@@ -191,11 +191,12 @@ describe("payloads config", () => {
     expect(() =>
       createRunmill({ tasks: [], payloads: { spillTo: "R2_PAYLOADS", threshold: 0 } })
     ).toThrow(EngineError);
-    // So does an index layout the default run listing could not read, which
-    // would otherwise fail every `runs.list` and `GET /api/runs` at runtime.
+    // So does an index layout no listing could read, one with more shards in
+    // a bucket than a request reads, which would otherwise fail every
+    // `runs.list` and `GET /api/runs` at runtime.
     const layoutBefore = sdkConfig().index;
-    expect(() => createRunmill({ tasks: [], index: { shards: 31 } })).toThrow(
-      /lower index\.shards \(at most 30 with buckets of 1 hour\), raise index\.bucketMs, or on the Workers Paid plan raise index\.maxQueryTargets/
+    expect(() => createRunmill({ tasks: [], index: { shards: 801 } })).toThrow(
+      /Lower index\.shards to at most 800, or on the Workers Paid plan raise index\.maxQueryTargets/
     );
     expect(sdkConfig().index).toEqual(layoutBefore);
 

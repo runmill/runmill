@@ -114,12 +114,9 @@ trace?.spans.filter((span) => span.kind === "step");
 runs.list(listOpts?: ClientRunsListOptions): Promise<{ runs: IndexRow[]; next?: string }>
 ```
 
-Returns one page of `IndexRow` objects ordered by newest activity, and `next`
-when the page is full: pass it back as `after` for the rows after it, until a
-page comes back without it. A run whose row moved while you paged can appear on
-two pages, so keep the first. A window wider than one listing of the index can
-read throws `RunmillClientError` with status `400` and a message that says how
-wide it may be (about 198 hours on the default layout).
+Returns one page of `IndexRow` objects ordered by newest activity, and `next`,
+to pass back as `after` for the rest, as `GET /api/runs` does (see
+[Paging](/docs/reference/http-api#paging-and-what-one-request-costs)).
 
 ```ts
 let after: string | undefined;
@@ -151,7 +148,7 @@ pass, and `codeTag?`, that version's tag when the deploy set one.
 | `schedule` | `{ task: string; id: string }` | none | Runs one dynamic schedule produced. Sent as `scheduleTask` and `scheduleId`. |
 | `scheduleKey` | `string` | none | Runs one schedule produced, by a listed schedule's `key` (a code-defined schedule's id). Sent as `schedule`. A filter that cannot match throws with status `400`. |
 | `limit` | `number` | server default `100` | Max rows, at most 1,000; more throws with status `400`. |
-| `after` | `string` | none | The `next` of the previous page. |
+| `after` | `string` | none | The previous page's `next`, to read the rows after it. |
 
 ## client.runs.cancel
 

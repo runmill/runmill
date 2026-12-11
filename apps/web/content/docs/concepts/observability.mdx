@@ -223,7 +223,7 @@ Read run data from Worker code with `runs`:
 ```ts
 import { runs } from "runmill";
 
-const recent = await runs.list({ status: "failed", since: "24h" });
+const { runs: recent, next } = await runs.list({ status: "failed", since: "24h" });
 const detail = await runs.get(runId); // status, steps, metadata, tags, streams
 ```
 
