@@ -1097,6 +1097,21 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       for (const statement of LANE_TRIGGERS) sql.exec(statement);
     },
   },
+  {
+    to: 31,
+    describe: "an indexed deadline on the alert hub's schedule registry",
+    up: (sql) => {
+      // The time past which the hub's watchdog counts a schedule as dead, so
+      // a sweep is a range of an index from the oldest deadline up to now and
+      // reads only the rows that are overdue. Rows written before v31 were
+      // due at their next tick plus the half hour of grace the sweep allowed
+      // then, which is what they are given here. Every other object has an
+      // empty registry, which this reads nothing of.
+      sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
+      sql.exec(`UPDATE schedule_registry SET due_at = next_tick + 1800000`);
+      sql.exec(`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`);
+    },
+  },
 ];
 
 /** The lane record key of a concurrency key column or value. See v30. */

@@ -1826,6 +1826,10 @@ interface DutyRecord {
 const SCHEDULE_GRACE_MS = 1_800_000;
 /** Interval between watchdog sweeps of the schedule registry. */
 const SCHEDULE_SWEEP_MS = 3_600_000;
+/** Overdue registry rows one sweep reads and kicks. */
+const SCHEDULE_SWEEP_BATCH = 100;
+/** Time to the next sweep when one left overdue rows behind. */
+const SCHEDULE_SWEEP_SOON_MS = 60_000;
 
 /**
  * Create the Durable Object class that runs the task registry. Every engine
@@ -9727,10 +9731,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Next watchdog sweep, or undefined while no schedule is registered. */
     #nextSweepAt(): number | undefined {
-      const registered = Number(
-        this.#sql.exec(`SELECT COUNT(*) AS n FROM schedule_registry`).toArray()[0]!.n
-      );
-      if (registered === 0) return undefined;
+      // Whether any row exists, which is one row read however many there are.
+      const registered = this.#sql.exec(`SELECT 1 FROM schedule_registry LIMIT 1`).toArray().length > 0;
+      if (!registered) return undefined;
       const stored = metaGet(this.#sql, "sweep_at");
       if (stored !== undefined) return Number(stored);
       const at = this.#now() + SCHEDULE_SWEEP_MS;
@@ -9748,11 +9751,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const now = this.#now();
       const stored = metaGet(this.#sql, "sweep_at");
       if (stored !== undefined && now < Number(stored)) return;
-      metaSet(this.#sql, "sweep_at", String(now + SCHEDULE_SWEEP_MS));
       const envName = this.#who().env;
+      // The overdue rows, oldest deadline first, through the deadline index,
+      // a batch at a time: a sweep reads what it kicks and nothing else. A
+      // full batch leaves more behind, so the next sweep comes soon.
       const overdue = this.#sql
-        .exec(`SELECT * FROM schedule_registry WHERE next_tick + ? <= ?`, SCHEDULE_GRACE_MS, now)
+        .exec(
+          `SELECT key, task_id, next_tick FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
+          now,
+          SCHEDULE_SWEEP_BATCH
+        )
         .toArray();
+      metaSet(
+        this.#sql,
+        "sweep_at",
+        String(now + (overdue.length === SCHEDULE_SWEEP_BATCH ? SCHEDULE_SWEEP_SOON_MS : SCHEDULE_SWEEP_MS))
+      );
       for (const raw of overdue) {
         const row = raw as Record<string, unknown>;
         const key = String(row.key);
@@ -9772,9 +9786,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // A schedule that stays dead is reported at most once per sweep, not on
         // every sweep, so pushing the row a full interval ahead is enough.
+        const swept = armed !== undefined && armed > now ? armed : now + SCHEDULE_SWEEP_MS;
         this.#sql.exec(
-          `UPDATE schedule_registry SET next_tick = ?, updated_at = ? WHERE key = ?`,
-          armed !== undefined && armed > now ? armed : now + SCHEDULE_SWEEP_MS,
+          `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
+          swept,
+          swept + SCHEDULE_GRACE_MS,
           now,
           key
         );
@@ -9805,14 +9821,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       this.#sql.exec(
-        `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at) VALUES (?, ?, ?, ?)
+        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at) VALUES (?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            task_id = excluded.task_id,
            next_tick = excluded.next_tick,
+           due_at = excluded.due_at,
            updated_at = excluded.updated_at`,
         args.key,
         args.taskId,
         args.nextTick,
+        args.nextTick + SCHEDULE_GRACE_MS,
         this.#now()
       );
       await this.#armAlertAlarm();
