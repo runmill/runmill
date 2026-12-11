@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
   chaosMethodCounts,
+  queryRuns,
   parseDuration,
   scheduleDOName,
   setChaosInjector,
@@ -76,6 +77,16 @@ const hubNow = () =>
     const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).toArray()[0];
     return Date.now() + Number(row?.value ?? 0);
   });
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() > deadline) throw new Error(`${what} never happened; last ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
 
 /** Wrap the hub's `sql.exec` so every statement's rows read are counted. */
 async function instrument(stub: unknown): Promise<void> {
@@ -292,6 +303,46 @@ describe("the lease each schedule holds on the hub", () => {
     const [row] = await registry();
     expect(row!.dueAt).toBeGreaterThan(await hubNow());
   }, 300_000);
+
+  it.each([
+    { what: "an interval", spec: { everyMs: parseDuration("1m") } },
+    { what: "a cron", spec: { cron: "* * * * *", timezone: "America/New_York" } },
+  ])("$what woken three days late fires one run for the latest tick and reports the rest", async ({ spec }) => {
+    useNs = env.RUNMILL_ALERT;
+    const id = `late-${spec.cron ? "cron" : "every"}`;
+    const created = await scheduleStub(`tick-log::${id}`).configureSchedule({
+      env: testEnv,
+      key: `tick-log::${id}`,
+      taskId: "tick-log",
+      queue: "tick-log",
+      payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+      id,
+      ...spec,
+    });
+    const s = scheduleStub(`tick-log::${id}`);
+    await s.advanceClock(parseDuration("3d"));
+    // Settled: the next tick is in the schedule's future again.
+    const after = await until(
+      () => s.scheduleState(),
+      (st) => st.nextTick !== undefined && st.nextTick > Date.now() + parseDuration("3d"),
+      "the schedule catching up"
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    const ticks = 3 * 24 * 60;
+    expect(after.lastTick! - created.nextTick!).toBeGreaterThanOrEqual((ticks - 2) * 60_000);
+    const runs = await queryRuns(useNs, {
+      env: testEnv,
+      taskId: "tick-log",
+      since: Date.now() - 3_600_000,
+      until: Date.now() + 3_600_000,
+      limit: 50,
+    });
+    expect(runs).toHaveLength(1);
+    const events = missed();
+    expect(events).toHaveLength(1);
+    expect(events[0]!.missedTicks).toBe((after.lastTick! - created.nextTick!) / 60_000);
+    expect(events[0]!.lastMissedAt).toBe(after.lastTick! - 60_000);
+  }, 120_000);
 
   it("a schedule stored before leases renews on its next tick", async () => {
     await create("old", parseDuration("1m"));

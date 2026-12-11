@@ -187,6 +187,8 @@ import {
   SCHEDULE_DIR_GONE_MS,
   SCHEDULE_LIST_LIMIT_MAX,
   clampLimit,
+  dueScheduleTicks,
+  type DueTicks,
   nextScheduleTick,
   scheduleDirPage,
   scheduleDirPut,
@@ -9517,22 +9519,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       if (!spec?.active) return undefined;
       const now = this.#now();
-      let next = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
-      const due: number[] = [];
-      while (next <= now && due.length < 1000) {
-        due.push(next);
-        next = this.#nextTick(spec, next);
-      }
-      if (due.length > 1) {
+      const stored = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
+      // However far behind, one run fires, for the latest due tick, and the
+      // rest expire: a schedule woken days late does not fire once per
+      // thousand ticks until it catches up.
+      const due = dueScheduleTicks(spec, stored, now, (from) => this.#nextTick(spec, from));
+      const next = due?.next ?? stored;
+      if (due !== undefined && due.count > 1) {
         console.warn(
-          `[runmill] schedule ${this.#who().key}: ${due.length - 1} stale tick(s) expired`
+          `[runmill] schedule ${this.#who().key}: ${due.count - 1}${due.exact ? "" : " (about)"} stale tick(s) expired`
         );
         // Report expired ticks because no run will exist for them.
         if (!tickOpts.viaHub) await this.#alertScheduleMissed(spec, due);
       }
-      if (due.length > 0) {
+      if (due !== undefined) {
         const who = this.#who();
-        const tick = due[due.length - 1]!;
+        const tick = due.last;
         const idempotencyKey = `sched:${who.key}:${tick}`;
         // The tick's key routes it, so a repeated alarm reaches the shard that
         // already holds the key and deduplicates. A schedule with a fairness
@@ -9598,13 +9600,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // no last tick.
       if (metaGet(this.#sql, "schedule_spec") !== specRaw) {
         const current = this.#loadScheduleSpec();
-        if (due.length > 0 && current !== undefined && current.createdAt === spec.createdAt) {
-          metaSet(this.#sql, "last_tick", String(due[due.length - 1]!));
+        if (due !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
+          metaSet(this.#sql, "last_tick", String(due.last));
         }
         return undefined;
       }
       this.ctx.storage.transactionSync(() => {
-        if (due.length > 0) metaSet(this.#sql, "last_tick", String(due[due.length - 1]!));
+        if (due !== undefined) metaSet(this.#sql, "last_tick", String(due.last));
         metaSet(this.#sql, "next_tick", String(next));
       });
       if (!tickOpts.viaHub) {
@@ -9614,8 +9616,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub kicked this schedule because its lease ran out. Ticks a grace
       // period or more overdue are ones its lost alarm never fired; anything
       // less is a schedule that is alive and only failed to renew.
-      if (due.length === 0 || now - due[0]! < SCHEDULE_GRACE_MS) return undefined;
-      return { ticks: due.length, first: due[0]!, last: due[due.length - 1]! };
+      if (due === undefined || now - due.first < SCHEDULE_GRACE_MS) return undefined;
+      return { ticks: due.count, first: due.first, last: due.last };
     }
 
     // Schedule directory methods (the `schedowner` and `schedshard` roles)
@@ -9697,15 +9699,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Emit `schedule.missed` without allowing alert errors to block the tick. */
-    async #alertScheduleMissed(spec: ScheduleSpec, due: number[]): Promise<void> {
+    async #alertScheduleMissed(spec: ScheduleSpec, due: DueTicks): Promise<void> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return;
       const who = this.#who();
       const event: AlertEvent = {
         type: "schedule.missed",
         scheduleId: who.key,
         taskId: spec.taskId,
-        missedTicks: due.length - 1,
-        lastMissedAt: due[due.length - 2]!,
+        missedTicks: due.count - 1,
+        lastMissedAt: due.beforeLast!,
         at: this.#now(),
       };
       try {

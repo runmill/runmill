@@ -108,9 +108,11 @@ export default {
 ## Missed ticks
 
 If a schedule's Durable Object wakes with several overdue ticks, Runmill
-enqueues only the latest tick. It marks the older ticks as missed. Each tick
-uses a deterministic idempotency key, so two alarms for the same tick cannot
-create duplicate runs.
+enqueues only the latest tick. It marks the older ticks as missed, however
+many there are: a schedule woken days late fires one run. Each tick uses a
+deterministic idempotency key, so two alarms for the same tick cannot create
+duplicate runs. The missed count is exact, except for a cron more than 1,000
+ticks behind, whose count past those is worked out from their spacing.
 
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator

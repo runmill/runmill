@@ -123,6 +123,81 @@ export function nextScheduleTick(
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
 }
 
+/** Due ticks a wake walks one by one before it jumps to the latest. */
+export const DUE_TICKS_WALKED = 1_000;
+
+/** The ticks due when a schedule wakes, summed up rather than listed. */
+export interface DueTicks {
+  /** How many are due. Exact unless `exact` is false. */
+  count: number;
+  /** False for a cron more than `DUE_TICKS_WALKED` ticks behind: past those, the count is estimated from their spacing. */
+  exact: boolean;
+  first: number;
+  /** The latest due tick, the one that fires. */
+  last: number;
+  /** The due tick before `last`, the latest of the ones that expire. */
+  beforeLast?: number;
+  /** The first tick after `now`. */
+  next: number;
+}
+
+/**
+ * The ticks due at `now`, from `next` (the stored next tick), however far
+ * behind the schedule is: the latest fires and the rest expire. The first
+ * `DUE_TICKS_WALKED` are walked one by one with `nextOf`; past those an
+ * interval is counted exactly and a cron jumps to its latest run at or
+ * before `now`, its count estimated from the spacing of the ones walked.
+ * Undefined when nothing is due.
+ */
+export function dueScheduleTicks(
+  spec: { cron?: string; everyMs?: number; timezone?: string; anchor: number },
+  next: number,
+  now: number,
+  nextOf: (from: number) => number
+): DueTicks | undefined {
+  if (next > now) return undefined;
+  const first = next;
+  let count = 0;
+  let last = next;
+  let beforeLast: number | undefined;
+  while (next <= now && count < DUE_TICKS_WALKED) {
+    beforeLast = count === 0 ? undefined : last;
+    last = next;
+    count++;
+    next = nextOf(next);
+  }
+  if (next > now) return { count, exact: true, first, last, beforeLast, next };
+  if (spec.cron === undefined) {
+    const every = spec.everyMs!;
+    const more = Math.floor((now - next) / every) + 1;
+    const latest = next + (more - 1) * every;
+    return {
+      count: count + more,
+      exact: true,
+      first,
+      last: latest,
+      beforeLast: latest - every,
+      next: nextOf(latest),
+    };
+  }
+  const cron = new Cron(spec.cron, { timezone: spec.timezone });
+  const [latest, previous] = cron.previousRuns(2, new Date(now + 1)).map((d) => d.getTime());
+  if (latest === undefined || latest < next) {
+    // The library found nothing later than the walk: carry on from the walk.
+    return { count, exact: true, first, last, beforeLast, next };
+  }
+  const spacing = (last - first) / Math.max(1, count - 1);
+  const more = spacing > 0 ? Math.round((latest - next) / spacing) + 1 : 1;
+  return {
+    count: count + more,
+    exact: false,
+    first,
+    last: latest,
+    beforeLast: previous !== undefined && previous >= next ? previous : last,
+    next: nextOf(latest),
+  };
+}
+
 /** Upcoming runs a cron's gaps are checked over when a floor applies. */
 const CRON_GAP_SAMPLE = 100;
 
