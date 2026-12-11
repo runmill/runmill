@@ -22,6 +22,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts migrate.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts lanecheck.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set
@@ -69,6 +70,11 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   items); and the extra rows a new object writes when it bootstraps to v30
   rather than v29.
 
+- `lanecheck.measure.ts`: the lane record check on a queue shard with many
+  lanes (`BENCH_CHECK_LANES`, default 196,000, with `BENCH_CHECK_PER` items
+  each, default 10): rows read and time per share a dispatch runs, how many
+  shares one pass over every lane takes, and the real time that pass spans at
+  the check's pacing. Seeding the default takes about a minute.
 - `metrics.measure.ts`: `metrics.runs` over 24 hours with N runs spread over
   the default layout (100 index objects), rows read summed over every object
   and wall time for the whole fan-out (median of five, after one warm read).

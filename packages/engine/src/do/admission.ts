@@ -73,27 +73,6 @@ const RESUMABLE_ITEMS = [
 const ADMISSION_ORDER = "score, dispatch_ack, leased_at, rowid";
 
 /**
- * A `lanes(k)` table of every lane holding waiting items, the default lane
- * (NULL) first and the keyed lanes in key order. It steps the lane index one
- * key at a time (a loose index scan, which SQLite does not do on its own for
- * this shape), so it reads an entry per lane, not one per item. Only the lane
- * record check uses it now.
- */
-function laneWalk(index: string, waiting: string): string {
-  return `WITH RECURSIVE keyed(k) AS (
-      SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
-                WHERE ${waiting} AND concurrency_key IS NOT NULL
-                ORDER BY concurrency_key LIMIT 1)
-      UNION ALL
-      SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${index}
-                WHERE ${waiting} AND concurrency_key > keyed.k
-                ORDER BY concurrency_key LIMIT 1)
-        FROM keyed WHERE keyed.k IS NOT NULL
-    ),
-    lanes(k) AS (SELECT NULL UNION ALL SELECT k FROM keyed WHERE k IS NOT NULL)`;
-}
-
-/**
  * The key of a lane's record in `queue_lane`: the concurrency key behind a
  * one-character prefix, and the empty string for the default lane, because a
  * primary key cannot be NULL. The triggers of storage v30 spell the same.
@@ -426,58 +405,68 @@ export interface LaneRecord {
 }
 
 /**
- * Every lane's record as `queue_item` says it should be, keyed by record key.
- * Executing counts are one read of the executing items, and the heads a step
- * per lane through `queue_item_lane` and `queue_item_resumable` rather than a
- * read of every waiting item.
+ * Real time from the end of one pass of the lane record check over a shard
+ * to the start of the next. Storage v30 stamps the first one this far after
+ * it builds the records, since they are fresh. See `#checkLanes`.
  */
-function expectedLanes(exec: Exec): Map<string, LaneRecord> {
-  const out = new Map<string, LaneRecord>();
-  const at = (lane: Lane) => {
-    const key = laneKey(lane);
-    let r = out.get(key);
-    if (!r) out.set(key, (r = { executing: 0, head: null, rhead: null }));
-    return r;
-  };
-  for (const r of exec(
-    `SELECT concurrency_key AS k, COUNT(*) AS n FROM queue_item WHERE state = 'executing' GROUP BY concurrency_key`
-  )) {
-    at(laneOf(r.k)).executing = Number(r.n);
-  }
-  for (const [items, field] of [
-    [PENDING_ITEMS, "head"],
-    [RESUMABLE_ITEMS, "rhead"],
-  ] as const) {
-    const [index, waiting] = items;
-    for (const r of exec(
-      `${laneWalk(index, waiting)}
-       SELECT k, (SELECT MIN(score) FROM queue_item INDEXED BY ${index}
-                    WHERE ${waiting} AND concurrency_key IS lanes.k) AS h
-         FROM lanes`
-    )) {
-      if (r.h !== null) at(laneOf(r.k))[field] = Number(r.h);
-    }
-  }
-  return out;
+export const LANE_CHECK_MS = 5 * 60_000;
+/**
+ * Rows one dispatch's share of the check reads at most, past which it stops
+ * at the end of a step and the next share goes on from there.
+ */
+export const LANE_CHECK_ROWS = 1_000;
+/**
+ * Real time per row a share read before the next share is due, and the least
+ * time between two shares. A row a millisecond keeps a shard's check to a
+ * small fraction of its work however many lanes it holds, and covers 196,000
+ * lanes (about a million rows) in under twenty minutes.
+ */
+export const LANE_CHECK_MS_PER_ROW = 1;
+export const LANE_CHECK_STEP_MS = 1_000;
+
+/** A lane the check found wrong, with what its record held and what it now holds. */
+export interface LaneFix {
+  lane: Lane;
+  was?: LaneRecord;
+  now?: LaneRecord;
 }
 
 /**
- * Check every lane record against `queue_item` and rewrite the ones that
- * disagree, returning the lanes it corrected. The triggers keep the records
- * in step, so this finds nothing unless something wrote around them; it is
- * there so that a record which does drift is put right within one check
- * rather than starving its lane (a count too high) or running it over its
- * limit (too low) for good.
- *
- * It reads every executing item, about four rows per lane with a waiting
- * item, and every record, which is what one dispatch used to read before
- * the records existed, so the queue runs it on a slow pace (see
- * `LANE_CHECK_MS`). It writes only the records it corrects.
+ * Lanes the check reads per step from each of its three sources. Small, so a
+ * step is a few hundred rows; the budget decides how many steps a check takes.
  */
-export function repairLanes(sql: SqlStorage): {
-  fixed: Array<{ lane: Lane; was?: LaneRecord; now?: LaneRecord }>;
-  rowsRead: number;
-} {
+const CHECK_STEP_LANES = 64;
+
+/** Executing items by lane; `queue_item_executing`'s predicate. See storage v30. */
+const EXECUTING_ITEMS = ["queue_item_executing", "state = 'executing'"] as const;
+
+/**
+ * Check the lane records in key order from just past `after` against
+ * `queue_item`, correct the ones that disagree, and stop once `budget` rows
+ * have been read. `after` is the lane key of the last lane a previous call
+ * checked, or undefined to start a new pass with the default lane. Returns
+ * where to go on from, or undefined once the pass reached the last lane.
+ *
+ * The triggers keep the records in step, so this finds nothing unless
+ * something wrote around them; it is there so that a record which does
+ * drift is put right rather than starving its lane (a count too high) or
+ * running it over its limit (too low) for good.
+ *
+ * Each step reads the next few lanes after the cursor from each of the three
+ * places a lane shows up: its record, its executing items (counted through
+ * `queue_item_executing`, a lane at a time), and its waiting items (a step per
+ * lane through `queue_item_lane`, with a seek for each head). The step covers
+ * the lanes up to the nearest end of the three reads, so a lane missing from
+ * any one of them is still compared, and nothing past that end is read. That
+ * is about five rows per lane plus one per executing item, and a step never
+ * reads more than a few lanes' worth, whatever the shard holds. It writes only
+ * the records it corrects.
+ */
+export function checkLaneRange(
+  sql: SqlStorage,
+  after: string | undefined,
+  budget: number
+): { next: string | undefined; rowsRead: number; fixed: LaneFix[] } {
   let rowsRead = 0;
   const exec: Exec = (query, ...bindings) => {
     const cursor = sql.exec(query, ...bindings);
@@ -485,44 +474,195 @@ export function repairLanes(sql: SqlStorage): {
     rowsRead += cursor.rowsRead;
     return rows;
   };
-  const want = expectedLanes(exec);
-  const fixed: Array<{ lane: Lane; was?: LaneRecord; now?: LaneRecord }> = [];
-  const same = (a: LaneRecord, b: LaneRecord) =>
-    a.executing === b.executing && a.head === b.head && a.rhead === b.rhead;
-  for (const r of exec(`SELECT lane, executing, head, rhead FROM queue_lane`)) {
-    const key = String(r.lane);
-    const held: LaneRecord = {
-      executing: Number(r.executing),
-      head: r.head === null ? null : Number(r.head),
-      rhead: r.rhead === null ? null : Number(r.rhead),
-    };
-    const expected = want.get(key);
-    want.delete(key);
-    if (expected !== undefined && same(held, expected)) continue;
-    if (expected === undefined) {
-      sql.exec(`DELETE FROM queue_lane WHERE lane = ?`, key);
-    } else {
-      sql.exec(
-        `UPDATE queue_lane SET executing = ?, head = ?, rhead = ? WHERE lane = ?`,
-        expected.executing,
-        expected.head,
-        expected.rhead,
-        key
-      );
-    }
-    fixed.push({ lane: laneOfKey(key), was: held, now: expected });
+  const fixed: LaneFix[] = [];
+  let cursor = after;
+  if (cursor === undefined) {
+    // The default lane, on its own: its items have no key to range over.
+    const [ei, ew] = EXECUTING_ITEMS;
+    const [pi, pw] = PENDING_ITEMS;
+    const [ri, rw] = RESUMABLE_ITEMS;
+    const row = exec(
+      `SELECT (SELECT COUNT(*) FROM queue_item INDEXED BY ${ei} WHERE ${ew} AND concurrency_key IS NULL) AS e,
+              (SELECT MIN(score) FROM queue_item INDEXED BY ${pi} WHERE ${pw} AND concurrency_key IS NULL) AS h,
+              (SELECT MIN(score) FROM queue_item INDEXED BY ${ri} WHERE ${rw} AND concurrency_key IS NULL) AS rh,
+              (SELECT executing FROM queue_lane WHERE lane = '') AS re,
+              (SELECT head FROM queue_lane WHERE lane = '') AS rhd,
+              (SELECT rhead FROM queue_lane WHERE lane = '') AS rrh,
+              EXISTS (SELECT 1 FROM queue_lane WHERE lane = '') AS held`
+    )[0]!;
+    const want = expected(Number(row.e), row.h ?? null, row.rh ?? null);
+    const held = Number(row.held) === 1 ? record(row.re ?? 0, row.rhd ?? null, row.rrh ?? null) : undefined;
+    repair(sql, "", held, want, fixed);
+    cursor = "";
   }
-  for (const [key, expected] of want) {
-    sql.exec(
-      `INSERT INTO queue_lane (lane, executing, head, rhead) VALUES (?, ?, ?, ?)`,
-      key,
-      expected.executing,
-      expected.head,
-      expected.rhead
-    );
-    fixed.push({ lane: laneOfKey(key), now: expected });
+  while (rowsRead < budget) {
+    const step = laneStep(exec, cursor);
+    for (const [key, { held, want }] of step.lanes) repair(sql, key, held, want, fixed);
+    if (step.end === undefined) return { next: undefined, rowsRead, fixed };
+    cursor = step.end;
   }
+  return { next: cursor, rowsRead, fixed };
+}
+
+/**
+ * Every lane, checked in one go: `checkLaneRange` from the start to the end.
+ * For tests and tools; the queue checks a budget at a time.
+ */
+export function repairLanes(sql: SqlStorage): { fixed: LaneFix[]; rowsRead: number } {
+  const fixed: LaneFix[] = [];
+  let rowsRead = 0;
+  let after: string | undefined;
+  do {
+    const r = checkLaneRange(sql, after, 10_000);
+    fixed.push(...r.fixed);
+    rowsRead += r.rowsRead;
+    after = r.next;
+  } while (after !== undefined);
   return { fixed, rowsRead };
+}
+
+/**
+ * One step of the check: the keyed lanes just past `after` (a lane key; the
+ * empty string is the default lane, which sorts first), what their records
+ * hold, and what the items say they should. `end` is the last lane key the
+ * step covered, or undefined when no lane lies past it.
+ */
+function laneStep(
+  exec: Exec,
+  after: string
+): { lanes: Map<string, { held?: LaneRecord; want?: LaneRecord }>; end: string | undefined } {
+  const n = CHECK_STEP_LANES;
+  // Lane keys are the concurrency key behind a '.', so their order is the
+  // keys' order; past the default lane every key counts, the empty one too.
+  const keyed = after === "";
+  const from = keyed ? "" : after.slice(1);
+  const past = keyed ? ">=" : ">";
+  const records = exec(
+    `SELECT lane, executing, head, rhead FROM queue_lane WHERE lane > ? ORDER BY lane LIMIT ?`,
+    after,
+    n
+  );
+  const [ei, ew] = EXECUTING_ITEMS;
+  const executing = exec(
+    `SELECT concurrency_key AS k, COUNT(*) AS n FROM queue_item INDEXED BY ${ei}
+      WHERE ${ew} AND concurrency_key ${past} ?
+      GROUP BY concurrency_key ORDER BY concurrency_key LIMIT ?`,
+    from,
+    n
+  );
+  const [pi, pw] = PENDING_ITEMS;
+  const [ri, rw] = RESUMABLE_ITEMS;
+  const waiting = exec(
+    `WITH RECURSIVE walk(k, i) AS (
+       SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${pi}
+                WHERE ${pw} AND concurrency_key ${past} ?1 ORDER BY concurrency_key LIMIT 1), 1
+       UNION ALL
+       SELECT (SELECT concurrency_key FROM queue_item INDEXED BY ${pi}
+                WHERE ${pw} AND concurrency_key > walk.k ORDER BY concurrency_key LIMIT 1), i + 1
+         FROM walk WHERE walk.k IS NOT NULL AND i < ?2
+     )
+     SELECT k,
+            (SELECT MIN(score) FROM queue_item INDEXED BY ${pi} WHERE ${pw} AND concurrency_key = walk.k) AS h,
+            (SELECT MIN(score) FROM queue_item INDEXED BY ${ri} WHERE ${rw} AND concurrency_key = walk.k) AS rh
+       FROM walk WHERE k IS NOT NULL`,
+    from,
+    n
+  );
+  // The step covers up to the nearest end among the reads that were cut off;
+  // a read that came back short has nothing further to give.
+  const ends = [
+    records.length === n ? String(records[n - 1]!.lane) : undefined,
+    executing.length === n ? laneKey(String(executing[n - 1]!.k)) : undefined,
+    waiting.length === n ? laneKey(String(waiting[n - 1]!.k)) : undefined,
+  ].filter((k): k is string => k !== undefined);
+  const end = ends.length === 0 ? undefined : ends.reduce((a, b) => (compareKeys(b, a) < 0 ? b : a));
+  const within = (key: string) => end === undefined || compareKeys(key, end) <= 0;
+  const lanes = new Map<string, { held?: LaneRecord; want?: LaneRecord }>();
+  const at = (key: string) => {
+    let l = lanes.get(key);
+    if (!l) lanes.set(key, (l = {}));
+    return l;
+  };
+  const counts = new Map<string, number>();
+  for (const r of executing) {
+    const key = laneKey(String(r.k));
+    if (within(key)) counts.set(key, Number(r.n));
+  }
+  const heads = new Map<string, [SqlStorageValue, SqlStorageValue]>();
+  for (const r of waiting) {
+    const key = laneKey(String(r.k));
+    if (within(key)) heads.set(key, [r.h ?? null, r.rh ?? null]);
+  }
+  for (const r of records) {
+    const key = String(r.lane);
+    if (within(key)) at(key).held = record(r.executing ?? 0, r.head ?? null, r.rhead ?? null);
+  }
+  for (const key of new Set([...counts.keys(), ...heads.keys(), ...lanes.keys()])) {
+    const [h, rh] = heads.get(key) ?? [null, null];
+    at(key).want = expected(counts.get(key) ?? 0, h, rh);
+  }
+  return { lanes, end };
+}
+
+/**
+ * Lane keys in SQLite's order, which compares their UTF-8 bytes, that is
+ * their code points. JavaScript's `<` compares UTF-16 code units, which puts
+ * a character past U+FFFF before one in U+E000 to U+FFFF.
+ */
+function compareKeys(a: string, b: string): number {
+  const x = [...a];
+  const y = [...b];
+  for (let i = 0; i < Math.min(x.length, y.length); i++) {
+    const d = x[i]!.codePointAt(0)! - y[i]!.codePointAt(0)!;
+    if (d !== 0) return d;
+  }
+  return x.length - y.length;
+}
+
+function record(executing: SqlStorageValue, head: SqlStorageValue, rhead: SqlStorageValue): LaneRecord {
+  return {
+    executing: Number(executing),
+    head: head === null ? null : Number(head),
+    rhead: rhead === null ? null : Number(rhead),
+  };
+}
+
+/** The record a lane should have, or undefined when it should have none. */
+function expected(executing: number, head: SqlStorageValue, rhead: SqlStorageValue): LaneRecord | undefined {
+  if (executing === 0 && head === null) return undefined;
+  return record(executing, head, rhead);
+}
+
+/** Put one lane's record right if it disagrees, noting it in `fixed`. */
+function repair(
+  sql: SqlStorage,
+  key: string,
+  held: LaneRecord | undefined,
+  want: LaneRecord | undefined,
+  fixed: LaneFix[]
+): void {
+  if (held === undefined && want === undefined) return;
+  if (
+    held !== undefined &&
+    want !== undefined &&
+    held.executing === want.executing &&
+    held.head === want.head &&
+    held.rhead === want.rhead
+  ) {
+    return;
+  }
+  if (want === undefined) sql.exec(`DELETE FROM queue_lane WHERE lane = ?`, key);
+  else {
+    sql.exec(
+      `INSERT INTO queue_lane (lane, executing, head, rhead) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT (lane) DO UPDATE SET executing = ?2, head = ?3, rhead = ?4`,
+      key,
+      want.executing,
+      want.head,
+      want.rhead
+    );
+  }
+  fixed.push({ lane: laneOfKey(key), was: held, now: want });
 }
 
 type Exec = (query: string, ...bindings: unknown[]) => Array<Record<string, SqlStorageValue>>;

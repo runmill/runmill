@@ -122,6 +122,19 @@ export function formatAlertText(delivery: AlertDelivery): string {
         `nothing deployed serves the task. They resume when a deploy or an app serves it again.`
       );
     }
+    case "engine.fault": {
+      if (delivery.kind === "digest") {
+        const window = humanDuration(delivery.windowMs ?? 0);
+        return (
+          `${prefix} the engine corrected ${delivery.count} more ${e.kind} fault(s) on queue "${e.queue}" ` +
+          `in the last ${window} (latest: ${e.detail})`
+        );
+      }
+      return (
+        `${prefix} engine fault on queue "${e.queue}" (${e.kind}), corrected: ${e.detail}. ` +
+        `This should never happen; please report it.`
+      );
+    }
     case "test":
       return `${prefix} test alert. Delivery succeeded.`;
   }

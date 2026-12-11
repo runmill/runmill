@@ -1116,6 +1116,7 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "queue.depth", channels: ["ops"], queue: "deepq", threshold: 3_000 },
       { on: "run.drifted", channels: ["ops"], throttle: "400ms" },
       { on: "task.missing", channels: ["ops"], throttle: "400ms" },
+      { on: "engine.fault", channels: ["ops"] },
     ],
   },
 });

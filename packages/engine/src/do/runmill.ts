@@ -16,7 +16,19 @@ import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
-import { admitDue, countWaiting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "./admission";
+import {
+  admitDue,
+  checkLaneRange,
+  countWaiting,
+  LANE_CHECK_MS,
+  LANE_CHECK_MS_PER_ROW,
+  LANE_CHECK_ROWS,
+  LANE_CHECK_STEP_MS,
+  laneExecuting,
+  laneOf,
+  waitingWake,
+  type Lane,
+} from "./admission";
 import { completeToken } from "../replay/memory-store";
 import type {
   MemoEntry,
@@ -1543,11 +1555,6 @@ const QUEUE_DEPTH_SAMPLES = 288;
  * and falls between two counts inside one bucket shows lower than it peaked.
  */
 const QUEUE_DEPTH_EXACT_BELOW = 1_000;
-/**
- * Least real time between two checks of a queue shard's lane records against
- * its items. See `#checkLanes`.
- */
-const LANE_CHECK_MS = 5 * 60_000;
 /**
  * Expired index or tag rows one retention cleanup deletes. A cleanup that
  * fills the batch runs again on the next write; one that does not waits for
@@ -7983,7 +7990,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const rate = this.#rateLimit();
       const paused = this.#paused();
       // Before admission, so a record it corrects is admitted from at once.
-      this.#checkLanes();
+      await this.#checkLanes();
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
       const due = paused ? [] : this.#admitDue(now);
@@ -8129,6 +8136,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // own ladder, and a shard the queue directory has not listed yet tries
       // to join again. Both are on this queue's clock.
       const pvCheck = metaGet(this.#sql, "pv_check_at");
+      // Something is due and nothing went: a full lane, a spent rate budget,
+      // or a lane record that is wrong. Only the lane check can tell the last
+      // from the others, and on a shard with nothing else going on it would
+      // wait for unrelated traffic, so its next share is a wake as well. The
+      // check's time is real time, and this list is on the queue's clock.
+      const laneCheck =
+        waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
+          ? this.#laneCheckAt + this.#clockOffset
+          : undefined;
       const wake = [
         nextScore,
         nextLease,
@@ -8137,6 +8153,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#nextRateWake(now, rate, paused, waiting.anyDue),
         pvCheck === undefined ? undefined : Number(pvCheck),
         this.#queueDirRetryAt,
+        laneCheck,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.ctx.storage.setAlarm(
@@ -8170,36 +8187,75 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Check the lane records against `queue_item` on a slow pace and correct
-     * any that drifted (see `repairLanes`). The triggers of storage v30 keep
-     * them in step, so a check finds nothing unless something wrote around
-     * them; the check is what keeps a shard from staying wrong if one ever
-     * does. A record too high would hold its lane back for good, and one too
-     * low would run it over its limit.
+     * Check the lane records against `queue_item` a share at a time and
+     * correct any that drifted (see `checkLaneRange`). The triggers of
+     * storage v30 keep them in step, so a check finds nothing unless
+     * something wrote around them; the check is what keeps a shard from
+     * staying wrong if one ever does. A record too high would hold its lane
+     * back for good, and one too low would run it over its limit.
      *
-     * A check reads every executing item, about four rows per lane with a
-     * waiting item and every record, so it waits `LANE_CHECK_MS` of real
-     * time, or ten milliseconds per row its last check read if that is
-     * longer, which keeps its share at about a row read per ten
-     * milliseconds on the largest shard. The time of the next one is kept in
-     * storage, so a shard whose instances come and go is not checked on
-     * every wake.
+     * A share reads at most `LANE_CHECK_ROWS` rows and goes on from the lane
+     * the last one stopped at, which is kept in storage with the time the
+     * next share is due. Shares come a millisecond per row read apart, at
+     * least `LANE_CHECK_STEP_MS`, and a pass that reaches the last lane waits
+     * `LANE_CHECK_MS` before the next one starts. So a dispatch pays for a
+     * bounded share however many lanes the shard holds, and the shard as a
+     * whole spends about a row per millisecond on the check while a pass is
+     * under way.
+     *
+     * The next share's time is written, and made durable, before the share
+     * runs: a share that throws or takes its instance down is tried again
+     * then, not on every dispatch, so it cannot stop the shard dispatching.
+     *
+     * The triggers are meant to make drift impossible, so a record put right
+     * here is a bug in the engine, and it is raised as an `engine.fault`
+     * alert as well as logged.
      */
-    #checkLanes(): void {
+    async #checkLanes(): Promise<void> {
       const real = Date.now();
       this.#laneCheckAt ??= Number(metaGet(this.#sql, "lane_check_at") ?? 0);
       if (real < this.#laneCheckAt) return;
-      const { fixed, rowsRead } = repairLanes(this.#sql);
-      this.#laneCheckAt = real + Math.max(LANE_CHECK_MS, rowsRead * 10);
+      this.#laneCheckAt = real + LANE_CHECK_MS;
+      metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
+      await this.ctx.storage.sync();
+      const after = metaGet(this.#sql, "lane_check_cursor");
+      let result: ReturnType<typeof checkLaneRange>;
+      try {
+        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS);
+      } catch (err) {
+        console.error(`[runmill] queue ${this.#who().key}: lane record check failed`, err);
+        return;
+      }
+      const { next, rowsRead, fixed } = result;
+      if (next === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'lane_check_cursor'`);
+      else metaSet(this.#sql, "lane_check_cursor", next);
+      this.#laneCheckAt =
+        next === undefined
+          ? Date.now() + LANE_CHECK_MS
+          : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
       metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
-      console.warn(
-        `[runmill] queue ${this.#who().key}: ${fixed.length} lane record(s) disagreed with the queue and ` +
-          `were corrected: ` +
-          fixed
-            .slice(0, 5)
-            .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
-            .join("; ")
+      const detail =
+        `${fixed.length} lane record(s) disagreed with the queue and were corrected: ` +
+        fixed
+          .slice(0, 5)
+          .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
+          .join("; ");
+      console.error(`[runmill] queue ${this.#who().key}: ${detail}`);
+      if (!alertRules.some((r) => r.on === "engine.fault")) return;
+      const env = this.#who().env;
+      const event: AlertEvent = {
+        type: "engine.fault",
+        kind: "queue.lane-record",
+        queue: baseQueueName(this.#who().key),
+        detail,
+        at: this.#now(),
+      };
+      this.ctx.waitUntil(
+        retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        }).catch((err) => console.error(`[runmill] engine.fault alert failed`, err))
       );
     }
 

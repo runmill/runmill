@@ -23,6 +23,7 @@ export const Runmill = createRunmill({
       { on: "queue.depth",     channels: ["ops"], queue: "emails", threshold: 500 },
       { on: "run.drifted",     channels: ["ops"], throttle: "1h" },
       { on: "task.missing",    channels: ["ops"], throttle: "1h" },
+      { on: "engine.fault",    channels: ["ops"], throttle: "1h" },
     ],
   },
 });
@@ -119,6 +120,7 @@ can use it to produce the same text.
 - `run.drifted` digest: `[runmill:production] 4 more "checkout" run(s) drifted (missing) in the last 1h (latest: run <id>)`
 - `task.missing`: `[runmill:production] runs of "send-receipt" on queue "emails" are parked as pending-version: nothing deployed serves the task. They resume when a deploy or an app serves it again.`
 - `task.missing` digest: `[runmill:production] "send-receipt" went missing on 3 more queue shard(s) in the last 1h (latest: queue "emails")`
+- `engine.fault`: `[runmill:production] engine fault on queue "emails" (queue.lane-record), corrected: 1 lane record(s) disagreed with the queue and were corrected: ... This should never happen; please report it.`
 - `test`: `[runmill:production] test alert. This channel is configured correctly.`
 
 ## Writing a custom channel
@@ -169,9 +171,9 @@ channels and the rules that route events to them.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, `"run.drifted"`, or `"task.missing"`. |
+| `on` | `AlertEventType` | required | `"run.failed"`, `"schedule.missed"`, `"queue.depth"`, `"run.drifted"`, `"task.missing"`, or `"engine.fault"`. |
 | `channels` | `string[]` | required | Names into `AlertsConfig.channels`. |
-| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind; for `task.missing`, the same task id) into one digest. `queue.depth` ignores it. |
+| `throttle` | `DurationInput` | none | Grouping window. Runmill sends the first event immediately, then combines repeats with the same task id and error name (for `run.drifted`, the same task id and drift kind; for `task.missing`, the same task id; for `engine.fault`, the same kind and queue) into one digest. `queue.depth` ignores it. |
 | `queue` | `string` | every queue | `queue.depth` only. Queue to watch, without a shard suffix. |
 | `threshold` | `number` | required for `queue.depth` | Pending items that fire the rule. A whole number of at least 1, or `createRunmill` throws `EngineError`. A queue with `shards: N` applies `ceil(threshold / N)` per shard. |
 
@@ -183,7 +185,8 @@ type AlertEventType =
   | "schedule.missed"
   | "queue.depth"
   | "run.drifted"
-  | "task.missing";
+  | "task.missing"
+  | "engine.fault";
 ```
 
 ### AlertEvent
@@ -248,6 +251,20 @@ type AlertEvent =
       queue: string;
       /** The run whose park marked the task on that queue shard. */
       runId: string;
+      at: number;
+    }
+  | {
+      /**
+       * The engine found its own state inconsistent and put it right. Never
+       * expected: each one is an engine bug, worth reporting.
+       */
+      type: "engine.fault";
+      /** `queue.lane-record`: a queue shard's lane record disagreed with its items. */
+      kind: "queue.lane-record";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** What was found and what it was corrected to. */
+      detail: string;
       at: number;
     }
   | { type: "test"; at: number };

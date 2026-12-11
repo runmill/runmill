@@ -1,6 +1,7 @@
 import type { Migration, FormatMeta } from "../storage/format";
 import type { MemoEntry, MemoStore } from "../replay/types";
 import type { SerializedError } from "../serialize";
+import { LANE_CHECK_MS } from "./admission";
 
 /**
  * Durable Object storage migrations. The engine creates `_rm_meta` separately
@@ -1095,6 +1096,21 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       //    write `queue_item` with REPLACE conflict resolution: SQLite deletes
       //    the row it replaces without firing the delete trigger.
       for (const statement of LANE_TRIGGERS) sql.exec(statement);
+      // 5. Executing items by lane, so the shard's check of the records
+      //    counts a lane's executing items with a seek instead of reading
+      //    every executing item on the shard (see `checkLaneRange`).
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_executing ON queue_item (concurrency_key)
+           WHERE state = 'executing'`
+      );
+      // 6. The records were just built from the items, so a shard that holds
+      //    any has its first check a full interval from now rather than on
+      //    its first dispatch. An object that holds none writes nothing.
+      sql.exec(
+        `INSERT OR REPLACE INTO _rm_meta (key, value)
+         SELECT 'lane_check_at', ? WHERE EXISTS (SELECT 1 FROM queue_lane)`,
+        String(Date.now() + LANE_CHECK_MS)
+      );
     },
   },
 ];

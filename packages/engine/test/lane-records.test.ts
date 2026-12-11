@@ -75,7 +75,7 @@ describe("lane records on a live queue shard", () => {
 
   it("puts right a record that drifted, and the lane it held back runs", async () => {
     const warnings: string[] = [];
-    vi.spyOn(console, "warn").mockImplementation((...args: unknown[]) => {
+    vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
       warnings.push(args.map(String).join(" "));
     });
     const e = `lr${++uniq}`;

@@ -66,11 +66,13 @@ export interface RunmillConfig {
   retention?: RunmillOptions["retention"];
   /**
    * Named channels and rules for `run.failed`, `schedule.missed`,
-   * `queue.depth`, `run.drifted`, and `task.missing` events. Runmill emits
-   * `run.failed` only after the final attempt, `run.drifted` once per new
-   * drift finding on a run, and `task.missing` when a queue shard first parks
-   * runs of a task nothing deployed serves. A throttled rule combines
-   * repeated events into a digest.
+   * `queue.depth`, `run.drifted`, `task.missing`, and `engine.fault` events.
+   * Runmill emits `run.failed` only after the final attempt, `run.drifted`
+   * once per new drift finding on a run, `task.missing` when a queue shard
+   * first parks runs of a task nothing deployed serves, and `engine.fault`
+   * when the engine finds and corrects an inconsistency in its own state,
+   * which is a bug to report. A throttled rule combines repeated events into
+   * a digest.
    */
   alerts?: RunmillOptions["alerts"];
   /**
