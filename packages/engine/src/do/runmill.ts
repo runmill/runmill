@@ -14,7 +14,14 @@ import {
 import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeError } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
-import { CHILD_KEY_PREFIX, SCHEDULE_KEY_PREFIX, childIdemKey } from "../keys";
+import {
+  CHILD_KEY_PREFIX,
+  SCHEDULE_KEY_PREFIX,
+  callerKeyOf,
+  childIdemKey,
+  reservedKeyPrefix,
+  taskIdemKey,
+} from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import {
   admitDue,
@@ -933,7 +940,18 @@ interface BulkMetaRow {
  */
 function userIdemKey(key: string | undefined): string | undefined {
   if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || key.startsWith(SCHEDULE_KEY_PREFIX)) return undefined;
-  return key;
+  // A caller's key is stored per task; a row from before that holds it raw.
+  return callerKeyOf(key) ?? key;
+}
+
+/**
+ * The key a queue shard stores an enqueue's idempotency key under. A caller's
+ * key is made unique per task, so two tasks sharing a queue can use the same
+ * key. An engine key (`child:`, `sched:`) names one run already and is stored
+ * as it is.
+ */
+function storedIdemKey(taskId: string, key: string): string {
+  return reservedKeyPrefix(key) === undefined ? taskIdemKey(taskId, key) : key;
 }
 
 /**
@@ -6925,7 +6943,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       /** Virtual time shift in milliseconds. Higher values dispatch sooner. */
       priority?: number;
       /**
-       * Deduplication key scoped to this queue's environment. While the key is
+       * Deduplication key. A caller's key is stored per task (`task:` form),
+       * so another task on this shard using the same key gets its own run;
+       * an engine key (`child:`, `sched:`) is stored as sent. While the key is
        * valid, another enqueue returns the original run id. A failed run
        * clears the key.
        */
@@ -7122,14 +7142,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * its key is checked first and nothing is written for it.
      */
     async #spillTriggerPayload<
-      T extends { payload: string; runId?: RunId; idempotencyKey?: string },
+      T extends { taskId: string; payload: string; runId?: RunId; idempotencyKey?: string },
     >(item: T): Promise<T> {
-      if (item.idempotencyKey !== undefined && this.#dedupRun(item.idempotencyKey) !== undefined) {
+      if (
+        item.idempotencyKey !== undefined &&
+        this.#keyedRun(item.taskId, item.idempotencyKey) !== undefined
+      ) {
         return item;
       }
       const runId = item.runId ?? newRunId();
       const payload = await this.#spill("payload", runId, item.payload);
       return payload === item.payload ? { ...item, runId } : { ...item, runId, payload };
+    }
+
+    /**
+     * Run id held by an enqueue's idempotency key for `taskId`, if it has not
+     * expired. A caller's key is looked up in its stored form, then raw: a
+     * shard upgraded from storage version 25 or earlier holds caller keys as
+     * sent, and such a row still answers a repeat of its key, whichever task
+     * repeats it, as it did when it was written. Every such row expires
+     * within `DEFAULT_IDEMPOTENCY_TTL_MS` (30 days, the only TTL an enqueue
+     * can get) of being written, so the raw lookup can be deleted once every
+     * deployment has run an engine that stores scoped keys for 30 days. A
+     * caller's key cannot start with `task:`, so the raw lookup never finds
+     * a scoped row.
+     */
+    #keyedRun(taskId: string, key: string): RunId | undefined {
+      const stored = storedIdemKey(taskId, key);
+      return this.#dedupRun(stored) ?? (stored === key ? undefined : this.#dedupRun(key));
     }
 
     /** Run id held by a deduplication key that has not expired. */
@@ -7168,7 +7208,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         item.derived && item.runId !== undefined ? childIdemKey(item.runId) : undefined;
       for (const key of [derivedKey, item.idempotencyKey]) {
         if (key === undefined) continue;
-        const hit = this.#dedupRun(key);
+        const hit = this.#keyedRun(item.taskId, key);
         if (hit !== undefined) return { runId: hit, deduplicated: true };
       }
       const runId = item.runId ?? newRunId();
@@ -7184,9 +7224,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // because then a throw between them would create a run that the key was
       // supposed to deduplicate.
       this.ctx.storage.transactionSync(() => {
-        const keys = [item.idempotencyKey, derivedKey].filter(
-          (key, i, all): key is string => key !== undefined && all.indexOf(key) === i
-        );
+        const keys = [item.idempotencyKey, derivedKey]
+          .filter((key): key is string => key !== undefined)
+          .map((key) => storedIdemKey(item.taskId, key))
+          .filter((key, i, all) => all.indexOf(key) === i);
         for (const key of keys) {
           this.#sql.exec(
             `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)

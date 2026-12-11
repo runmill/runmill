@@ -138,7 +138,7 @@ JSON returns `400`.
 |---|---|---|---|
 | `payload` | any JSON | No | The task payload |
 | `payloadSuperjson` | string | No | SuperJSON-encoded payload used by `runmill/client`. It preserves values such as `Date`, `Map`, and `BigInt` and takes precedence over `payload`. |
-| `idempotencyKey` | string | No | Deduplication key. A repeat trigger with a key that already produced a run returns that run with `deduplicated: true`. Failed runs clear their key |
+| `idempotencyKey` | string | No | Deduplication key. A repeat trigger of the same task with a key that already produced a run returns that run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). Failed runs clear their key. A key starting `child:`, `sched:` or `task:` is a 400 |
 | `delay` | string | No | Duration before the run starts, such as `"30s"`, `"10m"`, or `"2 days"` |
 | `tags` | string[] | No | Tags used to filter runs and maintain live tag lists |
 | `concurrencyKey` | string | No | Fairness lane on the queue. Runs sharing a key share one concurrency budget, and every distinct key gets the queue's full limit. 1 to 128 characters |

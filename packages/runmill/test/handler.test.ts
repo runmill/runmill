@@ -236,6 +236,31 @@ describe("HTTP handler", () => {
     expect(none).toHaveLength(0);
   });
 
+  it("scopes an idempotency key sent to the trigger route to its task", async () => {
+    const key = `route:${crypto.randomUUID()}`;
+    const trigger = (task: string, payload: unknown) =>
+      api(`/api/tasks/${task}/trigger`, {
+        method: "POST",
+        body: JSON.stringify({ payload, idempotencyKey: key }),
+      }).then(async (res) => {
+        expect(res.status).toBe(200);
+        return (await res.json()) as { runId: string; deduplicated?: boolean };
+      });
+    const a = await trigger("bulk-noop", null);
+    const b = await trigger("batch-leaf", { row: 3 });
+    expect(b.runId).not.toBe(a.runId);
+    expect((await trigger("batch-leaf", { row: 4 })).runId).toBe(b.runId);
+    // The run reports the caller's key, not the form the queue stores it in.
+    const run = await pollRunDetail(b.runId, (r) => r.status === "completed");
+    expect(run.idempotencyKey).toBe(key);
+    // A key in the stored form's reserved prefix is the caller's mistake.
+    const reserved = await api(`/api/tasks/bulk-noop/trigger`, {
+      method: "POST",
+      body: JSON.stringify({ payload: null, idempotencyKey: "task:1:x:y" }),
+    });
+    expect(reserved.status).toBe(400);
+  });
+
   it("filters the runs list to root runs with root=1", async () => {
     const trigger = await api("/api/tasks/import-contacts/trigger", {
       method: "POST",

@@ -119,11 +119,13 @@ export interface TriggerOptions {
   env?: unknown;
   delay?: DurationInput;
   /**
-   * Deduplicate within a task and environment. Reusing an active key returns
-   * the original run with `deduplicated` set to true. Failed runs release
-   * their key. Inside a task body the key is also what identifies the call,
-   * so a replay finds the same child whatever the payload. Keys starting
-   * with an engine prefix (`child:`, `sched:`) are refused with
+   * Deduplicate within a task and environment, among triggers that reach the
+   * same queue shard: on a sharded queue that means the same concurrency key,
+   * or none. Reusing an active key returns the original run with
+   * `deduplicated` set to true. Failed runs release their key. Inside a task
+   * body the key is also what identifies the call, so a replay finds the same
+   * child whatever the payload. Keys starting with an engine prefix
+   * (`child:`, `sched:`, `task:`) are refused with
    * `ReservedIdempotencyKeyError`.
    */
   idempotencyKey?: string;
@@ -552,9 +554,11 @@ export class TaskHandle<P, O, Id extends string = string> {
       ? await deriveTriggeredRunId(derived.parentRunId, this.id, derived.key)
       : newRunId();
     // Shard routing. The same concurrencyKey always lands on the same shard, so
-    // a lane never spans shards and lane fairness stays global. The same
-    // idempotencyKey always lands on the same shard, so deduplication keeps
-    // working against that shard's own key table. Runs with neither route by
+    // a lane never spans shards and lane fairness stays global. Without a
+    // concurrency key the same idempotencyKey always lands on the same shard,
+    // so deduplication works against that shard's own key table; with one,
+    // the key deduplicates only among triggers sharing the concurrency key
+    // (documented, and pinned by a test). Runs with neither route by
     // run id, which spreads them evenly. A derived run id routes the same way
     // on every attempt, as do the keys, so a repeat reaches the shard the
     // first attempt did.

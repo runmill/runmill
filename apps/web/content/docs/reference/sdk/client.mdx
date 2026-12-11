@@ -56,7 +56,7 @@ as SuperJSON in `payloadSuperjson`.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `idempotencyKey` | `string` | none | Task and environment-scoped deduplication key. A match returns the original run with `deduplicated: true`. |
+| `idempotencyKey` | `string` | none | Deduplication key. A match returns the original run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). |
 | `delay` | `string` | none | Delay before dispatch, e.g. `"5m"`. |
 | `tags` | `string[]` | none | Labels used for subscriptions and filters. Maximum 10. |
 | `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |

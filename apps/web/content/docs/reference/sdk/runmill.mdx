@@ -202,7 +202,7 @@ When the payload type is `void`, omit the payload argument. For example, call
 | --- | --- | --- | --- |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 | `delay` | `DurationInput` | none | Delay before the run is eligible to dispatch. |
-| `idempotencyKey` | `string` | none | Environment-scoped deduplication key. A fresh matching key returns the original run with `handle.deduplicated` set to `true`. Failed runs clear their key. |
+| `idempotencyKey` | `string` | none | Deduplication key. A fresh matching key returns the original run with `handle.deduplicated` set to `true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). Failed runs clear their key. Keys starting `child:`, `sched:` or `task:` are refused. |
 | `tags` | `string[]` | none | Labels used for filtered lists and subscriptions. Maximum 10. |
 | `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
 | `queue` | `string \| QueueHandle` | the task's queue | Another configured queue for this run. An unknown queue throws `EngineQueueUnknownError`. |
