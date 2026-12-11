@@ -10427,7 +10427,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return rows.length === ALERT_SEEN_EXPIRE_BATCH;
     }
 
-    /** When the oldest stored occurrence key expires, if any is stored. */
+    /**
+     * When the oldest stored occurrence key expires, if any is stored, rounded
+     * up to the minute. Each key expires on its own millisecond, so an exact
+     * alarm under sustained failures woke the hub once per failure; on the
+     * minute, one alarm expires every key that fell due in it.
+     */
     #nextOccurrenceExpiry(): number | undefined {
       const row = this.#sql
         .exec(
@@ -10438,7 +10443,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .toArray()[0];
       if (!row) return undefined;
       const at = Number(String(row.key).slice(ALERT_SEEN_AT_PREFIX.length, ALERT_SEEN_AT_PREFIX.length + 15));
-      return at + ALERT_SEEN_MS;
+      return Math.ceil((at + ALERT_SEEN_MS) / 60_000) * 60_000;
     }
 
     /**
