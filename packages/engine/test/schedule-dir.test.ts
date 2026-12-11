@@ -554,3 +554,98 @@ describe("a reset between a change and its alarm", () => {
     );
   });
 });
+
+describe("a change while a tick is enqueuing", () => {
+  const alertNs = () => env.RUNMILL_ALERT;
+  const s = (id: string) => scheduleStub(id, alertNs());
+  const hub = () =>
+    alertNs().get(alertNs().idFromName(alertDOName(testEnv))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+  const registry = () =>
+    runInDurableObject(hub() as unknown as DurableObjectStub, async (_i, state) =>
+      state.storage.sql.exec(`SELECT key FROM schedule_registry`).toArray().map((r) => r.key)
+    );
+  const missed = () =>
+    alertDeliveries.filter(
+      (d) => d.delivery.env === testEnv && (d.delivery as AlertDelivery).event.type === "schedule.missed"
+    );
+  const meta = (id: string) =>
+    runInDurableObject(s(id) as unknown as DurableObjectStub, async (_i, state) =>
+      Object.fromEntries(
+        state.storage.sql
+          .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('next_tick', 'last_tick', 'hub_lease')`)
+          .toArray()
+          .map((r) => [r.key, r.value])
+      )
+    );
+  /** Fire the next tick with its enqueue held, and run `during` meanwhile. */
+  const tickWith = async (id: string, during: () => Promise<unknown>) => {
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["enqueue"], modes: ["delay"], delayMs: 800, maxFaults: 1 });
+    const ticking = s(id).advanceClock(parseDuration("61m"));
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 1, "the held enqueue");
+    await during();
+    await ticking;
+    setChaosInjector(testEnv, undefined);
+  };
+
+  it("a pause leaves no next tick and no lease on the hub", async () => {
+    await create("p", {}, alertNs());
+    // The hub holds the lease the create took.
+    expect(await registry()).toEqual([`${TASK}::p`]);
+    await tickWith("p", () => s("p").setScheduleActive({ active: false }));
+    const state = await s("p").scheduleState();
+    expect(state).toMatchObject({ active: false, nextTick: undefined });
+    // The tick did fire; only what it would have written after is gone.
+    expect(await meta("p")).toEqual({ last_tick: String(state.lastTick) });
+    expect(await registry()).toEqual([]);
+    await hub().advanceClock(parseDuration("4h"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+  });
+
+  it("a delete leaves nothing behind, and a create of the same id starts with no last tick", async () => {
+    await create("d", {}, alertNs());
+    await tickWith("d", () => s("d").deleteSchedule());
+    expect(await meta("d")).toEqual({});
+    expect(await registry()).toEqual([]);
+    const again = await create("d", {}, alertNs());
+    expect(again.lastTick).toBeUndefined();
+  });
+
+  it("an update keeps the next tick it set", async () => {
+    await create("u", {}, alertNs());
+    let updated: ScheduleState | undefined;
+    await tickWith("u", async () => {
+      updated = await create("u", { everyMs: parseDuration("3h") }, alertNs());
+    });
+    expect((await s("u").scheduleState()).nextTick).toBe(updated!.nextTick);
+  });
+});
+
+describe("the watchdog and a stale registry row", () => {
+  it("drops the row of a paused schedule whose removal never reached the hub, and reports nothing", async () => {
+    const alertNs = env.RUNMILL_ALERT;
+    const s = scheduleStub("stale", alertNs);
+    await create("stale", { everyMs: parseDuration("15m") }, alertNs);
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["unregisterSchedule"], modes: ["before"], maxFaults: 3 });
+    await s.setScheduleActive({ active: false });
+    setChaosInjector(testEnv, undefined);
+    const hub = alertNs.get(alertNs.idFromName(alertDOName(testEnv))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    const registry = () =>
+      runInDurableObject(hub as unknown as DurableObjectStub, async (_i, state) =>
+        state.storage.sql.exec(`SELECT key FROM schedule_registry`).toArray().map((r) => r.key)
+      );
+    expect(await registry()).toEqual([`${TASK}::stale`]);
+    for (let i = 0; i < 4; i++) await hub.advanceClock(parseDuration("2h"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await registry()).toEqual([]);
+    expect(
+      alertDeliveries.filter(
+        (d) => d.delivery.env === testEnv && (d.delivery as AlertDelivery).event.type === "schedule.missed"
+      )
+    ).toEqual([]);
+  });
+});

@@ -9369,6 +9369,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * them.
      */
     async #scheduleTick(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
+      const specRaw = metaGet(this.#sql, "schedule_spec");
       const spec = this.#loadScheduleSpec();
       if (!spec?.active) return undefined;
       const now = this.#now();
@@ -9428,9 +9429,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           concurrencyKey: spec.concurrencyKey,
           scheduleTick,
         });
-        metaSet(this.#sql, "last_tick", String(tick));
       }
-      metaSet(this.#sql, "next_tick", String(next));
+      // A pause, delete or update can land while the tick awaits the queue
+      // or the hub. The run it enqueued stands, but the tick times worked out
+      // from the spec it started with must not overwrite what that change
+      // wrote, nor renew a lease the change ended. The tick still counts as
+      // the last one of the schedule it fired for, unless that schedule was
+      // deleted, so a schedule created again under the same id starts with
+      // no last tick.
+      if (metaGet(this.#sql, "schedule_spec") !== specRaw) {
+        const current = this.#loadScheduleSpec();
+        if (due.length > 0 && current !== undefined && current.createdAt === spec.createdAt) {
+          metaSet(this.#sql, "last_tick", String(due[due.length - 1]!));
+        }
+        return undefined;
+      }
+      this.ctx.storage.transactionSync(() => {
+        if (due.length > 0) metaSet(this.#sql, "last_tick", String(due[due.length - 1]!));
+        metaSet(this.#sql, "next_tick", String(next));
+      });
       if (!tickOpts.viaHub) {
         await this.#keepHubLease(spec.taskId, next);
         return undefined;
