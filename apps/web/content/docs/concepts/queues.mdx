@@ -292,6 +292,13 @@ export const Runmill = createRunmill({
 Set this value higher than the longest expected step execution time. A shorter
 timeout can dispatch a healthy long-running step again.
 
+Each dispatch takes a new lease, and the run hands its lease back when it parks.
+A park sent under an older lease, such as a retried copy delivered after the
+queue already let the run in again, is ignored, so it cannot free the slot of
+the pass that is running now. A dispatch after a stale lease is also checked
+like a new one (see below), so if it is lost too, the run is found within
+seconds rather than after another full lease timeout.
+
 ## Recovering a dispatch that never landed
 
 A queue leases an item and then starts its run without waiting for the call to
