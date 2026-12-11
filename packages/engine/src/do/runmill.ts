@@ -3,6 +3,7 @@ import { Cron } from "croner";
 import superjson from "superjson";
 import {
   alertGroupKey,
+  alertOccurrenceKey,
   validateAlertRules,
   type AlertActivityRow,
   type AlertChannel,
@@ -1426,6 +1427,15 @@ const ALERT_RETRY_BASE_MS = 30_000;
 const ALERT_RETRY_MAX_MS = 3_600_000;
 /** Window an ack or snooze opens for a rule that has no throttle of its own. */
 const ALERT_CONTROL_WINDOW_MS = 3_600_000;
+/**
+ * How long the hub remembers an occurrence key (see `alertOccurrenceKey`). A
+ * repeat comes from the sender's own retries, whose ladder tops out at five
+ * minutes (`RUN_RETRY_BACKOFF_MS`), so an hour covers a dozen of its slowest
+ * steps.
+ */
+const ALERT_SEEN_MS = 3_600_000;
+/** How often the hub clears expired occurrence keys, at most. */
+const ALERT_SEEN_SWEEP_MS = 60_000;
 /**
  * How long a token directory holds a completion that arrived before any run
  * waited on the token. Rows past this age count as absent.
@@ -8655,7 +8665,43 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      await this.#routeAlert(args.env, args.event);
+      const seen = this.#takeOccurrence(args.event);
+      if (seen === false) return;
+      try {
+        await this.#routeAlert(args.env, args.event);
+      } catch (err) {
+        // Not taken after all, so the sender's retry is not a repeat.
+        if (seen !== undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, seen);
+        throw err;
+      }
+    }
+
+    /**
+     * Record an event's occurrence key before routing it. Returns false for a
+     * repeat, which the hub drops, the stored key for a first occurrence, and
+     * undefined for an event that carries no key.
+     *
+     * The keys are `_rm_meta` rows, one per occurrence, kept for
+     * `ALERT_SEEN_MS` and cleared at most once per `ALERT_SEEN_SWEEP_MS`.
+     */
+    #takeOccurrence(event: AlertEvent): string | false | undefined {
+      const occurrence = alertOccurrenceKey(event);
+      if (occurrence === undefined) return undefined;
+      const now = this.#now();
+      const swept = Number(metaGet(this.#sql, "alert_seen_sweep") ?? 0);
+      if (now - swept >= ALERT_SEEN_SWEEP_MS) {
+        // A range over the key prefix: ';' is the character after ':'.
+        this.#sql.exec(
+          `DELETE FROM _rm_meta WHERE key >= 'alert_seen:' AND key < 'alert_seen;'
+             AND CAST(value AS INTEGER) <= ?`,
+          now - ALERT_SEEN_MS
+        );
+        metaSet(this.#sql, "alert_seen_sweep", String(now));
+      }
+      const key = `alert_seen:${occurrence}`;
+      if (metaGet(this.#sql, key) !== undefined) return false;
+      metaSet(this.#sql, key, String(now));
+      return key;
     }
 
     /**
