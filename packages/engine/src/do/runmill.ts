@@ -7781,9 +7781,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Remove an item that has not started executing, for a run canceled before
-     * dispatch. Returns false when this queue holds no such item, which lets a
-     * caller sweep every queue without knowing where the run was routed.
+     * Cancel a run whose item has not started executing, and take the item
+     * out of line. Returns false when this queue holds no such item, which
+     * lets a caller sweep every queue without knowing where the run was
+     * routed.
+     *
+     * The run is settled as canceled the way any canceled run is, so a parent
+     * awaiting it, its batch, its index row and its alerts all hear of it:
+     * the cancel is planted on the run object, and the run is started from
+     * it, which makes it a run born canceled that owes all of those, and whose
+     * own `finish` removes the item. Deleting the item alone left a parent
+     * waiting on that child forever. The item stays until the run answers, so
+     * a lost reply or a reset in between leaves it to be dispatched, which
+     * ends the same way.
      */
     async cancelPending(runId: RunId): Promise<boolean> {
       this.#ensure();
@@ -7792,9 +7802,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("queue", "cancelPending");
       const row = this.#loadItem(runId);
       if (!row || row.state === "executing") return false;
-      this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
-      this.#releaseCallerKeys(runId);
-      await this.#dispatch();
+      const stub = () => this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi & RunCancelStubApi;
+      await retryDOCall(() => stub().cancel());
+      const reply = await retryDOCall(() => stub().start(this.#startArgs(runId, row, this.#now())));
+      await this.#finishSettled(runId, reply);
       return true;
     }
 
