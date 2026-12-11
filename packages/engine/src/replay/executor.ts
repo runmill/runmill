@@ -1,7 +1,7 @@
 import superjson from "superjson";
 import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
-import { hashStepId } from "../hash";
+import { digest128, hashStepId } from "../hash";
 import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
 import { deserializeError, serializeError } from "../serialize";
 import { byteLength } from "../storage/spill";
@@ -21,16 +21,19 @@ import {
   type MemoEntry,
   type ReplayDrift,
   type ReplayOptions,
+  type RecordTrigger,
   type ReplayOutcome,
   type ResolvedRetry,
   type ScheduleInfo,
   type ScheduleTickInfo,
   type RetryOptions,
   type SpanEvent,
+  type StepContext,
   type StepOptions,
   type TaskContext,
   type TokenOptions,
   type TriggeredChild,
+  type TriggerIdentity,
 } from "./types";
 
 export const DEFAULT_RETRY: ResolvedRetry = {
@@ -54,6 +57,25 @@ export function resolveRetry(base: ResolvedRetry, override?: RetryOptions): Reso
 export function backoffDelay(retry: ResolvedRetry, attempt: number): number {
   if (retry.backoff === "fixed") return retry.minDelayMs;
   return Math.min(retry.minDelayMs * 2 ** (attempt - 1), retry.maxDelayMs);
+}
+
+/**
+ * Where a step body's argument carries its trigger scope (see
+ * `stepRecordTrigger`). A registered symbol, so an app that ends up with two
+ * copies of this module still finds it.
+ */
+const STEP_TRIGGER = Symbol.for("runmill.stepRecordTrigger");
+
+/**
+ * The `recordTrigger` of the step attempt whose body received `step`, which
+ * scopes a `trigger` made inside the step to that step. The SDK reads it when
+ * it runs a step body, and installs it as the ambient context's own, so a
+ * call is scoped by the async context it was made in rather than by whichever
+ * step happens to be executing: a trigger beside a running step, in a branch
+ * of the body, belongs to the body.
+ */
+export function stepRecordTrigger(step: StepContext): RecordTrigger | undefined {
+  return (step as { [STEP_TRIGGER]?: RecordTrigger })[STEP_TRIGGER];
 }
 
 /**
@@ -86,10 +108,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   let done = false; // the pass returned (any outcome)
   let driftWarned = false;
   let executing: string | null = null;
-  /** Memo key of the step whose body is running, for a `trigger` made inside it. */
-  let executingKey: string | null = null;
-  /** Triggers the running step attempt has made so far, per task id. */
-  const stepTriggers = new Map<string, number>();
   /**
    * True once the body did something no earlier pass recorded: started a step
    * for the first time, or parked on (or passed) a sleep or token wait it had
@@ -284,8 +302,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       );
     }
     executing = entry.id;
-    executingKey = entry.key;
-    stepTriggers.clear();
     entry.attempts += 1;
     const execution = entry.attempts;
     const startedAt = now();
@@ -302,7 +318,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     try {
       const injected = opts.injectStepFailure?.(entry.id, entry.attempts);
       if (injected) throw injected;
-      const value = await fn({ attempt: entry.attempts });
+      const step: StepContext = { attempt: entry.attempts };
+      Object.defineProperty(step, STEP_TRIGGER, { value: stepTriggers(entry.key) });
+      const value = await fn(step);
       if (closed || done) {
         emitSpan(stepSpan({ endedAt: now(), status: "completed" }));
         warn(`step "${entry.id}" finished after the run suspended; its result was discarded for this pass`);
@@ -351,7 +369,6 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       return suspend({ type: "suspended", reason: "retry", key: entry.key, resumeAt, runAttempts });
     } finally {
       executing = null;
-      executingKey = null;
     }
   }
 
@@ -629,7 +646,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       const generated =
         runId === undefined
           ? items.map(() => newRunId())
-          : await Promise.all(items.map((_, i) => deriveChildRunId(runId, key, i)));
+          : await Promise.all(items.map((item, i) => deriveChildRunId(runId, item.taskId, key, i)));
       await spawn(
         items.map((item, i) => ({
           childRunId: generated[i]!,
@@ -823,14 +840,59 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   }
 
   /**
-   * Record a child started with `trigger`, so a replay that reaches the call
-   * returns the run the first pass started instead of starting another.
+   * Name one trigger inside its scope: the caller's idempotency key, or the
+   * payload's digest and the call's occurrence among the identical calls this
+   * scope has made so far. `counts` belongs to the scope, and starts empty
+   * with each execution of it (a pass of the body, an attempt of a step).
    *
-   * The entry is a completed `$trigger:<taskId>` step holding the run id. It
-   * is written after `start` returns, so a pass that loses the reply, or a
-   * run reset before the write, reaches the call again with nothing recorded.
-   * The child key is the entry's memo key either way, so that pass derives
-   * the same run id and the queue answers it with the run that exists.
+   * Order plays no part. Concurrent branches can reach their triggers in any
+   * order on any pass, and each call still finds the child that was started
+   * for it; identical calls are interchangeable, so which of them takes which
+   * occurrence does not matter. A call whose payload matches nothing recorded
+   * is a new child: at worst a duplicate, never another call's child.
+   */
+  function triggerName(counts: Map<string, number>, taskId: string, identity: TriggerIdentity): string {
+    if ("idempotencyKey" in identity && typeof identity.idempotencyKey === "string") {
+      return `k:${digest128(identity.idempotencyKey)}`;
+    }
+    const payload = digest128((identity as { payload: string }).payload);
+    const same = `${taskId}\n${payload}`;
+    const n = counts.get(same) ?? 0;
+    counts.set(same, n + 1);
+    return `p:${payload}#${n}`;
+  }
+
+  /**
+   * The trigger scope of one step attempt. Nothing is recorded, because the
+   * step's result is the memo; every attempt of the step names its calls the
+   * same way, so a retried step asks for the same children, whatever order
+   * its own concurrent code reaches them in.
+   */
+  function stepTriggers(stepKey: string): RecordTrigger {
+    const counts = new Map<string, number>();
+    return (taskId, identity, start) => start(`${stepKey}/${triggerName(counts, taskId, identity)}`);
+  }
+
+  /** Trigger entries earlier passes recorded that this pass has not reached, per entry id. */
+  const unclaimedTriggers = new Map<string, number>();
+  for (const key of recorded) {
+    const id = entries.get(key)?.id;
+    if (id?.startsWith("$trigger:")) unclaimedTriggers.set(id, (unclaimedTriggers.get(id) ?? 0) + 1);
+  }
+  const bodyTriggerCounts = new Map<string, number>();
+  const unmatchedWarned = new Set<string>();
+
+  /**
+   * Record a child the run body started with `trigger`, so a replay that
+   * reaches the call returns the run the first pass started instead of
+   * starting another.
+   *
+   * The entry is a completed `$trigger:<taskId>` step holding the run id,
+   * keyed by the call's name (see `triggerName`). It is written after `start`
+   * returns, so a pass that loses the reply, or a run reset before the write,
+   * reaches the call again with nothing recorded. The child key is derived
+   * from the same name either way, so that pass asks for the same run id and
+   * the queue answers it with the run that exists.
    *
    * A trigger takes no position in the pass. Engines before this one did not
    * record triggers at all, so a run started on one has no entry where this
@@ -838,42 +900,34 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * after it and read as reordering. For the same reason it is not new work
    * (`progressed`), and the entry is stored as unordered, so its own place is
    * never judged either. It does not count as outstanding: nothing about the
-   * other operations' positions depends on when its reply comes back.
-   *
-   * Inside a step body there is no entry to write, since the step's result is
-   * the memo. The key is then the step's own key plus the call's place among
-   * that task's triggers in this attempt of the step, which every attempt
-   * reaches the same way, so a retried step asks for the same children.
+   * other operations' positions depends on when its reply comes back. A
+   * recorded entry no pass reaches is judged on the pass that completes,
+   * like any unordered entry.
    *
    * A call made after the pass ended (a branch the body left running, or
    * code that runs after the body returned) still starts its child, the way
    * an unawaited trigger always has, but records nothing: the pass that owns
-   * the memo is over. A later pass that reaches it derives the same id.
+   * the memo is over. A later pass that makes the call derives the same id.
    */
-  function recordTrigger(
-    taskId: string,
-    start: (childKey: string) => Promise<TriggeredChild>
-  ): Promise<TriggeredChild> {
+  const recordTrigger: RecordTrigger = (taskId, identity, start) => {
+    const name = triggerName(bodyTriggerCounts, taskId, identity);
     const stepId = `$trigger:${taskId}`;
-    if (executingKey !== null) {
-      const n = stepTriggers.get(taskId) ?? 0;
-      stepTriggers.set(taskId, n + 1);
-      return start(`${executingKey}/${hashStepId(stepId)}#${n}`);
-    }
-    const key = peekKey(stepId);
-    counters.set(stepId, (counters.get(stepId) ?? 0) + 1);
+    const key = `${stepId}/${name}`;
+    const childKey = `body/${name}`;
     const existing = entries.get(key);
-    if (existing) {
-      encountered.add(key);
-      if (existing.status === "completed" && existing.result !== undefined) {
-        return Promise.resolve(superjson.parse(existing.result) as TriggeredChild);
+    if (existing?.status === "completed" && existing.result !== undefined) {
+      if (!encountered.has(key)) {
+        encountered.add(key);
+        if (recorded.has(key)) unclaimedTriggers.set(stepId, (unclaimedTriggers.get(stepId) ?? 1) - 1);
       }
+      return Promise.resolve(superjson.parse(existing.result) as TriggeredChild);
     }
-    if (closed || done) return start(key);
+    if (closed || done) return start(childKey);
+    warnUnmatched(taskId, stepId);
     encountered.add(key);
     const createdAt = now();
     const position = seq;
-    return start(key).then((child) => {
+    return start(childKey).then((child) => {
       if (!closed && !done) {
         persist({
           key,
@@ -889,6 +943,31 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
       return child;
     });
+  };
+
+  /**
+   * Warn, once per task and pass, when a body trigger matches nothing
+   * recorded while a trigger of the same task an earlier pass recorded is
+   * still unreached. That is what a payload computed afresh on every pass
+   * looks like (a time, a random value, an id made in the body): each pass
+   * names a new call, and starts a new child. It is also what a pass that
+   * reaches new triggers before recorded ones looks like, which is harmless,
+   * and nothing at the time of the call tells the two apart, so this warns
+   * and changes nothing. The pass that completes reports every entry no
+   * pass reached as drift.
+   */
+  function warnUnmatched(taskId: string, stepId: string): void {
+    const waiting = unclaimedTriggers.get(stepId) ?? 0;
+    if (waiting <= 0 || unmatchedWarned.has(taskId)) return;
+    unmatchedWarned.add(taskId);
+    warn(
+      `trigger of "${taskId}" matched no child an earlier pass started, while ${waiting} ` +
+        `recorded trigger(s) of "${taskId}" have not been reached yet in this pass. A trigger ` +
+        `without an idempotencyKey is identified by its payload, so a payload that changes between ` +
+        `passes (a time, a random value, an id made in the task body) starts a new child on every ` +
+        `pass. Compute such a value inside a step.do, or pass an idempotencyKey. If this pass only ` +
+        `reached a new trigger before recorded ones, nothing is wrong.`
+    );
   }
 
   async function* iterateSource(name: string, source: unknown): AsyncGenerator<unknown> {

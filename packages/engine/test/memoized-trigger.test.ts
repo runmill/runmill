@@ -11,12 +11,15 @@ import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
   deriveTriggeredRunId,
+  digest128,
   executeReplay,
   hashStepId,
   MemoryMemoStore,
+  stepRecordTrigger,
   type MemoEntry,
   type MemoStore,
   type ReplayOutcome,
+  type StepContext,
   type TaskContext,
   type TriggeredChild,
   UNORDERED_SEQ,
@@ -25,7 +28,12 @@ import {
 type Body = (payload: null, ctx: TaskContext) => unknown;
 
 const PARENT = "run_parent";
-const triggerKey = (taskId: string, n = 0) => `${hashStepId(`$trigger:${taskId}`)}#${n}`;
+/** The name of the `n`th call of `taskId` with `payload` in a scope. */
+const callName = (payload: unknown = null, n = 0) => `p:${digest128(superjson.stringify(payload))}#${n}`;
+/** The child key of such a call in the run body. */
+const triggerKey = (payload: unknown = null, n = 0) => `body/${callName(payload, n)}`;
+/** Its memo key. */
+const entryKey = (taskId: string, payload: unknown = null, n = 0) => `$trigger:${taskId}/${callName(payload, n)}`;
 
 /** An upsert that never rewrites `seq`, as SQLite storage behaves. */
 class StickySeqStore implements MemoStore {
@@ -53,9 +61,9 @@ function driver(store: MemoStore, body: Body) {
   const warnings: string[] = [];
   let failNext = 0;
   let holdNext: Promise<void> | undefined;
-  const start = async (childKey: string): Promise<TriggeredChild> => {
+  const start = async (taskId: string, childKey: string): Promise<TriggeredChild> => {
     keys.push(childKey);
-    const runId = await deriveTriggeredRunId(PARENT, childKey);
+    const runId = await deriveTriggeredRunId(PARENT, taskId, childKey);
     created.add(runId);
     if (holdNext) {
       const hold = holdNext;
@@ -74,9 +82,15 @@ function driver(store: MemoStore, body: Body) {
       run: (p, ctx) =>
         run(p, {
           ...ctx,
-          // What the SDK's `trigger` does with the context: hand over a start.
-          trigger: (taskId: string) => ctx.recordTrigger!(taskId, start),
-        } as TaskContext & { trigger: (taskId: string) => Promise<TriggeredChild> }),
+          // What the SDK's `trigger` does with the context: hand over the
+          // call and a start, to the step's own scope inside a step.
+          trigger: (taskId: string, payload: unknown = null, step?: StepContext) =>
+            (step ? stepRecordTrigger(step)! : ctx.recordTrigger!)(
+              taskId,
+              { payload: superjson.stringify(payload) },
+              (childKey) => start(taskId, childKey)
+            ),
+        } as WithTrigger),
       payload: superjson.stringify(null),
       store,
       now: () => clock,
@@ -102,7 +116,9 @@ function driver(store: MemoStore, body: Body) {
   };
 }
 
-type WithTrigger = TaskContext & { trigger: (taskId: string) => Promise<TriggeredChild> };
+type WithTrigger = TaskContext & {
+  trigger: (taskId: string, payload?: unknown, step?: StepContext) => Promise<TriggeredChild>;
+};
 const t = (ctx: TaskContext) => (ctx as WithTrigger).trigger;
 
 describe("a trigger in the body", () => {
@@ -123,24 +139,28 @@ describe("a trigger in the body", () => {
     const done = await d.pass();
     expect(done.type).toBe("completed");
 
-    const expected = await deriveTriggeredRunId(PARENT, triggerKey("leaf"));
-    expect(d.keys).toEqual([triggerKey("leaf")]);
+    const expected = await deriveTriggeredRunId(PARENT, "leaf", triggerKey());
+    expect(d.keys).toEqual([triggerKey()]);
     expect(seen).toEqual([expected, expected, expected]);
     const entry = store.all().find((e) => e.id === "$trigger:leaf")!;
+    expect(entry.key).toBe(entryKey("leaf"));
     expect(entry.status).toBe("completed");
     expect(superjson.parse(entry.result!)).toEqual({ runId: expected, deduplicated: false });
     expect(d.drift()).toEqual([]);
   });
 
-  it("gives each call its own key, counted per task", async () => {
+  it("names identical calls by occurrence, and others by payload", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
-      await t(ctx)("leaf");
-      await t(ctx)("other");
-      await t(ctx)("leaf");
+      await t(ctx)("leaf", 1);
+      await t(ctx)("other", 1);
+      await t(ctx)("leaf", 1);
+      await t(ctx)("leaf", 2);
       return "done";
     });
     expect((await d.pass()).type).toBe("completed");
-    expect(d.keys).toEqual([triggerKey("leaf", 0), triggerKey("other", 0), triggerKey("leaf", 1)]);
+    expect(d.keys).toEqual([triggerKey(1, 0), triggerKey(1, 0), triggerKey(1, 1), triggerKey(2, 0)]);
+    // The task id is in the derivation, so "leaf" and "other" are two runs.
+    expect(d.created.size).toBe(4);
   });
 
   it("records nothing when start throws, and the caller sees the error as it was", async () => {
@@ -165,7 +185,7 @@ describe("a trigger in the body", () => {
     d.advance(1_000);
     const done = await d.pass();
     expect(done.type).toBe("completed");
-    expect(d.keys).toEqual([triggerKey("leaf"), triggerKey("leaf")]);
+    expect(d.keys).toEqual([triggerKey(), triggerKey()]);
     expect(d.created.size).toBe(1);
   });
 
@@ -186,7 +206,7 @@ describe("a trigger in the body", () => {
     expect(store.all().some((e) => e.id === "$trigger:leaf")).toBe(false);
     d.advance(200);
     expect((await d.pass()).type).toBe("completed");
-    expect(d.keys).toEqual([triggerKey("leaf"), triggerKey("leaf")]);
+    expect(d.keys).toEqual([triggerKey(), triggerKey()]);
     expect(d.created.size).toBe(1);
   });
 
@@ -204,7 +224,7 @@ describe("a trigger in the body", () => {
     expect((await d.pass()).type).toBe("suspended");
     d.advance(200);
     expect((await d.pass()).type).toBe("completed");
-    expect(d.keys).toEqual([triggerKey("leaf")]);
+    expect(d.keys).toEqual([triggerKey()]);
     expect(d.drift()).toEqual([]);
   });
 
@@ -228,11 +248,11 @@ describe("a trigger inside a step", () => {
   it("asks for the same child on every attempt of the step and records no entry of its own", async () => {
     const store = new MemoryMemoStore();
     const d = driver(store, async (_p, ctx) => {
-      return ctx.step.do("send", async ({ attempt }) => {
-        const first = await t(ctx)("leaf");
-        await t(ctx)("leaf");
-        await t(ctx)("other");
-        if (attempt === 1) throw new Error("flaky");
+      return ctx.step.do("send", async (step) => {
+        const first = await t(ctx)("leaf", null, step);
+        await t(ctx)("leaf", null, step);
+        await t(ctx)("other", null, step);
+        if (step.attempt === 1) throw new Error("flaky");
         return first.runId;
       });
     });
@@ -243,15 +263,15 @@ describe("a trigger inside a step", () => {
 
     const stepKey = `${hashStepId("send")}#0`;
     const inStep = [
-      `${stepKey}/${triggerKey("leaf", 0)}`,
-      `${stepKey}/${triggerKey("leaf", 1)}`,
-      `${stepKey}/${triggerKey("other", 0)}`,
+      `${stepKey}/${callName(null, 0)}`,
+      `${stepKey}/${callName(null, 1)}`,
+      `${stepKey}/${callName(null, 0)}`,
     ];
     expect(d.keys).toEqual([...inStep, ...inStep]);
     expect(d.created.size).toBe(3);
     expect(store.all().map((e) => e.id)).toEqual(["send"]);
     expect(superjson.parse(store.all()[0]!.result!)).toBe(
-      await deriveTriggeredRunId(PARENT, inStep[0]!)
+      await deriveTriggeredRunId(PARENT, "leaf", inStep[0]!)
     );
   });
 });
@@ -303,7 +323,7 @@ describe("a run an engine that did not record triggers started", () => {
       d.advance(100);
       const done = await d.pass();
       expect(done.type).toBe("completed");
-      expect(d.keys).toEqual([triggerKey("leaf")]);
+      expect(d.keys).toEqual([triggerKey()]);
       expect(d.drift()).toEqual([]);
       expect(d.warnings.filter((w) => w.includes("drift"))).toEqual([]);
     }

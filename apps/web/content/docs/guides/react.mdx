@@ -90,7 +90,8 @@ const run = await generateReport.trigger({ prompt }, { publicTokenExpiresIn: "1h
 return Response.json({ runId: run.runId, token: run.publicAccessToken });
 ```
 
-Every trigger mints `run.publicAccessToken` for reading that run. Its lifetime
+Every trigger outside a task body mints `run.publicAccessToken` for reading
+that run (inside one, call `run.publicToken()`). Its lifetime
 defaults to `"15m"`. Set `publicTokenExpiresIn` on the trigger to change it.
 Call `run.publicToken()` when you need a new token later.
 

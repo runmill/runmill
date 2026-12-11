@@ -12,14 +12,29 @@ import { env, runInDurableObject, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  ReservedIdempotencyKeyError,
   deriveTriggeredRunId,
+  digest128,
   hashStepId,
+  queueDOName,
   runDOName,
+  type QueueStats,
   type RunId,
   type RunSnapshot,
   type RunTrace,
 } from "@runmill/engine";
-import { trigControl, trigCounts, trigInStep, trigLeaf, trigSeen, trigThenWait } from "./fixtures/worker";
+import {
+  trigControl,
+  trigCounts,
+  trigBesideStep,
+  trigFailInStep,
+  trigFanOut,
+  trigInStep,
+  trigLeaf,
+  trigSeen,
+  trigThenWait,
+  trigTwice,
+} from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -35,7 +50,11 @@ const runStub = (runId: string) =>
     getState(): Promise<RunSnapshot>;
     getTrace(): Promise<RunTrace>;
   };
-const firstTrigger = `${hashStepId("$trigger:trig-leaf")}#0`;
+/** Child key of the first call in the run body with `payload`. */
+const firstTrigger = (payload: unknown) => `body/${callName(payload)}`;
+const callName = (payload: unknown, n = 0) => `p:${digest128(superjson.stringify(payload))}#${n}`;
+/** Child key of a call in the run body with the caller's own key. */
+const keyedTrigger = (key: string) => `body/k:${digest128(key)}`;
 let uniq = 0;
 const tagFor = (what: string) => `mt-${what}-${Date.now()}-${++uniq}`;
 
@@ -76,8 +95,10 @@ describe("a trigger in a task body", () => {
     // Four passes: the first one and one after each wait.
     expect(trigSeen[tag]).toHaveLength(4);
     expect(new Set(trigSeen[tag])).toEqual(new Set([out.runId]));
-    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
+    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, "trig-leaf", firstTrigger({ tag })));
     expect(out.deduplicated).toBe(false);
+    // A handle from inside a task body mints its token when asked, on every pass.
+    expect(trigSeen[`${tag}/token`]).toEqual(["on demand", "on demand", "on demand", "on demand"]);
     expect(out.token).toMatch(/^eyJ/);
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
@@ -103,8 +124,8 @@ describe("a trigger in a task body", () => {
     expect(snap.runAttempts).toBe(1);
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
-    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
-    expect(out.deduplicated).toBe(false);
+    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, "trig-leaf", firstTrigger({ tag })));
+    expect(out.deduplicated).toBe(true);
     const trace = await runStub(parentId).getTrace();
     expect(trace.children.map((c) => c.runId)).toEqual([out.runId]);
   });
@@ -134,7 +155,7 @@ describe("a trigger in a task body", () => {
     const out = (await parent.result({ timeoutMs: 25_000 })) as Out;
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
-    expect(out.runId).toBe(await deriveTriggeredRunId(parent.runId, firstTrigger));
+    expect(out.runId).toBe(await deriveTriggeredRunId(parent.runId, "trig-leaf", firstTrigger({ tag })));
     expect(new Set(trigSeen[tag])).toEqual(new Set([out.runId]));
   });
 });
@@ -152,7 +173,87 @@ describe("a trigger inside a step", () => {
     expect(trigCounts[tag]).toBe(1);
     expect(trigSeen[tag]).toEqual([childId, childId]);
     const stepKey = `${hashStepId("send")}#0`;
-    expect(childId).toBe(await deriveTriggeredRunId(parent.runId, `${stepKey}/${firstTrigger}`));
+    expect(childId).toBe(await deriveTriggeredRunId(parent.runId, "trig-leaf", `${stepKey}/${callName({ tag })}`));
+  });
+});
+
+describe("a trigger repeated after its child failed", () => {
+  const failQueue = () =>
+    env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(DO_ENV, "trig-fail-solo"))) as unknown as {
+      stats(): Promise<QueueStats>;
+    };
+  const LEASE_MS = 1_000;
+
+  for (const own of [false, true]) {
+    it(`leaves nothing holding the child's queue${own ? ", with the caller's own key" : ""}`, async () => {
+      // The step triggers a child that fails, then fails itself; its retry
+      // comes after the child has settled and triggers again. Each parent
+      // used to leave one more item on the child's queue, executing for good.
+      for (let i = 0; i < 2; i++) {
+        const tag = tagFor(`failed-${own ? "own" : "derived"}-${i}`);
+        const parent = await trigFailInStep.trigger(
+          { tag, key: own ? `k-${tag}` : undefined },
+          { env: vars() }
+        );
+        const childId = (await parent.result({ timeoutMs: 25_000 })) as RunId;
+        expect(trigSeen[tag]).toEqual([childId, childId]);
+        expect(trigCounts[tag]).toBe(1);
+        expect((await runStub(childId).getState()).status).toBe("failed");
+      }
+      await waitFor(
+        () => failQueue().stats(),
+        (s) => s.executing === 0 && s.pending === 0,
+        3 * LEASE_MS
+      );
+      await new Promise((r) => setTimeout(r, 3 * LEASE_MS));
+      expect(await failQueue().stats()).toMatchObject({ executing: 0, pending: 0 });
+    });
+  }
+});
+
+describe("what names a trigger in a task body", () => {
+  it("a fan-out in a step runs each payload once, however the retry orders it", async () => {
+    const tag = tagFor("fan");
+    const parent = await trigFanOut.trigger({ tag }, { env: vars() });
+    const ids = (await parent.result({ timeoutMs: 25_000 })) as RunId[];
+    expect((await parent.state()).steps.find((e) => e.id === "fan-out")?.attempts).toBe(2);
+    await Promise.all(ids.map((id) => leafSettled(id)));
+    expect(new Set(ids).size).toBe(3);
+    expect(["a", "b", "c"].map((item) => trigCounts[`${tag}:${item}`])).toEqual([1, 1, 1]);
+  });
+
+  it("a trigger beside a running step belongs to the body: one child on every pass", async () => {
+    const tag = tagFor("beside");
+    const parent = await trigBesideStep.trigger({ tag }, { env: vars() });
+    const childId = (await parent.result({ timeoutMs: 25_000 })) as RunId;
+    await leafSettled(childId);
+    expect(trigSeen[tag]).toHaveLength(3);
+    expect(new Set(trigSeen[tag])).toEqual(new Set([childId]));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
+  });
+
+  it("two identical calls are two children, the same two on every pass", async () => {
+    const tag = tagFor("twice");
+    const parent = await trigTwice.trigger({ tag }, { env: vars() });
+    const ids = (await parent.result({ timeoutMs: 25_000 })) as RunId[];
+    expect(new Set(ids).size).toBe(2);
+    expect(trigSeen[tag]).toEqual([ids.join(), ids.join(), ids.join()]);
+    await Promise.all(ids.map((id) => leafSettled(id)));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(2);
+  });
+
+  it("changed options, or a changed payload under one key, start no second child", async () => {
+    const tag = tagFor("vary");
+    const parent = await trigTwice.trigger({ tag, key: `k-${tag}` }, { env: vars() });
+    const [childId] = (await parent.result({ timeoutMs: 25_000 })) as RunId[];
+    expect(trigSeen[tag]).toEqual([childId, childId, childId]);
+    const child = await leafSettled(childId!);
+    // The first pass's options stand.
+    expect(child.tags).toEqual(["pass-1"]);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
   });
 });
 
@@ -176,9 +277,10 @@ describe("trigger options inside a run", () => {
     trigControl.drop = 1;
     const { parentId, out, snap } = await runParent({ tag, waits: 1, lossy: true, opts: { key } });
     expect(snap.runAttempts).toBe(1);
+    // The retry was answered with the run the lost reply had created.
     expect(out).toMatchObject({
-      runId: await deriveTriggeredRunId(parentId, firstTrigger),
-      deduplicated: false,
+      runId: await deriveTriggeredRunId(parentId, "trig-leaf", keyedTrigger(key)),
+      deduplicated: true,
     });
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
@@ -197,7 +299,7 @@ describe("trigger options inside a run", () => {
     });
     const child = await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
-    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, firstTrigger));
+    expect(out.runId).toBe(await deriveTriggeredRunId(parentId, "trig-leaf", firstTrigger({ tag })));
     expect(child.tags).toEqual(["memo", tag]);
     expect(child.concurrencyKey).toBe("lane-a");
     expect(child.queueName?.startsWith("spread")).toBe(true);
@@ -217,6 +319,18 @@ describe("a trigger outside a run", () => {
     expect(trigCounts[tag]).toBe(2);
   });
 
+  it("takes no child key from a caller's own options", async () => {
+    const tag = tagFor("no-key");
+    const parentRunId = (await trigLeaf.trigger({ tag: `${tag}-p` }, { env: vars() })).runId;
+    // `childKey` is not an option any more; one smuggled in is ignored.
+    const opts = { env: vars(), parentRunId, childKey: "k#0" } as Parameters<typeof trigLeaf.trigger>[1];
+    const a = await trigLeaf.trigger({ tag }, opts);
+    const b = await trigLeaf.trigger({ tag }, opts);
+    expect(a.runId).not.toBe(b.runId);
+    expect(a.runId).not.toBe(await deriveTriggeredRunId(parentRunId, "trig-leaf", "k#0"));
+    await Promise.all([leafSettled(a.runId), leafSettled(b.runId)]);
+  });
+
   it("derives an id over HTTP only for an admin caller naming the parent", async () => {
     const tag = tagFor("http");
     const post = (body: Record<string, unknown>, auth = true) =>
@@ -234,10 +348,34 @@ describe("a trigger outside a run", () => {
     const parentRunId = (await trigLeaf.trigger({ tag: `${tag}-p` }, { env: vars() })).runId;
     const first = await post({ parentRunId, childKey: "k#0" });
     const repeat = await post({ parentRunId, childKey: "k#0" });
-    const expected = await deriveTriggeredRunId(parentRunId, "k#0");
+    const expected = await deriveTriggeredRunId(parentRunId, "trig-leaf", "k#0");
     expect([first.runId, repeat.runId]).toEqual([expected, expected]);
-    expect([first.deduplicated, repeat.deduplicated]).toEqual([false, false]);
+    expect([first.deduplicated, repeat.deduplicated]).toEqual([false, true]);
     await leafSettled(expected);
     expect(trigCounts[tag]).toBe(3);
+  });
+});
+
+describe("reserved idempotency keys", () => {
+  it("refuses a caller's key that starts with an engine prefix, at every entry point", async () => {
+    const tag = tagFor("reserved");
+    // A caller who knows a parent run id can compute the child id the parent
+    // will derive, and would otherwise take its `child:` key first.
+    for (const key of ["child:run_0000000000000000000000000", "sched:nightly:1"]) {
+      await expect(trigLeaf.trigger({ tag }, { env: vars(), idempotencyKey: key })).rejects.toBeInstanceOf(
+        ReservedIdempotencyKeyError
+      );
+      const res = await SELF.fetch("https://app/admin/runmill/api/tasks/trig-leaf/trigger", {
+        method: "POST",
+        headers: { Authorization: "Bearer rm_test_key" },
+        body: JSON.stringify({ payload: { tag }, idempotencyKey: key }),
+      });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("reserves");
+    }
+    // A key that only contains a prefix further in is the caller's own.
+    const ok = await trigLeaf.trigger({ tag }, { env: vars(), idempotencyKey: `order:child:${tag}` });
+    await leafSettled(ok.runId);
+    expect(trigCounts[tag]).toBe(1);
   });
 });

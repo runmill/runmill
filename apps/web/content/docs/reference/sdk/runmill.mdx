@@ -212,8 +212,8 @@ When the payload type is `void`, omit the payload argument. For example, call
 class RunHandle<O = unknown> {
   readonly runId: RunId;
   readonly taskId: string;
-  readonly deduplicated: boolean; // true when idempotencyKey matched an existing run
-  readonly publicAccessToken: string;
+  readonly deduplicated: boolean; // true when the trigger was answered with a run that existed
+  readonly publicAccessToken: string; // throws inside a task body; use publicToken()
   publicToken(opts?: { expiresIn?: DurationInput }): Promise<string>;
   state(): Promise<RunSnapshot>;
   result(opts?: { timeoutMs?: number }): Promise<O>;
@@ -223,9 +223,14 @@ class RunHandle<O = unknown> {
 - `publicAccessToken` is a JWT limited to reading this run. Runmill signs it
   with `RUNMILL_SIGNING_KEY` or falls back to `RUNMILL_API_KEY`. Its default
   lifetime is 15 minutes. In keyless development mode, Runmill still returns
-  the token even though the server does not require it.
+  the token even though the server does not require it. A handle that
+  `trigger` returns inside a task body carries no token, because a replay
+  hands it back on every pass and a token per pass per child would be minted
+  for nothing; reading `publicAccessToken` there throws, and `publicToken()`
+  mints one.
 - `publicToken(opts?)` mints another token for reading this run with an
-  optional custom expiry.
+  optional custom expiry, which defaults to the trigger's
+  `publicTokenExpiresIn`.
 - `state()` returns the current `RunSnapshot`. It throws before the queue
   dispatches the run.
 - `result(opts?)` polls until completion. The default timeout is 30

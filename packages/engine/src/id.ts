@@ -139,15 +139,17 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
 
 /**
  * Derive the run id of one child a `triggerAndWait` starts, from the run that
- * made the call, the memo key of its `$spawn` step, and the child's position
- * in that spawn.
+ * made the call, the child's task, the memo key of its `$spawn` step, and the
+ * child's position in that spawn.
  *
  * The spawn's memo entry is written after the queue answers. A reply lost on
  * the way back, or a reset of the parent before the write, sends the next
  * pass into the same spawn with nothing recorded. A minted id made that a
  * second child, and the first one ran on with nobody waiting for it. A
  * derived id makes the second spawn ask for the run that already exists, and
- * the queue's `child:<runId>` key answers it with that run.
+ * the queue's `child:<runId>` key answers it with that run. The task id is
+ * part of the input so a spawn that a deploy pointed at another task can never
+ * be answered with the old task's run.
  *
  * The inputs are the ones `deriveBatchId` uses, for the same reasons, and the
  * suffix is shaped the same way, so the result is an ordinary run id
@@ -158,29 +160,38 @@ export async function deriveBatchId(runId: string, memoKey: string): Promise<Bat
  */
 export async function deriveChildRunId(
   parentRunId: string,
+  taskId: string,
   memoKey: string,
   position: number
 ): Promise<RunId> {
-  return `run_${await derivedSuffix(`runmill/child/v1\n${parentRunId}\n${memoKey}\n${position}`)}`;
+  return `run_${await derivedSuffix(
+    `runmill/child/v2\n${parentRunId}\n${taskId}\n${memoKey}\n${position}`
+  )}`;
 }
 
 /**
  * Derive the run id of a child a task body starts with `trigger`, from the
- * run that made the call and the call's child key.
+ * run whose memo records the call, the child's task, and the call's child key.
  *
- * The key is what the executor hands the call: the memo key of its
- * `$trigger:<taskId>` entry, or, for a call made inside a `step.do` body, the
- * step's memo key and the call's place among that task's triggers in the
- * step attempt. Every pass, and every attempt of a step, that reaches the same
- * call derives the same id, so a call whose reply was lost, or whose run reset
- * before the memo recorded it, asks the queue for the run that already exists
- * instead of a second one.
+ * The child key is what the executor hands the call (see `recordTrigger`):
+ * the call's scope (the run body, or the memo key of the step it is inside)
+ * and its identity there, which is the caller's idempotency key or the
+ * payload's digest and the call's occurrence among identical calls. Every
+ * pass, and every attempt of a step, that makes the same call derives the
+ * same id, so a call whose reply was lost, or whose run reset before the memo
+ * recorded it, asks the queue for the run that already exists instead of a
+ * second one. The task id is part of the input, so calls of two tasks never
+ * derive the same id, whatever keys they hold.
  *
  * The prefix differs from `deriveChildRunId`'s so a trigger and a
- * `triggerAndWait` never derive the same id, whatever keys they hold.
+ * `triggerAndWait` never derive the same id.
  */
-export async function deriveTriggeredRunId(parentRunId: string, childKey: string): Promise<RunId> {
-  return `run_${await derivedSuffix(`runmill/trigger/v1\n${parentRunId}\n${childKey}`)}`;
+export async function deriveTriggeredRunId(
+  parentRunId: string,
+  taskId: string,
+  childKey: string
+): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/trigger/v2\n${parentRunId}\n${taskId}\n${childKey}`)}`;
 }
 
 /** 128 bits of SHA-256 over `input`, shaped as a TypeID suffix. */

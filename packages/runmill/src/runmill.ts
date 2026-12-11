@@ -15,7 +15,7 @@ import {
   DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
   SCHEDULE_MIN_INTERVAL_FLOOR_MS,
 } from "./config";
-import { withTaskContext } from "./context";
+import { runTaskBody } from "./context";
 import {
   QueueHandle,
   queueNameOf,
@@ -205,7 +205,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
       queue: handle.def.queue !== undefined ? queueNameOf(handle.def.queue, handle.id) : undefined,
       retry: handle.def.retry,
       // Task handles read this context when `triggerAndWait` omits a context argument.
-      run: (payload, ctx) => withTaskContext(ctx, () => run(payload, ctx)),
+      run: (payload, ctx) => runTaskBody(ctx, payload, run),
     };
   }
   return defineRunmill<Env>(registry, {

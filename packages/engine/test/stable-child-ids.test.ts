@@ -131,7 +131,7 @@ describe("a triggerAndWait whose enqueue landed and whose reply was lost", () =>
 
     // The one child is the one the derivation names, and it is the only one
     // the parent knows of.
-    const expected = await deriveChildRunId(parentId, firstSpawn, 0);
+    const expected = await deriveChildRunId(parentId, "count-only", firstSpawn, 0);
     expect(isRunId(expected)).toBe(true);
     expect(await childrenOf(parentId)).toEqual([expected]);
     const child = await run(expected).getState();
@@ -177,7 +177,7 @@ describe("a triggerAndWait whose run object reset before the memo write", () => 
     expect(done.status).toBe("completed");
     expect(superjson.parse(done.output!)).toBe(tag);
     expect(ran(tag)).toBe(1);
-    expect(await childrenOf(parentId)).toEqual([await deriveChildRunId(parentId, firstSpawn, 0)]);
+    expect(await childrenOf(parentId)).toEqual([await deriveChildRunId(parentId, "count-only", firstSpawn, 0)]);
   });
 });
 

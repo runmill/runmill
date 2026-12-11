@@ -1290,7 +1290,7 @@ describe("a child spawned by an engine that minted its id", () => {
     });
     const d = driver(store, body);
     expect((await d.pass()).type).toBe("suspended");
-    expect(d.spawned).toEqual([await deriveChildRunId("run_drift", spawnKey, 0)]);
+    expect(d.spawned).toEqual([await deriveChildRunId("run_drift", "leaf", spawnKey, 0)]);
     expect(d.drift()).toEqual([]);
   });
 

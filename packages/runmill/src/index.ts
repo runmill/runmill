@@ -7,6 +7,7 @@ export {
   PayloadValidationError,
   EngineQueueUnknownError,
 } from "./task";
+export { ReservedIdempotencyKeyError } from "@runmill/engine";
 export type {
   TaskDef,
   TriggerOptions,

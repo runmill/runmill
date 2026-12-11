@@ -37,7 +37,13 @@ import {
   type RunSnapshot,
   type RunStatus,
 } from "@runmill/engine";
-import { HEADERS, PREFLIGHT_PAGE_MAX, type AppManifest, type BatchMemberSpec } from "@runmill/engine";
+import {
+  HEADERS,
+  PREFLIGHT_PAGE_MAX,
+  ReservedIdempotencyKeyError,
+  type AppManifest,
+  type BatchMemberSpec,
+} from "@runmill/engine";
 import {
   appTaskHandle,
   listApps,
@@ -72,6 +78,7 @@ import {
   EngineQueueUnknownError,
   parseTaskPayload,
   PayloadValidationError,
+  routeStart,
   TaskDisabledError,
 } from "./task";
 import { queueNameOf } from "./queue";
@@ -464,7 +471,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           ? body.childKey
           : undefined;
       try {
-        const run = await task.trigger(payload, {
+        const rootRunId = isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined;
+        const child =
+          parentRunId !== undefined && childKey !== undefined
+            ? { parentRunId, rootRunId, key: childKey }
+            : undefined;
+        const run = await task[routeStart](payload, {
           env: vars,
           idempotencyKey: body.idempotencyKey,
           delay: body.delay,
@@ -474,9 +486,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           publicTokenExpiresIn: body.publicTokenExpiresIn,
           force: body.force,
           parentRunId,
-          rootRunId: isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined,
-          childKey,
-        });
+          rootRunId,
+        }, child);
         // Exchange a trigger token for a run token with the same expiry so
         // the browser can subscribe to the run it started. Admin and open-mode
         // callers receive the token minted by `trigger`.
@@ -494,6 +505,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
         if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        if (err instanceof ReservedIdempotencyKeyError) return json({ error: err.message }, 400);
         throw err;
       }
     }

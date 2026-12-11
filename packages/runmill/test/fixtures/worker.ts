@@ -543,8 +543,14 @@ export const trigThenWait = task({
       }
     );
     (trigSeen[payload.tag] ??= []).push(handle.runId);
+    try {
+      void handle.publicAccessToken;
+      (trigSeen[`${payload.tag}/token`] ??= []).push("eager");
+    } catch {
+      (trigSeen[`${payload.tag}/token`] ??= []).push("on demand");
+    }
     for (let i = 0; i < payload.waits; i++) await wait.for(30);
-    return { runId: handle.runId, deduplicated: handle.deduplicated, token: handle.publicAccessToken };
+    return { runId: handle.runId, deduplicated: handle.deduplicated, token: await handle.publicToken() };
   },
 });
 
@@ -554,6 +560,103 @@ export const trigInStep = task({
   run: async (payload: { tag: string }, ctx) => {
     return ctx.step.do("send", { retry: { maxAttempts: 3, minDelay: "20ms" } }, async ({ attempt }) => {
       const handle = await trigLeaf.trigger({ tag: payload.tag }, { env: ctx.env });
+      (trigSeen[payload.tag] ??= []).push(handle.runId);
+      if (attempt === 1) throw new Error("flaky after the trigger");
+      return handle.runId;
+    });
+  },
+});
+
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * A step that fans out a trigger per item after a lookup whose timing
+ * depends on the attempt. The first attempt triggers b and a, then fails
+ * looking up c; the retry reaches c, a, b in that order.
+ */
+export const trigFanOut = task({
+  id: "trig-fan-out",
+  run: async (payload: { tag: string }, ctx) => {
+    const order: Record<number, Record<string, number>> = {
+      1: { b: 0, a: 15, c: 30 },
+      2: { c: 0, a: 15, b: 30 },
+    };
+    return ctx.step.do("fan-out", { retry: { maxAttempts: 3, minDelay: "20ms" } }, async ({ attempt }) => {
+      const handles = await Promise.all(
+        ["a", "b", "c"].map(async (item) => {
+          await pause(order[attempt]![item]!);
+          if (attempt === 1 && item === "c") throw new Error("lookup of c failed");
+          return trigLeaf.trigger({ tag: `${payload.tag}:${item}` }, { env: ctx.env });
+        })
+      );
+      return handles.map((h) => h.runId);
+    });
+  },
+});
+
+/** A trigger made beside a step that is still running, then two waits. */
+export const trigBesideStep = task({
+  id: "trig-beside-step",
+  run: async (payload: { tag: string }, ctx) => {
+    const [, handle] = await Promise.all([
+      ctx.step.do("save", async () => {
+        await pause(30);
+        return "saved";
+      }),
+      trigLeaf.trigger({ tag: payload.tag }, { env: ctx.env }),
+    ]);
+    (trigSeen[payload.tag] ??= []).push(handle.runId);
+    await wait.for(30);
+    await wait.for(30);
+    return handle.runId;
+  },
+});
+
+/**
+ * Two identical triggers, then waits. With `vary`, every pass changes the
+ * options (and, with a key, the payload) the calls are made with.
+ */
+export const trigTwice = task({
+  id: "trig-twice",
+  run: async (payload: { tag: string; key?: string }, ctx) => {
+    const pass = (trigSeen[`${payload.tag}/passes`] ??= []);
+    pass.push("x");
+    const n = pass.length;
+    const opts = { env: ctx.env, tags: [`pass-${n}`], delay: `${n * 10}ms` };
+    const handles = payload.key
+      ? [await trigLeaf.trigger({ tag: payload.tag, n } as { tag: string }, { ...opts, idempotencyKey: payload.key })]
+      : [await trigLeaf.trigger({ tag: payload.tag }, opts), await trigLeaf.trigger({ tag: payload.tag }, opts)];
+    (trigSeen[payload.tag] ??= []).push(handles.map((h) => h.runId).join());
+    await wait.for(30);
+    await wait.for(30);
+    return handles.map((h) => h.runId);
+  },
+});
+
+/** A counted child that fails, alone on a queue of one slot. */
+export const trigFailLeaf = task({
+  id: "trig-fail-leaf",
+  queue: { name: "trig-fail-solo", concurrency: 1 },
+  retry: { maxAttempts: 1 },
+  run: async (payload: { tag: string }) => {
+    trigCounts[payload.tag] = (trigCounts[payload.tag] ?? 0) + 1;
+    throw new Error("child fails");
+  },
+});
+
+/**
+ * Trigger a child that fails inside a step whose first attempt fails after
+ * the trigger, so the second attempt repeats a trigger whose child has
+ * already settled.
+ */
+export const trigFailInStep = task({
+  id: "trig-fail-in-step",
+  run: async (payload: { tag: string; key?: string }, ctx) => {
+    return ctx.step.do("send", { retry: { maxAttempts: 3, minDelay: "1500ms" } }, async ({ attempt }) => {
+      const handle = await trigFailLeaf.trigger(
+        { tag: payload.tag },
+        { env: ctx.env, idempotencyKey: payload.key }
+      );
       (trigSeen[payload.tag] ??= []).push(handle.runId);
       if (attempt === 1) throw new Error("flaky after the trigger");
       return handle.runId;
@@ -576,7 +679,10 @@ export const appControl: {
   dropTriggerReply?: boolean;
   /** Strip the child key from the app's trigger calls, as an engine before it would ignore it. */
   oldEngine?: boolean;
+  /** Calls the app made to the engine to mint a token. */
+  tokenCalls: number;
 } = {
+  tokenCalls: 0,
   passes: 0,
   approvalPasses: 0,
   schedules: new Map(),
@@ -674,6 +780,7 @@ const APP_URL = "https://bots.local/api/runmill";
 const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
   const isTrigger = /\/api\/tasks\/[^/]+\/trigger$/.test(new URL(url).pathname);
+  if (new URL(url).pathname.endsWith("/api/tokens")) appControl.tokenCalls += 1;
   if (isTrigger && appControl.oldEngine && typeof init?.body === "string") {
     const body = JSON.parse(init.body) as Record<string, unknown>;
     delete body.childKey;
@@ -741,6 +848,11 @@ export const Runmill = createRunmill({
     trigLeaf,
     trigThenWait,
     trigInStep,
+    trigFailLeaf,
+    trigFailInStep,
+    trigFanOut,
+    trigBesideStep,
+    trigTwice,
   ],
   queues: {
     emails: { concurrency: 10 },

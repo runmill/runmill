@@ -53,16 +53,20 @@ Runmill stores the child run id before the parent waits. Replay therefore
 returns the same child rather than starting another one. Deploying while the
 parent waits does not create a duplicate child.
 
-The child's id comes from the parent's id and the call's place in the task
-body, so a parent interrupted after starting the child and before storing its
-id asks for the same child again and gets the one that already exists.
+The child's id comes from the parent's id, the child's task, and the call's
+place among the body's `triggerAndWait` and batch calls, so a parent
+interrupted after starting the child and before storing its id asks for the
+same child again and gets the one that already exists. That place is a count,
+not a name: if concurrent branches of the body (`Promise.all` over code that
+waits first) reach their `triggerAndWait` or batch calls in a different order
+on a later pass, the calls can trade children. Keep those calls in one branch,
+or put them after the waits that decide their order.
 
 ## `trigger` inside a task
 
-A `trigger` from inside a task body is recorded the same way, even though the
-parent does not wait. The first pass that reaches the call starts the child.
-Every later pass, after a wait, a retry, or a deploy, gets the same `RunHandle`
-back and starts nothing.
+A `trigger` from inside a task body is recorded too, even though the parent
+does not wait, so a replay of the body gets the same child back instead of
+starting another.
 
 ```ts
 export const placeOrder = task({
@@ -70,28 +74,92 @@ export const placeOrder = task({
   run: async (payload: { orderId: string }, { env, wait }) => {
     const receipt = await sendReceipt.trigger({ orderId: payload.orderId }, { env });
     await wait.for("1h");
-    // The pass after the wait gets the same receipt run back.
+    // The pass after the wait makes the same call and gets the same run back.
     return { receiptRunId: receipt.runId };
   },
 });
 ```
 
-The child's id comes from the parent's id and the call's place in the body, so
-a call whose reply was lost, or a parent that restarted before it recorded the
-call, asks for the same child and gets the one that already exists. Inside a
-`step.do` callback the step's result is what gets recorded, and the child's id
-comes from the step and the call's place in that attempt, so a retried step
-gets the same child back.
+### What identifies a trigger
 
-Every trigger option still applies. With an `idempotencyKey`, a run that
-already holds the key is the run the call returns, and the one that is
-recorded.
+A trigger is identified within its scope: the `step.do` callback it is made
+in, or the run body. Code that a step callback starts belongs to that step;
+code running beside a step, in another branch of the body, belongs to the
+body.
+
+- **With an `idempotencyKey`**, the call is its task and its key. Its payload
+  and its order do not matter, and two calls with the same key in one scope
+  are one child.
+- **Without one**, the call is its task, its payload, and how many identical
+  calls (same task, same payload) the scope made before it in the same
+  execution: the same pass of the body, or the same attempt of the step. So
+  `trigger(x); trigger(x)` starts two children, the same two on every pass,
+  and calls that concurrent code reaches in a different order on a later pass,
+  such as a fan-out whose lookups finish in another order, still each get
+  their own child.
+
+Options other than the payload (`delay`, `tags`, `queue`, `concurrencyKey`)
+are not part of a call's identity. A call that changes them between passes is
+the same call, and the options of the first pass that made it stand.
+
+In the run body, a call that matches a recorded one gets the same `RunHandle`
+back and starts nothing. Inside a `step.do` callback the step's result is what
+gets recorded: every attempt of the step identifies its calls the same way, so
+a retried step asks for the same children and gets the runs that already
+exist, whatever its earlier attempt did before it failed. The child's run id
+is derived from the same identity, which is also what covers a call whose
+reply was lost, or a parent that restarted before it recorded the call.
+
+### A payload that changes from pass to pass
+
+A call whose payload matches nothing recorded is a new child. Runmill never
+hands one call another call's child, so a payload computed afresh on every
+pass starts a child on every pass:
+
+```ts
+// Wrong: every pass computes a new `at`, so every pass starts another child.
+await reminder.trigger({ userId, at: new Date() }, { env });
+await wait.for("1d");
+await wait.for("1d"); // three passes reach the trigger: three reminders
+```
+
+A pass starts at the beginning of the run and at every wait, sleep, token, and
+step retry, so a trigger placed before *n* of those runs up to *n* + 1 times.
+When a trigger in the run body matches nothing recorded while a recorded
+trigger of the same task has not been reached yet in that pass, Runmill logs a
+warning naming the task, and when the run completes it reports the recorded
+triggers no pass reached as replay drift.
+
+Compute the value inside a `step.do`, whose result is recorded, or give the
+call an `idempotencyKey`:
+
+```ts
+const at = await step.do("reminder-time", () => new Date());
+await reminder.trigger({ userId, at }, { env });
+// or
+await reminder.trigger({ userId, at: new Date() }, { env, idempotencyKey: `reminder-${userId}` });
+```
+
+Pass an `idempotencyKey` whenever the payload carries a time, a random value,
+an id the body generates, or anything read outside a step, or when calls with
+different payloads must count as the same child. The key also does what it
+does outside a run: a run that already holds the key, in this task and
+environment, is the run the call returns, and a run that fails releases its
+key. Keys that start with `child:` or `sched:` are reserved for the engine and
+refused.
+
+### Calls the run does not wait for
 
 A trigger nobody awaits is recorded only if the queue answers before the pass
 ends. If the run parks first, the next pass makes the call again and gets the
-same child back. A run that was already in flight when you upgraded has no
-record of its earlier triggers, so each one it replays starts once more and is
-recorded from then on.
+same child back. A trigger reached through a helper nobody awaits can race the
+run's completion: if the body returns before the helper gets to the call, the
+call is made after the run finished, is never recorded, and can be lost with
+the invocation. Await the helper, or make the call before the body returns.
+
+A run that was already in flight when you upgraded has no record of its
+earlier triggers, so each one it replays starts once more and is recorded from
+then on.
 
 Outside a task, in a request handler or cron code, every `trigger` starts a
 new run.

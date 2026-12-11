@@ -38,7 +38,16 @@ export {
   type RunId,
   type WaitpointId,
 } from "./id";
-export { hashStepId, shardIndexFor } from "./hash";
+export { digest128, hashStepId, shardIndexFor } from "./hash";
+export {
+  CHILD_KEY_PREFIX,
+  SCHEDULE_KEY_PREFIX,
+  ENGINE_KEY_PREFIXES,
+  ReservedIdempotencyKeyError,
+  assertCallerKey,
+  childIdemKey,
+  reservedKeyPrefix,
+} from "./keys";
 export { serializeError, deserializeError, type SerializedError } from "./serialize";
 export { retryDOCall, isRetryableDOError } from "./retry-call";
 export {
@@ -74,6 +83,7 @@ export {
   resolveRetry,
   backoffDelay,
   DEFAULT_RETRY,
+  stepRecordTrigger,
 } from "./replay/executor";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
@@ -155,6 +165,8 @@ export type {
   ScheduleTickInfo,
   ChildResult,
   TriggeredChild,
+  TriggerIdentity,
+  RecordTrigger,
   LogLevel,
   LoggerApi,
   MetadataApi,
