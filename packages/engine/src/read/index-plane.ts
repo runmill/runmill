@@ -1,5 +1,5 @@
 import type { BatchId, RunId } from "../id";
-import { EngineError } from "../errors";
+import { EngineError, IndexWindowTooWideError } from "../errors";
 import { hashStepId } from "../hash";
 import { retryDOCall } from "../retry-call";
 import { indexDOName } from "../do/naming";
@@ -302,7 +302,7 @@ export function indexTargets(
   const lastBucket = Math.floor(until / bucketMs);
   const targetCount = (lastBucket - firstBucket + 1) * shards;
   if (targetCount > ceiling) {
-    throw new EngineError(
+    throw new IndexWindowTooWideError(
       `runs query spans ${targetCount} index objects (${lastBucket - firstBucket + 1} buckets of ` +
         `${describeMs(bucketMs)} on ${shards} shards), above the maximum of ${ceiling}. ` +
         `Narrow the time window (since and until) to at most ${describeMs(maxWindowMs(shards, bucketMs, ceiling))}.`

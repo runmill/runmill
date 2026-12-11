@@ -42,6 +42,9 @@ import {
 import {
   ENGINE_FORMAT_VERSION,
   HEADERS,
+  IndexWindowTooWideError,
+  MAX_QUERY_TARGETS,
+  MAX_QUERY_TARGETS_LIMIT,
   MAX_LIST_LIMIT,
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
@@ -1720,6 +1723,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return await route(req, env);
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
+      // A runs listing or metrics read over a window wider than one read of
+      // the index may touch is the caller's to narrow, not a server fault.
+      if (err instanceof IndexWindowTooWideError) {
+        const ceiling = sdkConfig().index?.maxQueryTargets ?? MAX_QUERY_TARGETS;
+        return json(
+          {
+            error:
+              `${err.message} On the Workers Paid plan, index.maxQueryTargets ` +
+              `(createRunmill({ index: { maxQueryTargets } })) raises the limit from ${ceiling} up to ` +
+              `${MAX_QUERY_TARGETS_LIMIT}; keep it at or under half the account's subrequest limit.`,
+          },
+          400
+        );
+      }
       console.error("[runmill] request failed", err);
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }

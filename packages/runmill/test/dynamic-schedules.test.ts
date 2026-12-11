@@ -745,7 +745,7 @@ describe("HTTP routes and the client", () => {
     const [seen] = await until(() => seenFor(userId), (s) => s.length === 1, "the tick");
     const c = client(id);
     const listed = await until(
-      () => c.runs.list({ since: "2h", schedule: { task: "sched-echo", id } }),
+      async () => (await c.runs.list({ since: "2h", schedule: { task: "sched-echo", id } })).runs,
       (r) => r.length === 1,
       "the run listed over HTTP"
     );
@@ -754,7 +754,9 @@ describe("HTTP routes and the client", () => {
     const row = (await c.schedules.list({ task: "sched-echo", kind: "dynamic", limit: 100 })).schedules.find(
       (r) => r.id === id
     )!;
-    expect((await c.runs.list({ since: "2h", scheduleKey: row.key })).map((r) => r.runId)).toEqual([seen!.runId]);
+    expect((await c.runs.list({ since: "2h", scheduleKey: row.key })).runs.map((r) => r.runId)).toEqual([
+      seen!.runId,
+    ]);
     const status = (q: string) =>
       SELF.fetch(`https://app/admin/runmill/api/runs?${q}`, {
         headers: { Authorization: "Bearer rm_test_key" },

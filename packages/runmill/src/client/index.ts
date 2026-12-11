@@ -176,7 +176,21 @@ export interface ClientRunsListOptions {
   scheduleKey?: string;
   /** Runs one dynamic schedule produced. Sent as `scheduleTask=` and `scheduleId=`. */
   schedule?: { task: string; id: string };
+  /** Rows per page, 100 by default and at most 1,000 (`400` above). */
   limit?: number;
+  /** The `next` of the previous page, to read the rows after it. */
+  after?: string;
+}
+
+/** One page of `client.runs.list`. */
+export interface ClientRunsPage {
+  runs: IndexRow[];
+  /**
+   * Present when the page is full: pass it as `after` for the rows after it.
+   * A run whose row moved while you paged can show up on two pages; keep the
+   * first.
+   */
+  next?: string;
 }
 
 /**
@@ -398,7 +412,7 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         return body.runId;
       },
 
-      async list(listOpts: ClientRunsListOptions = {}): Promise<IndexRow[]> {
+      async list(listOpts: ClientRunsListOptions = {}): Promise<ClientRunsPage> {
         const params = new URLSearchParams();
         const { scheduleKey, schedule, ...rest } = listOpts;
         for (const [k, v] of Object.entries(rest)) {
@@ -410,8 +424,8 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
           params.set("scheduleId", schedule.id);
         }
         const qs = params.size > 0 ? `?${params}` : "";
-        const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
-        return body.runs;
+        const body = await expectOk<ClientRunsPage>(await call(`/api/runs${qs}`));
+        return body.next === undefined ? { runs: body.runs } : { runs: body.runs, next: body.next };
       },
     },
 

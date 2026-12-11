@@ -48,6 +48,16 @@ export class EngineError extends Error {
 }
 
 /**
+ * A runs listing or metrics read whose time window touches more index
+ * objects than one read may. The caller's to fix by narrowing the window, so
+ * an HTTP handler answers it with a 400. Thrown in the Worker that reads the
+ * index, never across a Durable Object boundary.
+ */
+export class IndexWindowTooWideError extends EngineError {
+  override readonly name = "IndexWindowTooWideError";
+}
+
+/**
  * Token carried inside the message of a version refusal, so the refusal is
  * still identifiable after it crosses a Durable Object RPC boundary.
  *

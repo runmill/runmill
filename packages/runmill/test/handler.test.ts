@@ -182,6 +182,12 @@ describe("HTTP handler", () => {
       expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
     }
     expect((await api(`/api/runs?since=1h&after=nope`)).status).toBe(400);
+    // A window wider than one listing can read is the caller's to narrow.
+    const wide = await api(`/api/runs?since=14d`);
+    expect(wide.status).toBe(400);
+    const { error } = (await wide.json()) as { error: string };
+    expect(error).toContain("at most 264 hours");
+    expect(error).toContain("index.maxQueryTargets");
 
     const key = `page-${crypto.randomUUID().slice(0, 8)}`;
     const ids: string[] = [];
