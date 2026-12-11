@@ -137,7 +137,7 @@ function driver(store: MemoStore, body: Body) {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-const changed = (warnings: string[]) => warnings.filter((w) => w.includes("differ from what an earlier pass recorded"));
+const changed = (warnings: string[]) => warnings.filter((w) => w.includes("from what an earlier pass recorded"));
 
 describe("a sequential body whose payload changes between passes", () => {
   it("a deploy that adds a field keeps the recorded trigger and batch", async () => {
@@ -514,6 +514,27 @@ describe("order is never an identity in concurrent code", () => {
     expect((await d.finish()).type).toBe("completed");
     expect(owners(d, got)).toEqual(itself(["added", "x", "y"]));
     expect(d.ran().filter((p) => (p as { item: string }).item !== "added")).toEqual([{ item: "x" }, { item: "y" }]);
+  });
+
+  it("a known limit: a call a deploy adds ahead of a recorded call of the same task takes that call's child", async () => {
+    // The added call matches nothing by payload, and the recorded child is
+    // the first in order, so it takes it; the recorded call then finds its
+    // child taken and starts another. Documented in child-runs.mdx.
+    let deployed = false;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      if (deployed) got.start = (await d.fire(ctx, "leaf", "start")).runId;
+      got.end = (await d.fire(ctx, "leaf", "end")).runId;
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    const recorded = got.end;
+    deployed = true;
+    d.advance(100);
+    expect((await d.pass()).type).toBe("completed");
+    expect(got.start).toBe(recorded);
+    expect(d.ran()).toEqual(["end", "end"]);
   });
 
   it("a sequential stretch before a concurrent region keeps its child, and one after it does not", async () => {

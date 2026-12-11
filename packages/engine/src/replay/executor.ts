@@ -1170,10 +1170,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * outside the engine turns rule 3 off for the rest of the pass, a
    * sequential body's too, so a changed payload after it starts a new child
    * as it would in concurrent code; `wait.createToken` signs its token
-   * outside the executor and does this. And a deploy that adds, removes or
-   * reorders calls of one kind in a sequential body whose payloads also
-   * changed shifts which child each takes, as removing a step shifts the
-   * count of steps that share its id.
+   * outside the executor and does this. And a deploy can shift children in
+   * a run in flight. A call it adds ahead of a recorded call of the same kind
+   * and task has no payload match, so it takes that call's child by order,
+   * and the recorded call, finding its child taken, starts a new one: the
+   * added call's child never starts and the other runs twice. Removing or
+   * reordering such calls shifts children the same way when their payloads
+   * changed too, as removing a step shifts the count of steps that share its
+   * id.
    */
 
   /** A trigger or spawn entry an earlier pass recorded. */
@@ -1569,7 +1573,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     changedWarned.add(scope);
     const single = call.taskId !== undefined;
     warn(
-      `${call.label}: the ${single ? "payload" : "items"} differ from what an earlier pass recorded ` +
+      `${call.label}: the ${single ? "payload differs" : "items differ"} from what an earlier pass recorded ` +
         `for this call. The ${single ? "child" : "batch"} that pass started is kept, with the ` +
         `${single ? "payload" : "items"} it was started with, and nothing new was started. A value ` +
         `made in the task body (a time, a random value) or a deploy that changed the call does ` +
