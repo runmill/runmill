@@ -103,7 +103,8 @@ describe("a trigger in a task body", () => {
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
     const entry = snap.steps.find((e) => e.id === "$trigger:trig-leaf")!;
-    expect(superjson.parse(entry.result!)).toEqual({ runId: out.runId, deduplicated: false });
+    // `order`: the first call of a body that had nothing else in flight.
+    expect(superjson.parse(entry.result!)).toEqual({ runId: out.runId, deduplicated: false, order: 0 });
     // The child knows its parent, and the parent lists it once, unwaited.
     const child = await runStub(out.runId).getState();
     expect(child.parentRunId).toBe(parentId);
@@ -268,7 +269,7 @@ describe("trigger options inside a run", () => {
     expect(new Set(trigSeen[tag])).toEqual(new Set([outside.runId]));
     expect(trigCounts[tag]).toBe(1);
     const entry = snap.steps.find((e) => e.id === "$trigger:trig-leaf")!;
-    expect(superjson.parse(entry.result!)).toEqual({ runId: outside.runId, deduplicated: true });
+    expect(superjson.parse(entry.result!)).toEqual({ runId: outside.runId, deduplicated: true, order: 0 });
   });
 
   it("keeps the caller's key on a derived child, through a lost reply", async () => {

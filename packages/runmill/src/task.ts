@@ -356,11 +356,13 @@ export class TaskHandle<P, O, Id extends string = string> {
    * queue with a low concurrency limit.
    *
    * The call is identified in the run body by its `idempotencyKey` when it
-   * has one, and otherwise by its payload and its count among identical
-   * calls, never by its order, so a replay finds the same child however its
-   * branches are reached. A payload that differs from every recorded call is
-   * a new child; one that changes on every pass fails the run after a few
-   * children rather than wait on new ones forever.
+   * has one, then by its exact payload and its count among identical calls,
+   * so a replay finds the same child however its branches are reached. A
+   * payload that changed (a time made in the body, a field a deploy added)
+   * keeps the child the call started while the body has run one call at a
+   * time so far in the pass; in concurrent code it is a new child, and one
+   * that changes on every pass there fails the run after a few children
+   * rather than wait on new ones forever.
    */
   async triggerAndWait(...args: PayloadArgs<P, [opts?: TriggerAndWaitOptions]>): Promise<ChildOutcome<O>> {
     const [rawPayload, opts = {}] = args as [P, TriggerAndWaitOptions?];
@@ -394,11 +396,13 @@ export class TaskHandle<P, O, Id extends string = string> {
    * retry of the step the call is in, gets the run the first one started
    * rather than starting another. A call is identified within its step, or
    * within the run body, by its `idempotencyKey` when it has one, and
-   * otherwise by its payload and its count among identical calls there, never
-   * by its order. A payload that differs from every recorded call starts a new
-   * child. The child's run id derives from the same identity, so a call whose
-   * reply was lost asks for the run that already exists. Outside a run every
-   * call starts a run, as it always has.
+   * otherwise by its payload and its count among identical calls there. In
+   * the run body, while it has run one call at a time so far in the pass, a
+   * call whose payload changed keeps the child it started (matched by its
+   * order); in a step, or in concurrent code, a payload that differs from
+   * every recorded call starts a new child. The child's run id derives from
+   * the same identity, so a call whose reply was lost asks for the run that
+   * already exists. Outside a run every call starts a run, as it always has.
    */
   async trigger(...args: PayloadArgs<P, [opts?: TriggerOptions]>): Promise<RunHandle<O>> {
     const [rawPayload, opts = {}] = args as [P, TriggerOptions?];

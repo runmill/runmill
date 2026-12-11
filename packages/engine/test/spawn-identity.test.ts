@@ -251,7 +251,7 @@ describe("what names a triggerAndWait", () => {
     expect(d.ran()).toEqual(["x", "x"]);
   });
 
-  it("a payload changed by a deploy is one new child, and the run goes on", async () => {
+  it("a payload changed by a deploy keeps the child it started, and the run goes on", async () => {
     let version = 1;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       const child = await ctx.triggerAndWait("leaf", { v: version });
@@ -263,11 +263,12 @@ describe("what names a triggerAndWait", () => {
     version = 2;
     const last = await d.finish();
     expect(last.type).toBe("completed");
-    expect(d.ran()).toEqual([{ v: 1 }, { v: 2 }]);
-    expect(output(last)).toEqual({ ok: true, output: { v: 2 } });
+    expect(d.ran()).toEqual([{ v: 1 }]);
+    expect(output(last)).toEqual({ ok: true, output: { v: 1 } });
+    expect(d.warnings.filter((w) => w.includes('triggerAndWait of "leaf": the payload differ'))).not.toEqual([]);
   });
 
-  it("two deploys that each change the payload during one wait do not fail the run", async () => {
+  it("two deploys that each change the payload during one wait keep the one child", async () => {
     let version = 1;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       const child = await ctx.triggerAndWait("leaf", { v: version });
@@ -281,16 +282,43 @@ describe("what names a triggerAndWait", () => {
     }
     const last = await d.finish();
     expect(last.type).toBe("completed");
-    expect(d.ran()).toEqual([{ v: 1 }, { v: 2 }, { v: 3 }]);
+    expect(d.ran()).toEqual([{ v: 1 }]);
   });
 });
 
-describe("a triggerAndWait whose payload changes on every pass", () => {
-  it("fails the run after a bounded number of children, naming the task", async () => {
+describe("a waited call whose payload changes on every pass", () => {
+  it("in a sequential body waits on the one child and completes", async () => {
     let clock = 0;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       clock += 1;
-      return ctx.triggerAndWait("leaf", { at: clock });
+      const child = await ctx.triggerAndWait("leaf", { at: clock });
+      for (let i = 0; i < 4; i++) await ctx.wait.for(100);
+      return child;
+    });
+    const last = await d.finish();
+    expect(last.type).toBe("completed");
+    expect(d.ran()).toEqual([{ at: 1 }]);
+    expect(output(last)).toEqual({ ok: true, output: { at: 1 } });
+  });
+
+  it("in a sequential body, a batchTriggerAndWait keeps its one batch", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      const batch = await ctx.batchTriggerAndWait([{ taskId: "leaf", payload: { at: clock } }]);
+      for (let i = 0; i < 4; i++) await ctx.wait.for(100);
+      return batch.total;
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.batchesRan()).toEqual([[{ at: 1 }]]);
+  });
+
+  it("in concurrent code fails the run after a bounded number of children, naming the task", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      const [, child] = await Promise.all([ctx.wait.for(0), ctx.triggerAndWait("leaf", { at: clock })]);
+      return child;
     });
     const last = await d.finish();
     expect(last.type).toBe("failed");
@@ -298,6 +326,7 @@ describe("a triggerAndWait whose payload changes on every pass", () => {
     expect(message).toContain('"leaf"');
     expect(message).toContain("idempotencyKey");
     expect(message).toContain("step.do");
+    expect(message).toContain("batch.triggerAndWait");
     expect(d.ran()).toEqual([{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
     expect(d.warnings.filter((w) => w.includes('triggerAndWait of "leaf" matched no child'))).not.toEqual([]);
   });
@@ -307,7 +336,8 @@ describe("a triggerAndWait whose payload changes on every pass", () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       clock += 1;
       try {
-        return await ctx.triggerAndWait("leaf", { at: clock });
+        const [, child] = await Promise.all([ctx.wait.for(0), ctx.triggerAndWait("leaf", { at: clock })]);
+        return child;
       } catch {
         return "swallowed";
       }
@@ -317,11 +347,14 @@ describe("a triggerAndWait whose payload changes on every pass", () => {
     expect(d.ran()).toHaveLength(4);
   });
 
-  it("a batchTriggerAndWait whose items change on every pass fails the same way", async () => {
+  it("a batchTriggerAndWait whose items change on every pass in concurrent code fails the same way", async () => {
     let clock = 0;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       clock += 1;
-      const batch = await ctx.batchTriggerAndWait([{ taskId: "leaf", payload: { at: clock } }]);
+      const [, batch] = await Promise.all([
+        ctx.wait.for(0),
+        ctx.batchTriggerAndWait([{ taskId: "leaf", payload: { at: clock } }]),
+      ]);
       return batch.total;
     });
     const last = await d.finish();

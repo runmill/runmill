@@ -145,7 +145,8 @@ describe("a trigger in the body", () => {
     const entry = store.all().find((e) => e.id === "$trigger:leaf")!;
     expect(entry.key).toBe(entryKey("leaf"));
     expect(entry.status).toBe("completed");
-    expect(superjson.parse(entry.result!)).toEqual({ runId: expected, deduplicated: false });
+    // `order`: the call was the body's first, made while nothing else ran.
+    expect(superjson.parse(entry.result!)).toEqual({ runId: expected, deduplicated: false, order: 0 });
     expect(d.drift()).toEqual([]);
   });
 

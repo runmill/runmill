@@ -1,0 +1,601 @@
+/**
+ * When a call in a task body may keep the child it started although its
+ * payload changed, and when it may not.
+ *
+ * A call is matched by its `idempotencyKey`, then by its exact payload, then,
+ * in a run body that has been sequential so far in the pass, by its order
+ * among the calls of its kind, and otherwise starts a new child. The first
+ * group here is what that buys: a payload made in the body, or edited by a
+ * deploy, keeps one child per call. The second group tries to make the order
+ * match hand one call another call's child, in every shape of concurrency the
+ * engine can see; none may. The driver stands in for the queue and the batch
+ * object the way `trigger-identity` and `spawn-identity` do: a derived id
+ * names one run or batch, the first call to name it creates it with its own
+ * payload, and a later one gets what exists.
+ */
+import superjson from "superjson";
+import { describe, expect, it } from "vitest";
+import {
+  completeToken,
+  deriveTriggeredRunId,
+  executeReplay,
+  hashStepId,
+  MemoryMemoStore,
+  stepRecordTrigger,
+  type BatchId,
+  type BatchOutcomePageRaw,
+  type MemoEntry,
+  type MemoStore,
+  type ReplayOutcome,
+  type ResidentWaitResult,
+  type RunId,
+  type StepContext,
+  type TaskContext,
+  type TriggeredChild,
+} from "../src/index";
+
+type Body = (payload: null, ctx: TaskContext) => unknown;
+
+const PARENT = "run_parent";
+
+function driver(store: MemoStore, body: Body) {
+  let clock = 1_000_000;
+  let runAttempts = 0;
+  /** Payload of each child run, by run id, in creation order. */
+  const children = new Map<string, unknown>();
+  const batches = new Map<BatchId, unknown[]>();
+  const warnings: string[] = [];
+  const outcomes: ReplayOutcome[] = [];
+  let resident: ((entry: MemoEntry) => Promise<ResidentWaitResult> | undefined) | undefined;
+
+  /** What the SDK's `trigger` does: name the call, and start it when the executor says so. */
+  function fire(
+    ctx: TaskContext,
+    taskId: string,
+    payload: unknown,
+    opts: { step?: StepContext; idempotencyKey?: string } = {}
+  ): Promise<TriggeredChild> {
+    const record = opts.step ? stepRecordTrigger(opts.step)! : ctx.recordTrigger!;
+    const identity =
+      opts.idempotencyKey !== undefined
+        ? { idempotencyKey: opts.idempotencyKey }
+        : { payload: superjson.stringify(payload) };
+    return record(taskId, identity, async (childKey) => {
+      const runId = (await deriveTriggeredRunId(PARENT, taskId, childKey)) as RunId;
+      const deduplicated = children.has(runId);
+      if (!deduplicated) children.set(runId, payload);
+      return { runId, deduplicated };
+    });
+  }
+
+  async function pass(): Promise<ReplayOutcome> {
+    const outcome = await executeReplay<null, undefined>({
+      run: (p, ctx) => body(p, ctx),
+      payload: superjson.stringify(null),
+      store,
+      now: () => clock,
+      runAttempts,
+      retry: { maxAttempts: 3, minDelay: 10 },
+      warn: (m) => warnings.push(m),
+      residentWait: resident,
+      runInfo: { id: PARENT, taskId: "parent", queue: "parent", createdAt: 0, tags: [], env: "test" },
+      spawnChildren: async (items) => {
+        for (const item of items) {
+          if (!children.has(item.childRunId)) children.set(item.childRunId, superjson.parse(item.payload));
+        }
+      },
+      createBatch: async ({ batchId, members }) => {
+        if (!batches.has(batchId)) batches.set(batchId, members.map((m) => superjson.parse(m.payload)));
+      },
+      readBatchOutcomes: async (batchId): Promise<BatchOutcomePageRaw> => ({
+        outcomes: (batches.get(batchId) ?? []).map((p, ordinal) => ({
+          ordinal,
+          taskId: "leaf",
+          ok: true,
+          outputJson: superjson.stringify(p),
+        })),
+      }),
+    });
+    runAttempts = outcome.runAttempts;
+    outcomes.push(outcome);
+    return outcome;
+  }
+
+  function settle(): void {
+    for (const [id, payload] of children) {
+      completeToken(store, `$child:${id}`, superjson.stringify({ ok: true, output: payload }));
+    }
+    for (const [id, payloads] of batches) {
+      const n = payloads.length;
+      completeToken(store, `$batch:${id}`, superjson.stringify({ total: n, succeeded: n, failed: 0, canceled: 0 }));
+    }
+  }
+
+  async function finish(limit = 20): Promise<ReplayOutcome> {
+    for (let i = 0; i < limit; i++) {
+      const outcome = await pass();
+      if (outcome.type !== "suspended") return outcome;
+      settle();
+      clock += 1_000;
+    }
+    throw new Error("the run did not end");
+  }
+
+  return {
+    pass,
+    settle,
+    finish,
+    fire,
+    warnings,
+    children,
+    ran: () => [...children.values()],
+    batchesRan: () => [...batches.values()],
+    advance: (ms: number) => (clock += ms),
+    setResident: (fn: typeof resident) => (resident = fn),
+    drift: () => outcomes.flatMap((o) => o.drift ?? []),
+  };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const changed = (warnings: string[]) => warnings.filter((w) => w.includes("differ from what an earlier pass recorded"));
+
+describe("a sequential body whose payload changes between passes", () => {
+  it("a deploy that adds a field keeps the recorded trigger and batch", async () => {
+    let deployed = false;
+    const extra = () => (deployed ? { channel: "email" } : {});
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const child = await d.fire(ctx, "leaf", { order: 7, ...extra() });
+      const batch = await ctx.batchTrigger([{ taskId: "leaf", payload: { order: 8, ...extra() } }]);
+      await ctx.wait.for(100);
+      return [child.runId, batch.batchId];
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    const last = await d.finish();
+    expect(last.type).toBe("completed");
+    expect(d.ran()).toEqual([{ order: 7 }]);
+    expect(d.batchesRan()).toEqual([[{ order: 8 }]]);
+    // Once per kind of call, on each of the two passes after the deploy.
+    expect(changed(d.warnings)).toHaveLength(4);
+    expect(changed(d.warnings)[0]).toContain('trigger of "leaf"');
+    expect(changed(d.warnings)[1]).toContain("batchTrigger");
+  });
+
+  it("a time made in the body: one child over four waits", async () => {
+    let now = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      now += 1;
+      const child = await d.fire(ctx, "leaf", { tag: "x", requestedAt: new Date(now) });
+      for (let i = 0; i < 4; i++) await ctx.wait.for(100);
+      return child.runId;
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ tag: "x", requestedAt: new Date(1) }]);
+    // Once per pass that changed it.
+    expect(changed(d.warnings)).toHaveLength(4);
+  });
+
+  it("a batchTrigger with fresh items: one batch over eight waits", async () => {
+    let now = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      now += 1;
+      await ctx.batchTrigger([{ taskId: "leaf", payload: { at: now } }, { taskId: "leaf", payload: { at: -now } }]);
+      for (let i = 0; i < 8; i++) await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.batchesRan()).toEqual([[{ at: 1 }, { at: -1 }]]);
+  });
+
+  it("each of several calls of one task keeps its own child", async () => {
+    let now = 0;
+    const got: string[][] = [];
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      now += 1;
+      const ids: string[] = [];
+      for (const item of ["a", "b", "c"]) {
+        ids.push((await d.fire(ctx, "leaf", { item, at: now })).runId);
+        await ctx.wait.for(100);
+      }
+      got.push(ids);
+      return ids;
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([
+      { item: "a", at: 1 },
+      { item: "b", at: 2 },
+      { item: "c", at: 3 },
+    ]);
+    // On the last pass every call got the child started for it.
+    expect(got.at(-1)!.map((id) => (d.children.get(id) as { item: string }).item)).toEqual(["a", "b", "c"]);
+  });
+
+  it("an idempotency key is the call's name, and a changed payload with a new key is a new child", async () => {
+    let version = 1;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await d.fire(ctx, "leaf", { v: version }, { idempotencyKey: `k${version}` });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    version = 2;
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ v: 1 }, { v: 2 }]);
+    expect(changed(d.warnings)).toEqual([]);
+  });
+});
+
+/** Which payload each call got the child of, by the item it asked for. */
+function owners(d: ReturnType<typeof driver>, got: Record<string, string>): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(got).map(([item, runId]) => [item, (d.children.get(runId) as { item: string }).item])
+  );
+}
+/** The child whose payload a `triggerAndWait` got back as its output. */
+const childOf = (d: ReturnType<typeof driver>, output: unknown) =>
+  [...d.children].find(([, p]) => JSON.stringify(p) === JSON.stringify(output))![0];
+const itself = (items: string[]) => Object.fromEntries(items.map((i) => [i, i]));
+
+describe("order is never an identity in concurrent code", () => {
+  it("in a step: a retried fan-out reordered and with new payloads gets no other call's child", async () => {
+    const order: Record<number, Record<string, number>> = {
+      1: { b: 0, a: 10, c: 20 },
+      2: { c: 0, a: 10, b: 20 },
+    };
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) =>
+      ctx.step.do("fan-out", { retry: { maxAttempts: 3, minDelay: 10 } }, async (step) => {
+        await Promise.all(
+          ["a", "b", "c"].map(async (item) => {
+            await sleep(order[step.attempt]![item]!);
+            if (step.attempt === 1 && item === "c") throw new Error("lookup of c failed");
+            const child = await d.fire(ctx, "leaf", { item, attempt: step.attempt }, { step });
+            got[item] = child.runId;
+          })
+        );
+        return "sent";
+      })
+    );
+    expect(await d.pass()).toMatchObject({ type: "suspended", reason: "retry" });
+    d.advance(1_000);
+    expect((await d.pass()).type).toBe("completed");
+    // A step's calls are matched by key or payload only: the new payloads are
+    // new children, and none of them is another item's.
+    expect(owners(d, got)).toEqual(itself(["a", "b", "c"]));
+    expect(d.ran()).toHaveLength(5);
+  });
+
+  it("in a step: a call whose payload changed sequentially is still a new child", async () => {
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) =>
+      ctx.step.do("send", { retry: { maxAttempts: 3, minDelay: 10 } }, async (step) => {
+        await d.fire(ctx, "leaf", { attempt: step.attempt }, { step });
+        if (step.attempt === 1) throw new Error("flaky");
+        return "sent";
+      })
+    );
+    await d.pass();
+    d.advance(1_000);
+    expect((await d.pass()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ attempt: 1 }, { attempt: 2 }]);
+  });
+
+  for (const kind of ["trigger", "triggerAndWait"] as const) {
+    it(`${kind}: two branches that wait and then call, reached in another order, with new payloads`, async () => {
+      // The second-listed branch wakes first and calls; the pass detaches
+      // before the first branch wakes. Later passes find both waits over and
+      // run the branches in the order they are listed. A trigger's payload
+      // changes on every pass. A triggerAndWait's changes once, on the third
+      // pass: a waited call whose payload changes on every pass in concurrent
+      // code fails the run (see spawn-identity), and two new triggerAndWait
+      // calls in one turn are two steps at once.
+      let bCalled = false;
+      let pass = 0;
+      const got: Record<string, string> = {};
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        const call = async (item: string) => {
+          const payload = { item, v: kind === "trigger" ? pass : item === "b" && pass >= 3 ? 2 : 1 };
+          if (kind === "trigger") return (await d.fire(ctx, "leaf", payload)).runId;
+          const out = (await ctx.triggerAndWait("leaf", payload)) as { output: unknown };
+          return childOf(d, out.output);
+        };
+        await Promise.all([
+          (async () => {
+            await ctx.wait.for(100);
+            got.a = await call("a");
+          })(),
+          (async () => {
+            await ctx.wait.for(50);
+            const pending = call("b");
+            bCalled = true;
+            got.b = await pending;
+          })(),
+        ]);
+        return "done";
+      });
+      d.setResident((entry) => {
+        if (entry.kind !== "sleep") return undefined;
+        return entry.key.endsWith("#1")
+          ? sleep(5).then(() => ({ type: "completed" as const }))
+          : (async () => {
+              while (!bCalled) await sleep(1);
+              await sleep(5);
+              return { type: "detach" as const };
+            })();
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      d.setResident(undefined);
+      d.settle();
+      d.advance(1_000);
+      const end = await d.finish();
+      expect((end as { error?: { message: string } }).error?.message).toBeUndefined();
+      expect(owners(d, got)).toEqual(itself(["a", "b"]));
+      expect(changed(d.warnings)).toEqual([]);
+    });
+  }
+
+  it("the first branch of a Promise.all, held outside the engine on the first pass only", async () => {
+    // The chaos fork: on the first pass the first branch is held, so the
+    // second branch's call is the first the engine sees and is recorded while
+    // the pass is still sequential. On the next pass the first branch calls
+    // first, with nothing in flight yet; its sibling starts in the same turn.
+    // Its payloads cannot change: both calls would be new on the next pass,
+    // and two new triggerAndWait calls in one turn are two steps at once.
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const branch = async (item: string) => {
+        const out = (await ctx.triggerAndWait("leaf", { item })) as { output: unknown };
+        got[item] = childOf(d, out.output);
+      };
+      await Promise.all([
+        (async () => {
+          if (pass === 1) await sleep(30);
+          await branch("a");
+        })(),
+        branch("b"),
+      ]);
+      return "done";
+    });
+    const end = await d.finish();
+    expect((end as { error?: { message: string } }).error?.message).toBeUndefined();
+    expect(owners(d, got)).toEqual(itself(["a", "b"]));
+    expect(d.ran()).toHaveLength(2);
+  });
+
+  it("a Promise.all over stepped lookups, each followed by a trigger", async () => {
+    // Two lookups are recorded already and one runs on the first pass; all
+    // three are memoized after it.
+    const store = new MemoryMemoStore();
+    for (const item of ["a", "b"]) {
+      store.put({
+        key: `${hashStepId(`lookup-${item}`)}#0`,
+        id: `lookup-${item}`,
+        kind: "step",
+        seq: 0,
+        status: "completed",
+        attempts: 1,
+        result: superjson.stringify(`${item}!`),
+        createdAt: 0,
+      });
+    }
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(store, async (_p, ctx) => {
+      pass += 1;
+      await Promise.all(
+        ["a", "b", "c"].map(async (item) => {
+          const found = await ctx.step.do(`lookup-${item}`, () => `${item}!`);
+          got[item] = (await d.fire(ctx, "leaf", { item, found, pass })).runId;
+        })
+      );
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(owners(d, got)).toEqual(itself(["a", "b", "c"]));
+    // Concurrent code with a payload that changes: a new child per pass.
+    expect(d.ran()).toHaveLength(9);
+    expect(changed(d.warnings)).toEqual([]);
+  });
+
+  for (const first of ["trigger", "step"] as const) {
+    it(`a trigger beside a running step, the ${first} listed first`, async () => {
+      let pass = 0;
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        pass += 1;
+        const call = () => d.fire(ctx, "leaf", { pass });
+        const run = () => ctx.step.do("work", async () => {
+          await sleep(5);
+          return 1;
+        });
+        await (first === "trigger" ? Promise.all([call(), run()]) : Promise.all([run(), call()]));
+        await ctx.wait.for(100);
+        await ctx.wait.for(100);
+        return "done";
+      });
+      expect((await d.finish()).type).toBe("completed");
+      expect(d.ran()).toEqual([{ pass: 1 }, { pass: 2 }, { pass: 3 }]);
+      expect(changed(d.warnings)).toEqual([]);
+    });
+  }
+
+  it("a fire-and-forget trigger followed by more calls", async () => {
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const first = d.fire(ctx, "leaf", { item: "a", pass });
+      got.b = (await d.fire(ctx, "leaf", { item: "b", pass })).runId;
+      got.a = (await first).runId;
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(owners(d, got)).toEqual(itself(["a", "b"]));
+    expect(changed(d.warnings)).toEqual([]);
+  });
+
+  it("branches whose every operation is memoized on the replay pass", async () => {
+    // Both branches' steps are recorded already, so every pass replays them
+    // in the same turn; the branches are listed in the other order than the
+    // calls were first recorded in.
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const store = new MemoryMemoStore();
+    for (const item of ["a", "b"]) {
+      store.put({
+        key: `${hashStepId(`look-${item}`)}#0`,
+        id: `look-${item}`,
+        kind: "step",
+        seq: 0,
+        status: "completed",
+        attempts: 1,
+        result: superjson.stringify(item),
+        createdAt: 0,
+      });
+    }
+    const replay = driver(store, async (_p, ctx) => {
+      pass += 1;
+      await Promise.all(
+        ["b", "a"].map(async (item) => {
+          await ctx.step.do(`look-${item}`, () => item);
+          got[item] = (await replay.fire(ctx, "leaf", { item, pass })).runId;
+        })
+      );
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await replay.finish()).type).toBe("completed");
+    expect(owners(replay, got)).toEqual(itself(["a", "b"]));
+    expect(changed(replay.warnings)).toEqual([]);
+  });
+
+  it("nested Promise.all", async () => {
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const call = async (item: string) => {
+        got[item] = (await d.fire(ctx, "leaf", { item, pass })).runId;
+      };
+      await Promise.all([Promise.all([call("a"), call("b")]), call("c")]);
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(owners(d, got)).toEqual(itself(["a", "b", "c"]));
+    expect(changed(d.warnings)).toEqual([]);
+  });
+
+  it("a call a deploy added before a concurrent region takes no child that region started", async () => {
+    // Entries concurrent code recorded have no order, so a sequential call
+    // that matches nothing by payload cannot take one of them.
+    let deployed = false;
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const call = async (item: string, extra: object = {}) => {
+        got[item] = (await d.fire(ctx, "leaf", { item, ...extra })).runId;
+      };
+      if (deployed) await call("added", { pass });
+      await Promise.all([call("x"), call("y")]);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    expect((await d.finish()).type).toBe("completed");
+    expect(owners(d, got)).toEqual(itself(["added", "x", "y"]));
+    expect(d.ran().filter((p) => (p as { item: string }).item !== "added")).toEqual([{ item: "x" }, { item: "y" }]);
+  });
+
+  it("a sequential stretch before a concurrent region keeps its child, and one after it does not", async () => {
+    let pass = 0;
+    const got: Record<string, string> = {};
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const call = async (item: string) => {
+        got[item] = (await d.fire(ctx, "leaf", { item, pass })).runId;
+      };
+      await call("before");
+      await ctx.wait.for(100);
+      await Promise.all([call("x"), call("y")]);
+      await call("after");
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(owners(d, got)).toEqual(itself(["before", "x", "y", "after"]));
+    const count = (item: string) => d.ran().filter((p) => (p as { item: string }).item === item).length;
+    // Three passes reach the calls after the first wait.
+    expect([count("before"), count("x"), count("y"), count("after")]).toEqual([1, 2, 2, 2]);
+    expect(changed(d.warnings)).toHaveLength(2);
+  });
+});
+
+describe("work outside the engine between calls", () => {
+  it("branches that race on a lookup outside a step never get each other's child", async () => {
+    // The reviewer's fan-out: each branch looks something up outside any
+    // step, then waits on a child. No two operations are ever in flight
+    // together, so only the macrotasks the lookups take show the race. The
+    // run may still fail at the miss bound; it may never cross children.
+    for (const width of [3, 6]) {
+      for (let trial = 0; trial < 3; trial++) {
+        const crossed: string[] = [];
+        const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+          await Promise.all(
+            Array.from({ length: width }, (_, i) => i).map(async (i) => {
+              await sleep(Math.random() * 20);
+              const out = (await ctx.triggerAndWait("leaf", { i })) as { output: { i: number } };
+              if (out.output.i !== i) crossed.push(`${i} got ${out.output.i}`);
+            })
+          );
+          return "done";
+        });
+        const last = await d.finish(60);
+        expect(crossed).toEqual([]);
+        if (last.type === "failed") expect(last.error.message).toContain("race on work outside steps");
+      }
+    }
+  }, 60_000);
+
+  it("a sequential call after awaiting work outside a step is matched by key or payload only", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await sleep(1); // a fetch outside a step
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ pass: 1 }, { pass: 2 }, { pass: 3 }]);
+    expect(changed(d.warnings)).toEqual([]);
+  });
+
+  it("a stream and a batch's outcomes are engine work, not work outside it", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const batch = await ctx.batchTriggerAndWait([{ taskId: "leaf", payload: 1 }]);
+      await batch.outcomes();
+      await ctx.stream("log", (async function* () {
+        await sleep(2);
+        yield "line";
+      })());
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ pass: 2 }]);
+  });
+});

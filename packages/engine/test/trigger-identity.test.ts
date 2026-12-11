@@ -303,7 +303,7 @@ describe("what names a trigger", () => {
 });
 
 describe("a body trigger whose payload changes on every pass", () => {
-  it("starts a child per pass, says so as it happens, and reports the rest as drift", async () => {
+  it("in a sequential body keeps the first child, warns, and starts nothing new", async () => {
     let clock = 0;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       clock += 1;
@@ -316,13 +316,42 @@ describe("a body trigger whose payload changes on every pass", () => {
       await d.pass();
       d.advance(100);
     }
-    // The price of never handing one call's child to another.
-    expect(d.ran()).toEqual([{ at: 1 }, { at: 2 }, { at: 3 }]);
-    const warned = d.warnings.filter((w) => w.includes('trigger of "leaf" matched no child'));
+    expect(d.ran()).toEqual([{ at: 1 }]);
+    const warned = d.warnings.filter((w) => w.includes('trigger of "leaf": the payload differ'));
     expect(warned).toHaveLength(2);
     expect(warned[0]).toContain("idempotencyKey");
-    expect(warned[0]).toContain("step.do");
-    expect(d.drift()).toEqual([{ kind: "missing", stepIds: ["$trigger:leaf"], count: 2 }]);
+    expect(d.warnings.filter((w) => !w.includes("the payload differ"))).toEqual([]);
+    expect(d.drift()).toEqual([]);
+  });
+
+  it("in concurrent code starts a child per pass, says so, and fails the run at the bound", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      // Beside a step, the call is matched only by its key or exact payload.
+      await Promise.all([
+        ctx.step.do("noop", () => 1),
+        d.fire(ctx, undefined, { taskId: "leaf", payload: { at: clock } }),
+      ]);
+      for (let i = 0; i < 8; i++) await ctx.wait.for(100);
+      return "done";
+    });
+    let last: ReplayOutcome | undefined;
+    for (let i = 0; i < 10; i++) {
+      last = await d.pass();
+      if (last.type !== "suspended") break;
+      d.advance(100);
+    }
+    expect(last!.type).toBe("failed");
+    const message = (last as { error: { message: string } }).error.message;
+    expect(message).toContain('trigger of "leaf"');
+    expect(message).toContain("idempotencyKey");
+    expect(message).toContain("step.do");
+    expect(message).toContain("race on work outside steps");
+    // The fifth pass started a fifth child and then failed: a call nothing
+    // waits on is judged at the end of its pass.
+    expect(d.ran()).toEqual([1, 2, 3, 4, 5].map((at) => ({ at })));
+    expect(d.warnings.filter((w) => w.includes('trigger of "leaf" matched no child'))).toHaveLength(4);
   });
 
   it("does not warn when the payload is the same on every pass", async () => {

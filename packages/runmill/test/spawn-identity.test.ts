@@ -8,7 +8,7 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { runDOName, type RunId, type RunSnapshot, type RunTrace } from "@runmill/engine";
-import { spawnDrifting, spawnFork, spawnTwice, trigCounts } from "./fixtures/worker";
+import { spawnAfterToken, spawnDrifting, spawnFork, spawnTwice, trigCounts } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -80,9 +80,17 @@ describe("what names a triggerAndWait", () => {
     expect(trigCounts[tag]).toBe(2);
   });
 
-  it("a payload made afresh on every pass fails the run, naming the task", async () => {
+  it("a payload made afresh on every pass keeps one child in a sequential body", async () => {
     const tag = tagFor("drift");
     const parent = await spawnDrifting.trigger({ tag }, { env: vars() });
+    expect(await parent.result({ timeoutMs: 25_000 })).toBe(tag);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
+  });
+
+  it("a payload made afresh on every pass beside another call fails the run, naming the task", async () => {
+    const tag = tagFor("drift-beside");
+    const parent = await spawnDrifting.trigger({ tag, beside: true }, { env: vars() });
     const snap = await waitFor(
       () => runStub(parent.runId).getState(),
       (s) => s.status === "failed" || s.status === "completed"
@@ -92,5 +100,18 @@ describe("what names a triggerAndWait", () => {
     expect(snap.error?.message).toContain("idempotencyKey");
     expect(snap.error?.message).toContain("step.do");
     expect(trigCounts[tag]).toBe(4);
+  });
+
+  it("a trigger keeps its child in a sequential body, until the body signs a token", async () => {
+    const plain = tagFor("plain");
+    await (await spawnAfterToken.trigger({ tag: plain, token: false }, { env: vars() })).result({ timeoutMs: 25_000 });
+    // `wait.createToken` signs a token on every pass, outside the executor,
+    // so the engine cannot tell it from a fetch a racing branch awaits: the
+    // call after it is matched by its key or exact payload only, and a time
+    // in the payload starts a child on each of the three passes.
+    const signed = tagFor("signed");
+    await (await spawnAfterToken.trigger({ tag: signed, token: true }, { env: vars() })).result({ timeoutMs: 25_000 });
+    await new Promise((r) => setTimeout(r, 300));
+    expect([trigCounts[plain], trigCounts[signed]]).toEqual([1, 3]);
   });
 });
