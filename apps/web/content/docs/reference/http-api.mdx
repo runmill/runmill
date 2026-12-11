@@ -698,13 +698,13 @@ curl -X POST https://example.com/admin/runmill/api/waitpoints/approval-42/comple
 
 Response:
 
-- `200 { "completed": true }` means the completion was accepted. Either a run
-  was waiting and resumed, or no run has parked on the id yet and the token
-  directory stored the result for the first run that does. A stored result is
-  single use and expires after 30 days.
-- `404 { "completed": false }` means the id already produced a result: a run
-  consumed it, a stored completion is already holding it, or the waitpoint
-  timed out.
+- `200 { "completed": true }` means the completion was accepted. Either every
+  run waiting on the id resumed with it, or no run was waiting (none has parked
+  yet, or the runs that did are past their wait) and the token directory stored
+  the result for the next run that parks on the id. A stored result is single
+  use and expires after 30 days.
+- `404 { "completed": false }` means an earlier completion of the id is still
+  stored and not yet consumed. The first completion wins.
 
 ## POST /api/alerts/test
 

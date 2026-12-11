@@ -566,7 +566,7 @@ The handler serves these routes relative to its mount path:
 | `POST /api/runs/:id/replay` | key only | Starts the same task again and returns `{ runId }` for the new run. An empty body reuses the stored payload; `{ payload }` or `{ payloadSuperjson }` replaces it and takes the trigger route's validation, so a schema rejection returns `400` with `issues`. An unknown source run returns `404`. |
 | `GET /api/runs/:id/stream` | key or `run:<id>` | Sends a WebSocket snapshot followed by delta frames. |
 | `GET /api/tags/:tag/stream` | key or `tag:<tag>` | Sends a live WebSocket list for a tag. Clients can subscribe before any run has the tag. |
-| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run has parked on the id yet and the token directory stores it, and `404` when the id already produced a result. |
+| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run is waiting on the id and the token directory stores it for the next run that parks there, and `404` while an earlier completion of the id is still stored. |
 | `POST /api/tokens` | key only | Mints a scoped public token from `{ scope, expiresIn? }` and returns `{ token }`. An unknown scope prefix, an invalid duration, or malformed JSON returns `400`. |
 | `POST /api/alerts/test` | key only | Send a test delivery through the channel named in `{ channel }`. |
 | `GET /api/alerts/activity` | key only | Returns recent deliveries, newest first. The optional `limit` query parameter controls the count. |
@@ -709,9 +709,10 @@ interface TokenOptions {
   object is JSON a trigger payload can carry to the task that waits on it.
   Without a task context, `withRunmill`, and `opts.env`, it throws.
 - `wait.complete(tokenId, payload, opts?)` completes a named waitpoint from
-  application code. A completion that arrives before any run parks on the id is
-  stored for the first run that does, so it returns `false` only when that id
-  already produced a result. The method needs the environment from
+  application code. It resumes every run waiting on the id. A completion that
+  no waiting run takes, such as one that arrives before any run parks on the
+  id, is stored for the next run that does, so it returns `false` only while an
+  earlier completion of the id is still stored. The method needs the environment from
   `withRunmill` or `opts.env`.
 
 ```ts

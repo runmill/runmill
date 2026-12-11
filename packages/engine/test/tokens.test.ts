@@ -137,16 +137,23 @@ describe("waitpoint token directory", () => {
     });
   });
 
-  it("returns false for a completion of a token a run already consumed", async () => {
+  it("holds a completion of a token a run already consumed for the next run", async () => {
     const key = "consumed";
     const parked = await startGate("run_run-consumed", key);
     expect(parked.status).toBe("waiting");
 
     expect(await complete(key, { note: "one" })).toBe(true);
-    expect(await complete(key, { note: "two" })).toBe(false);
+    // The run keeps the result it resumed with. The second completion may be
+    // meant for a later run on the id that has not parked yet, so it is held
+    // for the next one rather than refused.
+    expect(await complete(key, { note: "two" })).toBe(true);
     expect(output(await runStub("run_run-consumed").getState())).toEqual({
       token: key,
       decision: { note: "one" },
+    });
+    expect(output(await startGate("run_run-consumed-next", key))).toEqual({
+      token: key,
+      decision: { note: "two" },
     });
   });
 });
@@ -252,17 +259,18 @@ describe("waitpoint directory", () => {
     expect(await listTokens()).toEqual([]);
   });
 
-  it("drops a token whose run was canceled on the next completion attempt", async () => {
+  it("lists a completion a canceled run refused as buffered", async () => {
     const key = "canceled-approval";
     const runId: RunId = "run_run-canceled-token";
     await startGate(runId, key);
     await runStub(runId).cancel();
-    expect(await listTokens()).toMatchObject([{ tokenId: key }]);
+    expect(await listTokens()).toMatchObject([{ tokenId: key, state: "outstanding" }]);
 
-    // Nothing can resume a canceled run, so the completion is refused and the
-    // token stops being something outstanding.
-    expect(await complete(key, { note: "too late" })).toBe(false);
-    expect(await listTokens()).toEqual([]);
+    // Nothing can resume a canceled run, so the completion is held for the
+    // next run to park on the id, a replay for one, and listed that way.
+    expect(await complete(key, { note: "too late" })).toBe(true);
+    expect(await listTokens()).toMatchObject([{ tokenId: key, state: "buffered" }]);
+    expect((await runStub(runId).getState()).status).toBe("canceled");
   });
 
   it("keeps the newest rows when registrations pass the cap", async () => {
