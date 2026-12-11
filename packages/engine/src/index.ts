@@ -201,6 +201,7 @@ export type {
   ScheduleSpec,
   ScheduleState,
   ScheduleKick,
+  ScheduleChanges,
   ParentRef,
   LogLine,
   WaitpointRow,

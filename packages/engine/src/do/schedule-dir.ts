@@ -256,12 +256,18 @@ const CRON_GAP_SAMPLE = 100;
  */
 export function validateRecurrence(
   r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
-  opts: { what: string; exactlyOne?: boolean; minIntervalMs?: number }
+  opts: {
+    what: string;
+    exactlyOne?: boolean;
+    minIntervalMs?: number;
+    /** A change that may leave the recurrence as it is: neither is fine, both is not. */
+    partial?: boolean;
+  }
 ): void {
   const { what } = opts;
   const hasCron = r.cron !== undefined;
   const hasEvery = r.everyMs !== undefined;
-  if (opts.exactlyOne ? hasCron === hasEvery : !hasCron && !hasEvery) {
+  if (opts.partial ? hasCron && hasEvery : opts.exactlyOne ? hasCron === hasEvery : !hasCron && !hasEvery) {
     throw new EngineError(`${what}: pass exactly one of cron or every`);
   }
   if (r.timezone !== undefined) {
@@ -274,6 +280,8 @@ export function validateRecurrence(
       throw new EngineError(`${what}: unknown time zone "${r.timezone}"`);
     }
   }
+  // A change that keeps the recurrence has only its time zone to check.
+  if (!hasCron && !hasEvery) return;
   const floor = opts.minIntervalMs;
   if (hasEvery && !hasCron) {
     const every = r.everyMs;

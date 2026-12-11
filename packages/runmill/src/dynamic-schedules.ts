@@ -24,6 +24,7 @@ import {
   type DurationInput,
   type ScheduleDirCursor,
   scheduleDirNextRun,
+  type ScheduleChanges,
   type ScheduleDirRow,
   type ScheduleState,
   validateRecurrence,
@@ -73,6 +74,31 @@ export interface DynamicScheduleOptions<P> {
   concurrencyKey?: string;
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
+}
+
+/**
+ * What `schedules.update` changes. A field left out keeps its value; `null`
+ * clears `externalId`, `timezone` and `concurrencyKey`. Passing `cron` or
+ * `every` replaces the recurrence, whichever of the two the schedule had.
+ */
+export interface DynamicScheduleChanges<P> {
+  /** The schedule to change. */
+  id: string;
+  externalId?: string | null;
+  cron?: string;
+  every?: DurationInput;
+  timezone?: string | null;
+  payload?: P;
+  /** `false` pauses, `true` resumes, as `pause` and `resume` do. */
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string | null;
+  env?: unknown;
+}
+
+/** `schedules.update` found no schedule with that `id`. */
+export class ScheduleNotFoundError extends EngineError {
+  override readonly name = "ScheduleNotFoundError";
 }
 
 /** One dynamic schedule as `list` returns it. */
@@ -148,6 +174,7 @@ interface DynScheduleStub {
     tags?: string[];
     concurrencyKey?: string;
   }): Promise<ScheduleState>;
+  updateSchedule(args: { env: string; key: string; changes: ScheduleChanges }): Promise<ScheduleState>;
   scheduleState(): Promise<ScheduleState>;
   setScheduleActive(args: { active: boolean }): Promise<ScheduleState>;
   deleteSchedule(): Promise<boolean>;
@@ -271,24 +298,7 @@ export const schedules = {
     );
     validateScheduleIds({ id, externalId: opts.externalId }, `schedules.create("${handle.id}")`);
     validateRunLabels(opts.tags, opts.concurrencyKey);
-    // A schedule's payload is checked once, here, the way a trigger checks
-    // its own, rather than failing every tick that enqueues it.
-    const payload = handle.def.schema
-      ? await parseTaskPayload(handle.def.schema, opts.payload, handle.id)
-      : opts.payload;
-    const payloadJson = superjson.stringify(payload);
-    // The limit a trigger payload has: without an R2 binding for large
-    // payloads, what the schedule object can store inline. With one, the
-    // object keeps a large payload in R2.
-    if (!sdkConfig().payloadSpill) {
-      const bytes = new TextEncoder().encode(payloadJson).byteLength;
-      if (bytes > MAX_INLINE_BYTES) {
-        throw new PayloadTooLargeError(
-          `schedules.create("${handle.id}"): payload of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte ` +
-            `limit for inline storage. Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
-        );
-      }
-    }
+    const payloadJson = await schedulePayloadJson(handle, opts.payload, "create");
     const { envName, ns } = resolveTarget(opts.env, "schedules");
     const state = await retryDOCall(() =>
       stubFor(ns, envName, handle.id, id).configureSchedule({
@@ -307,6 +317,52 @@ export const schedules = {
         concurrencyKey: opts.concurrencyKey,
       })
     );
+    return toDetail<P>(state);
+  },
+
+  /**
+   * Change some of a schedule's fields and keep the rest, in one step of the
+   * schedule's object, so two updates of different fields both land. Fields
+   * are checked as `create` checks them. The next tick is kept unless the
+   * recurrence or the time zone changes, or `active: true` resumes it.
+   * Throws `ScheduleNotFoundError` when there is no schedule with this `id`.
+   */
+  async update<P>(
+    handle: TaskHandle<P, unknown>,
+    changes: DynamicScheduleChanges<P>
+  ): Promise<DynamicScheduleDetail<P>> {
+    const what = `schedules.update("${handle.id}")`;
+    const id = requireId("update", handle.id, changes as { id?: unknown; externalId?: unknown });
+    const everyMs = changes.every === undefined ? undefined : parseDuration(changes.every);
+    validateRecurrence(
+      { cron: changes.cron, everyMs, timezone: changes.timezone ?? undefined },
+      { what, partial: true, minIntervalMs: sdkConfig().scheduleMinIntervalMs }
+    );
+    validateScheduleIds({ id, externalId: changes.externalId ?? undefined }, what);
+    validateRunLabels(changes.tags, changes.concurrencyKey ?? undefined);
+    const scheduleChanges: ScheduleChanges = {
+      cron: changes.cron,
+      everyMs,
+      timezone: changes.timezone,
+      active: changes.active,
+      externalId: changes.externalId,
+      tags: changes.tags,
+      concurrencyKey: changes.concurrencyKey,
+      ...("payload" in changes
+        ? { payloadJson: await schedulePayloadJson(handle, changes.payload, "update") }
+        : {}),
+    };
+    const { envName, ns } = resolveTarget(changes.env, "schedules");
+    const state = await retryDOCall(() =>
+      stubFor(ns, envName, handle.id, id).updateSchedule({
+        env: envName,
+        key: keyOf(handle.id, id),
+        changes: scheduleChanges,
+      })
+    );
+    if (!isLive(state, handle.id)) {
+      throw new ScheduleNotFoundError(`${what}: no schedule with id "${id}"`);
+    }
     return toDetail<P>(state);
   },
 
@@ -416,6 +472,32 @@ export const schedules = {
     };
   },
 };
+
+/**
+ * A schedule's payload as it is stored: checked once against the task's
+ * schema, the way a trigger checks its own, rather than failing every tick
+ * that enqueues it, and held to a trigger payload's size limit. Without an R2
+ * binding for large payloads that is what the schedule object can store
+ * inline; with one, the object keeps a large payload in R2.
+ */
+async function schedulePayloadJson<P>(
+  handle: TaskHandle<P, unknown>,
+  input: unknown,
+  method: "create" | "update"
+): Promise<string> {
+  const payload = handle.def.schema ? await parseTaskPayload(handle.def.schema, input, handle.id) : input;
+  const payloadJson = superjson.stringify(payload);
+  if (!sdkConfig().payloadSpill) {
+    const bytes = new TextEncoder().encode(payloadJson).byteLength;
+    if (bytes > MAX_INLINE_BYTES) {
+      throw new PayloadTooLargeError(
+        `schedules.${method}("${handle.id}"): payload of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte ` +
+          `limit for inline storage. Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
+      );
+    }
+  }
+  return payloadJson;
+}
 
 async function setActive<P>(
   method: "pause" | "resume",

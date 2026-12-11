@@ -100,6 +100,13 @@ type Entries<M> = { [K in keyof M]: Entry<M[K]> }[keyof M];
 export type TaskIds<M> = Entries<M>["id"];
 type PayloadFor<M, I> = Extract<Entries<M>, { id: I }>["payload"];
 type OutputFor<M, I> = Extract<Entries<M>, { id: I }>["output"];
+/**
+ * Task ids a schedule call takes: the task module's when the client was
+ * given one, any string otherwise, since a schedule's task may be served by
+ * an app the module does not name.
+ */
+type ScheduleTaskId<M> = [TaskIds<M>] extends [never] ? string : TaskIds<M> & string;
+type SchedulePayloadFor<M, I> = [TaskIds<M>] extends [never] ? unknown : PayloadFor<M, I>;
 
 export interface ClientOptions {
   /** Absolute handler mount, e.g. "https://myapp.com/admin/runmill". */
@@ -229,7 +236,13 @@ export interface ClientSchedulesListOptions {
   cursor?: string;
 }
 
-export interface ClientScheduleCreateOptions<P = unknown> {
+/** Names one dynamic schedule of a task. */
+export interface ClientScheduleRef {
+  /** The schedule's `id`, unique within its task. */
+  id: string;
+}
+
+export interface ClientScheduleCreateOptions<P = unknown> extends ClientScheduleRef {
   externalId?: string;
   cron?: string;
   /** A duration string such as `"1h"`. */
@@ -239,6 +252,19 @@ export interface ClientScheduleCreateOptions<P = unknown> {
   active?: boolean;
   tags?: string[];
   concurrencyKey?: string;
+}
+
+/** What `schedules.update` changes. Left out, a field is kept; `null` clears it. */
+export interface ClientScheduleChanges<P = unknown> extends ClientScheduleRef {
+  externalId?: string | null;
+  cron?: string;
+  /** A duration string such as `"1h"`. */
+  every?: string;
+  timezone?: string | null;
+  payload?: P;
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string | null;
 }
 
 export class RunmillClientError extends Error {
@@ -395,47 +421,79 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         );
       },
 
-      /** One dynamic schedule with its payload, or `undefined` when there is none. */
-      async get<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
-        const res = await call(scheduleRoute(taskId, id));
+      /**
+       * One dynamic schedule with its payload, or `undefined` when there is
+       * none. Calls take the task id and `{ id }`, as the SDK's
+       * `schedules` take the task and `{ id }`.
+       */
+      async get<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(scheduleRoute(taskId, ref.id));
         if (res.status === 404) return undefined;
-        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
       },
 
       /**
-       * Create a dynamic schedule, or update the one with this `id`. Left
+       * Create a dynamic schedule, or replace the one with this `id`. Left
        * unset, `active` keeps an existing schedule paused or active.
        */
-      async create<P = unknown>(
-        taskId: string,
-        id: string,
-        createOpts: ClientScheduleCreateOptions<P>
-      ): Promise<ClientScheduleDetail<P>> {
-        const { payload, ...rest } = createOpts;
+      async create<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        createOpts: ClientScheduleCreateOptions<SchedulePayloadFor<M, I>>
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>>> {
+        const { id, payload, ...rest } = createOpts;
         const res = await call(scheduleRoute(taskId, id), {
           method: "PUT",
           body: JSON.stringify({ ...rest, payloadSuperjson: superjson.stringify(payload) }),
         });
-        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /**
+       * Change the fields given and keep the rest; `null` clears `externalId`,
+       * `timezone` and `concurrencyKey`. Throws a `RunmillClientError` with
+       * status 404 when there is no schedule with this `id`.
+       */
+      async update<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        changes: ClientScheduleChanges<SchedulePayloadFor<M, I>>
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>>> {
+        const { id, payload, ...rest } = changes;
+        const res = await call(scheduleRoute(taskId, id), {
+          method: "PATCH",
+          body: JSON.stringify({
+            ...rest,
+            ...("payload" in changes ? { payloadSuperjson: superjson.stringify(payload) } : {}),
+          }),
+        });
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
       },
 
       /** Stop a dynamic schedule firing. `undefined` when there is none. */
-      async pause<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
-        const res = await call(`${scheduleRoute(taskId, id)}/pause`, { method: "POST" });
+      async pause<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, ref.id)}/pause`, { method: "POST" });
         if (res.status === 404) return undefined;
-        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
       },
 
-      /** Start a paused dynamic schedule again from now. */
-      async resume<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
-        const res = await call(`${scheduleRoute(taskId, id)}/resume`, { method: "POST" });
+      /** Start a paused dynamic schedule again from now. `undefined` when there is none. */
+      async resume<I extends ScheduleTaskId<M>>(
+        taskId: I,
+        ref: ClientScheduleRef
+      ): Promise<ClientScheduleDetail<SchedulePayloadFor<M, I>> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, ref.id)}/resume`, { method: "POST" });
         if (res.status === 404) return undefined;
-        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+        return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
       },
 
       /** Delete a dynamic schedule. True when one existed. */
-      async delete(taskId: string, id: string): Promise<boolean> {
-        const res = await call(scheduleRoute(taskId, id), { method: "DELETE" });
+      async delete(taskId: ScheduleTaskId<M>, ref: ClientScheduleRef): Promise<boolean> {
+        const res = await call(scheduleRoute(taskId, ref.id), { method: "DELETE" });
         if (res.status === 404) return false;
         return (await expectOk<{ deleted: boolean }>(res)).deleted;
       },

@@ -192,6 +192,14 @@ something different. Schedules created under the old name keep working under
 
 ### Create and update
 
+`update` changes the fields it is given and keeps the rest; `null` clears
+`externalId`, `timezone` or `concurrencyKey`, and it throws
+`ScheduleNotFoundError` when there is no such schedule:
+
+```ts
+await schedules.update(weeklyReport, { id: `weekly:${userId}`, every: "2w" });
+```
+
 `create` replaces everything about the schedule with what the call passes:
 the recurrence, the payload, `externalId`, `tags` and `concurrencyKey`. The
 one exception is whether it is paused. Left unset, `active` keeps an existing

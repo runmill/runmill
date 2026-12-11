@@ -1930,6 +1930,24 @@ deployment without `payloads.spillTo` answers `413`. An unknown task answers
 `404`. A task served by an app has no schema here, so its payload is stored
 without validation.
 
+## PATCH /api/schedules/:task/:id
+
+Changes the fields the body names and keeps the rest, as
+[`schedules.update`](/docs/reference/sdk/runmill#schedulesupdate) does.
+Authentication requires admin credentials. The body takes the fields `PUT`
+takes, all optional; `null` clears `externalId`, `timezone` and
+`concurrencyKey`, and `cron` or `every` replaces the recurrence.
+
+```bash
+curl -X PATCH "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "every": "12h", "timezone": null }'
+```
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. The errors
+are `PUT`'s, and a schedule that does not exist answers `404`.
+
 ## POST /api/schedules/:task/:id/pause
 
 ## POST /api/schedules/:task/:id/resume
@@ -1947,7 +1965,8 @@ schedule answers `404`. A schedule defined in code is paused with its
 Deletes one dynamic schedule. Authentication requires admin credentials.
 
 Response `200` is `{ "deleted": true }`. A schedule that did not exist answers
-`404` with `{ "deleted": false }`.
+`404` with `{ "error": "unknown schedule … of task …" }`, as the other
+schedule routes do.
 
 ## POST /api/schedules/:id/kick
 

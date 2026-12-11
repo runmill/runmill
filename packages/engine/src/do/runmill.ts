@@ -720,6 +720,18 @@ interface ConfigureScheduleArgs {
   concurrencyKey?: string;
 }
 
+/** What `updateSchedule` changes. Left out, a field is kept; `null` clears it. */
+export interface ScheduleChanges {
+  cron?: string;
+  everyMs?: number;
+  timezone?: string | null;
+  active?: boolean;
+  payloadJson?: string;
+  externalId?: string | null;
+  tags?: string[];
+  concurrencyKey?: string | null;
+}
+
 export interface ScheduleState {
   active: boolean;
   nextTick?: number;
@@ -8880,14 +8892,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
-      // Before anything is stored, whether or not the schedule is to be
-      // active: a paused schedule with a recurrence that cannot run would
-      // fail every later resume.
-      validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
-      if (args.id !== undefined) {
-        validateRunLabels(args.tags, args.concurrencyKey);
-        validateScheduleIds({ id: args.id, externalId: args.externalId }, `schedule "${args.key}"`);
-      }
+      this.#validateScheduleArgs(args);
       // The payload is stored before anything else is read, because storing
       // a large one awaits R2 and other calls run meanwhile: what this call
       // replaces is read after it, in the same synchronous stretch as the
@@ -8899,6 +8904,74 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return await this.#configureScheduleStored(args, payloadJson, () => (committed = true));
       } finally {
         if (!committed && payloadJson !== args.payloadJson) this.#dropSchedulePayload(payloadJson);
+      }
+    }
+
+    /**
+     * Change some of a dynamic schedule's fields and keep the rest, as one
+     * step of this object: two updates of different fields both land. A
+     * field left out is kept; `null` clears `timezone`, `externalId` and
+     * `concurrencyKey`; passing `cron` or `everyMs` replaces the recurrence.
+     * The tick is kept or restarted as `configureSchedule` keeps it. Answers
+     * `{ active: false }` with no task when there is no such schedule.
+     */
+    async updateSchedule(args: {
+      env: string;
+      key: string;
+      changes: ScheduleChanges;
+    }): Promise<ScheduleState> {
+      if (this.#neverStored()) return { active: false };
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      this.#assertRole("schedule", "updateSchedule");
+      const { changes } = args;
+      const payloadJson =
+        changes.payloadJson === undefined ? undefined : await this.#storeSchedulePayload(changes.payloadJson);
+      let committed = false;
+      try {
+        // From here to the commit nothing is awaited, so the fields kept are
+        // the ones the write replaces.
+        this.#adoptLegacyDynamic();
+        const prev = this.#loadScheduleSpec();
+        if (prev === undefined) return { active: false };
+        if (prev.id === undefined) {
+          throw new EngineError(`schedule "${args.key}" is defined in code; change it in code`);
+        }
+        const recurrence =
+          changes.cron !== undefined || changes.everyMs !== undefined
+            ? { cron: changes.cron, everyMs: changes.everyMs }
+            : { cron: prev.cron, everyMs: prev.everyMs };
+        const keep = <T>(change: T | null | undefined, kept: T | undefined) =>
+          change === null ? undefined : change !== undefined ? change : kept;
+        const merged: ConfigureScheduleArgs = {
+          env: args.env,
+          key: args.key,
+          taskId: prev.taskId,
+          queue: prev.queue,
+          ...recurrence,
+          timezone: keep(changes.timezone, prev.timezone),
+          active: changes.active,
+          payloadJson: payloadJson ?? prev.payloadJson,
+          id: prev.id,
+          externalId: keep(changes.externalId, prev.externalId),
+          tags: changes.tags ?? prev.tags,
+          concurrencyKey: keep(changes.concurrencyKey, prev.concurrencyKey),
+        };
+        this.#validateScheduleArgs(merged);
+        return await this.#configureScheduleStored(merged, merged.payloadJson, () => (committed = true));
+      } finally {
+        if (!committed && payloadJson !== changes.payloadJson) this.#dropSchedulePayload(payloadJson);
+      }
+    }
+
+    /** Everything `configureSchedule` checks before it stores anything. */
+    #validateScheduleArgs(args: ConfigureScheduleArgs): void {
+      // Whether or not the schedule is to be active: a paused schedule with a
+      // recurrence that cannot run would fail every later resume.
+      validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
+      if (args.id !== undefined) {
+        validateRunLabels(args.tags, args.concurrencyKey);
+        validateScheduleIds({ id: args.id, externalId: args.externalId }, `schedule "${args.key}"`);
       }
     }
 
