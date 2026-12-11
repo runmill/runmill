@@ -36,7 +36,7 @@ handles.
 
 Each tick receives `{ scheduledAt }`. The value is a `Date` for the intended
 tick time, which can be earlier than the actual start when the schedule wakes
-late.
+late. The same tick, and the one before it, are on [`ctx.schedule`](#the-tick-in-ctxschedule).
 
 ## Environment gating with `enabled`
 
@@ -105,39 +105,141 @@ alerts: {
 
 ## Dynamic schedules
 
-Static `schedule()` definitions cover recurrences you know at deploy time.
-For recurrences created at runtime, attach a schedule and payload to an
-existing task with the `schedules` API:
+`schedule()` covers recurrences you know at deploy time. For recurrences your
+users create, such as a report each user wants every Monday, create a
+schedule at runtime for an existing task with the `schedules` API. Each one
+stores a recurrence and a payload, and each tick enqueues a run of the task
+with that payload.
 
 ```ts
 import { schedules, task } from "runmill";
 
-export const tenantReport = task({
-  id: "tenant-report",
-  run: async (payload: { orgId: string }) => buildReport(payload.orgId),
+export const weeklyReport = task({
+  id: "weekly-report",
+  run: async (payload: { userId: string }, ctx) => {
+    // The tick this run is for, and the one before it that fired.
+    const since = ctx.schedule?.lastScheduledAt ?? new Date(0);
+    return buildReport(payload.userId, since, ctx.schedule!.scheduledAt);
+  },
 });
 
-// Create or update. externalId is unique within the environment.
-await schedules.create(tenantReport, {
-  externalId: `org:${orgId}`,
+// Create, or update the schedule with this id.
+await schedules.create(weeklyReport, {
+  id: `weekly:${userId}`,
+  externalId: userId, // the owner, for listing
   cron: "0 8 * * MON",
-  timezone: "Europe/Paris",
-  payload: { orgId }, // enqueued verbatim on every tick
+  timezone: user.timezone,
+  payload: { userId },
+  concurrencyKey: userId, // one lane per user
 });
 
-// Inspect:
-const s = await schedules.get(tenantReport, { externalId: `org:${orgId}` });
-// { externalId, taskId, active, cron?, everyMs?, timezone?, nextRunAt? } | undefined
+// This user's schedules, a page at a time.
+const { schedules: mine, cursor } = await schedules.list({ externalId: userId });
 
-// Delete the schedule.
-await schedules.delete(tenantReport, { externalId: `org:${orgId}` });
+// Stop it for a while, then start it again.
+await schedules.pause(weeklyReport, { id: `weekly:${userId}` });
+await schedules.resume(weeklyReport, { id: `weekly:${userId}` });
+
+await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 ```
 
-`externalId` is the schedule key. Creating the same id again updates its
-recurrence instead of adding another schedule. Keys are scoped by environment,
-so preview and production schedules do not collide. Pass exactly one of `cron`
-or `every`. A dynamic schedule enqueues the stored `payload` on each tick,
-rather than `{ scheduledAt }`.
+### Keys and owners
 
-All three calls read the ambient `withRunmill` context. Pass `{ env }` when
+`id` is the schedule's key. It is unique within its task and environment, not
+across tasks: the same `id` on two tasks names two schedules. Creating with an
+`id` that exists updates that schedule instead of adding another. `get`,
+`pause`, `resume` and `delete` take the task and `{ id }`.
+
+`externalId` is an optional owner label, such as a user or org id. It is not
+unique: many schedules can share one, and `list({ externalId })` returns them.
+Change it by creating again with the same `id` and a different `externalId`;
+create without it to clear it.
+
+Before this API had an owner label, `externalId` was the key. A call in the
+old shape (`create` without `id`, or `get` or `delete` given only
+`{ externalId }`) throws an error that names the rename rather than doing
+something different. Schedules created under the old name keep working under
+`id`: the key is the same string.
+
+### Create and update
+
+`create` replaces everything about the schedule with what the call passes:
+the recurrence, the payload, `externalId`, `tags` and `concurrencyKey`. The
+one exception is whether it is paused. Left unset, `active` keeps an existing
+schedule as it was, so updating a paused schedule does not resume it. Pass
+`active: true` or `active: false` to set it; `active: false` on a new
+schedule creates it paused. `create` returns the schedule as `get` would,
+with its payload.
+
+Pass exactly one of `cron` or `every`. `every` must be at least the
+instance's floor, one minute unless `createRunmill({ schedules: { minInterval } })`
+sets another; it cannot be set below one second. Cron expressions are
+minute-granular already. Schedules defined in code are not held to the floor.
+
+The payload is validated against the task's schema once, when the schedule is
+created, the way a trigger validates its payload. Each tick enqueues the
+stored payload as it is, rather than `{ scheduledAt }`.
+
+`tags` and `concurrencyKey` are applied to every run the schedule creates,
+with the same limits a trigger has. Pass the owner's id as `concurrencyKey`
+to give each owner a lane of its own on the task's queue, so one owner with
+many schedules due at once cannot hold up everyone else's. Runmill does not
+derive either from `externalId`.
+
+### Listing
+
+`schedules.list()` pages through dynamic schedules in task id order, then
+schedule id order. Pass the returned `cursor` to get the next page; it is
+absent on the last page. A row created after the cursor's position shows up
+on a later page, one created before it does not, and no row is returned
+twice.
+
+```ts
+await schedules.list({ externalId: userId });              // one owner, across tasks
+await schedules.list({ externalId: userId, task: weeklyReport }); // one owner, one task
+await schedules.list({ task: weeklyReport, limit: 200 });  // one task
+await schedules.list({ cursor });                          // everything, next page
+```
+
+Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `everyMs`,
+`timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not carry the
+payload; `get` returns it. `limit` defaults to 100 and is at most 500.
+
+Each owner has a directory of its own, so listing one owner's schedules reads
+one object however many schedules the environment has. Listing everything,
+or one task, reads a page from each of sixteen directory shards and merges
+them. A schedule writes to its directories when it is created, changed,
+paused, resumed or deleted, never on a tick, and `nextRunAt` is worked out
+when the list is read. A write that fails is retried on the schedule's own
+alarm until it lands, so a listing can trail a change by a moment, but does
+not lose it.
+
+### Pause and resume
+
+A paused schedule fires nothing, and the ticks it would have fired while
+paused are not reported as missed. `resume` starts it again from now: an
+interval schedule's next tick is one interval after the resume, and a cron
+schedule fires at its next match. Pausing a paused schedule, or resuming an
+active one, changes nothing. Both return the schedule, or `undefined` when
+there is no schedule with that `id`.
+
+## The tick in `ctx.schedule`
+
+A run that a schedule created, dynamic or defined in code, has
+`ctx.schedule`:
+
+| Field | |
+| --- | --- |
+| `id` | The dynamic schedule's `id`, or a code-defined schedule's id. |
+| `externalId` | The owner label, when the schedule has one. |
+| `scheduledAt` | The tick this run is for. |
+| `lastScheduledAt` | The tick before it that fired. `undefined` on the schedule's first run. |
+| `timezone` | The schedule's time zone, when it has one. |
+
+It is `undefined` on a run something else triggered. A replay of a scheduled
+run keeps the original values. For a task served by an app, the engine sends
+the tick with the pass; an app or engine from before `ctx.schedule` existed
+leaves it `undefined` rather than failing.
+
+All of these calls read the ambient `withRunmill` context. Pass `{ env }` when
 calling from outside it.
