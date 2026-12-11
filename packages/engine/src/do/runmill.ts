@@ -1376,8 +1376,15 @@ interface QueuePauseStubApi {
 interface ScheduleDeleteStubApi {
   forgetSchedule(): Promise<{ owners: string[] }>;
 }
+/** One page of the hub's schedule registry. */
+interface HubSchedulePage {
+  keys: string[];
+  next?: string;
+}
+/** Most keys one page of the hub's schedule registry returns. */
+const HUB_SCHEDULE_PAGE = 1_000;
 interface AlertScheduleListStubApi {
-  listSchedules(args: { env: string }): Promise<string[]>;
+  listSchedules(args: { env: string; after?: string; limit?: number }): Promise<HubSchedulePage>;
 }
 interface BulkDirectoryListStubApi {
   listBulk(args: { env: string; limit?: number }): Promise<Array<{ bulkId: BulkId }>>;
@@ -10147,19 +10154,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Every schedule key the watchdog knows about. Dynamic schedule keys are
-     * not derivable from a deployment's code, so this registry is the only
-     * enumeration of the schedules an environment created.
+     * The schedule keys the watchdog knows about, a page at a time in key
+     * order after `after`. Dynamic schedule keys are not derivable from a
+     * deployment's code, so this registry is one enumeration of the schedules
+     * an environment created. `next` is the `after` of the following page,
+     * absent on the last.
      */
-    async listSchedules(args: { env: string }): Promise<string[]> {
-      this.#ensure();
+    async listSchedules(args: { env: string; after?: string; limit?: number }): Promise<HubSchedulePage> {
       // A hub that never saw an alert or a schedule holds no registry.
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (this.#neverStored()) return { keys: [] };
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return { keys: [] };
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      return this.#sql
-        .exec(`SELECT key FROM schedule_registry ORDER BY key`)
+      const limit = Math.min(Math.max(1, Math.floor(args.limit ?? HUB_SCHEDULE_PAGE)), HUB_SCHEDULE_PAGE);
+      const keys = this.#sql
+        .exec(
+          `SELECT key FROM schedule_registry WHERE key > ? ORDER BY key LIMIT ?`,
+          args.after ?? "",
+          limit + 1
+        )
         .toArray()
         .map((row) => String((row as Record<string, unknown>).key));
+      const page = keys.slice(0, limit);
+      return keys.length > limit ? { keys: page, next: page[page.length - 1] } : { keys: page };
     }
 
     /** Stop watching a schedule that was deleted or deactivated. */
@@ -13411,20 +13428,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #destroySchedules(budget: DestroyBudget): Promise<boolean> {
       const env = this.#who().env;
-      if (metaGet(this.#sql, "destroy_schedules_listed") === undefined) {
+      // The hub's registry, a page per call. The position is written down
+      // after every page, as "1" once the last is in.
+      for (;;) {
+        const listed = metaGet(this.#sql, "destroy_schedules_listed");
+        if (listed === "1") break;
         if (!destroyBudgetLeft(budget)) return false;
         budget.calls -= 1;
-        let keys: string[] = [];
+        const after = listed === undefined ? undefined : listed.slice("after:".length);
+        let page: HubSchedulePage = { keys: [] };
         try {
-          keys = await retryDOCall(() =>
-            (this.#stubFor(alertDOName(env)) as AlertScheduleListStubApi).listSchedules({ env })
+          page = await retryDOCall(() =>
+            (this.#stubFor(alertDOName(env)) as AlertScheduleListStubApi).listSchedules({ env, after })
           );
         } catch (err) {
           // An environment whose alert hub never woke has no registry.
           if (!isUninitializedError(err)) throw err;
         }
-        for (const key of keys) this.#addDestroyTarget("schedule", key);
-        metaSet(this.#sql, "destroy_schedules_listed", "1");
+        for (const key of page.keys) this.#addDestroyTarget("schedule", key);
+        metaSet(this.#sql, "destroy_schedules_listed", page.next === undefined ? "1" : `after:${page.next}`);
       }
       if (!(await this.#listScheduleShards(budget))) return false;
       return this.#drainDestroyTargets("schedule", budget, async (key) => {

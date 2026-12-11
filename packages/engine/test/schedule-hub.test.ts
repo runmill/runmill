@@ -156,6 +156,35 @@ const create = (id: string, everyMs = parseDuration("1h")) =>
   });
 
 describe("the hub at 100,000 registered schedules", () => {
+  it("lists the registry a page at a time, each page reading its own rows", async () => {
+    await create("first");
+    await seedRegistry(REGISTRY, (i) => Date.now() + 30 * 86_400_000 + i);
+    await instrument(hubStub());
+    await take(hubStub());
+    const hub = hubStub() as unknown as {
+      listSchedules(args: { env: string; after?: string; limit?: number }): Promise<{ keys: string[]; next?: string }>;
+    };
+    const page = await hub.listSchedules({ env: testEnv, limit: 500 });
+    const cost = await take(hubStub());
+    expect(page.keys).toHaveLength(500);
+    expect(page.next).toBe(page.keys[499]);
+    expect(cost.read, cost.top).toBeLessThan(600);
+    const second = await hub.listSchedules({ env: testEnv, after: page.next, limit: 500 });
+    expect(second.keys[0]! > page.keys[499]!).toBe(true);
+    // All of it, page by page, once each.
+    let after: string | undefined;
+    let seen = 0;
+    let pages = 0;
+    do {
+      const p = await hub.listSchedules({ env: testEnv, after, limit: 1_000 });
+      seen += p.keys.length;
+      after = p.next;
+      pages++;
+    } while (after !== undefined);
+    expect(seen).toBe(REGISTRY + 1);
+    expect(pages).toBe(101);
+  }, 300_000);
+
   it("a registration reads a handful of rows, not the registry", async () => {
     // Give the hub its identity and tables with one real schedule.
     await create("first");
