@@ -81,7 +81,7 @@ afterEach(() => expectTouchedQueuesInStep());
 const ns = () => env.RUNMILL_CANCEL;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const payload = (v: unknown) => superjson.stringify(v);
-const queue = (name: string) => stub<QueueStub>(touchQueue(queueDOName(testEnv, name)));
+const queue = (name: string) => stub<QueueStub>(touchQueue(queueDOName(testEnv, name), ns()));
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30_000): Promise<T> {

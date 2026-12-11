@@ -1,5 +1,5 @@
 /**
- * The lane records of storage v29, recomputed from `queue_item` in plain
+ * The lane records of storage v30, recomputed from `queue_item` in plain
  * JavaScript, for tests that hold the triggers to them. Deliberately shares
  * nothing with the engine's own check (`repairLanes`) or the rung's backfill.
  */
@@ -58,8 +58,10 @@ export function expectLanesInStep(sql: SqlStorage, label = ""): void {
  * The same check on a queue shard by name, from outside it. A shard that never
  * stored anything has no records to check.
  */
-export async function expectQueueLanesInStep(name: string): Promise<void> {
-  const ns = (env as unknown as { RUNMILL: DurableObjectNamespace }).RUNMILL;
+export async function expectQueueLanesInStep(
+  name: string,
+  ns: DurableObjectNamespace = (env as unknown as { RUNMILL: DurableObjectNamespace }).RUNMILL
+): Promise<void> {
   const result = await runInDurableObject(ns.get(ns.idFromName(name)), async (_i, state) => {
     const sql = state.storage.sql;
     const has = sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`).toArray();
@@ -69,11 +71,14 @@ export async function expectQueueLanesInStep(name: string): Promise<void> {
   if (result) expect(result.stored, `lane records of ${name}`).toEqual(result.expected);
 }
 
-const touched = new Set<string>();
+const touched = new Map<string, DurableObjectNamespace | undefined>();
 
-/** Note a queue shard a test used, for `expectTouchedQueuesInStep`. */
-export function touchQueue(name: string): string {
-  touched.add(name);
+/**
+ * Note a queue shard a test used, for `expectTouchedQueuesInStep`, with the
+ * namespace it lives in when that is not `RUNMILL`.
+ */
+export function touchQueue(name: string, ns?: DurableObjectNamespace): string {
+  touched.set(name, ns);
   return name;
 }
 
@@ -85,5 +90,5 @@ export function touchQueue(name: string): string {
 export async function expectTouchedQueuesInStep(): Promise<void> {
   const names = [...touched];
   touched.clear();
-  for (const name of names) await expectQueueLanesInStep(name);
+  for (const [name, ns] of names) await expectQueueLanesInStep(name, ns);
 }
