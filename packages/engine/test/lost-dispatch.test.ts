@@ -238,6 +238,40 @@ describe("a rescue read that fails for some other reason", () => {
   });
 });
 
+describe("a run that cannot be read at all", () => {
+  it("is asked again on a backoff, not on every alarm", { timeout: 60_000 }, async () => {
+    // Every read of this run fails, so its dispatch stays unacknowledged and
+    // overdue. The queue's next wake for it was the overdue time itself,
+    // which is in the past, so the alarm came back a millisecond later and
+    // asked again, for as long as the run stayed unreadable.
+    setChaosInjector(testEnv, { seed: 5, rate: 1, methods: ["checkDispatch"], modes: ["before"] });
+    const holdsBefore = counters["hold-slot.runs"] ?? 0;
+    const { runId } = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "hold-slot",
+      payload: payload(null),
+    });
+    await waitFor(async () => counters["hold-slot.runs"] ?? 0, (n) => n > holdsBefore);
+    const reads = () => chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0;
+    await waitFor(async () => reads(), (n) => n > 0, RESCUE_MS * 3);
+    const from = reads();
+    await sleep(4 * RESCUE_MS);
+    // Three attempts per read; a backoff that starts at the rescue interval
+    // and doubles reads at most three times in four intervals.
+    expect(reads() - from).toBeLessThanOrEqual(9);
+
+    // Once the run answers again, the rescue read goes through and the run
+    // finishes normally.
+    setChaosInjector(testEnv, undefined);
+    slotHold.release?.();
+    await waitFor(
+      async () => (await runStub(runId).getState()).status,
+      (s) => s === "completed"
+    );
+  });
+});
+
 describe("a queue whose dispatches are landing", () => {
   it("does no rescue work at all", { timeout: 60_000 }, async () => {
     // Armed at rate zero: the wrapper is on every cross-object call and counts
