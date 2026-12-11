@@ -216,6 +216,12 @@ describe("alerting", () => {
       await new Promise((r) => setTimeout(r, 3_500));
       const failed = forEnv(envName).filter((x) => x.delivery.event.type === "run.failed");
       expect(failed.map((x) => x.delivery.kind)).toEqual(["alert"]);
+      // The re-dispatch did not run the duty list again beside the first
+      // drive: the hub was asked once and the queue was finished once. The
+      // hub's occurrence key used to be what hid the second ask.
+      const calls = chaosMethodCounts(envName);
+      expect(calls["alert.notifyAlert"]).toBe(1);
+      expect(calls["queue.finish"]).toBe(1);
     } finally {
       setChaosInjector(envName, undefined);
     }

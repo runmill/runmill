@@ -1584,8 +1584,26 @@ const ALERT_CONTROL_WINDOW_MS = 3_600_000;
  * steps.
  */
 const ALERT_SEEN_MS = 3_600_000;
-/** How often the hub clears expired occurrence keys, at most. */
-const ALERT_SEEN_SWEEP_MS = 60_000;
+/**
+ * Occurrence keys are `_rm_meta` rows: `alert_seen:<occurrence>` holds the
+ * record, and `alert_seen_at:<15-digit time>:<occurrence>` orders them by age
+ * so the hub's alarm expires them a bounded batch at a time.
+ */
+const ALERT_SEEN_PREFIX = "alert_seen:";
+const ALERT_SEEN_AT_PREFIX = "alert_seen_at:";
+/** The key after every `alert_seen_at:` key (';' follows ':'). */
+const ALERT_SEEN_AT_END = "alert_seen_at;";
+/** Keys the hub expires per alarm. Each is two row deletes. */
+const ALERT_SEEN_EXPIRE_BATCH = 500;
+
+/**
+ * An occurrence key's record: when it was first seen, and either `true` once
+ * every channel took it or the `<rule index>:<channel>` slots that have so far.
+ */
+interface OccurrenceRecord {
+  at: number;
+  done: true | string[];
+}
 /**
  * How long a token directory holds a completion that arrived before any run
  * waited on the token. Rows past this age count as absent.
@@ -2049,6 +2067,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * completion hands its result to them instead of starting a pass.
      */
     #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
+    /** The duty pass in flight on this run, see `#driveDuties`. */
+    #dutyPass?: Promise<boolean>;
+    /** A re-drive arrived while the pass was out: run one more after it. */
+    #dutyAgain = false;
+    /** Bumped by `#recordDuties`, so a pass in flight sees a fresh list. */
+    #dutyEpoch = 0;
+    /** Occurrence keys this hub instance is delivering, see `notifyAlert`. */
+    #alertsInFlight = new Map<string, Promise<void>>();
     /**
      * Executor socket messages applied one at a time. A frame that awaits a
      * cross-object call would otherwise let the next message overtake it.
@@ -2271,7 +2297,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // arm run first would push the single run alarm past the duty retry and
         // the duties would never drain. `#driveDuties` owns the alarm while it
         // still has work, and re-arming retention is the last duty on the list.
-        if (await this.#driveDuties()) return;
+        if (await this.#driveDuties("redrive")) return;
         if (await this.#maybePrune()) return;
         if (await this.#sessionWatchdog()) return;
         await this.#wake();
@@ -2339,7 +2365,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // An environment destroy is the same shape again: a walk that ticks on
       // its own alarm, so an advance that deleted one runs the tick it took.
       else if (role === "destroyer") await this.#destroyAlarm();
-      else if (pending !== null) await this.#wake(); // Runs due work or restores the alarm.
+      // Runs due work or restores the alarm. A duty pass already out has not
+      // armed its retry alarm yet, so the touch joins it and waits, see
+      // `#driveDuties`; a read of a settled run returns without waiting.
+      else if (pending !== null || this.#dutyPass) await this.#wake("wait");
     }
 
     /**
@@ -2504,7 +2533,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       });
       await this.#indexWrite();
       if (canceled) {
-        await this.#driveDuties();
+        await this.#driveDuties("wait");
         return this.getState();
       }
       // A repeat of this start that arrived while the index write was out
@@ -2570,7 +2599,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // own. The index write is the first duty, so it still runs before the
       // queue release, the parent notify, and retention, as it always did.
       await this.ctx.storage.deleteAlarm();
-      await this.#driveDuties();
+      await this.#driveDuties("wait");
       return { canceled: true, pending: false, taskId: run.taskId, status: "canceled" };
     }
 
@@ -3483,14 +3512,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * A queued run must acquire a new slot before it resumes. If no slot is
      * available, the queue marks it pending and resumes it during dispatch.
      */
-    async #wake(): Promise<void> {
+    async #wake(duties: "wait" | "redrive" = "redrive"): Promise<void> {
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) {
         // A terminal run needs its retention alarm, and it is another chance
         // for a duty list whose alarm was lost. `advanceClock` deletes pending
         // alarms before waking the object, so both are restored here.
         if (run) {
-          if (await this.#driveDuties()) return;
+          if (await this.#driveDuties(duties)) return;
           await this.#armPruneAlarm();
         }
         return;
@@ -4164,6 +4193,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Commit a fresh duty list. Only ever called inside the status flip. */
     #recordDuties(duties: readonly RunDuty[]): void {
       metaSet(this.#sql, "duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
+      // A pass in flight read the list before this one: it stops writing its
+      // progress over it, and the next pass picks this list up.
+      this.#dutyEpoch++;
     }
 
     /**
@@ -4187,9 +4219,56 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * afterwards, which also means this method has taken ownership of the run's
      * alarm and the caller must not arm a later one over it.
      *
+     * Single-flight: a caller that arrives while a pass is out never runs the
+     * duties a second time alongside it (two passes each sent the alert, the
+     * queue finish, and the parent notify). It asks for one more pass after
+     * the one in flight instead. The run's own settle paths, which record the
+     * list and then drive it, and a test's clock advance (`"wait"`) then wait
+     * for the passes and get their answer. A re-drive (`"redrive"`: a read, a
+     * wake, a re-dispatch, the alarm) returns at once, true while anything is
+     * owed, which tells it the duties own the alarm: the pass arms its own
+     * retry, and its last duty arms retention.
+     *
+     * A re-drive must not wait, because it can be the far end of one of the
+     * pass's own calls. A parent's `cancel-batches` duty cancels its children,
+     * each child's cancel waits for the child's own duties, and the child's
+     * `notify` reaches the parent, which re-drives: had that waited for the
+     * parent's pass, neither would ever return.
+     *
+     * A duty list recorded while the pass is out is not dropped: the pass
+     * stops writing over it and runs once more over the new list.
+     *
      * Safe to call on any run: a run that has not settled owes nothing here.
      */
-    async #driveDuties(): Promise<boolean> {
+    #driveDuties(caller: "wait" | "redrive"): Promise<boolean> {
+      if (this.#dutyPass) {
+        // What the pass in flight will answer, short of the duties it lands:
+        // a run that has not settled, or owes nothing, leaves the alarm free.
+        const run = this.#loadRun();
+        const owes = !!run && isTerminalStatus(run.status) && this.#loadDuties().p.length > 0;
+        if (owes) this.#dutyAgain = true;
+        return caller === "wait" ? this.#dutyPass : Promise.resolve(owes);
+      }
+      const pass = (async () => {
+        // Yield once, so the field below is set before the body can finish.
+        await undefined;
+        try {
+          for (;;) {
+            const epoch = this.#dutyEpoch;
+            this.#dutyAgain = false;
+            const owes = await this.#dutyPassOnce(epoch);
+            if (this.#dutyEpoch === epoch && !(owes && this.#dutyAgain)) return owes;
+          }
+        } finally {
+          this.#dutyPass = undefined;
+        }
+      })();
+      this.#dutyPass = pass;
+      return pass;
+    }
+
+    /** One pass over the duty list, see `#driveDuties`. */
+    async #dutyPassOnce(epoch: number): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
       const record = this.#loadDuties();
@@ -4207,6 +4286,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] terminal duty "${duty}" for ${run.id} failed`, err);
         }
         if (!done) remaining.push(duty);
+        // A fresh list was recorded while this duty was out: it is the one
+        // that counts now, and the caller runs another pass over it.
+        if (this.#dutyEpoch !== epoch) return true;
         // Persist after each duty rather than after the list, so an object
         // reset mid-drain keeps the progress it made. What is owed is whatever
         // failed so far plus whatever has not been tried yet.
@@ -4295,7 +4377,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // one key read. A run that never settled costs the same.
       const raw = metaGet(this.#sql, "duties");
       if (raw !== undefined && (JSON.parse(raw) as DutyRecord).p.length === 0) return;
-      await this.#driveDuties();
+      await this.#driveDuties("redrive");
     }
 
     /**
@@ -4538,7 +4620,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #settleFailed(run: RunRow, error: SerializedError, runAttempts: number): Promise<void> {
       this.#update({ status: "failed", error, runAttempts, duties: DUTIES_FAILED });
-      await this.#driveDuties();
+      await this.#driveDuties("wait");
     }
 
     /**
@@ -4556,7 +4638,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // the duty list generalizes it to every hop the terminal path makes,
         // and a run that settled before the list existed is seeded with the
         // finish and the retention arm that this branch used to do by hand.
-        if (await this.#driveDuties()) return false;
+        if (await this.#driveDuties("redrive")) return false;
         // Contacting older terminal runs also starts their retention period.
         await this.#armPruneAlarm();
         return false;
@@ -5180,7 +5262,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // are a duty list, not a chain. This is the ordinary success path of
           // every `triggerAndWait`, so a fault on the finish used to skip the
           // notify and leave the parent waiting forever.
-          await this.#driveDuties();
+          await this.#driveDuties("wait");
           return false;
         }
         case "failed":
@@ -9442,43 +9524,116 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      const seen = this.#takeOccurrence(args.event);
-      if (seen === false) return;
+      const occurrence = alertOccurrenceKey(args.event);
+      if (occurrence === undefined) return this.#routeAlert(args.env, args.event);
+      // A copy that arrives while this instance is still delivering the same
+      // occurrence waits for that delivery instead of starting another.
+      const inFlight = this.#alertsInFlight.get(occurrence);
+      if (inFlight) return inFlight;
+      const seen = this.#occurrenceRecord(occurrence);
+      if (seen?.done === true) return;
+      const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen);
+      this.#alertsInFlight.set(occurrence, delivery);
       try {
-        await this.#routeAlert(args.env, args.event);
-      } catch (err) {
-        // Not taken after all, so the sender's retry is not a repeat.
-        if (seen !== undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, seen);
-        throw err;
+        await delivery;
+      } finally {
+        if (this.#alertsInFlight.get(occurrence) === delivery) {
+          this.#alertsInFlight.delete(occurrence);
+        }
       }
     }
 
     /**
-     * Record an event's occurrence key before routing it. Returns false for a
-     * repeat, which the hub drops, the stored key for a first occurrence, and
-     * undefined for an event that carries no key.
+     * Deliver an event that carries an occurrence key, and record the key as
+     * delivered only once every channel has taken it (sent, or queued in the
+     * outbox, which retries on its own). Recording it any earlier turned a hub
+     * reset during the send into a lost alert: the sender's retry found the key
+     * and was dropped as a repeat. So the worst case is now a second alert,
+     * never none.
      *
-     * The keys are `_rm_meta` rows, one per occurrence, kept for
-     * `ALERT_SEEN_MS` and cleared at most once per `ALERT_SEEN_SWEEP_MS`.
+     * Each channel that takes it is noted on the key as it goes, so a retry
+     * after a reset sends only to the channels that had not. What can repeat
+     * is the one send that was out when the hub reset, and, for a throttled
+     * rule whose window the first attempt opened, the retry is counted into
+     * that window's digest rather than sent on its own.
      */
-    #takeOccurrence(event: AlertEvent): string | false | undefined {
-      const occurrence = alertOccurrenceKey(event);
-      if (occurrence === undefined) return undefined;
-      const now = this.#now();
-      const swept = Number(metaGet(this.#sql, "alert_seen_sweep") ?? 0);
-      if (now - swept >= ALERT_SEEN_SWEEP_MS) {
-        // A range over the key prefix: ';' is the character after ':'.
-        this.#sql.exec(
-          `DELETE FROM _rm_meta WHERE key >= 'alert_seen:' AND key < 'alert_seen;'
-             AND CAST(value AS INTEGER) <= ?`,
-          now - ALERT_SEEN_MS
-        );
-        metaSet(this.#sql, "alert_seen_sweep", String(now));
+    async #deliverOccurrence(
+      envName: string,
+      event: AlertEvent,
+      occurrence: string,
+      seen: OccurrenceRecord | undefined
+    ): Promise<void> {
+      const at = seen?.at ?? this.#now();
+      const done = new Set(seen && seen.done !== true ? seen.done : []);
+      let stored = seen !== undefined;
+      const record = (value: OccurrenceRecord) => {
+        metaSet(this.#sql, `${ALERT_SEEN_PREFIX}${occurrence}`, JSON.stringify(value));
+        if (stored) return;
+        stored = true;
+        // The expiry order: the hub's alarm walks this range oldest first.
+        metaSet(this.#sql, `${ALERT_SEEN_AT_PREFIX}${String(at).padStart(15, "0")}:${occurrence}`, "");
+      };
+      await this.#routeAlert(envName, event, {
+        done,
+        took: (slot) => {
+          done.add(slot);
+          record({ at, done: [...done] });
+        },
+      });
+      record({ at, done: true });
+      if ((await this.ctx.storage.getAlarm()) === null) await this.#armAlertAlarm();
+    }
+
+    /** The stored record of an occurrence key, or undefined for a new one. */
+    #occurrenceRecord(occurrence: string): OccurrenceRecord | undefined {
+      const raw = metaGet(this.#sql, `${ALERT_SEEN_PREFIX}${occurrence}`);
+      if (raw === undefined) return undefined;
+      // A bare number is a key an earlier engine stored before delivering.
+      if (/^\d+$/.test(raw)) return { at: Number(raw), done: true };
+      return JSON.parse(raw) as OccurrenceRecord;
+    }
+
+    /**
+     * Forget occurrence keys older than `ALERT_SEEN_MS`, oldest first and a
+     * bounded batch per call, from the hub's alarm. Returns true when the batch
+     * was full, so the alarm comes straight back for the rest.
+     */
+    #expireOccurrences(): boolean {
+      const cutoff = `${ALERT_SEEN_AT_PREFIX}${String(this.#now() - ALERT_SEEN_MS + 1).padStart(15, "0")}`;
+      const rows = this.#sql
+        .exec(
+          `SELECT key FROM _rm_meta WHERE key >= ? AND key < ? ORDER BY key LIMIT ?`,
+          ALERT_SEEN_AT_PREFIX,
+          cutoff,
+          ALERT_SEEN_EXPIRE_BATCH
+        )
+        .toArray();
+      if (rows.length === 0) return false;
+      for (const row of rows) {
+        // `alert_seen_at:<15-digit time>:<occurrence>`
+        const occurrence = String(row.key).slice(ALERT_SEEN_AT_PREFIX.length + 16);
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, `${ALERT_SEEN_PREFIX}${occurrence}`);
       }
-      const key = `alert_seen:${occurrence}`;
-      if (metaGet(this.#sql, key) !== undefined) return false;
-      metaSet(this.#sql, key, String(now));
-      return key;
+      this.#sql.exec(
+        `DELETE FROM _rm_meta WHERE key >= ? AND key <= ?`,
+        ALERT_SEEN_AT_PREFIX,
+        String(rows[rows.length - 1]!.key)
+      );
+      return rows.length === ALERT_SEEN_EXPIRE_BATCH;
+    }
+
+    /** When the oldest stored occurrence key expires, if any is stored. */
+    #nextOccurrenceExpiry(): number | undefined {
+      const row = this.#sql
+        .exec(
+          `SELECT key FROM _rm_meta WHERE key >= ? AND key < ? ORDER BY key LIMIT 1`,
+          ALERT_SEEN_AT_PREFIX,
+          ALERT_SEEN_AT_END
+        )
+        .toArray()[0];
+      if (!row) return undefined;
+      const at = Number(String(row.key).slice(ALERT_SEEN_AT_PREFIX.length, ALERT_SEEN_AT_PREFIX.length + 15));
+      return at + ALERT_SEEN_MS;
     }
 
     /**
@@ -9486,11 +9641,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * stored before delivery is awaited so concurrent notifications cannot
      * both send the first alert of a window.
      */
-    async #routeAlert(envName: string, event: AlertEvent): Promise<void> {
+    async #routeAlert(
+      envName: string,
+      event: AlertEvent,
+      progress?: { done: ReadonlySet<string>; took: (slot: string) => void }
+    ): Promise<void> {
       const now = this.#now();
       for (let i = 0; i < alertRules.length; i++) {
         const rule = alertRules[i]!;
         if (rule.on !== event.type) continue;
+        // Channels an earlier attempt at this occurrence already reached.
+        const channels = progress
+          ? rule.channels.filter((name) => !progress.done.has(`${i}:${name}`))
+          : rule.channels;
+        if (channels.length === 0 && rule.channels.length > 0) continue;
         if (event.type === "queue.depth") {
           if (rule.queue !== undefined && rule.queue !== event.queue) continue;
           // The event names the shard threshold it crossed. Matching it exactly
@@ -9521,7 +9685,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           await this.#armAlertAlarm();
         }
-        await this.#deliver(rule.channels, { kind: "alert", env: envName, event });
+        await this.#deliver(
+          channels,
+          { kind: "alert", env: envName, event },
+          progress ? (name) => progress.took(`${i}:${name}`) : undefined
+        );
       }
     }
 
@@ -9588,7 +9756,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #deliver(
       channels: string[],
-      delivery: AlertDelivery
+      delivery: AlertDelivery,
+      took?: (channel: string) => void
     ): Promise<Array<{ channel: string; ok: boolean; error?: string }>> {
       const results: Array<{ channel: string; ok: boolean; error?: string }> = [];
       for (const name of channels) {
@@ -9605,6 +9774,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           await this.#armAlertAlarm();
         }
+        took?.(name);
         results.push({ channel: name, ok: error === undefined, error });
       }
       return results;
@@ -9704,6 +9874,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * of those comes first.
      */
     async #alertAlarm(): Promise<void> {
+      if (this.#expireOccurrences()) {
+        // A full batch: come straight back for the rest, after the other work.
+        await this.#flushDigests();
+        await this.#drainOutbox();
+        await this.#sweepSchedules();
+        await this.ctx.storage.setAlarm(Date.now() + 1);
+        return;
+      }
       await this.#flushDigests();
       await this.#drainOutbox();
       await this.#sweepSchedules();
@@ -9720,6 +9898,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         first(`SELECT MIN(digest_at) AS n FROM alert_group`),
         first(`SELECT MIN(due_at) AS n FROM alert_outbox`),
         this.#nextSweepAt(),
+        this.#nextOccurrenceExpiry(),
       ].filter((value): value is number => value !== undefined);
       if (at.length === 0) return;
       await this.ctx.storage.setAlarm(

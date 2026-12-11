@@ -1077,6 +1077,31 @@ const capture = (name: string): AlertChannel => ({
 /** Failures the `flaky` alert channel raises before it starts capturing. */
 export const flakyAlertFailures = { remaining: 0 };
 
+/**
+ * Two channels that do nothing unless a test arms them for its environment.
+ * An armed channel records what it sent, and `hold` makes the next send on it
+ * wait for a promise (the test resets the hub while the send is out).
+ */
+export const alertGate: {
+  env?: string;
+  sent: Array<{ channel: string; delivery: AlertDelivery }>;
+  hold?: { channel: string; until: Promise<void>; entered: () => void };
+} = { sent: [] };
+const gate = (name: string): AlertChannel => ({
+  type: "gate",
+  send: async (delivery) => {
+    if (delivery.env !== alertGate.env) return;
+    const hold = alertGate.hold;
+    if (hold && hold.channel === name) {
+      alertGate.hold = undefined;
+      hold.entered();
+      await hold.until;
+      throw new Error("the send never went out");
+    }
+    alertGate.sent.push({ channel: name, delivery });
+  },
+});
+
 export const TestRunmillAlert = defineRunmill(registry, {
   binding: "RUNMILL_ALERT",
   leaseTimeoutMs: 1_000,
@@ -1104,6 +1129,8 @@ export const TestRunmillAlert = defineRunmill(registry, {
           alertDeliveries.push({ channel: "flaky", delivery });
         },
       },
+      gate1: gate("gate1"),
+      gate2: gate("gate2"),
     },
     rules: [
       { on: "run.failed", channels: ["ops"], throttle: "400ms" },
@@ -1116,6 +1143,8 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "queue.depth", channels: ["ops"], queue: "deepq", threshold: 3_000 },
       { on: "run.drifted", channels: ["ops"], throttle: "400ms" },
       { on: "task.missing", channels: ["ops"], throttle: "400ms" },
+      // Unthrottled, for the hub's occurrence keys. Silent unless armed.
+      { on: "run.failed", channels: ["gate1", "gate2"] },
     ],
   },
 });

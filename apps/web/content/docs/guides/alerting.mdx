@@ -35,9 +35,14 @@ Five event types exist:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
-  emit this event. It fires once per run: the alert hub drops a repeat for the
-  same run that arrives within an hour, which is what a retried or overlapping
-  report from the run looks like.
+  emit this event. Each channel gets it at least once per run, and almost
+  always exactly once: the alert hub remembers each run it delivered for an
+  hour and drops a repeat report from that run. A run's report is only
+  remembered once every channel has taken it (or queued it for retry), so a
+  hub restart mid-send means the run's retry is delivered rather than lost.
+  The cost is that the one channel whose send was in flight at the restart can
+  receive the alert twice; channels that had already taken it do not. On a
+  throttled rule, that retry is counted into the window's digest instead.
 - **`schedule.missed`.** Reports schedule ticks that Runmill dropped from an
   overdue backlog, and schedules the watchdog found overdue. This event does
   not require a run to exist.
