@@ -2,7 +2,9 @@
 // lowercase type prefix, an underscore, and a UUIDv7 in Crockford base32. The
 // prefix makes an id self-describing wherever it appears (logs, URLs, support
 // requests), and the UUIDv7 suffix sorts ids of the same type by creation
-// time at millisecond granularity. Implemented here rather than via the
+// time at millisecond granularity. The derived ids below
+// (a run's batches and `triggerAndWait` children) keep the shape and give up
+// that ordering; see `deriveBatchId`. Implemented here rather than via the
 // typeid-js package because its transitive ESM imports do not resolve under
 // vitest-pool-workers, which runmill/test users depend on.
 
