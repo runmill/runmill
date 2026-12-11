@@ -59,8 +59,12 @@ export function backoffDelay(retry: ResolvedRetry, attempt: number): number {
   return Math.min(retry.minDelayMs * 2 ** (attempt - 1), retry.maxDelayMs);
 }
 
-/** Where a step body's argument carries its trigger scope (see `stepRecordTrigger`). */
-const STEP_TRIGGER = Symbol("runmill.stepRecordTrigger");
+/**
+ * Where a step body's argument carries its trigger scope (see
+ * `stepRecordTrigger`). A registered symbol, so an app that ends up with two
+ * copies of this module still finds it.
+ */
+const STEP_TRIGGER = Symbol.for("runmill.stepRecordTrigger");
 
 /**
  * The `recordTrigger` of the step attempt whose body received `step`, which
