@@ -21,7 +21,7 @@ export {
   type AlertRule,
   type AlertsConfig,
 } from "./alerts";
-export { parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
+export { formatDuration, parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
 export {
   newRunId,
   newWaitpointId,

@@ -197,6 +197,8 @@ export interface ClientSchedule {
   /** Owner label of a dynamic schedule. */
   externalId?: string;
   cron?: string;
+  /** The interval as a duration string, such as `"1h"`, that `create` takes back. */
+  every?: string;
   everyMs?: number;
   timezone?: string;
   active: boolean;
@@ -214,8 +216,8 @@ export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
   payload: P;
   tags: string[];
   concurrencyKey?: string;
-  /** The last tick that fired. */
-  lastRunAt?: number;
+  /** When the last tick that fired was scheduled for. */
+  lastScheduledAt?: number;
 }
 
 export interface ClientSchedulesListOptions {

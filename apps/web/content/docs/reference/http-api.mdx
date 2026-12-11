@@ -1840,7 +1840,7 @@ Response `200`:
   "schedules": [
     {
       "kind": "dynamic", "id": "digest-user_42", "key": "send-digest::digest-user_42",
-      "taskId": "send-digest", "externalId": "user_42", "everyMs": 86400000,
+      "taskId": "send-digest", "externalId": "user_42", "every": "1d", "everyMs": 86400000,
       "active": true, "nextTick": 1756263600000, "nextRunAt": 1756263600000,
       "createdAt": 1756177200000, "updatedAt": 1756177200000
     }
@@ -1859,6 +1859,7 @@ Response `200`:
 | `taskId` | string | Task id |
 | `externalId` | string? | Owner label, dynamic only |
 | `cron` | string? | Cron expression, when cron-based |
+| `every` | string? | Interval as a duration string, such as `"1d"`, that `PUT` takes back, when interval-based |
 | `everyMs` | number? | Interval in ms, when interval-based |
 | `timezone` | string? | Timezone for cron evaluation |
 | `active` | boolean | Whether the schedule fires. A code-defined schedule this environment has not reconciled reports `false` with no `nextTick`. A paused dynamic schedule reports `false` |
@@ -1893,7 +1894,7 @@ with `nextTick` the time the schedule's alarm is set for, plus:
 | `payloadSuperjson` | string | The same payload in SuperJSON, which keeps dates, maps and sets |
 | `tags` | string[] | Tags on every run the schedule creates |
 | `concurrencyKey` | string? | Concurrency key on every run the schedule creates |
-| `lastRunAt` | number? | Epoch ms of the last tick that fired |
+| `lastScheduledAt` | number? | Epoch ms the last tick that fired was scheduled for (its run's `ctx.schedule.scheduledAt`) |
 
 An unknown schedule answers `404`.
 

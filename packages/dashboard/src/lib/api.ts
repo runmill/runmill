@@ -317,7 +317,7 @@ export interface DynamicScheduleDetail extends ScheduleInfo {
   tags: string[];
   concurrencyKey?: string;
   /** The last tick that fired. Absent until one has. */
-  lastRunAt?: number;
+  lastScheduledAt?: number;
 }
 
 /** One page of `GET /api/schedules`. */

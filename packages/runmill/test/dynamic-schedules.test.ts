@@ -308,6 +308,10 @@ describe("pause and resume", () => {
     const [run] = await until(() => seenFor(`${name}-p`), (s) => s.length === 1, "the tick after resume");
     expect(run!.schedule?.scheduledAt.getTime()).toBe(resumed!.nextRunAt!.getTime());
     expect(await schedules.pause(schedEcho, { id: "missing", env: vars })).toBeUndefined();
+    // The detail names the tick by when it was scheduled for.
+    const after = await schedules.get(schedEcho, { id: "p", env: vars });
+    expect(after!.lastScheduledAt!.getTime()).toBe(run!.schedule!.scheduledAt.getTime());
+    expect(after).not.toHaveProperty("lastRunAt");
   });
 
   it("creates a schedule paused when active is false", async () => {
@@ -491,6 +495,31 @@ describe("the interval floor", () => {
     expect(() => createRunmill({ tasks: [], schedules: { minInterval: "soon" as never } })).toThrow(
       /minInterval/
     );
+  });
+});
+
+describe("every, as a caller passes it back", () => {
+  it.each([
+    ["1h", "1h", 3_600_000],
+    ["90 seconds", "90s", 90_000],
+    [5_400_000, "90m", 5_400_000],
+    ["2 days", "2d", 172_800_000],
+    [61_500, "61500ms", 61_500],
+  ] as const)("%s reads back as %s", async (input, every, everyMs) => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "e", every: input, payload: { userId: "e" }, env: vars });
+    expect([created.every, created.everyMs]).toEqual([every, everyMs]);
+    const [row] = (await schedules.list({ env: vars })).schedules;
+    expect(row!.every).toBe(every);
+    // Passed back in, it is the same schedule: the next tick does not move.
+    const again = await schedules.create(schedEcho, { id: "e", every: created.every, payload: { userId: "e" }, env: vars });
+    expect(again.nextRunAt!.getTime()).toBe(created.nextRunAt!.getTime());
+  });
+
+  it("a cron schedule has none", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "c", cron: "0 9 * * *", payload: { userId: "c" }, env: vars });
+    expect(created.every).toBeUndefined();
   });
 });
 
@@ -690,7 +719,7 @@ describe("HTTP routes and the client", () => {
       tags: ["http"],
       concurrencyKey: "http-owner",
     });
-    expect(created).toMatchObject({ kind: "dynamic", id, taskId: "sched-echo", active: true, everyMs: 7_200_000 });
+    expect(created).toMatchObject({ kind: "dynamic", id, taskId: "sched-echo", active: true, every: "2h", everyMs: 7_200_000 });
     expect(created.payload).toEqual({ userId: id, at });
     expect((created.payload as { at: Date }).at).toBeInstanceOf(Date);
 

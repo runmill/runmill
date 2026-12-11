@@ -216,7 +216,7 @@ interface LastRunInfo {
 async function lastRunOf(s: ScheduleInfo): Promise<LastRunInfo | undefined> {
   if (s.kind === "dynamic") {
     const detail = await api.schedules.get(s.taskId ?? "", s.id).catch(() => undefined);
-    return detail === undefined ? undefined : { at: detail.lastRunAt };
+    return detail === undefined ? undefined : { at: detail.lastScheduledAt };
   }
   const runs = await api.runs
     .list({ scheduleKey: s.key, since: LAST_RUN_WINDOW, limit: 1 })
@@ -881,7 +881,7 @@ function ScheduleSheet({
               />
             </Field>
             <Field label="Last run">
-              <Time at={detail.lastRunAt} empty="has not fired yet" />
+              <Time at={detail.lastScheduledAt} empty="has not fired yet" />
             </Field>
             <Field label="Concurrency key">
               {detail.concurrencyKey === undefined ? (

@@ -15,6 +15,7 @@ import {
   SCHEDULE_DIR_SHARDS,
   SCHEDULE_LIST_LIMIT_MAX,
   compareScheduleCursor,
+  formatDuration,
   parseDuration,
   retryDOCall,
   scheduleDOName,
@@ -81,6 +82,9 @@ export interface DynamicSchedule {
   externalId?: string;
   active: boolean;
   cron?: string;
+  /** The interval as a duration string `create` and `update` take back, such as `"1h"`. */
+  every?: string;
+  /** The interval in milliseconds. */
   everyMs?: number;
   timezone?: string;
   /** Next tick. Undefined while paused. */
@@ -95,8 +99,12 @@ export interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
   payload: P;
   tags: string[];
   concurrencyKey?: string;
-  /** The last tick that fired. Undefined until one has. */
-  lastRunAt?: Date;
+  /**
+   * The time of the last tick that fired: when it was scheduled for, which
+   * is what `ctx.schedule.scheduledAt` was in its run, not when the run
+   * started. Undefined until one has.
+   */
+  lastScheduledAt?: Date;
 }
 
 export interface SchedulesListOptions {
@@ -203,7 +211,7 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
     payload: (state.payloadJson === undefined ? undefined : superjson.parse(state.payloadJson)) as P,
     tags: state.tags ?? [],
     concurrencyKey: state.concurrencyKey,
-    lastRunAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
+    lastScheduledAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
   };
 }
 
@@ -215,6 +223,7 @@ function toRow(row: Omit<ScheduleDirRow, "anchor">, nextRunAt: number | undefine
     externalId: row.externalId,
     active: row.active,
     cron: row.cron,
+    every: row.everyMs === undefined ? undefined : formatDuration(row.everyMs),
     everyMs: row.everyMs,
     timezone: row.timezone,
     nextRunAt: nextRunAt === undefined ? undefined : new Date(nextRunAt),

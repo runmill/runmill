@@ -11,6 +11,7 @@ import {
   poolDOName,
   isBatchId,
   isBulkId,
+  formatDuration,
   isFormatRefusal,
   isPayloadTooLarge,
   isMetricsRange,
@@ -248,6 +249,7 @@ async function codeScheduleRow(
       handle.scheduleDef.every !== undefined ? parseDuration(handle.scheduleDef.every) : undefined,
     timezone: handle.scheduleDef.timezone,
   };
+  const every = (ms: number | undefined) => (ms === undefined ? undefined : formatDuration(ms));
   try {
     const stub = ns.get(ns.idFromName(scheduleDOName(envName, handle.id))) as unknown as {
       scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
@@ -258,6 +260,7 @@ async function codeScheduleRow(
       active: state.active,
       nextTick: state.nextTick,
       nextRunAt: state.nextTick,
+      every: every(state.everyMs ?? base.everyMs),
       everyMs: state.everyMs ?? base.everyMs,
     };
   } catch (err) {
@@ -266,7 +269,7 @@ async function codeScheduleRow(
     // looks merely empty.
     if (isFormatRefusal(err)) throw err;
     // A schedule is inactive until this environment reconciles it.
-    return { ...base, active: false };
+    return { ...base, every: every(base.everyMs), active: false };
   }
 }
 
@@ -282,6 +285,7 @@ function dynamicScheduleRow(row: DynamicSchedule): Record<string, unknown> {
     taskId: row.taskId,
     externalId: row.externalId,
     cron: row.cron,
+    every: row.every,
     everyMs: row.everyMs,
     timezone: row.timezone,
     active: row.active,
@@ -300,7 +304,7 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
     payloadSuperjson: superjson.stringify(schedule.payload),
     tags: schedule.tags,
     concurrencyKey: schedule.concurrencyKey,
-    lastRunAt: schedule.lastRunAt?.getTime(),
+    lastScheduledAt: schedule.lastScheduledAt?.getTime(),
   };
 }
 

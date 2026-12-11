@@ -261,9 +261,10 @@ await schedules.list({ task: weeklyReport, limit: 200 });  // one task
 await schedules.list({ cursor });                          // everything, next page
 ```
 
-Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `everyMs`,
-`timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not carry the
-payload; `get` returns it. `limit` defaults to 100 and is at most 500.
+Rows carry `id`, `taskId`, `externalId`, `active`, `cron` or `every` (with
+`everyMs`), `timezone`, `nextRunAt`, `createdAt` and `updatedAt`. They do not
+carry the payload; `get` returns it, with `lastScheduledAt`, the time the last
+tick that fired was scheduled for. `limit` defaults to 100 and is at most 500.
 
 Each owner has a directory of its own, so listing one owner's schedules reads
 one object however many schedules the environment has. Listing everything,
