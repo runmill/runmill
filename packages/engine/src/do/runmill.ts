@@ -8364,33 +8364,41 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // An empty shard is a valid read, so adopt the identity here too.
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexMetrics");
-      const buckets = this.#sql
+      // The series and the per-task totals come from one pass over the rows
+      // in the window, counted here rather than with GROUP BY. SQLite groups
+      // through a temporary B-tree, and every row it puts there is read again
+      // and billed as a read, so a grouped query costs two reads per row and
+      // the two it took (series, then tasks) cost four. The range itself is
+      // one read per row through the `updated_at` index, and the groups are
+      // few (series buckets × statuses × tasks), so counting them here costs
+      // little.
+      const width = Math.max(1, args.bucketMs);
+      // Series bucket, then status, to a count.
+      const byBucket = new Map<number, Map<RunStatus, number>>();
+      const byTask = new Map<string, number>();
+      for (const row of this.#sql
         .exec(
-          `SELECT CAST((updated_at - ?) / ? AS INTEGER) AS b, status, COUNT(*) AS n
-           FROM index_run WHERE updated_at >= ? AND updated_at <= ?
-           GROUP BY b, status`,
-          args.since,
-          Math.max(1, args.bucketMs),
+          `SELECT updated_at, status, task_id FROM index_run
+           WHERE updated_at >= ? AND updated_at <= ?`,
           args.since,
           args.until
         )
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return { bucket: Number(r.b), status: r.status as RunStatus, count: Number(r.n) };
-        });
-      const tasks = this.#sql
-        .exec(
-          `SELECT task_id, COUNT(*) AS n FROM index_run
-           WHERE updated_at >= ? AND updated_at <= ? GROUP BY task_id`,
-          args.since,
-          args.until
-        )
-        .toArray()
-        .map((raw) => {
-          const r = raw as Record<string, unknown>;
-          return { taskId: String(r.task_id), runs: Number(r.n) };
-        });
+        .raw()) {
+        // The same bucket SQLite's CAST(... AS INTEGER) gave: truncation, and
+        // never negative since every row is at or after `since`.
+        const bucket = Math.trunc((Number(row[0]) - args.since) / width);
+        const status = row[1] as RunStatus;
+        let statuses = byBucket.get(bucket);
+        if (statuses === undefined) byBucket.set(bucket, (statuses = new Map()));
+        statuses.set(status, (statuses.get(status) ?? 0) + 1);
+        const taskId = row[2] as string;
+        byTask.set(taskId, (byTask.get(taskId) ?? 0) + 1);
+      }
+      const buckets: IndexMetricsSlice["buckets"] = [];
+      for (const [bucket, statuses] of byBucket) {
+        for (const [status, count] of statuses) buckets.push({ bucket, status, count });
+      }
+      const tasks = [...byTask].map(([taskId, runs]) => ({ taskId, runs }));
 
       // Newest finished rows first, so the sample is a recency slice when the
       // shard holds more finished runs than the caps allow.

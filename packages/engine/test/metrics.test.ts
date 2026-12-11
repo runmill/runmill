@@ -3,7 +3,7 @@
  * in the Worker: status counts per bucket are exact, per-task percentiles come
  * from a capped sample, and queue shards keep their own bounded depth buffer.
  */
-import { env } from "cloudflare:test";
+import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
@@ -33,6 +33,10 @@ declare module "cloudflare:test" {
 
 interface IndexStub {
   upsertIndexRun(args: { env: string; key: string; row: IndexRow }): Promise<void>;
+  indexMetrics(args: { env: string; key: string; since: number; until: number; bucketMs: number }): Promise<{
+    buckets: Array<{ bucket: number; status: RunStatus; count: number }>;
+    tasks: Array<{ taskId: string; runs: number }>;
+  }>;
 }
 
 interface QueueStub {
@@ -253,6 +257,66 @@ describe("runs metrics", () => {
     expect(m.tasks).toEqual([
       { taskId: "live", runs: 1, sampled: 0, p50: undefined, p95: undefined },
     ]);
+  });
+
+  it("reads each row in the window once", async () => {
+    // Durable Object SQLite bills rows read, and a metrics read touches every
+    // row in its window on every index object it covers. Counting through
+    // GROUP BY reads each row twice (once from the table, once back out of
+    // SQLite's temporary grouping tree), and the series and the task totals
+    // were two such passes.
+    const name = indexDOName(testEnv, 1, 0);
+    const shard = stub<IndexStub>(name);
+    // Recent enough that retention keeps every row.
+    const since = Math.floor(Date.now() / 600_000) * 600_000 - 4 * 3_600_000;
+    const inWindow = 3_000;
+    await shard.upsertIndexRun({
+      env: testEnv,
+      key: "1:0",
+      row: { runId: newRunId(), taskId: "t0", status: "completed", createdAt: since, updatedAt: since },
+    });
+    await runInDurableObject(shard as unknown as DurableObjectStub, async (_i, state) => {
+      const sql = state.storage.sql;
+      state.storage.transactionSync(() => {
+        for (let i = 1; i < inWindow + 500; i++) {
+          // The last 500 fall after the window.
+          const at = since + i * 1_000;
+          sql.exec(
+            `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at, started_at, finished_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            `run_m${i}`,
+            `t${i % 3}`,
+            i % 2 === 0 ? "completed" : "failed",
+            at,
+            at,
+            at - 10,
+            at
+          );
+        }
+      });
+      const exec = sql.exec;
+      const cursors: Array<{ rowsRead: number }> = [];
+      (sql as { exec: unknown }).exec = (...a: Parameters<typeof exec>) => {
+        const c = exec.apply(sql, a);
+        cursors.push(c);
+        return c;
+      };
+      (state as unknown as { __cursors: typeof cursors }).__cursors = cursors;
+    });
+    const until = since + (inWindow - 1) * 1_000;
+    const slice = await shard.indexMetrics({ env: testEnv, key: "1:0", since, until, bucketMs: 600_000 });
+    const read = await runInDurableObject(shard as unknown as DurableObjectStub, async (_i, state) => {
+      const cursors = (state as unknown as { __cursors: Array<{ rowsRead: number }> }).__cursors;
+      (state.storage.sql as { exec: unknown }).exec = Object.getPrototypeOf(state.storage.sql).exec;
+      return cursors.reduce((n, c) => n + c.rowsRead, 0);
+    });
+    // Exact counts still.
+    expect(slice.buckets.reduce((n, b) => n + b.count, 0)).toBe(inWindow);
+    expect(slice.tasks.reduce((n, t) => n + t.runs, 0)).toBe(inWindow);
+    expect(slice.buckets.find((b) => b.bucket === 0 && b.status === "failed")?.count).toBe(300);
+    // One read per row in the window, plus the duration sample (capped at 201
+    // rows) and a few identity reads.
+    expect(read).toBeLessThanOrEqual(inWindow + 201 + 20);
   });
 
   it("ignores rows outside the window and rows from another environment", async () => {
