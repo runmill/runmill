@@ -1032,8 +1032,9 @@ Stops a run that has not finished. `canceled` is `false` when the run already
 completed, failed, or was canceled, so repeating the call is safe.
 
 The run object is marked first, so a dispatch racing the call finds a canceled
-run and refuses to execute it. A queued run is then removed from its queue. A
-running or waiting run releases its queue slot, stores the error
+run and refuses to execute it. A queued run is then settled as canceled
+without running, so a parent or batch waiting on it hears of it, and its queue
+item is removed. A running or waiting run releases its queue slot, stores the error
 `{ name: "RunCanceled", message: "run canceled" }`, broadcasts the status
 change on its live tail, and reports `{ ok: false }` to a parent waiting on it.
 

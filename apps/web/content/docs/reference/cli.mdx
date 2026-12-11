@@ -202,7 +202,7 @@ runmill cancel <run-id> [--url ...] [--key ...]
 ```
 
 Sends `POST /api/runs/:id/cancel`, which requires the admin key. A queued run
-leaves its queue before it starts; a running or waiting run becomes `canceled`.
+leaves its queue without starting; either way the run becomes `canceled`.
 
 ```text
 canceled 9f2c1e0a-...
