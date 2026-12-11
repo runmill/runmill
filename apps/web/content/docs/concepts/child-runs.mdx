@@ -53,6 +53,10 @@ Runmill stores the child run id before the parent waits. Replay therefore
 returns the same child rather than starting another one. Deploying while the
 parent waits does not create a duplicate child.
 
+The child's id comes from the parent's id and the call's place in the task
+body, so a parent interrupted after starting the child and before storing its
+id asks for the same child again and gets the one that already exists.
+
 ## Batches
 
 A batch is the set of runs one call creates together. To fan out, bind payloads
