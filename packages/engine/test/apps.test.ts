@@ -400,8 +400,10 @@ describe("a pass that stays resident in a wait", () => {
     const after = await run(runId).getState();
     expect(after.status).toBe("canceled");
     expect(after.session?.state).toBe("ended");
-    // A late completion changes nothing.
-    expect(await completeToken("code-never", { code: "late" })).toBe(false);
+    // A late completion does not resume it. Nothing waiting takes it, so it
+    // is held for the next run to park on the id, and this run stays canceled.
+    expect(await completeToken("code-never", { code: "late" })).toBe(true);
+    expect((await run(runId).getState()).status).toBe("canceled");
   });
 });
 
