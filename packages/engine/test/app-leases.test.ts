@@ -189,7 +189,15 @@ describe("an app pass that outlives its lease", () => {
     expect((await passLeaseOf(runId))?.lease).toBe(first.lease);
 
     // The re-dispatch reaches the live session, which serves it and takes its
-    // lease (`#remotePass`).
+    // lease (`#remotePass`). The lost-dispatch sweep's question would hand the
+    // session the lease too, so it fails here: only the dispatch can.
+    setChaosInjector(testEnv, {
+      seed: 5,
+      rate: 1,
+      methods: ["checkDispatch"],
+      targets: [runDOName(testEnv, runId)],
+      modes: ["before"],
+    });
     await expireLease(runId);
     const redispatchedAt = Date.now();
     const second = (await itemOf(runId))!;

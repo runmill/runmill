@@ -642,6 +642,42 @@ export const gpuTask = task({
   },
 });
 
+/**
+ * Holds the pass numbered `holdPass` (counted per run) of `gpu-queued` at its
+ * start until `release` settles; `reached` fires when that pass gets there.
+ */
+export const gpuHold: {
+  holdPass: number;
+  passes: Map<string, number>;
+  release: Promise<void> | undefined;
+  reached: (() => void) | undefined;
+} = { holdPass: 0, passes: new Map(), release: undefined, reached: undefined };
+
+/**
+ * Served only by a connected runner, on a queue with one slot: holds a step,
+ * then waits (on a token when given one), so the pass gives its slot back by
+ * parking.
+ */
+export const gpuQueued = task({
+  id: "gpu-queued",
+  queue: queue({ name: "gpu-solo", concurrency: 1 }),
+  run: async (payload: { holdMs: number; waitFor?: string; token?: string }, { step, run }) => {
+    const seen = (gpuHold.passes.get(run.id) ?? 0) + 1;
+    gpuHold.passes.set(run.id, seen);
+    if (seen === gpuHold.holdPass) {
+      gpuHold.reached?.();
+      await gpuHold.release;
+    }
+    await step.do("hold", async () => {
+      await new Promise((r) => setTimeout(r, payload.holdMs));
+      return "held";
+    });
+    if (payload.token) return await wait.forToken<{ ok: boolean }>({ id: payload.token, timeout: "1m" });
+    await wait.for(payload.waitFor ?? "1s");
+    return "done";
+  },
+});
+
 export const appParent = task({
   id: "app-parent",
   run: async (payload: { orderId: string }, ctx) => {
