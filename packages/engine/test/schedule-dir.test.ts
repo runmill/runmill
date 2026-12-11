@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
   chaosFaults,
+  compareScheduleCursor,
   MAX_INLINE_BYTES,
   queryRuns,
   runDOName,
@@ -354,6 +355,39 @@ describe("the directory's version check", () => {
     expect(await rows()).toEqual([]);
     expect(await put(entry({ version: 4 }))).toEqual({ applied: true });
     expect(await rows()).toHaveLength(1);
+  });
+
+  it("orders keys as SQLite does, past U+FFFF too, so a merge and a cursor agree with the pages", async () => {
+    // JavaScript's < compares UTF-16 code units: an astral character (a
+    // surrogate pair from U+D800) sorts before U+E000..U+FFFF, where SQLite,
+    // comparing UTF-8 bytes, puts it after.
+    const ids = ["a", "\u{1F600}", "\uFF5E", "\uE000", "z", "\u{10FFFF}", "\uD7FF", "a\u{1F600}", "a\uFFFD"];
+    expect("\u{1F600}" < "\uFF5E").toBe(true);
+    expect(compareScheduleCursor({ taskId: TASK, id: "\u{1F600}" }, { taskId: TASK, id: "\uFF5E" })).toBe(1);
+    const stub = ownerStub("astral");
+    for (const [i, id] of ids.entries()) {
+      await stub.scheduleDirPut({
+        env: testEnv,
+        role: "schedowner",
+        key: "astral",
+        entry: entry({ id, externalId: "astral", version: i + 1 }),
+      });
+    }
+    const list = (after?: ScheduleDirCursor, limit?: number) =>
+      stub.scheduleDirList({ env: testEnv, role: "schedowner", key: "astral", after, limit });
+    const sqliteOrder = (await list()).map((r) => r.id);
+    expect(sqliteOrder).toEqual([...ids].sort((x, y) => compareScheduleCursor({ taskId: TASK, id: x }, { taskId: TASK, id: y })));
+    // Paging two at a time with each page's last row as the cursor returns
+    // every row once, in the same order.
+    const paged: string[] = [];
+    let after: ScheduleDirCursor | undefined;
+    for (;;) {
+      const page = (await list(after, 2)).slice(0, 2);
+      if (page.length === 0) break;
+      paged.push(...page.map((r) => r.id));
+      after = { taskId: TASK, id: page[page.length - 1]!.id };
+    }
+    expect(paged).toEqual(sqliteOrder);
   });
 
   it("answers an unknown directory with nothing and does not create it", async () => {

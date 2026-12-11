@@ -296,6 +296,14 @@ function decide(
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Methods whose answer says whether the write took effect. A call answered
+ * `{ applied: false }` is also counted under `role.method:refused`, so a
+ * campaign can require that a stale or repeated write actually reached a
+ * directory and was turned away, not just that writes were faulted.
+ */
+const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
+
+/**
  * Wrap a Durable Object stub so every method call on it consults the chaos
  * config first. Only string-keyed function properties are wrapped: symbols and
  * anything else pass through untouched, which leaves the stub's own disposal
@@ -329,8 +337,18 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         // proxy in the way, which matters: a stub's property is a fresh
         // native callable per access, and invoking a cached one with an
         // explicit receiver is not the same call.
-        const invoke = () =>
+        const call = () =>
           (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+        const invoke = !REFUSAL_NOTED.has(method)
+          ? call
+          : () =>
+              Promise.resolve(call()).then((value) => {
+                if ((value as { applied?: unknown } | undefined)?.applied === false) {
+                  const key = `${role}.${method}:refused`;
+                  state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
+                }
+                return value;
+              });
         if (fault === undefined) return invoke();
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
