@@ -53,6 +53,7 @@ import {
   QUEUE_DEPTH_SAMPLE_MS,
   RUN_STATUSES,
   WAITPOINT_DIRECTORY_CAP,
+  validateRunLabels,
   type RunStatus,
 } from "./model";
 
@@ -1475,37 +1476,6 @@ interface DestroyMetaRow {
  * up by the next pass, which the sweep arms for itself.
  */
 const PARKED_SWEEP_LIMIT = 20;
-const MAX_TAGS_PER_RUN = 10;
-const MAX_TAG_LENGTH = 128;
-const MAX_CONCURRENCY_KEY_LENGTH = 128;
-
-/**
- * The checks a trigger's tags and concurrency key pass. A dynamic schedule
- * applies the same ones when it is created, so a bad value is refused there
- * rather than failing every tick.
- */
-function validateRunLabels(tags: string[] | undefined, concurrencyKey: string | undefined): void {
-  if (concurrencyKey !== undefined) {
-    if (concurrencyKey.length === 0 || concurrencyKey.length > MAX_CONCURRENCY_KEY_LENGTH) {
-      throw new EngineError(
-        `invalid concurrencyKey ${JSON.stringify(concurrencyKey)}; expected 1 to ${MAX_CONCURRENCY_KEY_LENGTH} characters`
-      );
-    }
-  }
-  if (tags !== undefined) {
-    if (tags.length > MAX_TAGS_PER_RUN) {
-      throw new EngineError(`too many tags (${tags.length}); max ${MAX_TAGS_PER_RUN}`);
-    }
-    for (const tag of tags) {
-      if (tag.length === 0 || tag.length > MAX_TAG_LENGTH) {
-        throw new EngineError(
-          `invalid tag ${JSON.stringify(tag)}; expected 1 to ${MAX_TAG_LENGTH} characters`
-        );
-      }
-    }
-  }
-}
-
 /**
  * One directory write a dynamic schedule owes. A put sends the schedule's row
  * as it stands when sent; a removal carries what it needs to name the row,

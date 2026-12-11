@@ -174,6 +174,10 @@ export {
   QUEUE_DEPTH_SAMPLE_MS,
   RUN_STATUSES,
   WAITPOINT_DIRECTORY_CAP,
+  MAX_TAGS_PER_RUN,
+  MAX_TAG_LENGTH,
+  MAX_CONCURRENCY_KEY_LENGTH,
+  validateRunLabels,
   type RunStatus,
 } from "./do/model";
 export type {

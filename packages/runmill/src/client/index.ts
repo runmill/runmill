@@ -185,6 +185,58 @@ export interface ClientBatchDetail {
   source: ClientBatchDetailSource;
 }
 
+/** One schedule as `GET /api/schedules` lists it. Times are epoch ms. */
+export interface ClientSchedule {
+  /** `code` for a schedule defined in code, `dynamic` for one created at runtime. */
+  kind: "code" | "dynamic";
+  /** The schedule's id: a code-defined schedule's task id, or a dynamic schedule's `id`. */
+  id: string;
+  /** The name `POST /api/schedules/:key/kick` takes. */
+  key: string;
+  taskId: string;
+  /** Owner label of a dynamic schedule. */
+  externalId?: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  active: boolean;
+  /** Next tick. Absent while paused. `nextTick` is the same instant. */
+  nextRunAt?: number;
+  nextTick?: number;
+  /** Dynamic schedules only. */
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+/** One dynamic schedule with its payload, from the single-schedule routes. */
+export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
+  kind: "dynamic";
+  payload: P;
+  tags: string[];
+  concurrencyKey?: string;
+  /** The last tick that fired. */
+  lastRunAt?: number;
+}
+
+export interface ClientSchedulesListOptions {
+  task?: string;
+  externalId?: string;
+  limit?: number;
+  cursor?: string;
+}
+
+export interface ClientScheduleCreateOptions<P = unknown> {
+  externalId?: string;
+  cron?: string;
+  /** A duration string such as `"1h"`. */
+  every?: string;
+  timezone?: string;
+  payload: P;
+  active?: boolean;
+  tags?: string[];
+  concurrencyKey?: string;
+}
+
 export class RunmillClientError extends Error {
   override readonly name = "RunmillClientError";
   constructor(
@@ -317,6 +369,71 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         const qs = params.size > 0 ? `?${params}` : "";
         const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
         return body.runs;
+      },
+    },
+
+    schedules: {
+      /**
+       * Schedules defined in code and created at runtime, a page at a time.
+       * Pass the returned `cursor` for the next page. With `externalId`, only
+       * that owner's dynamic schedules. Requires the API key.
+       */
+      async list(
+        listOpts: ClientSchedulesListOptions = {}
+      ): Promise<{ schedules: ClientSchedule[]; cursor?: string }> {
+        const params = new URLSearchParams();
+        for (const [k, v] of Object.entries(listOpts)) {
+          if (v !== undefined) params.set(k, String(v));
+        }
+        const qs = params.size > 0 ? `?${params}` : "";
+        return expectOk<{ schedules: ClientSchedule[]; cursor?: string }>(
+          await call(`/api/schedules${qs}`)
+        );
+      },
+
+      /** One dynamic schedule with its payload, or `undefined` when there is none. */
+      async get<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
+        const res = await call(scheduleRoute(taskId, id));
+        if (res.status === 404) return undefined;
+        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /**
+       * Create a dynamic schedule, or update the one with this `id`. Left
+       * unset, `active` keeps an existing schedule paused or active.
+       */
+      async create<P = unknown>(
+        taskId: string,
+        id: string,
+        createOpts: ClientScheduleCreateOptions<P>
+      ): Promise<ClientScheduleDetail<P>> {
+        const { payload, ...rest } = createOpts;
+        const res = await call(scheduleRoute(taskId, id), {
+          method: "PUT",
+          body: JSON.stringify({ ...rest, payloadSuperjson: superjson.stringify(payload) }),
+        });
+        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Stop a dynamic schedule firing. `undefined` when there is none. */
+      async pause<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, id)}/pause`, { method: "POST" });
+        if (res.status === 404) return undefined;
+        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Start a paused dynamic schedule again from now. */
+      async resume<P = unknown>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined> {
+        const res = await call(`${scheduleRoute(taskId, id)}/resume`, { method: "POST" });
+        if (res.status === 404) return undefined;
+        return decodeSchedule<P>((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);
+      },
+
+      /** Delete a dynamic schedule. True when one existed. */
+      async delete(taskId: string, id: string): Promise<boolean> {
+        const res = await call(scheduleRoute(taskId, id), { method: "DELETE" });
+        if (res.status === 404) return false;
+        return (await expectOk<{ deleted: boolean }>(res)).deleted;
       },
     },
 
@@ -624,3 +741,17 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
 
 export type RunmillClient<M = Record<string, unknown>> = ReturnType<typeof createClient<M>>;
 export type { PublicRun };
+
+type RawScheduleDetail = Omit<ClientScheduleDetail, "payload"> & {
+  payload: unknown;
+  payloadSuperjson: string;
+};
+
+const scheduleRoute = (taskId: string, id: string) =>
+  `/api/schedules/${encodeURIComponent(taskId)}/${encodeURIComponent(id)}`;
+
+/** Restore the payload from its SuperJSON form, so a `Date` comes back a `Date`. */
+function decodeSchedule<P>(raw: RawScheduleDetail): ClientScheduleDetail<P> {
+  const { payloadSuperjson, ...rest } = raw;
+  return { ...rest, payload: superjson.parse(payloadSuperjson) as P };
+}

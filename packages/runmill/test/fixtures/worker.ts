@@ -17,6 +17,7 @@ import {
   stream,
   AbortRunError,
   TaskDisabledError,
+  type ScheduleInfo,
 } from "../../src/worker";
 import { createServeHandler } from "../../src/serve/index";
 import type { AlertChannel, AlertDelivery } from "../../src/alerts";
@@ -157,15 +158,50 @@ export const importContacts = task({
 });
 
 export const ticks: string[] = [];
+/** `ctx.schedule` of every heartbeat run, by run id. */
+export const heartbeatSchedules = new Map<string, ScheduleInfo | undefined>();
 
 export const heartbeat = schedule({
   id: "heartbeat",
   every: "15m",
   // Without `enabled`, recurrence runs in every environment.
-  run: async ({ scheduledAt }) => {
+  run: async ({ scheduledAt }, ctx) => {
     ticks.push(scheduledAt.toISOString());
+    heartbeatSchedules.set(ctx.run.id, ctx.schedule);
     return scheduledAt.toISOString();
   },
+});
+
+/** What each run of `sched-echo` saw, by run id. */
+export const schedEchoSeen = new Map<
+  string,
+  {
+    payload: unknown;
+    schedule: ScheduleInfo | undefined;
+    tags: string[];
+    concurrencyKey: string | undefined;
+  }
+>();
+
+/** A task for dynamic schedules that records its payload and context. */
+export const schedEcho = task({
+  id: "sched-echo",
+  run: async (payload: { userId: string; at?: Date }, ctx) => {
+    schedEchoSeen.set(ctx.run.id, {
+      payload,
+      schedule: ctx.schedule,
+      tags: ctx.run.tags,
+      concurrencyKey: ctx.run.concurrencyKey,
+    });
+    return { userId: payload.userId, scheduledAt: ctx.schedule?.scheduledAt };
+  },
+});
+
+/** A task with a schema, so a schedule's payload is checked at create. */
+export const schedStrict = task({
+  id: "sched-strict",
+  schema: z.object({ userId: z.string().min(1) }),
+  run: async (payload) => payload.userId,
 });
 
 export const nightlyCleanup = schedule({
@@ -422,16 +458,24 @@ const captureChannel = (name: string): AlertChannel => ({
 // through the app's route, and the route reaches the engine back through the
 // Worker's own handler. `appControl.env` carries the bindings the test
 // received, because a module has no bindings of its own.
-export const appControl: { env?: unknown; passes: number; approvalPasses: number } = {
+export const appControl: {
+  env?: unknown;
+  passes: number;
+  approvalPasses: number;
+  /** `ctx.schedule` of each app-echo pass, by run id. */
+  schedules: Map<string, ScheduleInfo | undefined>;
+} = {
   passes: 0,
   approvalPasses: 0,
+  schedules: new Map(),
 };
 
 export const appEcho = task({
   id: "app-echo",
   queue: { name: "app-lane", concurrency: 3 },
-  run: async (payload: { text: string }, { step, logger, metadata }) => {
+  run: async (payload: { text: string }, { step, logger, metadata, run, schedule }) => {
     appControl.passes += 1;
+    appControl.schedules.set(run.id, schedule);
     logger.info("echoing", { text: payload.text });
     metadata.set("seen", payload.text);
     const upper = await step.do("upper", () => payload.text.toUpperCase());
@@ -540,6 +584,8 @@ export const Runmill = createRunmill({
     onboardingDrip,
     dripParent,
     sendDigest,
+    schedEcho,
+    schedStrict,
     generateReport,
     echoWhen,
     bulkNoop,

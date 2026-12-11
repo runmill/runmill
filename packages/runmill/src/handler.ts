@@ -22,6 +22,8 @@ import {
   tagDOName,
   tokenDOName,
   BULK_MAX_SELECTION,
+  EngineError,
+  SCHEDULE_LIST_LIMIT_MAX,
   DEFAULT_BATCH_LIST_LIMIT,
   METRICS_RANGES,
   RUN_STATUSES,
@@ -65,6 +67,7 @@ import { queues } from "./queues";
 import { runs } from "./runs";
 import { waitpoints } from "./waitpoints";
 import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
+import { schedules, type DynamicSchedule, type DynamicScheduleDetail } from "./dynamic-schedules";
 import {
   EngineQueueUnknownError,
   parseTaskPayload,
@@ -216,6 +219,81 @@ function readBulkFilter(raw: unknown): { filter: BulkFilter } | { error: string 
     filter.batchKey = input.batchKey;
   }
   return { filter };
+}
+
+/**
+ * A schedule defined in code, as `GET /api/schedules` lists it: its
+ * definition from the deployment and its state from its object.
+ */
+async function codeScheduleRow(
+  handle: ScheduleHandle<unknown>,
+  ns: DurableObjectNamespace,
+  envName: string
+): Promise<Record<string, unknown>> {
+  const base = {
+    kind: "code",
+    id: handle.id,
+    key: handle.id,
+    taskId: handle.id,
+    cron: handle.scheduleDef.cron,
+    everyMs:
+      handle.scheduleDef.every !== undefined ? parseDuration(handle.scheduleDef.every) : undefined,
+    timezone: handle.scheduleDef.timezone,
+  };
+  try {
+    const stub = ns.get(ns.idFromName(scheduleDOName(envName, handle.id))) as unknown as {
+      scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
+    };
+    const state = await stub.scheduleState();
+    return {
+      ...base,
+      active: state.active,
+      nextTick: state.nextTick,
+      nextRunAt: state.nextTick,
+      everyMs: state.everyMs ?? base.everyMs,
+    };
+  } catch (err) {
+    // A version refusal is not "not configured yet". Reporting it as an
+    // inactive schedule would hide a deployment skew behind a listing that
+    // looks merely empty.
+    if (isFormatRefusal(err)) throw err;
+    // A schedule is inactive until this environment reconciles it.
+    return { ...base, active: false };
+  }
+}
+
+/**
+ * A dynamic schedule as `GET /api/schedules` lists it. `key` is the name its
+ * object answers to, which is what `POST /api/schedules/:key/kick` takes.
+ */
+function dynamicScheduleRow(row: DynamicSchedule): Record<string, unknown> {
+  return {
+    kind: "dynamic",
+    id: row.id,
+    key: `${row.taskId}::${row.id}`,
+    taskId: row.taskId,
+    externalId: row.externalId,
+    cron: row.cron,
+    everyMs: row.everyMs,
+    timezone: row.timezone,
+    active: row.active,
+    nextTick: row.nextRunAt?.getTime(),
+    nextRunAt: row.nextRunAt?.getTime(),
+    createdAt: row.createdAt.getTime(),
+    updatedAt: row.updatedAt.getTime(),
+  };
+}
+
+/** One dynamic schedule with its payload, in both the JSON and SuperJSON forms. */
+function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, unknown> {
+  return {
+    ...dynamicScheduleRow(schedule),
+    payload: superjson.serialize(schedule.payload).json,
+    payloadSuperjson: superjson.stringify(schedule.payload),
+    tags: schedule.tags,
+    concurrencyKey: schedule.concurrencyKey,
+    lastRunAt: schedule.lastRunAt?.getTime(),
+  };
 }
 
 export function createRunmillHandler(opts: HandlerOptions = {}) {
@@ -1289,43 +1367,158 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ destroy });
     }
 
-    // GET /api/schedules combines registered schedules with their current state.
+    // GET /api/schedules?task=&externalId=&limit=&cursor= lists schedules
+    // defined in code and schedules created at runtime together, one page at
+    // a time. `kind` tells them apart. Code-defined schedules come first, in
+    // id order, and then the dynamic ones in task and id order. An
+    // `externalId` filter returns dynamic schedules only, because a schedule
+    // defined in code has no owner. `nextTick` and `nextRunAt` are the same
+    // instant; `nextTick` is the field this route always had.
     if (rest === "/api/schedules" && req.method === "GET") {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
-      const schedules = await Promise.all(
-        allRegisteredSchedules().map(async (handle) => {
-          const base = {
-            id: handle.id,
-            taskId: handle.id,
-            cron: handle.scheduleDef.cron,
-            everyMs:
-              handle.scheduleDef.every !== undefined
-                ? parseDuration(handle.scheduleDef.every)
-                : undefined,
-            timezone: handle.scheduleDef.timezone,
-          };
-          try {
-            const stub = ns.get(ns.idFromName(scheduleDOName(envInfo.name, handle.id))) as unknown as {
-              scheduleState(): Promise<{ active: boolean; nextTick?: number; everyMs?: number }>;
-            };
-            const state = await stub.scheduleState();
-            return {
-              ...base,
-              active: state.active,
-              nextTick: state.nextTick,
-              everyMs: state.everyMs ?? base.everyMs,
-            };
-          } catch (err) {
-            // A version refusal is not "not configured yet". Reporting it as an
-            // inactive schedule would hide a deployment skew behind a listing
-            // that looks merely empty.
-            if (isFormatRefusal(err)) throw err;
-            // A schedule is inactive until this environment reconciles it.
-            return { ...base, active: false };
-          }
-        })
-      );
-      return json({ schedules });
+      const limitParam = url.searchParams.get("limit");
+      const limit = limitParam === null ? 100 : Number(limitParam);
+      if (!Number.isInteger(limit) || limit < 1 || limit > SCHEDULE_LIST_LIMIT_MAX) {
+        return json({ error: `limit must be a whole number from 1 to ${SCHEDULE_LIST_LIMIT_MAX}` }, 400);
+      }
+      const taskFilter = url.searchParams.get("task") ?? undefined;
+      const externalId = url.searchParams.get("externalId") ?? undefined;
+      if (externalId === "") return json({ error: "externalId must not be empty" }, 400);
+      const cursor = url.searchParams.get("cursor") ?? undefined;
+      if (cursor !== undefined && !/^[cd]\./.test(cursor)) {
+        return json({ error: "cursor is not one this route returned" }, 400);
+      }
+      const rows: Array<Record<string, unknown>> = [];
+      // Code-defined schedules: the deployment's own list, so they are paged
+      // here by id, and each one's state is read from its object.
+      if (externalId === undefined && (cursor === undefined || cursor.startsWith("c."))) {
+        const after = cursor === undefined ? undefined : cursor.slice(2);
+        const code = allRegisteredSchedules()
+          .filter((h) => taskFilter === undefined || h.id === taskFilter)
+          .filter((h) => after === undefined || h.id > after)
+          .sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+        const page = code.slice(0, limit);
+        rows.push(...(await Promise.all(page.map((handle) => codeScheduleRow(handle, ns, envInfo.name)))));
+        if (code.length > limit) {
+          return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
+        }
+      }
+      const left = limit - rows.length;
+      if (left === 0) return json({ schedules: rows, cursor: "d." });
+      let dynamic: Awaited<ReturnType<typeof schedules.list>>;
+      try {
+        dynamic = await schedules.list({
+          env: vars,
+          externalId,
+          task: taskFilter,
+          limit: left,
+          cursor: cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined,
+        });
+      } catch (err) {
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
+      for (const row of dynamic.schedules) rows.push(dynamicScheduleRow(row));
+      return json({
+        schedules: rows,
+        cursor: dynamic.cursor === undefined ? undefined : `d.${dynamic.cursor}`,
+      });
+    }
+
+    // One dynamic schedule: GET reads it with its payload, PUT creates or
+    // updates it, DELETE deletes it, and POST .../pause and .../resume stop
+    // and restart it. The path names the task and the schedule's `id`.
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)\/(pause|resume)$/.exec(rest)) && req.method === "POST") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const ref = { id, env: vars };
+      const schedule =
+        m[3] === "pause" ? await schedules.pause(taskId, ref) : await schedules.resume(taskId, ref);
+      if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ schedule: dynamicScheduleDetail(schedule) });
+    }
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "GET") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const schedule = await schedules.get(taskId, { id, env: vars });
+      if (!schedule) return json({ error: `unknown schedule "${id}" of task "${taskId}"` }, 404);
+      return json({ schedule: dynamicScheduleDetail(schedule) });
+    }
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "DELETE") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const deleted = await schedules.delete(taskId, { id, env: vars });
+      return json({ deleted }, deleted ? 200 : 404);
+    }
+    if ((m = /^\/api\/schedules\/([^/]+)\/([^/]+)$/.exec(rest)) && req.method === "PUT") {
+      if (!isAdmin) return json({ error: "unauthorized" }, 401);
+      const taskId = decodeURIComponent(m[1]!);
+      const id = decodeURIComponent(m[2]!);
+      const task = await findTask(taskId);
+      if (!task) return json({ error: `unknown task "${taskId}"` }, 404);
+      let body: {
+        payload?: unknown;
+        /** SuperJSON payload sent by `runmill/client`. */
+        payloadSuperjson?: string;
+        externalId?: unknown;
+        cron?: unknown;
+        every?: unknown;
+        timezone?: unknown;
+        active?: unknown;
+        tags?: unknown;
+        concurrencyKey?: unknown;
+      };
+      try {
+        const text = await req.text();
+        body = text.trim() === "" ? {} : JSON.parse(text);
+      } catch {
+        return json({ error: "request body is not valid JSON" }, 400);
+      }
+      for (const key of ["externalId", "cron", "every", "timezone", "concurrencyKey"] as const) {
+        if (body[key] !== undefined && typeof body[key] !== "string") {
+          return json({ error: `${key} must be a string` }, 400);
+        }
+      }
+      if (body.active !== undefined && typeof body.active !== "boolean") {
+        return json({ error: "active must be a boolean" }, 400);
+      }
+      if (
+        body.tags !== undefined &&
+        (!Array.isArray(body.tags) || body.tags.some((t) => typeof t !== "string"))
+      ) {
+        return json({ error: "tags must be an array of strings" }, 400);
+      }
+      let payload: unknown;
+      try {
+        payload =
+          body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
+      } catch {
+        return json({ error: "payloadSuperjson is not valid SuperJSON" }, 400);
+      }
+      try {
+        const schedule = await schedules.create(task, {
+          id,
+          payload,
+          externalId: body.externalId as string | undefined,
+          cron: body.cron as string | undefined,
+          every: body.every as string | undefined,
+          timezone: body.timezone as string | undefined,
+          active: body.active as boolean | undefined,
+          tags: body.tags as string[] | undefined,
+          concurrencyKey: body.concurrencyKey as string | undefined,
+          env: vars,
+        });
+        return json({ schedule: dynamicScheduleDetail(schedule) });
+      } catch (err) {
+        if (err instanceof PayloadValidationError) {
+          return json({ error: err.message, issues: err.issues }, 400);
+        }
+        if (err instanceof EngineError) return json({ error: err.message }, 400);
+        throw err;
+      }
     }
 
     // POST /api/schedules/:id/kick runs the schedule's tick now and re-arms

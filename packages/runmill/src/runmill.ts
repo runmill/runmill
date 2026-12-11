@@ -1,14 +1,20 @@
 import { defineRunmill } from "@runmill/engine/do";
 import {
   EngineError,
+  parseDuration,
   validateAlertRules,
+  type DurationInput,
   validateIndexConfig,
   type IndexConfig,
   type QueueConfig,
   type RunmillOptions,
   type TaskRegistry,
 } from "@runmill/engine";
-import { configureSdk } from "./config";
+import {
+  configureSdk,
+  DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
+  SCHEDULE_MIN_INTERVAL_FLOOR_MS,
+} from "./config";
 import { withTaskContext } from "./context";
 import {
   QueueHandle,
@@ -37,6 +43,12 @@ export interface RunmillConfig {
    */
   queues?: Record<string, QueueSettings> | QueueHandle[];
   index?: IndexConfig;
+  /**
+   * Dynamic schedules. `minInterval` is the shortest `every` that
+   * `schedules.create` accepts: one minute by default, and no lower than one
+   * second. Schedules defined in code are not held to it.
+   */
+  schedules?: { minInterval?: DurationInput };
   /** Time before Runmill resumes a run with a stale execution lease. Defaults to 60 seconds. */
   leaseTimeoutMs?: number;
   /**
@@ -123,6 +135,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     config.payloads === undefined ? undefined : resolvePayloadSettings(config.payloads);
   validateAlertRules(config.alerts?.rules ?? []);
   validateIndexConfig(config.index);
+  const scheduleMinIntervalMs = resolveScheduleMinInterval(config.schedules?.minInterval);
   registerTasks(config.tasks);
   registerSchedules(config.tasks.filter((t): t is ScheduleHandle<any> => t instanceof ScheduleHandle));
 
@@ -173,6 +186,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     queues: [...queueNames],
     queueConfigs: queues,
     index: config.index,
+    scheduleMinIntervalMs,
     appsFetch: config.apps?.fetch,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,
@@ -211,4 +225,23 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     apps: config.apps,
     pendingVersion: config.pendingVersion,
   });
+}
+
+/** The interval floor for dynamic schedules, checked before anything registers. */
+function resolveScheduleMinInterval(input: DurationInput | undefined): number {
+  if (input === undefined) return DEFAULT_SCHEDULE_MIN_INTERVAL_MS;
+  let ms: number;
+  try {
+    ms = parseDuration(input);
+  } catch (err) {
+    throw new EngineError(
+      `schedules.minInterval: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!Number.isFinite(ms) || ms < SCHEDULE_MIN_INTERVAL_FLOOR_MS) {
+    throw new EngineError(
+      `schedules.minInterval must be at least ${SCHEDULE_MIN_INTERVAL_FLOOR_MS} ms (got ${ms} ms)`
+    );
+  }
+  return ms;
 }

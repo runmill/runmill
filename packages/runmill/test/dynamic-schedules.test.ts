@@ -1,11 +1,29 @@
 /**
- * Runtime schedule creation, updates, deletion, environment isolation, and
- * delivery of the stored payload.
+ * Dynamic schedules through the SDK: the `id` / `externalId` split and the
+ * loud failure of the old call shape, create and update, owner directories,
+ * listing by owner, by task and everything with a stable cursor, pause and
+ * resume, `ctx.schedule` on every kind of scheduled run, tags and a
+ * concurrency key on the runs a schedule creates, the interval floor, and the
+ * HTTP routes and client.
  */
-import { env } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
-import { schedules } from "../src/index";
-import { digests, sendDigest } from "./fixtures/worker";
+import { env, SELF } from "cloudflare:test";
+import { afterEach, describe, expect, it } from "vitest";
+import { scheduleDOName, type ScheduleState } from "@runmill/engine";
+import { createClient } from "../src/client/index";
+import { configureSdk, sdkConfig } from "../src/config";
+import { createRunmill } from "../src/runmill";
+import { runs, schedules, type DynamicSchedule } from "../src/index";
+import {
+  appControl,
+  appEcho,
+  appHandler,
+  heartbeat,
+  heartbeatSchedules,
+  schedEcho,
+  schedEchoSeen,
+  schedStrict,
+  sendDigest,
+} from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -16,92 +34,521 @@ declare module "cloudflare:test" {
 
 interface ClockStub {
   advanceClock(ms: number): Promise<void>;
+  scheduleState(): Promise<ScheduleState>;
+  configureSchedule(args: Record<string, unknown>): Promise<ScheduleState>;
 }
 
-// Use a unique environment because dynamic schedule state is environment-scoped.
-const envName = `dynsched-${crypto.randomUUID().slice(0, 8)}`;
-const testVars = () =>
-  ({ ...(env as unknown as Record<string, unknown>), RUNMILL_ENV: envName }) as Record<
-    string,
-    unknown
-  >;
-const dynStub = (externalId: string) =>
-  env.RUNMILL.get(
-    env.RUNMILL.idFromName(`${envName}:schedule:send-digest::${externalId}`)
-  ) as unknown as ClockStub;
+/** A fresh environment per test, because listings are environment-wide. */
+const freshVars = () => {
+  const name = `dyn-${crypto.randomUUID().slice(0, 8)}`;
+  return {
+    name,
+    vars: { ...(env as unknown as Record<string, unknown>), RUNMILL_ENV: name } as Record<string, unknown>,
+  };
+};
+const scheduleObj = (envName: string, key: string) =>
+  env.RUNMILL.get(env.RUNMILL.idFromName(scheduleDOName(envName, key))) as unknown as ClockStub;
 
-describe("schedules.create/get/delete", () => {
-  it("creates with upsert semantics and reports nextRunAt", async () => {
+async function until<T>(read: () => T | Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 25_000;
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() > deadline) throw new Error(`${what} never happened; last ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+const seenFor = (userId: string) =>
+  [...schedEchoSeen.entries()]
+    .filter(([, v]) => (v.payload as { userId: string }).userId === userId)
+    .map(([runId, v]) => ({ runId, ...v }));
+
+const ids = (rows: DynamicSchedule[]) => rows.map((r) => `${r.taskId}/${r.id}`);
+
+describe("the id and externalId rename", () => {
+  it("refuses the old call shapes loudly", async () => {
+    const { vars } = freshVars();
+    // `externalId` used to be the key. Without `id` the call fails and says so.
+    await expect(
+      schedules.create(sendDigest, {
+        externalId: "u1",
+        every: "1h",
+        payload: { userId: "u1" },
+        env: vars,
+      } as never)
+    ).rejects.toThrow(/`externalId` was renamed to `id`/);
+    for (const call of [
+      () => schedules.get(sendDigest, { externalId: "u1", env: vars } as never),
+      () => schedules.delete(sendDigest, { externalId: "u1", env: vars } as never),
+      () => schedules.pause(sendDigest, { externalId: "u1", env: vars } as never),
+      () => schedules.resume(sendDigest, { externalId: "u1", env: vars } as never),
+    ]) {
+      await expect(call()).rejects.toThrow(/`externalId` was renamed to `id`/);
+    }
+  });
+
+  it("keeps a schedule created under the old name under the same object", async () => {
+    const { name, vars } = freshVars();
+    // Before the rename this was `create(sendDigest, { externalId: "legacy", ... })`,
+    // which stored the payload on `send-digest::legacy` with no id field.
+    await scheduleObj(name, "send-digest::legacy").configureSchedule({
+      env: name,
+      key: "send-digest::legacy",
+      taskId: "send-digest",
+      queue: "send-digest",
+      everyMs: 3_600_000,
+      active: true,
+      payloadJson: JSON.stringify({ json: { userId: "legacy" } }),
+    });
+    const got = await schedules.get(sendDigest, { id: "legacy", env: vars });
+    expect(got).toMatchObject({ id: "legacy", taskId: "send-digest", active: true, externalId: undefined });
+    expect(got?.payload).toEqual({ userId: "legacy" });
+    // The read woke it, and it registered itself in the directory.
+    await until(
+      () => schedules.list({ task: sendDigest, env: vars }),
+      (p) => p.schedules.length === 1,
+      "the old schedule registering itself"
+    );
+  });
+});
+
+describe("create, update and the owner directories", () => {
+  it("creates with upsert semantics and returns what get returns", async () => {
+    const { vars } = freshVars();
     const created = await schedules.create(sendDigest, {
-      externalId: "u1",
+      id: "digest-1",
+      externalId: "user-1",
       cron: "0 8 * * *",
       timezone: "Europe/Paris",
       payload: { userId: "u1" },
-      env: testVars(),
+      tags: ["digest"],
+      env: vars,
     });
-    expect(created.active).toBe(true);
-    expect(created.taskId).toBe("send-digest");
-    expect(created.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
-
-    // Reusing externalId updates the existing schedule.
-    const updated = await schedules.create(sendDigest, {
-      externalId: "u1",
-      every: "30m",
+    expect(created).toMatchObject({
+      id: "digest-1",
+      taskId: "send-digest",
+      externalId: "user-1",
+      active: true,
+      cron: "0 8 * * *",
+      timezone: "Europe/Paris",
       payload: { userId: "u1" },
-      env: testVars(),
+      tags: ["digest"],
+    });
+    expect(created.nextRunAt!.getTime()).toBeGreaterThan(Date.now());
+    expect(created.createdAt).toBeInstanceOf(Date);
+
+    const updated = await schedules.create(sendDigest, {
+      id: "digest-1",
+      externalId: "user-1",
+      every: "30m",
+      payload: { userId: "u1b" },
+      env: vars,
     });
     expect(updated.everyMs).toBe(30 * 60_000);
     expect(updated.cron).toBeUndefined();
-
-    const got = await schedules.get(sendDigest, { externalId: "u1", env: testVars() });
-    expect(got?.everyMs).toBe(30 * 60_000);
-    expect(got?.nextRunAt).toBeInstanceOf(Date);
+    expect(updated.createdAt.getTime()).toBe(created.createdAt.getTime());
+    expect(updated.updatedAt.getTime()).toBeGreaterThanOrEqual(created.updatedAt.getTime());
+    expect(await schedules.get(sendDigest, { id: "digest-1", env: vars })).toEqual(updated);
   });
 
-  it("ticks enqueue the stored payload verbatim", async () => {
-    await schedules.create(sendDigest, {
-      externalId: "u2",
-      every: "1h",
-      payload: { userId: "u2" },
-      env: testVars(),
-    });
-    const before = digests.length;
-    await dynStub("u2").advanceClock(61 * 60_000);
-
-    const deadline = Date.now() + 20_000;
-    while (digests.length === before) {
-      if (Date.now() > deadline) throw new Error("dynamic schedule never fired");
-      await new Promise((r) => setTimeout(r, 15));
-    }
-    expect(digests[digests.length - 1]).toBe("u2");
+  it("moves between owner directories when externalId changes, and leaves when it is cleared", async () => {
+    const { vars } = freshVars();
+    const make = (externalId?: string) =>
+      schedules.create(sendDigest, { id: "s", externalId, every: "1h", payload: { userId: "x" }, env: vars });
+    await make("alice");
+    expect(ids((await schedules.list({ externalId: "alice", env: vars })).schedules)).toEqual(["send-digest/s"]);
+    await make("bob");
+    expect((await schedules.list({ externalId: "alice", env: vars })).schedules).toEqual([]);
+    expect(ids((await schedules.list({ externalId: "bob", env: vars })).schedules)).toEqual(["send-digest/s"]);
+    await make();
+    expect((await schedules.list({ externalId: "bob", env: vars })).schedules).toEqual([]);
+    const [row] = (await schedules.list({ env: vars })).schedules;
+    expect(row).toMatchObject({ id: "s", externalId: undefined });
   });
 
-  it("delete removes it outright; get reports it gone", async () => {
-    await schedules.create(sendDigest, {
-      externalId: "u3",
-      every: "1h",
-      payload: { userId: "u3" },
-      env: testVars(),
-    });
-    expect(await schedules.delete(sendDigest, { externalId: "u3", env: testVars() })).toBe(true);
-    expect(await schedules.get(sendDigest, { externalId: "u3", env: testVars() })).toBeUndefined();
-    // Idempotent: deleting again (or a never-created id) is false, not an error.
-    expect(await schedules.delete(sendDigest, { externalId: "u3", env: testVars() })).toBe(false);
-    expect(await schedules.delete(sendDigest, { externalId: "ghost", env: testVars() })).toBe(false);
+  it("delete removes it from get and from every listing", async () => {
+    const { vars } = freshVars();
+    await schedules.create(sendDigest, { id: "d", externalId: "o", every: "1h", payload: { userId: "d" }, env: vars });
+    expect(await schedules.delete(sendDigest, { id: "d", env: vars })).toBe(true);
+    expect(await schedules.get(sendDigest, { id: "d", env: vars })).toBeUndefined();
+    expect((await schedules.list({ externalId: "o", env: vars })).schedules).toEqual([]);
+    expect((await schedules.list({ env: vars })).schedules).toEqual([]);
+    expect(await schedules.delete(sendDigest, { id: "d", env: vars })).toBe(false);
+    expect(await schedules.delete("send-digest", { id: "ghost", env: vars })).toBe(false);
   });
 
-  it("requires exactly one of cron/every", async () => {
+  it("requires exactly one of cron or every, and checks the payload against the task schema", async () => {
+    const { vars } = freshVars();
     await expect(
-      schedules.create(sendDigest, { externalId: "x", payload: { userId: "x" }, env: testVars() })
+      schedules.create(sendDigest, { id: "x", payload: { userId: "x" }, env: vars })
     ).rejects.toThrow(/exactly one/);
     await expect(
-      schedules.create(sendDigest, {
-        externalId: "x",
-        cron: "0 8 * * *",
-        every: "5m",
-        payload: { userId: "x" },
-        env: testVars(),
+      schedules.create(sendDigest, { id: "x", cron: "0 8 * * *", every: "5m", payload: { userId: "x" }, env: vars })
+    ).rejects.toThrow(/exactly one/);
+    await expect(
+      schedules.create(schedStrict, { id: "x", every: "1h", payload: { userId: "" }, env: vars })
+    ).rejects.toThrow(/sched-strict/);
+    expect(await schedules.get(schedStrict, { id: "x", env: vars })).toBeUndefined();
+  });
+
+  it("refuses tags and a concurrency key a trigger would refuse", async () => {
+    const { vars } = freshVars();
+    await expect(
+      schedules.create(schedEcho, { id: "t", every: "1h", payload: { userId: "t" }, tags: [""], env: vars })
+    ).rejects.toThrow(/invalid tag/);
+    await expect(
+      schedules.create(schedEcho, {
+        id: "t",
+        every: "1h",
+        payload: { userId: "t" },
+        concurrencyKey: "x".repeat(200),
+        env: vars,
       })
-    ).rejects.toThrow(/exactly one/);
+    ).rejects.toThrow(/invalid concurrencyKey/);
+  });
+});
+
+describe("listing", () => {
+  it("pages one owner's schedules across tasks", async () => {
+    const { vars } = freshVars();
+    for (let i = 0; i < 5; i++) {
+      await schedules.create(sendDigest, { id: `d${i}`, externalId: "ann", every: "1h", payload: { userId: "a" }, env: vars });
+      await schedules.create(schedEcho, { id: `e${i}`, externalId: "ann", every: "1h", payload: { userId: "a" }, env: vars });
+    }
+    await schedules.create(sendDigest, { id: "other", externalId: "ben", every: "1h", payload: { userId: "b" }, env: vars });
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await schedules.list({ externalId: "ann", limit: 3, cursor, env: vars });
+      expect(page.schedules.length).toBeLessThanOrEqual(3);
+      seen.push(...ids(page.schedules));
+      cursor = page.cursor;
+    } while (cursor);
+    expect(seen).toEqual([
+      ...[0, 1, 2, 3, 4].map((i) => `sched-echo/e${i}`),
+      ...[0, 1, 2, 3, 4].map((i) => `send-digest/d${i}`),
+    ]);
+    const onlyEcho = await schedules.list({ externalId: "ann", task: "sched-echo", env: vars });
+    expect(ids(onlyEcho.schedules)).toEqual([0, 1, 2, 3, 4].map((i) => `sched-echo/e${i}`));
+    expect(onlyEcho.cursor).toBeUndefined();
+  });
+
+  it("pages everything across shards in key order with a cursor that holds while rows are added", async () => {
+    const { vars } = freshVars();
+    const make = (task: typeof sendDigest | typeof schedEcho, id: string) =>
+      schedules.create(task, { id, every: "1h", payload: { userId: id }, env: vars });
+    const initial: string[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = `m${String(i * 2).padStart(2, "0")}`;
+      await make(sendDigest, id);
+      await make(schedEcho, id);
+      initial.push(`send-digest/${id}`, `sched-echo/${id}`);
+    }
+    const seen: string[] = [];
+    let cursor: string | undefined;
+    let pages = 0;
+    const added: string[] = [];
+    do {
+      const page = await schedules.list({ limit: 5, cursor, env: vars });
+      seen.push(...ids(page.schedules));
+      cursor = page.cursor;
+      pages += 1;
+      if (pages === 2) {
+        // One row before the cursor's position and one after it. Only the
+        // one after can appear, and nothing already returned comes back.
+        await make(schedEcho, "a-before");
+        await make(sendDigest, "m99");
+        added.push("send-digest/m99");
+      }
+    } while (cursor);
+    const expected = [...initial, ...added].sort((a, b) => {
+      const [ta, ia] = a.split("/") as [string, string];
+      const [tb, ib] = b.split("/") as [string, string];
+      return ta === tb ? (ia < ib ? -1 : 1) : ta < tb ? -1 : 1;
+    });
+    expect(seen).toEqual(expected);
+    expect(new Set(seen).size).toBe(seen.length);
+    expect(seen).not.toContain("sched-echo/a-before");
+
+    const echo = await schedules.list({ task: schedEcho, limit: 100, env: vars });
+    expect(echo.schedules.every((r) => r.taskId === "sched-echo")).toBe(true);
+    expect(echo.schedules).toHaveLength(13);
+  });
+
+  it("rejects a cursor it did not make and a limit out of range", async () => {
+    const { vars } = freshVars();
+    await expect(schedules.list({ cursor: "nope", env: vars })).rejects.toThrow(/cursor/);
+    await expect(schedules.list({ limit: 0, env: vars })).rejects.toThrow(/limit/);
+    await expect(schedules.list({ limit: 501, env: vars })).rejects.toThrow(/limit/);
+  });
+});
+
+describe("pause and resume", () => {
+  it("fires nothing while paused and restarts from now", async () => {
+    const { name, vars } = freshVars();
+    await schedules.create(schedEcho, { id: "p", every: "1h", payload: { userId: `${name}-p` }, env: vars });
+    const paused = await schedules.pause(schedEcho, { id: "p", env: vars });
+    expect(paused).toMatchObject({ active: false, nextRunAt: undefined });
+    expect((await schedules.list({ env: vars })).schedules[0]).toMatchObject({ active: false, nextRunAt: undefined });
+    const obj = scheduleObj(name, "sched-echo::p");
+    await obj.advanceClock(3 * 3_600_000);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(seenFor(`${name}-p`)).toEqual([]);
+
+    // A create leaves it paused; only `active` changes that.
+    expect(
+      (await schedules.create(schedEcho, { id: "p", every: "1h", payload: { userId: `${name}-p` }, env: vars })).active
+    ).toBe(false);
+    const resumed = await schedules.resume(schedEcho, { id: "p", env: vars });
+    expect(resumed?.active).toBe(true);
+    // An hour from the resume, in the schedule's own clock.
+    expect(resumed!.nextRunAt!.getTime()).toBe(resumed!.updatedAt.getTime() + 3_600_000);
+    await obj.advanceClock(3_600_000 + 1000);
+    const [run] = await until(() => seenFor(`${name}-p`), (s) => s.length === 1, "the tick after resume");
+    expect(run!.schedule?.scheduledAt.getTime()).toBe(resumed!.nextRunAt!.getTime());
+    expect(await schedules.pause(schedEcho, { id: "missing", env: vars })).toBeUndefined();
+  });
+
+  it("creates a schedule paused when active is false", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, {
+      id: "off",
+      every: "1h",
+      payload: { userId: "off" },
+      active: false,
+      env: vars,
+    });
+    expect(created).toMatchObject({ active: false, nextRunAt: undefined });
+  });
+});
+
+describe("ctx.schedule", () => {
+  it("reports the tick and the one before it on a dynamic schedule, and a replay keeps them", async () => {
+    const { name, vars } = freshVars();
+    const userId = `${name}-c`;
+    await schedules.create(schedEcho, {
+      id: "c",
+      externalId: "owner-c",
+      every: "1h",
+      timezone: "Europe/Paris",
+      payload: { userId },
+      tags: ["nightly", "user:c"],
+      concurrencyKey: "owner-c",
+      env: vars,
+    });
+    const obj = scheduleObj(name, "sched-echo::c");
+    await obj.advanceClock(3_600_000 + 1000);
+    const [first] = await until(() => seenFor(userId), (s) => s.length === 1, "the first tick");
+    expect(first!.payload).toEqual({ userId });
+    expect(first!.schedule).toMatchObject({ id: "c", externalId: "owner-c", timezone: "Europe/Paris" });
+    expect(first!.schedule!.scheduledAt).toBeInstanceOf(Date);
+    expect(first!.schedule!.lastScheduledAt).toBeUndefined();
+    expect(first!.tags).toEqual(["nightly", "user:c"]);
+    expect(first!.concurrencyKey).toBe("owner-c");
+
+    await obj.advanceClock(3_600_000);
+    const both = await until(() => seenFor(userId), (s) => s.length === 2, "the second tick");
+    const second = both.find((s) => s.runId !== first!.runId)!;
+    expect(second.schedule!.lastScheduledAt!.getTime()).toBe(first!.schedule!.scheduledAt.getTime());
+    expect(second.schedule!.scheduledAt.getTime()).toBe(first!.schedule!.scheduledAt.getTime() + 3_600_000);
+
+    // The run's own record carries the lane and the schedule's tags.
+    const snapshot = await runs.get(first!.runId as never, { env: vars });
+    expect(snapshot?.tags).toEqual(["nightly", "user:c"]);
+    expect(snapshot?.concurrencyKey).toBe("owner-c");
+
+    const replay = await runs.replay(first!.runId as never, { env: vars });
+    const replayed = await until(
+      () => schedEchoSeen.get(replay!.runId),
+      (v) => v !== undefined,
+      "the replay"
+    );
+    expect(replayed!.schedule).toEqual(first!.schedule);
+  });
+
+  it("reports the tick on a code-defined schedule, whose payload stays { scheduledAt }", async () => {
+    const { name, vars } = freshVars();
+    await heartbeat.reconcile(vars);
+    const obj = scheduleObj(name, "heartbeat");
+    await obj.advanceClock(15 * 60_000 + 1000);
+    await obj.advanceClock(15 * 60_000);
+    const listRuns = () => runs.list({ env: vars, task: "heartbeat", since: "2h", limit: 10 });
+    const rows = await until(
+      listRuns,
+      (r) => r.filter((x) => x.status === "completed").length === 2,
+      "two heartbeat runs"
+    );
+    const infos = rows.map((r) => heartbeatSchedules.get(r.runId)!).sort(
+      (a, b) => a.scheduledAt.getTime() - b.scheduledAt.getTime()
+    );
+    expect(infos[0]).toMatchObject({ id: "heartbeat", externalId: undefined });
+    expect(infos[0]!.lastScheduledAt).toBeUndefined();
+    expect(infos[1]!.lastScheduledAt!.getTime()).toBe(infos[0]!.scheduledAt.getTime());
+    // The payload is unchanged: the run's output is the tick it was given.
+    const snap = await runs.get(rows[0]!.runId, { env: vars });
+    expect(typeof snap?.payloadJson).toBe("string");
+  });
+
+  it("is undefined on a triggered run", async () => {
+    const { vars } = freshVars();
+    const handle = await schedEcho.trigger({ userId: "triggered" }, { env: vars });
+    await handle.result({ timeoutMs: 20_000 });
+    expect(schedEchoSeen.get(handle.runId)?.schedule).toBeUndefined();
+  });
+
+  it("reaches a task served by an app", async () => {
+    appControl.env = env;
+    // The default environment, where the app is registered.
+    const registered = await SELF.fetch("https://app/admin/runmill/api/apps", {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
+    });
+    expect(registered.status).toBe(200);
+    const id = `app-${crypto.randomUUID().slice(0, 6)}`;
+    await schedules.create(appEcho, { id, externalId: "app-owner", every: "1h", payload: { text: id }, env });
+    await scheduleObj((env as unknown as { RUNMILL_ENV: string }).RUNMILL_ENV, `app-echo::${id}`).advanceClock(
+      3_600_000 + 1000
+    );
+    const info = await until(
+      () => [...appControl.schedules.values()].find((s) => s?.id === id),
+      (v) => v !== undefined,
+      "the app pass"
+    );
+    expect(info).toMatchObject({ id, externalId: "app-owner" });
+    expect(info!.scheduledAt).toBeInstanceOf(Date);
+    await schedules.delete(appEcho, { id, env });
+  });
+});
+
+describe("the interval floor", () => {
+  const saved = sdkConfig().scheduleMinIntervalMs;
+  afterEach(() => configureSdk({ scheduleMinIntervalMs: saved }));
+
+  it("refuses an every below one minute by default", async () => {
+    const { vars } = freshVars();
+    await expect(
+      schedules.create(schedEcho, { id: "fast", every: "30s", payload: { userId: "f" }, env: vars })
+    ).rejects.toThrow(/at least 60000 ms/);
+    // Cron is minute-granular and not checked.
+    await schedules.create(schedEcho, { id: "cron", cron: "* * * * *", payload: { userId: "f" }, env: vars });
+  });
+
+  it("follows the instance's setting", async () => {
+    const { vars } = freshVars();
+    configureSdk({ scheduleMinIntervalMs: 5_000 });
+    await schedules.create(schedEcho, { id: "fast", every: "5s", payload: { userId: "f" }, env: vars });
+    await expect(
+      schedules.create(schedEcho, { id: "faster", every: "4s", payload: { userId: "f" }, env: vars })
+    ).rejects.toThrow(/at least 5000 ms/);
+  });
+
+  it("cannot be configured below one second", () => {
+    expect(() => createRunmill({ tasks: [], schedules: { minInterval: "500ms" } })).toThrow(
+      /at least 1000 ms/
+    );
+    expect(() => createRunmill({ tasks: [], schedules: { minInterval: "soon" as never } })).toThrow(
+      /minInterval/
+    );
+  });
+});
+
+describe("HTTP routes and the client", () => {
+  const client = (name: string) =>
+    createClient({
+      url: "https://app/admin/runmill",
+      apiKey: "rm_test_key",
+      fetch: (input, init) => {
+        const headers = new Headers(init?.headers);
+        return SELF.fetch(input, { ...init, headers });
+      },
+    });
+
+  it("lists code-defined and dynamic schedules together, with kind, filters and paging", async () => {
+    // The default environment, which is the one the handler serves.
+    const vars = env as unknown as Record<string, unknown>;
+    const owner = `http-${crypto.randomUUID().slice(0, 6)}`;
+    await schedules.create(schedEcho, { id: `${owner}-1`, externalId: owner, every: "1h", payload: { userId: owner }, env: vars });
+    await schedules.create(schedEcho, { id: `${owner}-2`, externalId: owner, every: "1h", payload: { userId: owner }, env: vars });
+    const c = client(owner);
+
+    const first = await c.schedules.list({ limit: 1 });
+    expect(first.schedules).toHaveLength(1);
+    expect(first.schedules[0]!.kind).toBe("code");
+    expect(first.cursor).toBeDefined();
+
+    // Everything, page by page: code-defined first, then dynamic.
+    const all = [];
+    let cursor: string | undefined;
+    do {
+      const page = await c.schedules.list({ limit: 2, cursor });
+      all.push(...page.schedules);
+      cursor = page.cursor;
+    } while (cursor);
+    const kinds = all.map((s) => s.kind);
+    expect(kinds.indexOf("dynamic")).toBeGreaterThan(kinds.lastIndexOf("code"));
+    expect(all.filter((s) => s.kind === "code").map((s) => s.id)).toContain("heartbeat");
+    expect(all.filter((s) => s.kind === "dynamic").map((s) => s.id)).toEqual(
+      expect.arrayContaining([`${owner}-1`, `${owner}-2`])
+    );
+
+    const mine = await c.schedules.list({ externalId: owner });
+    expect(mine.schedules.map((s) => [s.kind, s.id, s.key])).toEqual([
+      ["dynamic", `${owner}-1`, `sched-echo::${owner}-1`],
+      ["dynamic", `${owner}-2`, `sched-echo::${owner}-2`],
+    ]);
+    const heartbeatOnly = await c.schedules.list({ task: "heartbeat" });
+    expect(heartbeatOnly.schedules.map((s) => [s.kind, s.id])).toEqual([["code", "heartbeat"]]);
+
+    const bad = await SELF.fetch("https://app/admin/runmill/api/schedules?limit=0", {
+      headers: { Authorization: "Bearer rm_test_key" },
+    });
+    expect(bad.status).toBe(400);
+    const unauth = await SELF.fetch("https://app/admin/runmill/api/schedules");
+    expect(unauth.status).toBe(401);
+  });
+
+  it("creates, reads, pauses, resumes and deletes one dynamic schedule", async () => {
+    const id = `http-${crypto.randomUUID().slice(0, 6)}`;
+    const c = client(id);
+    const at = new Date("2026-01-02T03:04:05Z");
+    const created = await c.schedules.create("sched-echo", id, {
+      externalId: "http-owner",
+      every: "2h",
+      payload: { userId: id, at },
+      tags: ["http"],
+      concurrencyKey: "http-owner",
+    });
+    expect(created).toMatchObject({ kind: "dynamic", id, taskId: "sched-echo", active: true, everyMs: 7_200_000 });
+    expect(created.payload).toEqual({ userId: id, at });
+    expect((created.payload as { at: Date }).at).toBeInstanceOf(Date);
+
+    expect(await c.schedules.get("sched-echo", id)).toMatchObject({ id, tags: ["http"], concurrencyKey: "http-owner" });
+    expect((await c.schedules.pause("sched-echo", id))?.active).toBe(false);
+    expect((await c.schedules.resume("sched-echo", id))?.active).toBe(true);
+    expect(await c.schedules.delete("sched-echo", id)).toBe(true);
+    expect(await c.schedules.get("sched-echo", id)).toBeUndefined();
+    expect(await c.schedules.delete("sched-echo", id)).toBe(false);
+    expect(await c.schedules.pause("sched-echo", id)).toBeUndefined();
+  });
+
+  it("answers 400 for a bad schedule and 404 for an unknown task", async () => {
+    const c = client("bad");
+    await expect(c.schedules.create("sched-echo", "fast", { every: "1s", payload: { userId: "x" } })).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(
+      c.schedules.create("sched-strict", "bad", { every: "1h", payload: { userId: "" } })
+    ).rejects.toMatchObject({ status: 400 });
+    await expect(c.schedules.create("no-such-task", "x", { every: "1h", payload: {} })).rejects.toMatchObject({
+      status: 404,
+    });
+    const res = await SELF.fetch("https://app/admin/runmill/api/schedules/sched-echo/x", {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ every: 5, payload: {} }),
+    });
+    expect(res.status).toBe(400);
   });
 });

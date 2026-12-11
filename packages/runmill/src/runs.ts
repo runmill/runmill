@@ -21,6 +21,7 @@ import { type BatchId,
   type RunSnapshot,
   type RunStatus,
   type RunTrace,
+  type ScheduleTick,
 } from "@runmill/engine";
 import superjson from "superjson";
 import { sdkConfig } from "./config";
@@ -113,6 +114,7 @@ interface QueueEnqueueStub {
     runId?: RunId;
     tags?: string[];
     replayOf?: RunId;
+    scheduleTick?: ScheduleTick;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -305,6 +307,8 @@ export const runs = {
         runId: replayRunId,
         tags: source.tags,
         replayOf: runId,
+        // A replay of a scheduled run reports the tick the source ran for.
+        scheduleTick: source.scheduleTick,
       });
     });
     return { runId: enqueued.runId };
