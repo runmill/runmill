@@ -289,9 +289,10 @@ describe("an app registered with the engine", () => {
     const { runId, out } = await trigRetry(tag);
     expect(appControl.dropTriggerReply).toBe(false);
     expect(digests.filter((d) => d === tag)).toHaveLength(1);
-    // The first attempt threw on the lost reply before it saw a handle.
+    // The first attempt threw on the lost reply before it saw a handle, and
+    // the retry was answered with the run that reply had created.
     expect(trigSeen[tag]).toEqual([out.runId, out.runId]);
-    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)), deduplicated: false });
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)), deduplicated: true });
   });
 
   it("still records the trigger against an engine that ignores the child key", async () => {

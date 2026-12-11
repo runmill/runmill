@@ -123,7 +123,7 @@ describe("a trigger in a task body", () => {
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
     expect(out.runId).toBe(await deriveTriggeredRunId(parentId, "trig-leaf", firstTrigger({ tag })));
-    expect(out.deduplicated).toBe(false);
+    expect(out.deduplicated).toBe(true);
     const trace = await runStub(parentId).getTrace();
     expect(trace.children.map((c) => c.runId)).toEqual([out.runId]);
   });
@@ -275,9 +275,10 @@ describe("trigger options inside a run", () => {
     trigControl.drop = 1;
     const { parentId, out, snap } = await runParent({ tag, waits: 1, lossy: true, opts: { key } });
     expect(snap.runAttempts).toBe(1);
+    // The retry was answered with the run the lost reply had created.
     expect(out).toMatchObject({
       runId: await deriveTriggeredRunId(parentId, "trig-leaf", keyedTrigger(key)),
-      deduplicated: false,
+      deduplicated: true,
     });
     await leafSettled(out.runId);
     expect(trigCounts[tag]).toBe(1);
@@ -347,7 +348,7 @@ describe("a trigger outside a run", () => {
     const repeat = await post({ parentRunId, childKey: "k#0" });
     const expected = await deriveTriggeredRunId(parentRunId, "trig-leaf", "k#0");
     expect([first.runId, repeat.runId]).toEqual([expected, expected]);
-    expect([first.deduplicated, repeat.deduplicated]).toEqual([false, false]);
+    expect([first.deduplicated, repeat.deduplicated]).toEqual([false, true]);
     await leafSettled(expected);
     expect(trigCounts[tag]).toBe(3);
   });

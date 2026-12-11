@@ -240,6 +240,12 @@ export class RunHandle<O = unknown> {
     private readonly backend: RunBackend,
     readonly runId: RunId,
     readonly taskId: string,
+    /**
+     * True when the trigger was answered with a run that already existed:
+     * one holding the trigger's idempotency key, or, inside a task body, the
+     * run an earlier attempt of the same call started. A handle a replay
+     * reads back from the run's memo reports what the first call was told.
+     */
     readonly deduplicated: boolean,
     /**
      * JWT that grants read access to this run. In keyless non-production
@@ -533,10 +539,11 @@ export class TaskHandle<P, O, Id extends string = string> {
     ambient?.waitUntil?.(enqueued.catch(() => {}));
     const reply = await enqueued;
     const runId = reply.runId;
-    // The run this call derived is the run this call created, whichever
-    // attempt landed it. Only a run some other trigger made under the
-    // caller's key is a deduplicated one.
-    const deduplicated = derived ? runId !== mintedRunId : reply.deduplicated;
+    // What the queue answered: true when the run already existed, whether
+    // an earlier attempt of this same call made it (its reply was lost, or a
+    // step that made it was retried) or another trigger did under the
+    // caller's key.
+    const deduplicated = reply.deduplicated;
     // Always return a string token. Keyless open mode uses a fallback value
     // that the authenticated handler never accepts.
     const publicAccessToken = await mintPublicToken(
