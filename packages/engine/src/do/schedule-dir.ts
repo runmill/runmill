@@ -65,8 +65,8 @@ export interface ScheduleDirRow {
   cron?: string;
   everyMs?: number;
   timezone?: string;
-  /** Next tick, worked out when the listing was read. Absent while paused. */
-  nextRunAt?: number;
+  /** When the schedule was last configured or resumed; see `scheduleDirNextRun`. */
+  anchor: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -295,16 +295,30 @@ export function scheduleDirRemove(
 
 /**
  * One page of the directory in key order, after `after`, optionally within
- * one task. `now` is the time next runs are worked out from.
+ * one task. Rows carry no next run: a listing of everything reads one page
+ * from each of sixteen shards and keeps one of them, so the next run is worked
+ * out once, for the rows the merged page returns (`scheduleDirNextRun`).
  */
 export function scheduleDirPage(
   sql: SqlStorage,
-  args: { taskId?: string; after?: ScheduleDirCursor; limit: number },
-  now: number
+  args: { taskId?: string; after?: ScheduleDirCursor; limit: number }
 ): ScheduleDirRow[] {
   return scheduleDirQuery(sql, args)
     .toArray()
-    .map((raw) => toRow(raw as Record<string, unknown>, now));
+    .map((raw) => toRow(raw as Record<string, unknown>));
+}
+
+/**
+ * A listed schedule's next tick after `now`, the same answer its object
+ * holds. Undefined while paused, and for a cron that never fires again.
+ */
+export function scheduleDirNextRun(row: ScheduleDirRow, now: number): number | undefined {
+  if (!row.active) return undefined;
+  try {
+    return nextScheduleTick(row, now);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -414,28 +428,16 @@ function pruneGone(sql: SqlStorage, now: number): void {
   );
 }
 
-function toRow(r: Record<string, unknown>, now: number): ScheduleDirRow {
-  const active = Number(r.active) === 1;
-  const cron = r.cron === null ? undefined : String(r.cron);
-  const everyMs = r.every_ms === null ? undefined : Number(r.every_ms);
-  const timezone = r.timezone === null ? undefined : String(r.timezone);
-  let nextRunAt: number | undefined;
-  if (active) {
-    try {
-      nextRunAt = nextScheduleTick({ cron, everyMs, timezone, anchor: Number(r.anchor) }, now);
-    } catch {
-      // A cron with no future run lists without one.
-    }
-  }
+function toRow(r: Record<string, unknown>): ScheduleDirRow {
   return {
     id: String(r.schedule_id),
     taskId: String(r.task_id),
     externalId: r.external_id === null ? undefined : String(r.external_id),
-    active,
-    cron,
-    everyMs,
-    timezone,
-    nextRunAt,
+    active: Number(r.active) === 1,
+    cron: r.cron === null ? undefined : String(r.cron),
+    everyMs: r.every_ms === null ? undefined : Number(r.every_ms),
+    timezone: r.timezone === null ? undefined : String(r.timezone),
+    anchor: Number(r.anchor),
     createdAt: Number(r.created_at),
     updatedAt: Number(r.updated_at),
   };

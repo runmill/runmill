@@ -18,6 +18,7 @@ import {
   chaosMethodCounts,
   parseDuration,
   scheduleDOName,
+  scheduleDirNextRun,
   scheduleDirStatement,
   scheduleOwnerDOName,
   scheduleShardDOName,
@@ -173,13 +174,18 @@ describe("directory rows", () => {
     expect((await shardRows("a")).map((r) => r.externalId)).toEqual([undefined]);
   });
 
-  it("works out the next run when read, and shows none while paused", async () => {
+  it("sends what the next run is worked out from, not the next run itself", async () => {
+    // A listing of everything asks each of sixteen shards for a page and
+    // keeps one page of the merge, so the next run is worked out by the
+    // listing for the rows it returns, not by each shard for each row it sent.
     const created = await create("a", { externalId: "u1" });
     const [row] = await shardRows("a");
-    expect(row!.nextRunAt).toBe(created.nextTick);
+    expect(row).not.toHaveProperty("nextRunAt");
+    expect(scheduleDirNextRun(row!, Date.now())).toBe(created.nextTick);
     await scheduleStub("a").setScheduleActive({ active: false });
     const [paused] = await ownerRows("u1");
-    expect(paused).toMatchObject({ active: false, nextRunAt: undefined });
+    expect(paused!.active).toBe(false);
+    expect(scheduleDirNextRun(paused!, Date.now())).toBeUndefined();
   });
 
   it("a code-defined schedule writes no directory", async () => {

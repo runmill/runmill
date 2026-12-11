@@ -20,6 +20,7 @@ import {
   scheduleShardDOName,
   type DurationInput,
   type ScheduleDirCursor,
+  scheduleDirNextRun,
   type ScheduleDirRow,
   type ScheduleState,
   validateRecurrence,
@@ -193,10 +194,9 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
       cron: state.cron,
       everyMs: state.everyMs,
       timezone: state.timezone,
-      nextRunAt: state.nextTick,
       createdAt: state.createdAt ?? 0,
       updatedAt: state.updatedAt ?? 0,
-    }),
+    }, state.nextTick),
     payload: (state.payloadJson === undefined ? undefined : superjson.parse(state.payloadJson)) as P,
     tags: state.tags ?? [],
     concurrencyKey: state.concurrencyKey,
@@ -204,7 +204,8 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
   };
 }
 
-function toRow(row: ScheduleDirRow): DynamicSchedule {
+/** `nextRunAt` is the object's own when it was read, or the listing's working out. */
+function toRow(row: Omit<ScheduleDirRow, "anchor">, nextRunAt: number | undefined): DynamicSchedule {
   return {
     id: row.id,
     taskId: row.taskId,
@@ -213,7 +214,7 @@ function toRow(row: ScheduleDirRow): DynamicSchedule {
     cron: row.cron,
     everyMs: row.everyMs,
     timezone: row.timezone,
-    nextRunAt: row.nextRunAt === undefined ? undefined : new Date(row.nextRunAt),
+    nextRunAt: nextRunAt === undefined ? undefined : new Date(nextRunAt),
     createdAt: new Date(row.createdAt),
     updatedAt: new Date(row.updatedAt),
   };
@@ -383,8 +384,11 @@ export const schedules = {
     }
     const page = rows.slice(0, limit);
     const last = page[page.length - 1];
+    // The next run is worked out here, for the rows this page returns, not by
+    // each shard for every row it sent.
+    const now = Date.now();
     return {
-      schedules: page.map(toRow),
+      schedules: page.map((row) => toRow(row, scheduleDirNextRun(row, now))),
       cursor: rows.length > limit && last ? encodeCursor({ taskId: last.taskId, id: last.id }) : undefined,
     };
   },

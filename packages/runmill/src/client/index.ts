@@ -221,6 +221,8 @@ export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
 export interface ClientSchedulesListOptions {
   task?: string;
   externalId?: string;
+  /** Only schedules defined in code, or only ones created at runtime. */
+  kind?: "code" | "dynamic";
   limit?: number;
   cursor?: string;
 }

@@ -9540,11 +9540,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (role === undefined) return [];
       this.#adoptScheduleDir(args, "scheduleDirList");
-      return scheduleDirPage(
-        this.#sql,
-        { taskId: args.taskId, after: args.after, limit: clampLimit(args.limit) },
-        this.#now()
-      );
+      return scheduleDirPage(this.#sql, {
+        taskId: args.taskId,
+        after: args.after,
+        limit: clampLimit(args.limit),
+      });
     }
 
     #adoptScheduleDir(args: { env: string; role: string; key: string }, method: string): void {

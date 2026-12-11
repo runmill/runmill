@@ -344,6 +344,8 @@ export interface SchedulesListParams {
   task?: string;
   /** Only schedules with this owner label. Code-defined schedules have none. */
   externalId?: string;
+  /** Only schedules defined in code, or only ones created at runtime. */
+  kind?: "code" | "dynamic";
   cursor?: string;
   /** Rows per page; the route defaults to 100. */
   limit?: number;

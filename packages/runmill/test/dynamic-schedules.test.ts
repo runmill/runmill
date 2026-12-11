@@ -601,6 +601,49 @@ describe("HTTP routes and the client", () => {
     expect(unauth.status).toBe(401);
   });
 
+  it("lists one kind on its own, and never ends with an empty page", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const owner = `kind-${crypto.randomUUID().slice(0, 6)}`;
+    await schedules.create(schedEcho, { id: `${owner}-1`, externalId: owner, every: "1h", payload: { userId: owner }, env: vars });
+    const c = client(owner);
+
+    const code = await c.schedules.list({ kind: "code", limit: 500 });
+    expect(code.schedules.length).toBeGreaterThan(0);
+    expect(new Set(code.schedules.map((s) => s.kind))).toEqual(new Set(["code"]));
+    expect(code.cursor).toBeUndefined();
+
+    const dynamic = [];
+    let cursor: string | undefined;
+    do {
+      const page = await c.schedules.list({ kind: "dynamic", limit: 2, cursor });
+      dynamic.push(...page.schedules);
+      cursor = page.cursor;
+    } while (cursor);
+    expect(new Set(dynamic.map((s) => s.kind))).toEqual(new Set(["dynamic"]));
+    expect(dynamic.map((s) => s.id)).toContain(`${owner}-1`);
+
+    // One code-defined schedule fills a page of one exactly. No dynamic
+    // schedule belongs to that task, so there is no next page to point at.
+    const heartbeat = await c.schedules.list({ task: "heartbeat", limit: 1 });
+    expect(heartbeat.schedules.map((s) => s.id)).toEqual(["heartbeat"]);
+    expect(heartbeat.cursor).toBeUndefined();
+    // With dynamic schedules after it, the page points at them.
+    const echo = await c.schedules.list({ task: "sched-echo", limit: 1 });
+    expect(echo.schedules[0]!.kind).toBe("dynamic");
+
+    const bad = await SELF.fetch("https://app/admin/runmill/api/schedules?kind=other", {
+      headers: { Authorization: "Bearer rm_test_key" },
+    });
+    expect(bad.status).toBe(400);
+  });
+
+  it("works out a listed schedule's next run as its object holds it", async () => {
+    const { vars } = freshVars();
+    const created = await schedules.create(schedEcho, { id: "n1", every: "1h", payload: { userId: "n1" }, env: vars });
+    const [row] = (await schedules.list({ env: vars })).schedules;
+    expect(row!.nextRunAt!.getTime()).toBe(created.nextRunAt!.getTime());
+  });
+
   it("creates, reads, pauses, resumes and deletes one dynamic schedule", async () => {
     const id = `http-${crypto.randomUUID().slice(0, 6)}`;
     const c = client(id);

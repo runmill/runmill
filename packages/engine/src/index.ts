@@ -221,6 +221,7 @@ export {
   compareCursor as compareScheduleCursor,
   nextScheduleTick,
   validateRecurrence,
+  scheduleDirNextRun,
   scheduleDirStatement,
   type ScheduleDirCursor,
   type ScheduleDirEntry,

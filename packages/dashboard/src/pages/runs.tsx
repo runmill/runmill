@@ -376,15 +376,12 @@ export function RunsPage() {
 
   const tasksState = usePoll(() => api.tasks.list(), [], 60_000);
   const queuesState = usePoll(() => api.queues.list(), [], 60_000);
-  // The schedule picker offers the code-defined schedules, which come first in
-  // the listing and are few. Dynamic schedules can number in the tens of
+  // The schedule picker offers the code-defined schedules, which are few, and
+  // asks for nothing else. Dynamic schedules can number in the tens of
   // thousands, so they are reached from the schedules page, whose links set
   // the same `schedule` key this picker does.
   const schedulesState = usePoll(
-    () =>
-      api.schedules
-        .list({ limit: 500 })
-        .then((page) => page.schedules.filter((s) => s.kind === "code")),
+    () => api.schedules.list({ kind: "code", limit: 500 }).then((page) => page.schedules),
     [],
     60_000
   );

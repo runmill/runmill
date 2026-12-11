@@ -1389,10 +1389,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return json({ destroy });
     }
 
-    // GET /api/schedules?task=&externalId=&limit=&cursor= lists schedules
-    // defined in code and schedules created at runtime together, one page at
-    // a time. `kind` tells them apart. Code-defined schedules come first, in
-    // id order, and then the dynamic ones in task and id order. An
+    // GET /api/schedules?task=&externalId=&kind=&limit=&cursor= lists
+    // schedules defined in code and schedules created at runtime together, one
+    // page at a time. `kind` on each row tells them apart, and `kind=code` or
+    // `kind=dynamic` asks for one of them only. Code-defined schedules come
+    // first, in id order, and then the dynamic ones in task and id order. An
     // `externalId` filter returns dynamic schedules only, because a schedule
     // defined in code has no owner. `nextTick` and `nextRunAt` are the same
     // instant; `nextTick` is the field this route always had.
@@ -1406,14 +1407,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const taskFilter = url.searchParams.get("task") ?? undefined;
       const externalId = url.searchParams.get("externalId") ?? undefined;
       if (externalId === "") return json({ error: "externalId must not be empty" }, 400);
+      const kind = url.searchParams.get("kind") ?? undefined;
+      if (kind !== undefined && kind !== "code" && kind !== "dynamic") {
+        return json({ error: `kind must be "code" or "dynamic"` }, 400);
+      }
       const cursor = url.searchParams.get("cursor") ?? undefined;
       if (cursor !== undefined && !/^[cd]\./.test(cursor)) {
         return json({ error: "cursor is not one this route returned" }, 400);
       }
+      const wantCode = kind !== "dynamic" && externalId === undefined;
+      const wantDynamic = kind !== "code";
       const rows: Array<Record<string, unknown>> = [];
       // Code-defined schedules: the deployment's own list, so they are paged
       // here by id, and each one's state is read from its object.
-      if (externalId === undefined && (cursor === undefined || cursor.startsWith("c."))) {
+      if (wantCode && (cursor === undefined || cursor.startsWith("c."))) {
         const after = cursor === undefined ? undefined : cursor.slice(2);
         const code = allRegisteredSchedules()
           .filter((h) => taskFilter === undefined || h.id === taskFilter)
@@ -1425,17 +1432,23 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ schedules: rows, cursor: `c.${page[page.length - 1]!.id}` });
         }
       }
+      if (!wantDynamic) return json({ schedules: rows });
       const left = limit - rows.length;
-      if (left === 0) return json({ schedules: rows, cursor: "d." });
+      const dynamicCursor = cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined;
       let dynamic: Awaited<ReturnType<typeof schedules.list>>;
       try {
+        // A page the code-defined rows filled points at the dynamic ones only
+        // when there is one, so the last page is never followed by an empty one.
         dynamic = await schedules.list({
           env: vars,
           externalId,
           task: taskFilter,
-          limit: left,
-          cursor: cursor?.startsWith("d.") && cursor.length > 2 ? cursor.slice(2) : undefined,
+          limit: left === 0 ? 1 : left,
+          cursor: dynamicCursor,
         });
+        if (left === 0) {
+          return json({ schedules: rows, cursor: dynamic.schedules.length > 0 ? "d." : undefined });
+        }
       } catch (err) {
         if (err instanceof EngineError) return json({ error: err.message }, 400);
         throw err;
