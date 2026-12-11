@@ -58,7 +58,18 @@ export interface RunsListOptions {
   rootOnly?: boolean;
   /** Exact fairness lane the run dispatched through. */
   concurrencyKey?: string;
-  /** Exact id of the schedule that produced the run. */
+  /**
+   * Runs one dynamic schedule produced, named by its task and its `id`. The
+   * same filter as `scheduleKey` set to the schedule's `key`. Not with
+   * `scheduleKey`.
+   */
+  schedule?: { task: string | { readonly id: string }; id: string };
+  /**
+   * Exact key of the schedule that produced the run: a code-defined
+   * schedule's id, or a dynamic schedule's `key` (`<task id>::<id>`, which
+   * `ctx.schedule.key` and a schedule row also carry). A dynamic schedule's
+   * bare `id` matches nothing; pass `schedule: { task, id }` for that.
+   */
   scheduleKey?: string;
   /**
    * Exact batch the run was started as part of. Runs recorded before storage
@@ -142,8 +153,46 @@ export interface ReplayOptions {
   payload?: unknown;
 }
 
+/**
+ * The schedule key a runs listing filters on, from `scheduleKey` or
+ * `schedule: { task, id }`. A filter that cannot match any run by
+ * construction is refused rather than answered with an empty list: both
+ * forms at once, an empty part, or a schedule of another task than `task`
+ * (a schedule's runs are its own task's runs: a code-defined schedule's key
+ * is its task id, a dynamic one's `<task id>::<id>`).
+ */
+export function scheduleFilterKey(opts: {
+  task?: string;
+  scheduleKey?: string;
+  schedule?: { task: string | { readonly id: string }; id: string };
+}): string | undefined {
+  const { schedule } = opts;
+  if (schedule !== undefined && opts.scheduleKey !== undefined) {
+    throw new EngineError("pass either scheduleKey or schedule: { task, id }, not both");
+  }
+  let key = opts.scheduleKey;
+  if (schedule !== undefined) {
+    const task = typeof schedule.task === "string" ? schedule.task : schedule.task?.id;
+    if (typeof task !== "string" || task === "" || typeof schedule.id !== "string" || schedule.id === "") {
+      throw new EngineError("schedule filter needs a task and an id: schedule: { task, id }");
+    }
+    key = `${task}::${schedule.id}`;
+  }
+  if (key === undefined) return undefined;
+  if (key === "") throw new EngineError("scheduleKey must not be empty");
+  if (opts.task !== undefined && key !== opts.task && !key.startsWith(`${opts.task}::`)) {
+    throw new EngineError(
+      `schedule "${key}" cannot have produced a run of task "${opts.task}": a code-defined ` +
+        `schedule's key is its task id, and a dynamic schedule's is "<task id>::<id>". For a ` +
+        `dynamic schedule pass schedule: { task, id }`
+    );
+  }
+  return key;
+}
+
 export const runs = {
   async list(opts: RunsListOptions = {}): Promise<IndexRow[]> {
+    const scheduleKey = scheduleFilterKey(opts);
     const { envName, ns } = resolveTarget(opts.env, "runs");
     const limit = opts.limit ?? 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
@@ -167,7 +216,7 @@ export const runs = {
             taskId: opts.task,
             rootOnly: opts.rootOnly,
             concurrencyKey: opts.concurrencyKey,
-            scheduleKey: opts.scheduleKey,
+            scheduleKey,
             batchKey: opts.batchKey,
             drifted: opts.drifted,
             codeVersion: opts.codeVersion,
@@ -201,7 +250,7 @@ export const runs = {
       taskId: opts.task,
       rootOnly: opts.rootOnly,
       concurrencyKey: opts.concurrencyKey,
-      scheduleKey: opts.scheduleKey,
+      scheduleKey,
       batchKey: opts.batchKey,
       drifted: opts.drifted,
       codeVersion: opts.codeVersion,

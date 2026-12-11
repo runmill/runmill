@@ -250,6 +250,12 @@ export interface EnvironmentInfo {
 export interface ScheduleInfo {
   /** Schedule id: a dynamic schedule's `id`, or a code-defined schedule's task id. */
   id: string;
+  /**
+   * The schedule's key: a code-defined schedule's id, or `<task id>::<id>`
+   * for a dynamic one. `runs.list({ scheduleKey: ctx.schedule.key })` lists
+   * this schedule's runs.
+   */
+  key: string;
   /** Owner label of a dynamic schedule, when it has one. */
   externalId?: string;
   /** The tick this run is for. */
@@ -268,6 +274,7 @@ export type StreamSource =
 /** A schedule tick as it travels to a pass: `ScheduleInfo` with epoch ms times. */
 export interface ScheduleTickInfo {
   id: string;
+  key?: string;
   externalId?: string;
   scheduledAt: number;
   lastScheduledAt?: number;

@@ -105,6 +105,11 @@ export class ScheduleNotFoundError extends EngineError {
 export interface DynamicSchedule {
   id: string;
   taskId: string;
+  /**
+   * The schedule's key, `<task id>::<id>`: what `runs.list({ scheduleKey })`
+   * and `ctx.schedule.key` carry for its runs.
+   */
+  key: string;
   externalId?: string;
   active: boolean;
   cron?: string;
@@ -247,6 +252,7 @@ function toRow(row: Omit<ScheduleDirRow, "anchor">, nextRunAt: number | undefine
   return {
     id: row.id,
     taskId: row.taskId,
+    key: keyOf(row.taskId, row.id),
     externalId: row.externalId,
     active: row.active,
     cron: row.cron,

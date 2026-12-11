@@ -31,6 +31,12 @@ import { EngineError } from "../errors";
 export interface ScheduleTick {
   /** Schedule id: the dynamic schedule's `id`, or a code-defined schedule's task id. */
   id: string;
+  /**
+   * The schedule's key, which a runs listing's schedule filter matches: a
+   * code-defined schedule's id, or `<task id>::<id>` for a dynamic one.
+   * Absent on a tick a schedule enqueued before ticks carried it.
+   */
+  key?: string;
   /** Owner label of a dynamic schedule, when it has one. */
   externalId?: string;
   /** The tick this run is for. */

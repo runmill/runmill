@@ -394,6 +394,54 @@ describe("ctx.schedule", () => {
     expect(typeof snap?.payloadJson).toBe("string");
   });
 
+  it("lists a dynamic schedule's runs by its task and id, and refuses a filter that cannot match", async () => {
+    const { name, vars } = freshVars();
+    const userId = `${name}-f`;
+    const created = await schedules.create(schedEcho, { id: "f", every: "1h", payload: { userId }, env: vars });
+    expect(created.key).toBe("sched-echo::f");
+    await scheduleObj(name, "sched-echo::f").advanceClock(3_600_000 + 1000);
+    const [seen] = await until(() => seenFor(userId), (s) => s.length === 1, "the tick");
+    // The run's context carries the key the filter takes.
+    expect(seen!.schedule!.key).toBe("sched-echo::f");
+    const byTaskAndId = () =>
+      runs.list({ env: vars, since: "2h", schedule: { task: schedEcho, id: "f" } });
+    const rows = await until(byTaskAndId, (r) => r.length === 1, "the run listed by schedule");
+    expect(rows[0]!.runId).toBe(seen!.runId);
+    expect(
+      (await runs.list({ env: vars, since: "2h", schedule: { task: "sched-echo", id: "f" } })).map((r) => r.runId)
+    ).toEqual([seen!.runId]);
+    expect(
+      (await runs.list({ env: vars, since: "2h", scheduleKey: seen!.schedule!.key })).map((r) => r.runId)
+    ).toEqual([seen!.runId]);
+
+    // A schedule's runs are its task's runs, so a key for another task, or a
+    // bare dynamic id beside its task, can never match: refused, not empty.
+    await expect(
+      runs.list({ env: vars, task: "sched-echo", scheduleKey: "f" })
+    ).rejects.toThrow(/schedule: \{ task, id \}/);
+    await expect(
+      runs.list({ env: vars, task: "heartbeat", schedule: { task: "sched-echo", id: "f" } })
+    ).rejects.toThrow(EngineError);
+    await expect(
+      runs.list({ env: vars, scheduleKey: "sched-echo::f", schedule: { task: "sched-echo", id: "f" } })
+    ).rejects.toThrow(EngineError);
+    await expect(runs.list({ env: vars, schedule: { task: "sched-echo", id: "" } })).rejects.toThrow(
+      EngineError
+    );
+  });
+
+  it("keeps a code-defined schedule's id as its key", async () => {
+    const { name, vars } = freshVars();
+    await heartbeat.reconcile(vars);
+    await scheduleObj(name, "heartbeat").advanceClock(15 * 60_000 + 1000);
+    const rows = await until(
+      () => runs.list({ env: vars, since: "2h", scheduleKey: "heartbeat", task: "heartbeat" }),
+      (r) => r.length === 1,
+      "the heartbeat run listed by its schedule"
+    );
+    expect(heartbeatSchedules.get(rows[0]!.runId)?.key).toBe("heartbeat");
+  });
+
   it("is undefined on a triggered run", async () => {
     const { vars } = freshVars();
     const handle = await schedEcho.trigger({ userId: "triggered" }, { env: vars });
@@ -687,6 +735,35 @@ describe("HTTP routes and the client", () => {
         return SELF.fetch(input, { ...init, headers });
       },
     });
+
+  it("lists a dynamic schedule's runs by task and id, and answers 400 for a filter that cannot match", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const id = `runs-${crypto.randomUUID().slice(0, 6)}`;
+    const userId = `http-${id}`;
+    await schedules.create(schedEcho, { id, every: "1h", payload: { userId }, env: vars });
+    await scheduleObj(env.RUNMILL_ENV, `sched-echo::${id}`).advanceClock(3_600_000 + 1000);
+    const [seen] = await until(() => seenFor(userId), (s) => s.length === 1, "the tick");
+    const c = client(id);
+    const listed = await until(
+      () => c.runs.list({ since: "2h", schedule: { task: "sched-echo", id } }),
+      (r) => r.length === 1,
+      "the run listed over HTTP"
+    );
+    expect(listed[0]!.runId).toBe(seen!.runId);
+    // The row's key is the same filter.
+    const row = (await c.schedules.list({ task: "sched-echo", kind: "dynamic", limit: 100 })).schedules.find(
+      (r) => r.id === id
+    )!;
+    expect((await c.runs.list({ since: "2h", scheduleKey: row.key })).map((r) => r.runId)).toEqual([seen!.runId]);
+    const status = (q: string) =>
+      SELF.fetch(`https://app/admin/runmill/api/runs?${q}`, {
+        headers: { Authorization: "Bearer rm_test_key" },
+      }).then((r) => r.status);
+    expect(await status(`task=sched-echo&schedule=${id}`)).toBe(400);
+    expect(await status(`scheduleTask=sched-echo`)).toBe(400);
+    expect(await status(`schedule=x&scheduleTask=sched-echo&scheduleId=${id}`)).toBe(400);
+    expect(await status(`scheduleTask=sched-echo&scheduleId=${id}&since=2h`)).toBe(200);
+  });
 
   it("lists code-defined and dynamic schedules together, with kind, filters and paging", async () => {
     // The default environment, which is the one the handler serves.

@@ -75,7 +75,7 @@ import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
 import { preflight } from "./preflight";
 import { queues } from "./queues";
-import { runs } from "./runs";
+import { runs, scheduleFilterKey } from "./runs";
 import { waitpoints } from "./waitpoints";
 import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
 import {
@@ -645,16 +645,33 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         }
         after = { updatedAt, runId };
       }
+      // `schedule` is a schedule's key; `scheduleTask` with `scheduleId`
+      // names a dynamic schedule. A filter that can match nothing is a 400.
+      const scheduleTask = url.searchParams.get("scheduleTask") ?? undefined;
+      const scheduleId = url.searchParams.get("scheduleId") ?? undefined;
+      if ((scheduleTask === undefined) !== (scheduleId === undefined)) {
+        return json({ error: "scheduleTask and scheduleId go together" }, 400);
+      }
+      const scheduleFilter = {
+        task: url.searchParams.get("task") ?? undefined,
+        scheduleKey: url.searchParams.get("schedule") ?? undefined,
+        schedule:
+          scheduleTask === undefined ? undefined : { task: scheduleTask, id: scheduleId! },
+      };
+      try {
+        scheduleFilterKey(scheduleFilter);
+      } catch (err) {
+        return json({ error: (err as Error).message }, 400);
+      }
       const rows = await runs.list({
         env: vars,
-        task: url.searchParams.get("task") ?? undefined,
+        ...scheduleFilter,
         status: (url.searchParams.get("status") as RunStatus | null) ?? undefined,
         since: sinceRead.value ?? "24h",
         until: untilRead.value,
         tag: url.searchParams.get("tag") ?? undefined,
         rootOnly,
         concurrencyKey: url.searchParams.get("ckey") ?? undefined,
-        scheduleKey: url.searchParams.get("schedule") ?? undefined,
         batchKey: batchParam,
         drifted,
         codeVersion: url.searchParams.get("codeVersion") ?? undefined,

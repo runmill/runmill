@@ -5413,8 +5413,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         concurrencyKey: metaGet(this.#sql, "concurrency_key"),
         rootId: this.#rootRunId(run.id),
         env: testEnvName(who.env) ?? who.env,
-        schedule: parseScheduleTick(metaGet(this.#sql, "schedule_tick")),
+        schedule: this.#runScheduleTick(),
       };
+    }
+
+    /**
+     * The tick this run is for, with its schedule's key. A tick enqueued
+     * before ticks carried the key takes it from the run's schedule origin,
+     * which dispatch stamped from the tick's deduplication key.
+     */
+    #runScheduleTick(): ScheduleTick | undefined {
+      const tick = parseScheduleTick(metaGet(this.#sql, "schedule_tick"));
+      if (tick === undefined || tick.key !== undefined) return tick;
+      const key = metaGet(this.#sql, "schedule_key");
+      return key === undefined ? tick : { ...tick, key };
     }
 
     /**
@@ -10253,6 +10265,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const lastRaw = metaGet(this.#sql, "last_tick");
         const scheduleTick: ScheduleTick = {
           id: spec.id ?? who.key,
+          key: who.key,
           scheduledAt: tick,
           ...(spec.externalId !== undefined ? { externalId: spec.externalId } : {}),
           ...(lastRaw !== undefined ? { lastScheduledAt: Number(lastRaw) } : {}),

@@ -306,10 +306,15 @@ A run that a schedule created, dynamic or defined in code, has
 | Field | |
 | --- | --- |
 | `id` | The dynamic schedule's `id`, or a code-defined schedule's id. |
+| `key` | The schedule's key: a code-defined schedule's id, or `<task id>::<id>` for a dynamic one. `runs.list({ scheduleKey: ctx.schedule.key })` lists this schedule's runs. |
 | `externalId` | The owner label, when the schedule has one. |
 | `scheduledAt` | The tick this run is for. |
 | `lastScheduledAt` | The tick before it that fired. `undefined` on the schedule's first run. |
 | `timezone` | The schedule's time zone, when it has one. |
+
+To list a dynamic schedule's runs from outside a run, name it by its task and
+id: `runs.list({ schedule: { task: sendReminder, id: "user-42" } })`. A
+code-defined schedule's key is its id: `runs.list({ scheduleKey: "nightly-cleanup" })`.
 
 It is `undefined` on a run something else triggered. A replay of a scheduled
 run keeps the original values. For a task served by an app, the engine sends
