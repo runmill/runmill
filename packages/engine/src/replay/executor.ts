@@ -2,7 +2,7 @@ import superjson from "superjson";
 import { AbortRunError, EngineError, StepError, WaitpointTimeoutError } from "../errors";
 import { parseDuration, type DurationInput } from "../duration";
 import { hashStepId } from "../hash";
-import { deriveBatchId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
+import { deriveBatchId, deriveChildRunId, newBatchId, newRunId, type BatchId, type RunId } from "../id";
 import { deserializeError, serializeError } from "../serialize";
 import { byteLength } from "../storage/spill";
 import {
@@ -603,9 +603,23 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       );
     }
     const spawn = opts.spawnChildren;
-    // Memoizing the spawn creates each child once across replay passes.
+    // The memo creates each child once across passes that find the spawn
+    // recorded. A pass that does not, because the queue's reply was lost or
+    // the run reset before the entry was written, runs the spawn again, and
+    // the ids are derived so that it asks for the same children: their
+    // `child:<runId>` key makes the repeat a read of the runs that exist.
+    //
+    // The key is read here and taken by `stepDo` in the same turn, so no
+    // other operation can come between them and the ids name the entry that
+    // records them. A host with no run identity is a unit test driving the
+    // executor directly, which mints instead (see `sealBatch`).
+    const runId = opts.runInfo?.id;
+    const key = peekKey("$spawn");
     const memoized = await stepDo("$spawn", async () => {
-      const generated = items.map(() => newRunId());
+      const generated =
+        runId === undefined
+          ? items.map(() => newRunId())
+          : await Promise.all(items.map((_, i) => deriveChildRunId(runId, key, i)));
       await spawn(
         items.map((item, i) => ({
           childRunId: generated[i]!,
