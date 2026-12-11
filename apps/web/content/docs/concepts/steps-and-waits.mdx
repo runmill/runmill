@@ -190,7 +190,7 @@ import { wait } from "runmill";
 
 // e.g. in the route your approval UI posts to
 const completed = await wait.complete(expenseKey, { approved: true, by: "dana" });
-// false only when that id already produced a result
+// false only while an earlier completion of that id is still stored
 ```
 
 External callers can complete waitpoints through
@@ -264,11 +264,24 @@ is parked on the token yet, the token directory stores the result and gives it
 to the first run that parks on that id, which resumes immediately. The flow
 above is therefore race free: the approver can click before the task runs.
 
+- A completion goes to every run waiting on the id when it arrives. More than
+  one run can wait on an id: a replay of a parked run parks on the same id as
+  the original, and so does every run of a task that names its tokens after an
+  entity. Each of them resumes with the same result.
+- A completion that no waiting run takes is stored for the next run that parks
+  on the id. That covers an id nothing has parked on yet, and an id whose runs
+  are all past their wait: they resumed with an earlier completion, finished,
+  timed out, or were canceled. A run reusing the id may park only after the
+  completion meant for it arrived, which is why such a completion is stored
+  rather than refused.
 - A stored completion is single use. The run that receives it consumes it, and
   a later run on the same id waits for a new completion.
-- The first completion wins. Completing a token that already produced a result
-  returns `false` and changes nothing, whether that result is still stored or
-  a run already consumed it.
+- The first completion wins. While a completion is stored and not yet consumed,
+  completing the id again returns `false` and changes nothing, and a run keeps
+  the result it resumed with whatever arrives after. A second completion after
+  a run consumed the first is stored for the next run on the id, so give each
+  wait its own id (for example `expense-${id}-${attempt}`) when a later wait
+  must not see it.
 - A stored completion expires after 30 days. Past that it counts as absent, and
   a run parking on the id waits for a new completion.
 
@@ -289,7 +302,7 @@ const open = await waitpoints.list({ env });
 
 A token leaves the directory when its completion is delivered, and a timed out
 wait or an expired stored completion is swept on the next read. `state` is
-`buffered` for a token whose completion is being held for the first run to park
+`buffered` for a token whose completion is being held for the next run to park
 on it.
 
 The directory exists to answer "what is still waiting", not to run anything. It

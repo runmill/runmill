@@ -87,7 +87,7 @@ const completed = await client.waitpoints.complete("expense-e1", {
   approved: true,
   by: "boss",
 });
-// true when the completion was accepted; false when that id already has a result
+// true when the completion was accepted; false while an earlier one is still held
 ```
 
 The client encodes the payload with SuperJSON. Inside the task, it becomes the
@@ -97,7 +97,7 @@ Completing before the run parks is safe. When nothing waits on the id yet, the
 token directory stores the result and hands it to the first run that parks on
 it, so an external caller never has to poll for the run to catch up. A stored
 result is single use and expires after 30 days, and a second completion of the
-same id returns `false`.
+same id returns `false` while the first is still stored.
 
 Tasks can also create waitpoints with
 `await wait.createToken({ timeout: "7 days" })`. It returns `{ id,
@@ -127,8 +127,8 @@ try {
 ```
 
 Two missing-resource responses do not throw. `runs.get` returns `undefined` for
-a `404`, and `waitpoints.complete` returns `false` when that id already
-produced a result.
+a `404`, and `waitpoints.complete` returns `false` while an earlier completion
+of that id is still stored.
 
 `runmill/client` also exports `RunSubscription` and `TagSubscription` for
 [live subscriptions](/docs/guides/realtime) outside React.
