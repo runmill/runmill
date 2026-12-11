@@ -1399,15 +1399,15 @@ const ALERT_ACTIVITY_CAP = 500; // delivery log rows kept on the hub
  */
 const QUEUE_DEPTH_SAMPLES = 288;
 /**
- * A depth count reads every waiting and every executing item. A queue shard
- * that held fewer than `QUEUE_DEPTH_EXACT_BELOW` of them together at its last
+ * A depth count reads every waiting item, and another every executing item.
+ * A queue shard that held fewer than `QUEUE_DEPTH_EXACT_BELOW` at its last
  * count counts on every dispatch, as it always did. A deeper one counts on the
  * first dispatch of each sample bucket and otherwise waits one millisecond of
  * real time per item it last counted, so counting costs it about one item
  * read per millisecond however deep it gets, and at least one reading per
- * bucket. The stored reading is the bucket's peak of the counts taken, so on
- * a deep queue a swing that rises and falls between two counts inside one
- * bucket shows lower than it peaked.
+ * bucket. Each count is paced on its own size. The stored reading is the
+ * bucket's peak of the counts taken, so on a deep queue a swing that rises
+ * and falls between two counts inside one bucket shows lower than it peaked.
  */
 const QUEUE_DEPTH_EXACT_BELOW = 1_000;
 /**
@@ -1856,6 +1856,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Real time and result of this shard's last depth count. See `QUEUE_DEPTH_EXACT_BELOW`. */
     #depthCountedAt?: number;
     #depthCountedPending = 0;
+    /** The same for the executing count, paced on its own. */
+    #depthExecutingAt?: number;
     #depthCountedExecuting = 0;
     /** Real time of this shard's next lane record check; see `#checkLanes`. */
     #laneCheckAt?: number;
@@ -7825,18 +7827,23 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A stale item still occupies its lane slot, so re-kicking it stays
       // within the lane's budget.
       //
-      // The read is a range on `queue_item_unacked` for each value of
-      // `dispatch_ack` (only 0 and 1 are ever written), so it reads the
-      // expired leases and not every executing item.
+      // The oldest lease says whether any has expired, and the read of the
+      // expired ones is a range on `queue_item_unacked` for each value of
+      // `dispatch_ack` (only 0 and 1 are ever written), so neither reads
+      // every executing item.
       const leaseTimeout = leaseTimeoutMs;
-      const stale = this.#sql
-        .exec(
-          `SELECT run_id FROM queue_item WHERE state = 'executing' AND dispatch_ack IN (0, 1)
-             AND leased_at IS NOT NULL AND leased_at <= ?`,
-          now - leaseTimeout
-        )
-        .toArray()
-        .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
+      let leases = this.#oldestLeases();
+      const stale =
+        leases.oldest === undefined || leases.oldest > now - leaseTimeout
+          ? []
+          : this.#sql
+              .exec(
+                `SELECT run_id FROM queue_item WHERE state = 'executing' AND dispatch_ack IN (0, 1)
+                   AND leased_at IS NOT NULL AND leased_at <= ?`,
+                now - leaseTimeout
+              )
+              .toArray()
+              .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of stale) {
         const row = this.#loadItem(runId)!;
         // A dispatch a whole lease old may have run task code before its
@@ -7871,27 +7878,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
 
+      // A re-dispatch moved the leases it renewed.
+      if (stale.length > 0) leases = this.#oldestLeases();
+
       await this.#sweepParked(now);
 
       // Set the alarm to the next pending score, lease expiry, rate token, or
       // parked item falling past its grace.
       const waiting = waitingWake(this.#sql, now);
       const nextScore = waiting.nextScore;
-      // The oldest lease, and the oldest one not acknowledged, from one seek
-      // each on `queue_item_unacked`.
-      const leases = this.#sql
-        .exec(
-          `SELECT
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL) AS unacked,
-             (SELECT MIN(leased_at) FROM queue_item
-                WHERE state = 'executing' AND dispatch_ack = 1 AND leased_at IS NOT NULL) AS acked`
-        )
-        .toArray()[0];
-      const oldest = [leases?.unacked, leases?.acked]
-        .filter((l) => l !== null && l !== undefined)
-        .map(Number);
-      const nextLease = oldest.length > 0 ? Math.min(...oldest) + leaseTimeout : undefined;
+      const nextLease = leases.oldest === undefined ? undefined : leases.oldest + leaseTimeout;
       // Without this the sweep would only ever run when something else woke the
       // queue, which is exactly what a stranded run cannot count on: the whole
       // point is that nothing is coming.
@@ -7908,9 +7904,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // is ever coming. Without its own wake the rescue would only run when
       // some unrelated enqueue happened to arrive.
       const nextUnacked =
-        leases && leases.unacked !== null && leases.unacked !== undefined
-          ? Number(leases.unacked) + this.#lostDispatchMs(leaseTimeout)
-          : undefined;
+        leases.unacked === undefined ? undefined : leases.unacked + this.#lostDispatchMs(leaseTimeout);
       // A shard holding `pending-version` items checks for their tasks on its
       // own ladder, and a shard the queue directory has not listed yet tries
       // to join again. Both are on this queue's clock.
@@ -7931,6 +7925,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       this.#purgeExpiredKeys();
       this.#checkDepth(this.#sampleDepth());
+    }
+
+    /**
+     * The oldest lease among executing items, and the oldest one not
+     * acknowledged, from one seek each on `queue_item_unacked` rather than a
+     * read of every executing item.
+     */
+    #oldestLeases(): { oldest?: number; unacked?: number } {
+      const row = this.#sql
+        .exec(
+          `SELECT
+             (SELECT MIN(leased_at) FROM queue_item
+                WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at IS NOT NULL) AS unacked,
+             (SELECT MIN(leased_at) FROM queue_item
+                WHERE state = 'executing' AND dispatch_ack = 1 AND leased_at IS NOT NULL) AS acked`
+        )
+        .toArray()[0];
+      const at = (v: unknown) => (v === null || v === undefined ? undefined : Number(v));
+      const unacked = at(row?.unacked);
+      const acked = at(row?.acked);
+      const oldest = unacked === undefined ? acked : acked === undefined ? unacked : Math.min(unacked, acked);
+      return { oldest, unacked };
     }
 
     /**
@@ -8059,24 +8075,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // limit executing, and counting it on every dispatch cost such a shard
       // a row per executing item on every enqueue.
       const real = Date.now();
-      const counted = this.#depthCountedPending + this.#depthCountedExecuting;
-      const paced =
-        last !== undefined &&
-        last.at === at &&
-        this.#depthCountedAt !== undefined &&
+      const sameBucket = last !== undefined && last.at === at;
+      const paced = (countedAt: number | undefined, counted: number) =>
+        sameBucket &&
+        countedAt !== undefined &&
         counted >= QUEUE_DEPTH_EXACT_BELOW &&
-        real - this.#depthCountedAt < counted;
-      const pending = paced ? this.#depthCountedPending : countWaiting(this.#sql);
-      const executing = paced
+        real - countedAt < counted;
+      const pendingPaced = paced(this.#depthCountedAt, this.#depthCountedPending);
+      const pending = pendingPaced ? this.#depthCountedPending : countWaiting(this.#sql);
+      if (!pendingPaced) {
+        this.#depthCountedAt = real;
+        this.#depthCountedPending = pending;
+      }
+      const executingPaced = paced(this.#depthExecutingAt, this.#depthCountedExecuting);
+      const executing = executingPaced
         ? this.#depthCountedExecuting
         : Number(
             this.#sql
               .exec(`SELECT COUNT(*) AS n FROM queue_item WHERE state = 'executing'`)
               .toArray()[0]!.n
           );
-      if (!paced) {
-        this.#depthCountedAt = real;
-        this.#depthCountedPending = pending;
+      if (!executingPaced) {
+        this.#depthExecutingAt = real;
         this.#depthCountedExecuting = executing;
       }
       // A busy queue dispatches many times a second. The stored row only ever
