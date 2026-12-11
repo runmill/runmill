@@ -700,9 +700,56 @@ export const spawnFork = task({
 /** A triggerAndWait whose payload is made afresh on every pass. */
 export const spawnDrifting = task({
   id: "spawn-drifting",
-  run: async (payload: { tag: string }) => {
-    const r = await trigLeaf.triggerAndWait({ tag: payload.tag, at: Date.now() } as { tag: string });
+  run: async (payload: { tag: string; beside?: boolean }) => {
+    const call = () => trigLeaf.triggerAndWait({ tag: payload.tag, at: Date.now() } as { tag: string });
+    // Beside a wait the call is concurrent code, where only a key or an
+    // exact payload matches; on its own it is matched by its order.
+    const r = payload.beside ? (await Promise.all([wait.for(0), call()]))[1] : await call();
+    await wait.for(30);
+    await wait.for(30);
     return r.ok ? r.output : "failed";
+  },
+});
+
+/**
+ * A trigger whose payload carries a time, in a sequential body, after a
+ * token created in the body when `token` is set. Signing the token is work
+ * the executor does not see, so after it a call is matched by key or exact
+ * payload only.
+ */
+export const spawnAfterToken = task({
+  id: "spawn-after-token",
+  run: async (payload: { tag: string; token: boolean }, ctx) => {
+    const token = payload.token ? (await wait.createToken({ timeout: "1h" })).id : undefined;
+    await trigLeaf.trigger({ tag: payload.tag, at: Date.now(), token } as { tag: string }, { env: ctx.env });
+    await wait.for(30);
+    await wait.for(30);
+    return token;
+  },
+});
+
+/** What a handle looks like in a body, and after a step returned it, on each pass. */
+export const handleShapes: Record<string, unknown[]> = {};
+export const handleShape = task({
+  id: "handle-shape",
+  run: async (payload: { tag: string }, ctx) => {
+    const shape = (h: object) => {
+      let read: string;
+      try {
+        read = typeof (h as { publicAccessToken?: unknown }).publicAccessToken;
+      } catch {
+        read = "throws";
+      }
+      return { keys: Object.keys(h).sort(), json: JSON.parse(JSON.stringify(h)), read };
+    };
+    const inBody = await trigLeaf.trigger({ tag: `${payload.tag}/body` }, { env: ctx.env });
+    const kept = await ctx.step.do("keep", () => trigLeaf.trigger({ tag: `${payload.tag}/step` }, { env: ctx.env }));
+    (handleShapes[payload.tag] ??= []).push({
+      body: shape(inBody),
+      kept: { ...shape(kept), handle: kept.constructor.name },
+    });
+    await wait.for(30);
+    return "done";
   },
 });
 
@@ -976,6 +1023,8 @@ export const Runmill = createRunmill({
     trigTwice,
     spawnFork,
     spawnDrifting,
+    spawnAfterToken,
+    handleShape,
     spawnTwice,
   ],
   queues: {

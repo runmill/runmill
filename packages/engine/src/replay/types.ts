@@ -176,10 +176,13 @@ export type TriggerIdentity = { idempotencyKey: string } | { payload: string };
  * A call is identified within its scope, which is the run body or the step
  * the call is inside, by its task id and either the caller's idempotency key
  * or the payload's digest and the call's occurrence among identical calls in
- * that scope during this execution. Order does not matter, so concurrent
- * branches that reach their triggers in a different order than an earlier
- * attempt still each find their own child; a payload that matches nothing
- * recorded is a new child. `start` creates the child and is told the key its
+ * that scope during this execution, so concurrent branches that reach their
+ * triggers in a different order than an earlier attempt still each find
+ * their own child. In the run body, a call whose payload matches nothing
+ * recorded takes the first recorded call of its task in order while the body
+ * has been sequential so far in the pass (its payload changed), and is
+ * otherwise a new child; see "Which recorded entry a call in the run body
+ * takes" in the executor. `start` creates the child and is told the key its
  * run id derives from (see `deriveTriggeredRunId`).
  *
  * In the run body the call is recorded in the memo once `start` answers, and
@@ -391,14 +394,17 @@ export const MAX_DRIFT_STEP_IDS = 20;
 export const UNORDERED_SEQ = 2 ** 30;
 
 /**
- * Passes in a row on which a waited spawn (`triggerAndWait`,
- * `batchTriggerAndWait`) of one call site may start a new child, without
- * reaching the one the pass before it started, before the run fails rather
- * than start another. A payload computed afresh on every pass does that on
- * every pass, and would otherwise wait on new children forever. Code whose
- * payload does not change never does it on a single chain of operations; a
- * deploy that changes the payload does it once, so two deploys during one
- * wait still pass. See `boundSpawnMiss` in the executor.
+ * Passes in a row on which a call in the run body of one call site may start
+ * a new child, without reaching the one the pass before it started, before
+ * the run fails rather than start another. Only concurrent code can do that,
+ * because a sequential body matches a changed payload by its order: there, a
+ * payload computed afresh on every pass does it on every pass, and would
+ * otherwise wait on new children forever, or start them forever. A deploy
+ * that changes the payload does it once, so two deploys during one wait
+ * still pass. A waited spawn (`triggerAndWait`, `batchTriggerAndWait`) is
+ * stopped before it starts the next child; a `trigger` or `batchTrigger`,
+ * which nothing waits on, at the end of the pass that started it. See
+ * `boundSpawnMiss` and `linkMisses` in the executor.
  */
 export const MAX_SPAWN_MISSES = 3;
 

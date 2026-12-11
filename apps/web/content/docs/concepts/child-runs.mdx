@@ -49,21 +49,17 @@ code throws and directs you to `trigger()`. To start a child without waiting
 for it, call `child.trigger(payload, { env: ctx.env })`. Task execution does
 not inherit the application request context, so pass `ctx.env` explicitly.
 
-Runmill stores the child run id before the parent waits. Replay therefore
-returns the same child rather than starting another one. Deploying while the
-parent waits does not create a duplicate child.
+Runmill records the child before the parent waits, so a replay waits on the
+same child rather than starting another. How a call on a later pass finds the
+child an earlier pass started, including after a deploy changed the call, is
+in [Which child a call gets](#which-child-a-call-gets).
 
 ### What identifies a `triggerAndWait`
 
-A `triggerAndWait` is identified in the run body the way a
-[`trigger`](#what-identifies-a-trigger) is, never by its order:
-
-- **With an `idempotencyKey`**, the call is its task and its key, whatever its
-  payload. The key only names the call: the child is always this run's own,
-  so another run using the same key waits on a child of its own.
-- **Without one**, the call is its task, its payload, and how many identical
-  calls the body made before it in the same pass. Two identical calls are two
-  children, the same two on every pass.
+A `triggerAndWait` finds its child the way every call that starts children
+does: by its `idempotencyKey` when it has one, otherwise by its payload, and,
+in a run body that does one thing at a time, by its place among the calls of
+its task. See [Which child a call gets](#which-child-a-call-gets).
 
 ```ts
 const report = await buildReport.triggerAndWait(
@@ -72,24 +68,10 @@ const report = await buildReport.triggerAndWait(
 );
 ```
 
-So branches of the body that reach their calls in another order on a later
-pass, for example two branches of a `Promise.all` that each wait and then call
-the same task, each get the child they asked for. The child's id is derived
-from the same identity, so a parent interrupted after starting the child and
-before storing its id asks for the same child again and gets the one that
-already exists.
-
-A payload that matches nothing recorded is a new child, and for a call the
-body waits on that costs more than a duplicate: a payload computed afresh on
-every pass (a time, a random value, an id made in the body) names a new child
-on every pass, so the run would start a child, wait for it, wake, and start
-another, forever. Runmill logs a warning when a call misses while a recorded
-call of the same task is still unreached in that pass, and when the same call
-site has missed on three passes in a row without reaching the child it started
-the pass before, the next miss fails the run with an error naming the task
-instead of starting a fifth child. Compute such a value inside a `step.do`, or
-pass an `idempotencyKey`. A deploy that changes the payload of a call the run
-already made costs one new child and nothing more.
+Two `triggerAndWait` calls in one `Promise.all` that start their children on
+the same pass fail the run with `parallel steps are not supported`. To start
+children together and wait for all of them, use
+[`batch.triggerAndWait`](#batches).
 
 ## `trigger` inside a task
 
@@ -109,58 +91,148 @@ export const placeOrder = task({
 });
 ```
 
+A call that takes a recorded child gets the same `RunHandle` back and starts
+nothing. Options other than the payload (`delay`, `tags`, `queue`,
+`concurrencyKey`) never decide which child a call takes: the options of the
+pass that started the child stand.
+
 ### What identifies a trigger
 
-A trigger is identified within its scope: the `step.do` callback it is made
-in, or the run body. Code that a step callback starts belongs to that step;
-code running beside a step, in another branch of the body, belongs to the
-body.
+A trigger finds its child by its `idempotencyKey`, its payload, or, in a run
+body that does one thing at a time, its place among the calls of its task. See
+[Which child a call gets](#which-child-a-call-gets).
 
-- **With an `idempotencyKey`**, the call is its task and its key. Its payload
-  and its order do not matter, and two calls with the same key in one scope
-  are one child.
-- **Without one**, the call is its task, its payload, and how many identical
-  calls (same task, same payload) the scope made before it in the same
-  execution: the same pass of the body, or the same attempt of the step. So
-  `trigger(x); trigger(x)` starts two children, the same two on every pass,
-  and calls that concurrent code reaches in a different order on a later pass,
-  such as a fan-out whose lookups finish in another order, still each get
-  their own child.
+### Calls the run does not wait for
 
-Options other than the payload (`delay`, `tags`, `queue`, `concurrencyKey`)
-are not part of a call's identity. A call that changes them between passes is
-the same call, and the options of the first pass that made it stand.
+A trigger nobody awaits is recorded only if the queue answers before the pass
+ends. If the run parks first, nothing is recorded for it, and the next pass
+makes the call again. With the same key or payload it gets the same child
+back, because the child's id is derived from them; with a payload that
+changed it starts another, and no warning or limit applies. A trigger reached
+through a helper nobody awaits can race the run's completion: if the body
+returns before the helper gets to the call, the call is made after the run
+finished, is never recorded, and can be lost with the invocation. Await the
+helper, or make the call before the body returns.
 
-In the run body, a call that matches a recorded one gets the same `RunHandle`
-back and starts nothing. Inside a `step.do` callback the step's result is what
-gets recorded: every attempt of the step identifies its calls the same way, so
-a retried step asks for the same children and gets the runs that already
-exist, whatever its earlier attempt did before it failed. The child's run id
-is derived from the same identity, which is also what covers a call whose
-reply was lost, or a parent that restarted before it recorded the call.
+A run that was already in flight when you upgraded to an engine that records
+triggers has no record of its earlier triggers, so each one it replays starts
+once more and is recorded from then on.
+
+Outside a task, in a request handler or cron code, every `trigger` starts a
+new run.
+
+## Which child a call gets
+
+Every pass runs the task body from the top, so every pass reaches every
+`trigger`, `triggerAndWait`, `batch.trigger` and `batch.triggerAndWait` the
+body makes. Runmill records the child or batch each call started, and a call
+on a later pass takes a recorded one instead of starting another. Each call
+looks within its scope: the `step.do` callback it is made in, or the run body.
+Code a step callback starts belongs to that step; code running beside a step,
+in another branch of the body, belongs to the body.
+
+A call takes the first of these:
+
+1. **The child with its key.** A call with an `idempotencyKey` takes the child
+   recorded with that task and key, and nothing else, whatever its payload and
+   order. Two triggers with the same key in one scope are one child: the
+   second gets the first one's run with `deduplicated: true`.
+
+   ```ts
+   await buildReport.triggerAndWait({ accountId, asOf: new Date() }, { idempotencyKey: `report-${accountId}` });
+   ```
+
+2. **A child with the same payload.** Otherwise it takes a recorded child of
+   the same kind of call and the same task whose payload is identical, that no
+   other call has taken on this pass, earliest recorded first. Two identical
+   calls are two children, the same two on every pass, and calls that
+   concurrent code reaches in another order on a later pass still each get
+   their own.
+
+   ```ts
+   await Promise.all(["a", "b"].map((id) => resize.trigger({ id }, { env })));
+   ```
+
+3. **The next child in order, in a run body that does one thing at a time.**
+   Otherwise, in the run body only, and only while the body has done one thing
+   at a time so far on this pass, it takes the first recorded child of the
+   same kind and task that no call has taken on this pass, in the order they
+   were recorded. The child keeps the payload it was started with, nothing new
+   starts, and Runmill logs a warning naming the task, once per task per pass.
+
+   ```ts
+   // The deploy after this run started added `locale`. The run keeps its receipt.
+   await sendReceipt.trigger({ orderId, locale: payload.locale }, { env });
+   ```
+
+4. **A new child.** Otherwise the call starts a new child.
+
+The kinds are `trigger`, `triggerAndWait`, and batches. A `batch.trigger` can
+take a batch an earlier pass waited on, but a `batch.triggerAndWait` never
+takes a batch nothing waits on.
+
+### One thing at a time
+
+A run body does one thing at a time while, since the pass began, it has
+awaited every Runmill call (a step, a wait, a trigger, a batch, a stream, a
+page of batch outcomes) before making the next one, and has awaited nothing
+else in between: no `fetch`, timer, or other promise that is not Runmill's.
+Once a pass does two things at once, or awaits something outside Runmill,
+rule 3 is off for the rest of that pass. Inside a `step.do` callback it never
+applies.
+
+Here is why that is safe. A body that does one thing at a time decides what
+to do next only from the answers of the calls before, and replay gives it the
+same answers. So it reaches its calls in the same order on every pass, and a
+call's place among the calls of its task names it as well as its payload
+would. Concurrent branches can reach their calls in another order on the
+next pass, for example when lookups finish in another order, so there a
+call's place says nothing about which child it asked for, and only its key or
+its exact payload matches.
 
 ### A payload that changes from pass to pass
 
-A call whose payload matches nothing recorded is a new child. Runmill never
-hands one call another call's child, so a payload computed afresh on every
-pass starts a child on every pass:
+A pass starts at the beginning of the run and at every wait, sleep, token, and
+step retry, so a call placed before *n* of those is reached up to *n* + 1
+times. A payload computed afresh in the body (a time, a random value, an id the
+body makes) is different on each of them.
+
+In a body that does one thing at a time, rule 3 keeps the child the first pass
+started, and Runmill warns that the payload changed:
 
 ```ts
-// Wrong: every pass computes a new `at`, so every pass starts another child.
-await reminder.trigger({ userId, at: new Date() }, { env });
+await reminder.trigger({ userId, at: new Date() }, { env }); // one reminder, sent with the first `at`
 await wait.for("1d");
-await wait.for("1d"); // three passes reach the trigger: three reminders
+await wait.for("1d");
 ```
 
-A pass starts at the beginning of the run and at every wait, sleep, token, and
-step retry, so a trigger placed before *n* of those runs up to *n* + 1 times.
-When a trigger in the run body matches nothing recorded while a recorded
-trigger of the same task has not been reached yet in that pass, Runmill logs a
-warning naming the task, and when the run completes it reports the recorded
-triggers no pass reached as replay drift.
+Inside a step, or in a body that runs things at once, the same call starts a
+new child on every pass:
 
-Compute the value inside a `step.do`, whose result is recorded, or give the
-call an `idempotencyKey`:
+```ts
+// Wrong: three passes reach the trigger, so three reminders.
+await Promise.all([
+  step.do("load", () => loadUser(userId)),
+  reminder.trigger({ userId, at: new Date() }, { env }),
+]);
+await wait.for("1d");
+await wait.for("1d");
+```
+
+When a call there matches nothing recorded while a recorded call of the same
+task has not been reached yet on that pass, Runmill logs a warning naming the
+task. When one call has started a new child on three passes in a row without
+reaching the one the pass before started, the next such call fails the run
+with an error naming the task: a waited call fails when it is made, and a
+`trigger` or `batch.trigger` fails the run at the end of the pass. The error
+names the two things that cause it, with their fixes:
+
+- **The payload changes between passes.** Compute the value inside a
+  `step.do`, whose result is recorded, or give the call an `idempotencyKey`.
+- **Branches race on work outside steps.** A `fetch` or lookup before the call,
+  outside a step, lets a different branch reach its call first on every pass.
+  Put that work inside a `step.do`, or start the children together with
+  `batch.trigger` or `batch.triggerAndWait`.
 
 ```ts
 const at = await step.do("reminder-time", () => new Date());
@@ -169,32 +241,50 @@ await reminder.trigger({ userId, at }, { env });
 await reminder.trigger({ userId, at: new Date() }, { env, idempotencyKey: `reminder-${userId}` });
 ```
 
-Pass an `idempotencyKey` whenever the payload carries a time, a random value,
-an id the body generates, or anything read outside a step, or when calls with
-different payloads must count as the same child. On `trigger` the key also
-does what it does outside a run: a run of the same task that already holds the
-key on the queue shard the call reaches is the run the call returns, and a run
-that fails releases its key (see [Idempotency](/docs/concepts/tasks#idempotency)
-for the scope). On `triggerAndWait` and in a batch the key only names the call
-inside the run; the child itself is deduplicated by the id the run derives for
-it. Keys that start with `child:`, `sched:` or `task:` are reserved for the
-engine and refused.
+Pass an `idempotencyKey` whenever calls with different payloads must count as
+the same child wherever they are made. On `trigger` the key also does what it
+does outside a run: a run of the same task that already holds the key on the
+queue shard the call reaches is the run the call returns, and a run that fails
+releases its key (see [Idempotency](/docs/concepts/tasks#idempotency) for the
+scope). On `triggerAndWait` and in a batch the key only names the call inside
+the run; the child itself is deduplicated by the id the run derives for it.
+Keys that start with `child:`, `sched:` or `task:` are reserved for the engine
+and refused.
 
-### Calls the run does not wait for
+### A deploy while runs are in flight
 
-A trigger nobody awaits is recorded only if the queue answers before the pass
-ends. If the run parks first, the next pass makes the call again and gets the
-same child back. A trigger reached through a helper nobody awaits can race the
-run's completion: if the body returns before the helper gets to the call, the
-call is made after the run finished, is never recorded, and can be lost with
-the invocation. Await the helper, or make the call before the body returns.
+A run in flight replays its body on the code that is deployed now:
 
-A run that was already in flight when you upgraded has no record of its
-earlier triggers, so each one it replays starts once more and is recorded from
-then on.
+- A call whose payload the deploy changed, in a body that does one thing at a
+  time, keeps its child (rule 3) and logs a warning.
+- The same call inside a step or in concurrent code starts one new child, and
+  when the run completes it reports the child no pass reached as replay
+  drift.
+- A call with an `idempotencyKey` keeps its child either way.
 
-Outside a task, in a request handler or cron code, every `trigger` starts a
-new run.
+The limit is calls the deploy adds, removes, or reorders. A call added ahead
+of a recorded call of the same task, in a body that does one thing at a time,
+matches nothing by payload, so it takes that recorded call's child by order;
+the recorded call then finds its child taken and starts another. The added
+call's child never starts and the other runs twice. Removing or reordering
+calls of one task whose payloads also changed shifts children the same way.
+Give such calls an `idempotencyKey`, or deploy the change when no run of the
+task is in flight.
+
+### Where order matching stops
+
+Rule 3 only applies where Runmill can see that the body does one thing at a
+time, so some bodies that do lose it:
+
+- **Any await outside Runmill turns it off for the rest of the pass.** A
+  `fetch`, a timer, or a database read made directly in the body, instead of
+  in a `step.do`, does. So does `wait.createToken`, and `handle.publicToken()`
+  on a handle, because they sign a token on every pass. Calls after them match
+  by key or exact payload only, as in concurrent code.
+- **A race that settles within the same tick is not seen.** Branches that race
+  on promises that are already resolved, such as a warm in-memory cache, look
+  like one thing at a time. A body that does its I/O in steps, as task bodies
+  must for replay, has no such races.
 
 ## Batches
 
@@ -226,21 +316,22 @@ resizeImage.with({ imageId: id }, { concurrencyKey: tenantId, tags: ["gallery"] 
 
 ### What identifies a batch
 
-A batch call in the run body, waited or not, is identified by its members in
-order (each member's task and payload) and how many identical batch calls the
-body made before it in the same pass, never by its order among the body's
-other calls. Member options are not part of it. The batch's id is derived from
-that identity, so branches that reach their batch calls in another order on a
-later pass each get their own batch, and a pass that lost the reply asks for
-the batch that already exists.
+A batch call finds its batch by its items, compared member by member (each
+member's task and payload; member options do not count), and, in a run body
+that does one thing at a time, by its place among the body's batch calls, the
+way a single call finds its child. See
+[Which child a call gets](#which-child-a-call-gets). The batch's id is derived
+from the call, so a pass that lost the reply asks for the batch that already
+exists.
 
 Each pass that reaches a batch call serializes its members to identify it:
 about 1 to 5 microseconds per member, depending on the payload, so a
 10,000-member batch costs 10 to 50 ms of CPU on every pass that reaches it.
-Items computed afresh on every pass start a new batch on every pass, and a
-`batch.triggerAndWait` that keeps doing so fails the run the way a
-[`triggerAndWait`](#what-identifies-a-triggerandwait) does. Build the items
-from a `step.do` result.
+Items computed afresh on every pass keep their batch in a body that does one
+thing at a time; inside a step or in concurrent code they start a new batch
+on every pass, until the run fails as described in
+[A payload that changes from pass to pass](#a-payload-that-changes-from-pass-to-pass).
+Build the items from a `step.do` result.
 
 ### The batch is an object
 
