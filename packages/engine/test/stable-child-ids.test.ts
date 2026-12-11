@@ -20,11 +20,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   chaosFaults,
   deriveChildRunId,
-  hashStepId,
   isRunId,
   queueDOName,
   runDOName,
   setChaosInjector,
+  spawnMemoKey,
   type RunId,
   type RunSnapshot,
   type RunTrace,
@@ -60,8 +60,9 @@ const ns = () => env.RUNMILL;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 const ran = (tag: string) => counters[`count-only.${tag}`] ?? 0;
-/** The memo key the first `$spawn` of a body takes. */
-const firstSpawn = `${hashStepId("$spawn")}#0`;
+/** The memo key of the body's `triggerAndWait` of count-only with `{ tag }`. */
+const spawnOf = (tag: string) =>
+  spawnMemoKey({ taskId: "count-only" }, { payload: superjson.stringify({ tag }) });
 
 async function trigger(taskId: string, payload: unknown): Promise<RunId> {
   const { runId } = await stub<QueueStub>(queueDOName(testEnv, taskId)).enqueue({
@@ -131,7 +132,7 @@ describe("a triggerAndWait whose enqueue landed and whose reply was lost", () =>
 
     // The one child is the one the derivation names, and it is the only one
     // the parent knows of.
-    const expected = await deriveChildRunId(parentId, "count-only", firstSpawn, 0);
+    const expected = await deriveChildRunId(parentId, "count-only", spawnOf(tag), 0);
     expect(isRunId(expected)).toBe(true);
     expect(await childrenOf(parentId)).toEqual([expected]);
     const child = await run(expected).getState();
@@ -177,7 +178,7 @@ describe("a triggerAndWait whose run object reset before the memo write", () => 
     expect(done.status).toBe("completed");
     expect(superjson.parse(done.output!)).toBe(tag);
     expect(ran(tag)).toBe(1);
-    expect(await childrenOf(parentId)).toEqual([await deriveChildRunId(parentId, "count-only", firstSpawn, 0)]);
+    expect(await childrenOf(parentId)).toEqual([await deriveChildRunId(parentId, "count-only", spawnOf(tag), 0)]);
   });
 });
 

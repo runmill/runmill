@@ -43,7 +43,8 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   batchDOName,
   deriveBatchId,
-  hashStepId,
+  batchIdentity,
+  spawnMemoKey,
   queueDOName,
   runDOName,
   setChaosInjector,
@@ -170,7 +171,8 @@ describe("a batch whose parent had not parked yet", () => {
 
     // The retry derives the same id, so the id pass one sealed is computable
     // here without reading a memo the failed step never wrote.
-    const batchId = await deriveBatchId(parentId, `${hashStepId("$spawn")}#0`);
+    const members = tokens.map((token) => ({ taskId: "gate", payload: superjson.stringify({ token }) }));
+    const batchId = await deriveBatchId(parentId, spawnMemoKey("batch", { payload: batchIdentity(members) }));
     const progress = () => batch(batchId).batchProgress({ env: testEnv, batchId });
 
     // Sealed by the call whose response was dropped, and marching on its own

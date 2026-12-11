@@ -633,6 +633,76 @@ export const trigTwice = task({
   },
 });
 
+/** Runs this isolate has given a pass of `spawnFork`, and each one's pass count. */
+const forkPasses = new Map<string, number>();
+
+/**
+ * Two branches that each make a call of trig-leaf; the second also waits
+ * after its call, so the first pass ends there. On the run's first pass the
+ * first-listed branch is held outside the engine until the second branch's
+ * child has run and a moment more, so the second branch makes its call first
+ * and the pass parks before the first branch makes its own (two spawns that
+ * are both new in one pass may not overlap); on every later pass the first
+ * branch reaches its call first. `mode` picks the call: `wait` and `keyed` are `triggerAndWait`
+ * (`keyed` with a key per branch and a payload that changes on every pass),
+ * `batch` and `batch-wait` are one-member batches.
+ */
+export const spawnFork = task({
+  id: "spawn-fork",
+  run: async (payload: { tag: string; mode: "wait" | "keyed" | "batch" | "batch-wait" }, ctx) => {
+    const pass = (forkPasses.get(ctx.run.id) ?? 0) + 1;
+    forkPasses.set(ctx.run.id, pass);
+    const call = async (item: "a" | "b"): Promise<string> => {
+      const tag = `${payload.tag}:${item}`;
+      switch (payload.mode) {
+        case "wait": {
+          const r = await trigLeaf.triggerAndWait({ tag });
+          return r.ok ? r.output : "failed";
+        }
+        case "keyed": {
+          const r = await trigLeaf.triggerAndWait({ tag, pass } as { tag: string }, { idempotencyKey: tag });
+          return r.ok ? r.output : "failed";
+        }
+        case "batch":
+          return (await batch.trigger([trigLeaf.with({ tag })])).batchId;
+        case "batch-wait": {
+          const r = await batch.triggerAndWait([trigLeaf.with({ tag })]);
+          const [row] = (await r.outcomes()).outcomes;
+          return row?.ok ? (row.output as string) : "failed";
+        }
+      }
+    };
+    const [a, b] = await Promise.all([
+      (async () => {
+        if (pass === 1) {
+          const deadline = Date.now() + 5_000;
+          while (!trigCounts[`${payload.tag}:b`] && Date.now() < deadline) await pause(10);
+          await pause(200);
+        }
+        return call("a");
+      })(),
+      (async () => {
+        const out = await call("b");
+        await wait.for("50ms");
+        return out;
+      })(),
+    ]);
+    return { a, b };
+  },
+});
+
+/** Two identical triggerAndWait calls, then waits, reporting the children. */
+export const spawnTwice = task({
+  id: "spawn-twice",
+  run: async (payload: { tag: string }) => {
+    const first = await trigLeaf.triggerAndWait({ tag: payload.tag });
+    const second = await trigLeaf.triggerAndWait({ tag: payload.tag });
+    await wait.for(30);
+    await wait.for(30);
+    return [first.ok, second.ok];
+  },
+});
+
 /** A counted child that fails, alone on a queue of one slot. */
 export const trigFailLeaf = task({
   id: "trig-fail-leaf",
@@ -853,6 +923,8 @@ export const Runmill = createRunmill({
     trigFanOut,
     trigBesideStep,
     trigTwice,
+    spawnFork,
+    spawnTwice,
   ],
   queues: {
     emails: { concurrency: 10 },

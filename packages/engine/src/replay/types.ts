@@ -145,6 +145,17 @@ export type ChildResult =
   | { ok: true; output: unknown }
   | { ok: false; error: { name: string; message: string } };
 
+/** Options of a `triggerAndWait` made in a task body. */
+export interface TriggerAndWaitOptions {
+  /**
+   * Names the call within the run body in place of its payload, so a replay
+   * finds the same child whatever the payload is on that pass. The child is
+   * always this run's own: the key does not reach the queue, and another run
+   * that uses the same key gets a child of its own.
+   */
+  idempotencyKey?: string;
+}
+
 /** The run a `trigger` inside a task body started, as its memo entry records it. */
 export interface TriggeredChild {
   runId: RunId;
@@ -297,8 +308,12 @@ export interface TaskContext<Env = unknown> {
   /**
    * Spawn a child run and release the parent's queue slot until the child
    * settles. The spawn is memoized, so replay does not create another child.
+   * The call is identified in the run body by its task and its
+   * `idempotencyKey` when it has one, otherwise by its task, its payload and
+   * its count among identical calls, never by its order (see
+   * `TriggerAndWaitOptions`).
    */
-  triggerAndWait(taskId: string, payload: unknown): Promise<ChildResult>;
+  triggerAndWait(taskId: string, payload: unknown, options?: TriggerAndWaitOptions): Promise<ChildResult>;
   /**
    * Stream every member into one batch object, seal it, and park until the
    * whole batch settles. The parent wakes once, whatever the member count,

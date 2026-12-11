@@ -13,6 +13,7 @@ import {
   chaosFaults,
   deriveChildRunId,
   hashStepId,
+  spawnMemoKey,
   queueDOName,
   runDOName,
   setChaosInjector,
@@ -294,7 +295,12 @@ describe("a pass that runs in an app", () => {
     expect(counters[`count-only.${tag}`]).toBe(1);
     const trace = await run(runId).getTrace();
     expect(trace.children.map((c) => c.runId)).toEqual([
-      await deriveChildRunId(runId, "count-only", `${hashStepId("$spawn")}#0`, 0),
+      await deriveChildRunId(
+        runId,
+        "count-only",
+        spawnMemoKey({ taskId: "count-only" }, { payload: superjson.stringify({ tag }) }),
+        0
+      ),
     ]);
   });
 

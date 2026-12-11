@@ -84,6 +84,8 @@ export {
   backoffDelay,
   DEFAULT_RETRY,
   stepRecordTrigger,
+  batchIdentity,
+  spawnMemoKey,
 } from "./replay/executor";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
@@ -166,6 +168,7 @@ export type {
   ChildResult,
   TriggeredChild,
   TriggerIdentity,
+  TriggerAndWaitOptions,
   RecordTrigger,
   LogLevel,
   LoggerApi,
