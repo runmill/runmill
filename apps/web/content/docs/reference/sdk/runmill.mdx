@@ -1483,7 +1483,7 @@ if (detail?.source === "object") {
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `runs` | `number` | `100` | Member index rows to return with the headline. |
+| `runs` | `number` | `100` | Member index rows to return with the headline, newest activity first, at most 1,000; a larger value throws `EngineError`. Page every member with `runs.list({ batchKey })`. |
 | `since` | `SinceInput` | `"24h"` | How far back to look for member runs, read only when `source` is `index`. Every other batch carries its own stamps and the member window comes from those. |
 | `env` | `unknown` | none | Worker bindings, when called outside `withRunmill`. |
 

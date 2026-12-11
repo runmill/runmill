@@ -1388,7 +1388,7 @@ Query parameters:
 
 | Name | Type | Required | Description |
 |---|---|---|---|
-| `limit` | number | No | Max member runs. Default `100` |
+| `limit` | number | No | Max member runs, newest activity first. Default `100`, at most `1000`; any other value returns `400`. Page every member with [`GET /api/runs?batch=<id>`](#get-apiruns) |
 | `since` | string | No | How far back to look for member runs, such as `"7d"` or a datetime like `2026-09-01T12:00:00Z`. Default `24h`. Read only when `source` is `index`; every other batch carries its own stamps and the member window comes from those |
 
 ```bash

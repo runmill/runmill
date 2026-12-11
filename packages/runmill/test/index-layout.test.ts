@@ -147,6 +147,22 @@ describe("readers of the run index use the configured layout", () => {
     expect(detail!.runs.some((r) => shardOf(r.runId, LAYOUT.shards) >= 4)).toBe(true);
   });
 
+  it("batches.get returns at most 1,000 member runs a call, as a run listing does", async () => {
+    const started = await batch.trigger([batchLeaf.with({ row: 0 })], { env: testVars() });
+    for (const runs of [1_001, 0, 2.5]) {
+      await expect(
+        batches.get(started.batchId as BatchId, { env: testVars(), runs }),
+        String(runs)
+      ).rejects.toThrow(/runs must be a whole number from 1 to 1000/);
+    }
+    for (const limit of ["1001", "0", "x"]) {
+      const res = await api(`/api/batches/${started.batchId}?limit=${limit}`);
+      expect(res.status, limit).toBe(400);
+      expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
+    }
+    expect(await batches.get(started.batchId as BatchId, { env: testVars(), runs: 1_000 })).toBeDefined();
+  });
+
   it("the test engine finds a run another run started, and drives it through virtual time", async () => {
     const engine = await createTestEngine();
     const parent = await engine.trigger(dripParent, { userId: "layout" });

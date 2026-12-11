@@ -876,7 +876,8 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
     }
 
     // GET /api/batches/:id?limit=&since= returns one batch's headline, the
-    // first page of its member runs, and, while the batch object is still
+    // newest `limit` member runs (100 by default, at most 1,000; page the rest
+    // with /api/runs?batch=), and, while the batch object is still
     // there, its live progress. `detail.source` says which of the three the
     // headline came from:
     //
@@ -893,13 +894,15 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       const batchId = decodeURIComponent(m[1]!);
       if (!isBatchId(batchId)) return json({ error: `malformed batch id "${batchId}"` }, 400);
       const limit = Number(url.searchParams.get("limit") ?? 100);
+      if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+        return json(
+          { error: `limit must be a whole number from 1 to ${MAX_LIST_LIMIT}; page members with /api/runs?batch=` },
+          400
+        );
+      }
       const sinceRead = readSince(url);
       if ("error" in sinceRead) return json({ error: sinceRead.error }, 400);
-      const detail = await batches.get(batchId, {
-        env: vars,
-        since: sinceRead.value,
-        runs: Number.isFinite(limit) && limit > 0 ? limit : undefined,
-      });
+      const detail = await batches.get(batchId, { env: vars, since: sinceRead.value, runs: limit });
       if (!detail) return json({ error: `unknown batch "${batchId}"` }, 404);
       return json(detail);
     }
