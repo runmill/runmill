@@ -3787,6 +3787,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * status. If the time bucket changed, delete the prior row so each run has
      * one global index row.
      *
+     * Two of these can be out at once: `start` awaits its first write while a
+     * repeated start or a rescue resume runs the pass and settles the run. The
+     * index object orders writes within one bucket, but it cannot see across
+     * buckets, so a slow write into an older bucket can land after a newer one
+     * moved the row on and deleted the old one. The run is the only party that
+     * knows which bucket is current, so it records the target before sending
+     * (`index_at`, with every bucket it leaves on `index_old`) and checks again
+     * once the write returns: a write whose bucket is no longer current removes
+     * the row it put there, and the current one removes the rows left behind.
+     * Recording first also covers a write that landed while its caller saw a
+     * failure, which would otherwise leave a row no one knows about.
+     *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
      * the terminal duty list is what acts on a false, by keeping the write on
@@ -3834,39 +3846,93 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
+      const prev = metaGet(this.#sql, "index_at");
+      if (prev !== name) {
+        if (prev !== undefined) this.#indexOldEdit((old) => [...old, prev]);
+        this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        metaSet(this.#sql, "index_at", name);
+      }
       let landed = true;
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
           return stub.upsertIndexRun({ env, key: `${bucket}:${shard}`, row });
         });
-        const prev = metaGet(this.#sql, "index_at");
-        if (prev && prev !== name) {
-          await retryDOCall(() => {
-            const old = this.#stubFor(prev) as IndexStubApi;
-            return old.deleteIndexRun(run.id);
-          });
-        }
-        if (prev !== name) metaSet(this.#sql, "index_at", name);
       } catch (err) {
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
       }
+      // The run may have moved on while the write was out. A run that was
+      // deleted meanwhile has no current bucket at all.
+      const gone = this.#indexGone();
+      const current = gone ? undefined : metaGet(this.#sql, "index_at");
+      try {
+        if (current !== name) {
+          // A newer write has a newer bucket, so the row this one just put
+          // here is abandoned. Whatever it carried is older than that write's.
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
+          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        } else if (landed) {
+          // This is the current row, so every bucket the run left can go.
+          for (const old of this.#indexOld()) {
+            await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
+            this.#indexOldEdit((list) => list.filter((n) => n !== old));
+          }
+        }
+      } catch (err) {
+        // A bucket left on the list is retried by the next write, and the
+        // terminal duty retries a false.
+        console.error(`[runmill] index cleanup for ${run.id} failed`, err);
+        landed = false;
+      }
       // Write the same status row to one object per tag. A run's tags do not
-      // change, so every pass updates the same objects.
+      // change, so every pass updates the same objects, and the tag object
+      // drops a write older than the row it holds. The one case it cannot
+      // order is a write that lands after the run was deleted, which the run
+      // undoes the same way.
       for (const tag of run.tags) {
         try {
           await retryDOCall(() => {
             const stub = this.#stubFor(tagDOName(env, tag)) as TagStubApi;
             return stub.upsertTagRun({ env, key: tag, row });
           });
+          if (this.#indexGone()) {
+            await retryDOCall(() =>
+              (this.#stubFor(tagDOName(env, tag)) as TagStubApi).deleteTagRun(run.id)
+            );
+          }
         } catch (err) {
           console.error(`[runmill] tag write "${tag}" for ${run.id} failed`, err);
           landed = false;
         }
       }
       return landed;
+    }
+
+    /** Buckets the run's index row has left and not yet been deleted from. */
+    #indexOld(): string[] {
+      const raw = metaGet(this.#sql, "index_old");
+      return raw === undefined ? [] : (JSON.parse(raw) as string[]);
+    }
+
+    #indexOldEdit(edit: (old: string[]) => string[]): void {
+      const next = [...new Set(edit(this.#indexOld()))];
+      if (next.length === 0) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'index_old'`);
+      else metaSet(this.#sql, "index_old", JSON.stringify(next));
+    }
+
+    /**
+     * True once the run has been deleted (retention or `destroy`), which can
+     * happen while one of its index writes is out. Its storage is then gone,
+     * and a read of it either finds no identity or throws.
+     */
+    #indexGone(): boolean {
+      try {
+        return metaGet(this.#sql, "do_role") === undefined;
+      } catch {
+        return true;
+      }
     }
 
     // Terminal duties
@@ -4147,10 +4213,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] spill cleanup for ${run.id} failed`, err);
         }
         // Delete index rows first because `deleteAll` removes the run identity.
+        // That is the current bucket and any older one not yet cleared.
         const prev = metaGet(this.#sql, "index_at");
-        if (prev !== undefined) {
+        for (const at of [...(prev === undefined ? [] : [prev]), ...this.#indexOld()]) {
           try {
-            await retryDOCall(() => (this.#stubFor(prev) as IndexStubApi).deleteIndexRun(run.id));
+            await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id));
           } catch (err) {
             console.error(`[runmill] index cleanup for ${run.id} failed`, err);
           }
