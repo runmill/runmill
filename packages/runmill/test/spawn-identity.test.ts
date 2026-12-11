@@ -2,12 +2,13 @@
  * What names a `triggerAndWait` and a batch made in a task body, end to end
  * through the Worker: two branches that reach their calls in another order on
  * a later pass than on the first each get the child or batch they asked for,
- * and identical calls are separate children.
+ * identical calls are separate children, and a payload made afresh on every
+ * pass fails the run instead of waiting on new children forever.
  */
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { runDOName, type RunId, type RunSnapshot, type RunTrace } from "@runmill/engine";
-import { spawnFork, spawnTwice, trigCounts } from "./fixtures/worker";
+import { spawnDrifting, spawnFork, spawnTwice, trigCounts } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -77,5 +78,19 @@ describe("what names a triggerAndWait", () => {
     expect(new Set(trace.children.map((c) => c.runId)).size).toBe(2);
     await new Promise((r) => setTimeout(r, 300));
     expect(trigCounts[tag]).toBe(2);
+  });
+
+  it("a payload made afresh on every pass fails the run, naming the task", async () => {
+    const tag = tagFor("drift");
+    const parent = await spawnDrifting.trigger({ tag }, { env: vars() });
+    const snap = await waitFor(
+      () => runStub(parent.runId).getState(),
+      (s) => s.status === "failed" || s.status === "completed"
+    );
+    expect(snap.status).toBe("failed");
+    expect(snap.error?.message).toContain('triggerAndWait of "trig-leaf"');
+    expect(snap.error?.message).toContain("idempotencyKey");
+    expect(snap.error?.message).toContain("step.do");
+    expect(trigCounts[tag]).toBe(4);
   });
 });

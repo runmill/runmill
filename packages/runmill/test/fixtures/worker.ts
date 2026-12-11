@@ -691,6 +691,15 @@ export const spawnFork = task({
   },
 });
 
+/** A triggerAndWait whose payload is made afresh on every pass. */
+export const spawnDrifting = task({
+  id: "spawn-drifting",
+  run: async (payload: { tag: string }) => {
+    const r = await trigLeaf.triggerAndWait({ tag: payload.tag, at: Date.now() } as { tag: string });
+    return r.ok ? r.output : "failed";
+  },
+});
+
 /** Two identical triggerAndWait calls, then waits, reporting the children. */
 export const spawnTwice = task({
   id: "spawn-twice",
@@ -924,6 +933,7 @@ export const Runmill = createRunmill({
     trigBesideStep,
     trigTwice,
     spawnFork,
+    spawnDrifting,
     spawnTwice,
   ],
   queues: {

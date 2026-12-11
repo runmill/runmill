@@ -359,7 +359,8 @@ export class TaskHandle<P, O, Id extends string = string> {
    * has one, and otherwise by its payload and its count among identical
    * calls, never by its order, so a replay finds the same child however its
    * branches are reached. A payload that differs from every recorded call is
-   * a new child.
+   * a new child; one that changes on every pass fails the run after a few
+   * children rather than wait on new ones forever.
    */
   async triggerAndWait(...args: PayloadArgs<P, [opts?: TriggerAndWaitOptions]>): Promise<ChildOutcome<O>> {
     const [rawPayload, opts = {}] = args as [P, TriggerAndWaitOptions?];

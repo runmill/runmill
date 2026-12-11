@@ -16,6 +16,7 @@ import {
 } from "../batch";
 import {
   MAX_DRIFT_STEP_IDS,
+  MAX_SPAWN_MISSES,
   UNORDERED_SEQ,
   type ChildResult,
   type MemoEntry,
@@ -226,6 +227,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     if (!closed && !done) {
       closed = true;
       onSuspend(outcome);
+    }
+    return never();
+  }
+
+  /**
+   * End the pass with a failed run, the way a suspension ends it: the body
+   * cannot catch it and carry on. For a bound the engine enforces, not for an
+   * error the body could handle.
+   */
+  function failRun(err: EngineError): Promise<never> {
+    if (!closed && !done) {
+      closed = true;
+      onSuspend({ type: "failed", error: serializeError(err), aborted: false, runAttempts });
     }
     return never();
   }
@@ -722,6 +736,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * that position, and a call whose own name is not recorded takes the entry
    * recorded at its position, which is what that engine would have handed it.
    * A new run has no such entry, so this never applies to it.
+   *
+   * `waited` names a call the body waits on (`triggerAndWait`,
+   * `batchTriggerAndWait`), which a payload that changes on every pass would
+   * keep waiting on a new child forever; see `boundSpawnMiss`.
    */
   function spawnStep(
     scope: string,
@@ -739,7 +757,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       if (entries.has(key)) {
         if (key === name && recorded.has(key) && !encountered.has(key)) claim(scope);
       } else {
+        if (call.waited && boundSpawnMiss(scope, call)) return never();
         warnUnmatched(scope, call);
+        missed.push({ scope, key, waited: call.waited });
       }
       return stepAt("$spawn", key, mySeq, {}, () => start(key));
     };
@@ -1021,9 +1041,17 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * reached, counted per scope.
    */
   const unclaimed = new Map<string, number>();
+  /** The spawn entries this body attempt recorded on earlier passes, per scope. */
+  const recordedSpawns = new Map<string, string[]>();
   for (const key of recorded) {
     const scope = scopeOf(key);
-    if (scope !== undefined) unclaimed.set(scope, (unclaimed.get(scope) ?? 0) + 1);
+    if (scope === undefined) continue;
+    unclaimed.set(scope, (unclaimed.get(scope) ?? 0) + 1);
+    if (scope.startsWith("$spawn:") && ofThisAttempt(entries.get(key)!)) {
+      let list = recordedSpawns.get(scope);
+      if (!list) recordedSpawns.set(scope, (list = []));
+      list.push(key);
+    }
   }
   function claim(scope: string): void {
     unclaimed.set(scope, (unclaimed.get(scope) ?? 1) - 1);
@@ -1050,7 +1078,103 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       return false;
     }
   }
+  /** Spawns this pass made that matched no recorded entry. */
+  const missed: Array<{ scope: string; key: string; waited: boolean }> = [];
   const unmatchedWarned = new Set<string>();
+
+  /**
+   * How many passes in a row a spawn entry's call site started something new
+   * without reaching what the pass before it started; stored in the spawn's
+   * own result (see `linkMisses`). Absent reads as 0.
+   */
+  function missesOf(key: string): number {
+    const result = entries.get(key)?.result;
+    if (result === undefined) return 0;
+    try {
+      const misses = (superjson.parse(result) as { misses?: unknown } | null)?.misses;
+      return typeof misses === "number" ? misses : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  /** The most misses among this attempt's recorded spawns in `scope` this pass has not reached. */
+  function unreachedMisses(scope: string): number | undefined {
+    if ((unclaimed.get(scope) ?? 0) <= 0) return undefined;
+    let most: number | undefined;
+    for (const key of recordedSpawns.get(scope) ?? []) {
+      if (encountered.has(key)) continue;
+      most = Math.max(most ?? 0, missesOf(key));
+    }
+    return most;
+  }
+
+  /**
+   * Fail the run when a waited spawn that matches nothing would start the
+   * same call site's next child after `MAX_SPAWN_MISSES` passes that each
+   * did so already.
+   *
+   * A spawn the body waits on and whose payload is computed afresh on every
+   * pass (a time, a random value, an id made in the body) names a new call on
+   * every pass. Each pass starts a child, parks on it, wakes when it settles,
+   * and starts another: the run never gets past the line and never ends.
+   *
+   * Nothing at the time of one call tells that apart from branches that
+   * reach new calls before recorded ones, so one miss proves nothing. What a
+   * changing payload does that working code does not is leave the child it
+   * started on the pass before unreached on the next pass too, pass after
+   * pass. `linkMisses` counts that on the entries, and this fails the run
+   * when the count on an entry this pass has still not reached is at the
+   * bound. Returns true when it failed the run.
+   */
+  function boundSpawnMiss(scope: string, call: SpawnCall): boolean {
+    const most = unreachedMisses(scope);
+    if (most === undefined || most < MAX_SPAWN_MISSES) return false;
+    const what =
+      call.taskId !== undefined
+        ? `${call.label} started a new child on each of the last ${most + 1} passes without ` +
+          `reaching the child the pass before it started. A triggerAndWait without an ` +
+          `idempotencyKey is identified by its payload, so a payload that changes between passes ` +
+          `(a time, a random value, an id made in the task body) names a new child on every pass, ` +
+          `and the run would wait on a new one forever. Compute such a value inside a step.do, or ` +
+          `pass an idempotencyKey.`
+        : `${call.label} started a new batch on each of the last ${most + 1} passes without ` +
+          `reaching the batch the pass before it started. A batch is identified by its items' ` +
+          `tasks and payloads, so a payload that changes between passes (a time, a random value, ` +
+          `an id made in the task body) names a new batch on every pass, and the run would wait on ` +
+          `a new one forever. Compute such a value inside a step.do.`;
+    failRun(new EngineError(what));
+    return true;
+  }
+
+  /**
+   * After a pass that parked, count on each waited spawn it made that
+   * matched nothing whether the pass also left a spawn of the same scope that
+   * an earlier pass of this attempt recorded unreached: one more than the most
+   * misses among those, stored in the new spawn's result.
+   *
+   * Working code cannot add to the count by itself. On a single chain of
+   * operations every recorded call comes before the first new one. With
+   * branches, a recorded call's branch has everything before the call
+   * recorded and settled, so it reaches the call through memoized results in
+   * the same pass, unless it spends the pass on work the engine does not see
+   * (a fetch outside a step, reading a batch's outcomes) for longer than
+   * another branch takes to start a child and park. A deploy that changes the
+   * payload adds one. A pass the host detached, or one that ends the body
+   * attempt, says nothing and counts nothing.
+   */
+  function linkMisses(o: ReplayOutcome): void {
+    if (o.type !== "suspended" || o.reason === "detach" || o.reason === "run-retry") return;
+    for (const m of missed) {
+      if (!m.waited) continue;
+      const most = unreachedMisses(m.scope);
+      const entry = entries.get(m.key);
+      if (most === undefined || entry?.status !== "completed" || entry.result === undefined) continue;
+      const value = superjson.parse(entry.result) as Record<string, unknown>;
+      entry.result = superjson.stringify({ ...value, misses: most + 1 });
+      persist(entry);
+    }
+  }
 
   /**
    * Record a child the run body started with `trigger`, so a replay that
@@ -1124,7 +1248,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * reaches new calls before recorded ones looks like, which is harmless,
    * and nothing at the time of the call tells the two apart, so this warns
    * and changes nothing. The pass that completes reports every entry no
-   * pass reached as drift.
+   * pass reached as drift, and `boundSpawnMiss` ends a run that keeps waiting
+   * on new children.
    */
   function warnUnmatched(scope: string, call: SpawnCall): void {
     const waiting = unclaimed.get(scope) ?? 0;
@@ -1351,6 +1476,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
     }
   }
+
+  linkMisses(outcome);
 
   const drift: ReplayDrift[] = [];
   if (reordered.keys.size > 0) {

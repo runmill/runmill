@@ -384,6 +384,18 @@ export const MAX_DRIFT_STEP_IDS = 20;
 export const UNORDERED_SEQ = 2 ** 30;
 
 /**
+ * Passes in a row on which a waited spawn (`triggerAndWait`,
+ * `batchTriggerAndWait`) of one call site may start a new child, without
+ * reaching the one the pass before it started, before the run fails rather
+ * than start another. A payload computed afresh on every pass does that on
+ * every pass, and would otherwise wait on new children forever. Code whose
+ * payload does not change never does it on a single chain of operations; a
+ * deploy that changes the payload does it once, so two deploys during one
+ * wait still pass. See `boundSpawnMiss` in the executor.
+ */
+export const MAX_SPAWN_MISSES = 3;
+
+/**
  * One kind of drift a pass observed. Results are still matched by id and the
  * run still proceeds; this is a report, never a decision.
  */

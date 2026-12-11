@@ -285,7 +285,51 @@ describe("what names a triggerAndWait", () => {
   });
 });
 
-describe("a triggerAndWait whose payload is the same on every pass", () => {
+describe("a triggerAndWait whose payload changes on every pass", () => {
+  it("fails the run after a bounded number of children, naming the task", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      return ctx.triggerAndWait("leaf", { at: clock });
+    });
+    const last = await d.finish();
+    expect(last.type).toBe("failed");
+    const message = (last as { error: { message: string } }).error.message;
+    expect(message).toContain('"leaf"');
+    expect(message).toContain("idempotencyKey");
+    expect(message).toContain("step.do");
+    expect(d.ran()).toEqual([{ at: 1 }, { at: 2 }, { at: 3 }, { at: 4 }]);
+    expect(d.warnings.filter((w) => w.includes('triggerAndWait of "leaf" matched no child'))).not.toEqual([]);
+  });
+
+  it("a body cannot catch the failure and carry on", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      try {
+        return await ctx.triggerAndWait("leaf", { at: clock });
+      } catch {
+        return "swallowed";
+      }
+    });
+    const last = await d.finish();
+    expect(last.type).toBe("failed");
+    expect(d.ran()).toHaveLength(4);
+  });
+
+  it("a batchTriggerAndWait whose items change on every pass fails the same way", async () => {
+    let clock = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      clock += 1;
+      const batch = await ctx.batchTriggerAndWait([{ taskId: "leaf", payload: { at: clock } }]);
+      return batch.total;
+    });
+    const last = await d.finish();
+    expect(last.type).toBe("failed");
+    expect((last as { error: { message: string } }).error.message).toContain("batchTriggerAndWait");
+    expect(d.batchesRan()).toHaveLength(4);
+  });
+
   it("the same payload on every pass is one child and no warning", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       const child = await ctx.triggerAndWait("leaf", { at: 1 });
