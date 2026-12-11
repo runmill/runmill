@@ -1046,7 +1046,9 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       //    statement that changes an item, whichever statement that is, so
       //    no write path can leave a lane behind. They name `queue_item`'s
       //    columns, so a later rung that drops or renames one of them has to
-      //    drop the triggers first and create them again after.
+      //    drop the triggers first and create them again after. Nothing may
+      //    write `queue_item` with REPLACE conflict resolution: SQLite deletes
+      //    the row it replaces without firing the delete trigger.
       for (const statement of LANE_TRIGGERS) sql.exec(statement);
     },
   },
@@ -1066,21 +1068,29 @@ const HEAD_OF = (key: string, resumable: boolean) =>
 
 /**
  * Bring one lane's record in line after an item of it changed: add `delta` to
- * its executing count and read its two heads again, each a seek on
- * `queue_item_lane` or `queue_item_resumable`. A record left with nothing
- * executing and nothing waiting is deleted rather than written first, and one
- * whose values do not change is not written at all.
+ * its executing count, and read again whichever head the change can have
+ * moved (`head` when a waiting item came or went, `rhead` when a resumable
+ * one did), each a seek on `queue_item_lane` or `queue_item_resumable`. A
+ * record left with nothing executing and nothing waiting is deleted rather
+ * than written first, and one whose values do not change is not written.
  */
-const LANE_SYNC = (key: string, delta: string) => `
+const LANE_SYNC = (key: string, delta: string, head: string, rhead: string) => `
   DELETE FROM queue_lane
-   WHERE lane = ${LANE_OF(key)} AND executing + (${delta}) = 0 AND ${HEAD_OF(key, false)} IS NULL;
+   WHERE (${delta}) <= 0 AND lane = ${LANE_OF(key)} AND executing + (${delta}) = 0
+     AND CASE WHEN ${head} THEN ${HEAD_OF(key, false)} IS NULL ELSE head IS NULL END;
   INSERT INTO queue_lane (lane, executing, head, rhead)
-  SELECT ${LANE_OF(key)}, ${delta}, ${HEAD_OF(key, false)}, ${HEAD_OF(key, true)}
-   WHERE (${delta}) > 0 OR ${HEAD_OF(key, false)} IS NOT NULL
+  SELECT ${LANE_OF(key)}, ${delta},
+         CASE WHEN ${head} THEN ${HEAD_OF(key, false)} END,
+         CASE WHEN ${rhead} THEN ${HEAD_OF(key, true)} END
+   WHERE (${delta}) > 0 OR (${head} AND ${HEAD_OF(key, false)} IS NOT NULL)
       OR EXISTS (SELECT 1 FROM queue_lane WHERE lane = ${LANE_OF(key)})
   ON CONFLICT (lane) DO UPDATE SET
-    executing = executing + excluded.executing, head = excluded.head, rhead = excluded.rhead
-  WHERE excluded.executing <> 0 OR head IS NOT excluded.head OR rhead IS NOT excluded.rhead;`;
+    executing = executing + excluded.executing,
+    head = CASE WHEN ${head} THEN excluded.head ELSE head END,
+    rhead = CASE WHEN ${rhead} THEN excluded.rhead ELSE rhead END
+  WHERE excluded.executing <> 0
+     OR (${head} AND head IS NOT excluded.head)
+     OR (${rhead} AND rhead IS NOT excluded.rhead);`;
 
 /**
  * The triggers of storage v29. Every change to an item's existence, state,
@@ -1108,7 +1118,7 @@ export const LANE_TRIGGERS = [
   `CREATE TRIGGER IF NOT EXISTS queue_lane_delete AFTER DELETE ON queue_item
      WHEN OLD.state IN ('pending', 'executing')
    BEGIN
-     ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')")}
+     ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
    END`,
   `CREATE TRIGGER IF NOT EXISTS queue_lane_update
      AFTER UPDATE OF state, score, concurrency_key, started, metered ON queue_item
@@ -1119,7 +1129,9 @@ export const LANE_TRIGGERS = [
    BEGIN
      ${LANE_SYNC(
        "NEW.concurrency_key",
-       "(NEW.state = 'executing') - (OLD.state = 'executing' AND OLD.concurrency_key IS NEW.concurrency_key)"
+       "(NEW.state = 'executing') - (OLD.state = 'executing' AND OLD.concurrency_key IS NEW.concurrency_key)",
+       "(OLD.state = 'pending' OR NEW.state = 'pending')",
+       `((${RESUMABLE("OLD.")}) OR (${RESUMABLE("NEW.")}))`
      )}
    END`,
   // An item moved to another lane leaves the old one as well. Nothing in the
@@ -1128,7 +1140,7 @@ export const LANE_TRIGGERS = [
   `CREATE TRIGGER IF NOT EXISTS queue_lane_move AFTER UPDATE OF concurrency_key ON queue_item
      WHEN OLD.state IN ('pending', 'executing') AND OLD.concurrency_key IS NOT NEW.concurrency_key
    BEGIN
-     ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')")}
+     ${LANE_SYNC("OLD.concurrency_key", "-(OLD.state = 'executing')", "OLD.state = 'pending'", `(${RESUMABLE("OLD.")})`)}
    END`,
 ];
 
