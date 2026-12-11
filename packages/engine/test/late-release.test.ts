@@ -78,15 +78,24 @@ afterEach(() => {
 
 /** The lease this namespace is configured with. */
 const LEASE_MS = 12_000;
-/** How long the gate's park-time release keeps its reply back. */
-const RELEASE_TAIL_MS = 4_000;
+/**
+ * How long the gate's park-time release keeps its reply back. Long enough
+ * that a loaded machine still gets the gate admitted inside it.
+ */
+const RELEASE_TAIL_MS = 6_000;
+/**
+ * The bound that shows a run came back without the lease watchdog: measured
+ * from when its current lease was taken, the watchdog cannot act before
+ * `LEASE_MS`, so anything under this was something else.
+ */
+const BEFORE_WATCHDOG_MS = LEASE_MS - 1_000;
 
 // A twelve second lease, so nothing here is rescued by the lease watchdog
 // inside the window the test waits.
 const ns = () => env.RUNMILL_LOST;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const payload = (v: unknown) => superjson.stringify(v);
-const queue = () => stub<QueueStub>(touchQueue(queueDOName(testEnv, "solo")));
+const queue = () => stub<QueueStub>(touchQueue(queueDOName(testEnv, "solo"), ns()));
 const runStub = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
 
 async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 20_000): Promise<T> {
@@ -272,7 +281,7 @@ describe("a resume admitted while the run's last pass is still releasing", () =>
    */
   async function admitDuringReleaseTail(
     opts: { loseResume?: boolean } = {}
-  ): Promise<{ runId: RunId; token: string; landedAt: number }> {
+  ): Promise<{ runId: RunId; token: string; landedAt: number; admittedAt: number }> {
     setChaosInjector(
       testEnv,
       opts.loseResume
@@ -323,24 +332,25 @@ describe("a resume admitted while the run's last pass is still releasing", () =>
     slotHold.release?.();
     // The line hands the slot to the gate.
     await waitFor(async () => await queue().stats(), (s) => s.pending === 0 && s.executing === 1);
+    const admittedAt = Date.now();
     // All of that happened inside the release's tail, or the test proves
     // nothing: the resume reached a pass that was still finishing its park.
-    expect(Date.now() - landedAt).toBeLessThan(RELEASE_TAIL_MS - 500);
+    expect(admittedAt - landedAt).toBeLessThan(RELEASE_TAIL_MS - 500);
     expect((await runStub(runId).getState()).status).toBe("waiting");
-    return { runId, token, landedAt };
+    return { runId, token, landedAt, admittedAt };
   }
 
   it("runs the gate once that pass yields, not a lease later", { timeout: 60_000 }, async () => {
-    const { runId, token, landedAt } = await admitDuringReleaseTail();
+    const { runId, token, admittedAt } = await admitDuringReleaseTail();
     const done = await waitFor(
       async () => await runStub(runId).getState(),
       (s) => s.status === "completed",
       LEASE_MS + 10_000
     );
     expect(done.output).toBe(payload(`gated:${token}`));
-    // Back once the release's reply arrived, well before a lease after the
+    // Back once the release's reply arrived, before a lease after the
     // admission, which is when the stale-lease sweep would have re-kicked it.
-    expect(Date.now() - landedAt).toBeLessThan(RELEASE_TAIL_MS + LEASE_MS / 4);
+    expect(Date.now() - admittedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
     await waitFor(
       async () => await queue().stats(),
       (s) => s.executing === 0 && s.pending === 0 && s.parked === 0
@@ -373,7 +383,7 @@ describe("a resume admitted while the run's last pass is still releasing", () =>
     // The lost-dispatch sweep asks the run whether a pass opened for the
     // admission. The pass in flight has already given its slot back, so it
     // is no answer, and the sweep's resume is kept for when it yields.
-    const { runId, token, landedAt } = await admitDuringReleaseTail({ loseResume: true });
+    const { runId, token, admittedAt } = await admitDuringReleaseTail({ loseResume: true });
     const done = await waitFor(
       async () => await runStub(runId).getState(),
       (s) => s.status === "completed",
@@ -386,7 +396,7 @@ describe("a resume admitted while the run's last pass is still releasing", () =>
       "resume:before",
     ]);
     expect(done.output).toBe(payload(`gated:${token}`));
-    expect(Date.now() - landedAt).toBeLessThan(RELEASE_TAIL_MS + LEASE_MS / 4);
+    expect(Date.now() - admittedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
   });
 });
 
@@ -419,6 +429,19 @@ describe("a late release from an earlier lease", () => {
         resumeAt: num(row.resume_at),
         pendingVersion: num(row.pending_version) === 1,
       };
+    });
+  /** Whether the queue has acknowledged the item's current dispatch. */
+  const ackOf = (runId: RunId) =>
+    runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) =>
+      num(state.storage.sql.exec(`SELECT dispatch_ack FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.dispatch_ack)
+    );
+  /** The run's `pass_lease` record: the pass number and the lease it holds. */
+  const passLeaseOf = (runId: RunId) =>
+    runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
+      const v = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'pass_lease'`).toArray()[0]?.value;
+      if (v === undefined) return undefined;
+      const [pass, lease] = String(v).split(":");
+      return { pass: Number(pass), lease: lease ? Number(lease) : undefined };
     });
   /** The highest lease the run has noted a dispatch for. */
   const notedOf = (runId: RunId) =>
@@ -532,19 +555,22 @@ describe("a late release from an earlier lease", () => {
       );
     });
     expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    const redispatchedAt = Date.now();
     const second = (await itemOf(runId))!;
     expect(second.lease).toBeGreaterThan(first.lease!);
     await waitFor(() => notedOf(runId), (n) => n !== undefined && n >= second.lease!);
 
     // Its park lands under the new lease. Held to the old one, it would be
     // taken for a late copy, and the item would stay executing with nothing
-    // running it until the new lease ran out as well.
+    // running it until the new lease ran out as well, and a second pass
+    // would park it.
     hold.open();
     await waitFor(
       async () => await queue().stats(),
       (s) => s.parked === 1 && s.executing === 0,
-      3_000
+      BEFORE_WATCHDOG_MS
     );
+    expect(Date.now() - redispatchedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
     expect(passHold.passes.get(runId)).toBe(1);
 
     await complete(token);
@@ -581,21 +607,144 @@ describe("a late release from an earlier lease", () => {
       );
     });
     expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    const redispatchedAt = Date.now();
     await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3);
     expect((await itemOf(runId))!.lease).toBeGreaterThan(first.lease!);
 
     // The pass parks under the lease it knows, which the queue has replaced,
     // so the park is set aside and the item stays executing with nothing
     // running it. The lost-dispatch sweep finds that out, as it does for any
-    // dispatch, rather than the next lease timeout a whole lease later.
-    const openedAt = Date.now();
+    // dispatch, rather than the next lease timeout a whole lease later: it
+    // resumes the run for a second pass. On a slow machine the sweep may ask
+    // before the hold opens, and then hands the pass the new lease instead
+    // (see the next test), so its park lands and there is no second pass.
     hold.open();
-    await waitFor(async () => passHold.passes.get(runId), (n) => n === 2, LEASE_MS / 2);
-    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0);
-    expect(Date.now() - openedAt).toBeLessThan(LEASE_MS / 2);
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, BEFORE_WATCHDOG_MS);
+    expect(Date.now() - redispatchedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
+    expect(passHold.passes.get(runId)).toBeLessThanOrEqual(2);
 
     await complete(token);
     await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await drained();
+  });
+
+  it("parks a slow pass under the lease the lost-dispatch sweep asked about", { timeout: 60_000 }, async () => {
+    // As above, but the sweep asks while the slow pass is still running. The
+    // run answers that the dispatch reached a pass, so the queue never sends
+    // the resume that would have told the pass its new lease: the answer has
+    // to raise the pass's lease itself, or its park is set aside and the item
+    // stays executing with nothing running it until the lease runs out again.
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(1);
+    const { runId } = await enqueue("gate-hold", { token });
+    await hold.reached;
+    const first = (await itemOf(runId))!;
+    setChaosInjector(testEnv, {
+      seed: 7,
+      rate: 1,
+      methods: ["resume"],
+      targets: [runDOName(testEnv, runId)],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(
+        `UPDATE queue_item SET leased_at = leased_at - ? WHERE run_id = ?`,
+        2 * LEASE_MS,
+        runId
+      );
+    });
+    expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    const redispatchedAt = Date.now();
+    await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3);
+    const second = (await itemOf(runId))!;
+    expect(second.lease).toBeGreaterThan(first.lease!);
+
+    // The sweep reads the run about a second later and acknowledges the
+    // dispatch, with the pass still held.
+    await waitFor(() => ackOf(runId), (a) => a === 1, LEASE_MS / 2);
+    expect(passHold.passes.get(runId)).toBe(1);
+
+    hold.open();
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, BEFORE_WATCHDOG_MS);
+    expect(Date.now() - redispatchedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
+    // The park came from the slow pass itself, not from one a lease
+    // re-dispatch ran after it.
+    expect(passHold.passes.get(runId)).toBe(1);
+    expect((await itemOf(runId))!.lease).toBe(second.lease);
+
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await drained();
+  });
+
+  it("a pass the parked sweep re-kicks holds a lease, so its late release cannot park a newer pass", { timeout: 60_000 }, async () => {
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(3);
+    const { runId, lease: first } = await parked("gate-hold", token);
+    // A timed wait whose alarm was lost: the item is past its resume time, and
+    // the parked sweep re-kicks the run. Its pass parks on the token again.
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, Date.now() - 10 * 60_000, runId);
+    });
+    expect(await runDurableObjectAlarm(queue() as unknown as DurableObjectStub)).toBe(true);
+    await waitFor(async () => passHold.passes.get(runId), (n) => n === 2);
+    await waitFor(async () => await itemOf(runId), (i) => i?.state === "parked" && i.resumeAt === undefined);
+    const swept = await passLeaseOf(runId);
+    expect(swept?.pass).toBe(2);
+
+    // A newer pass is granted the slot and holds it.
+    const granted = await queue().acquire(runId);
+    expect(typeof granted).toBe("number");
+    const resuming = runStub(runId).resume({ lease: granted as number });
+    await hold.reached;
+
+    // A copy of the re-kicked pass's release, delivered late, carries the
+    // lease that pass held. It parks nothing: the newer pass keeps its slot.
+    await queue().release(runId, undefined, false, undefined, swept?.lease);
+    expect(await itemOf(runId)).toMatchObject({ state: "executing", lease: granted });
+    expect(swept?.lease).toBeGreaterThan(first);
+
+    hold.open();
+    await resuming;
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    await drained();
+  });
+
+  it("a slot asked for while the item still holds it gets a new lease", { timeout: 60_000 }, async () => {
+    // Pass 1 parks, but every attempt at its release fails, so the item stays
+    // executing under pass 1's lease. The token then completes, the run asks
+    // for its slot, which the item still holds, and pass 2 runs on it. Under
+    // the same lease, a copy of pass 1's release delivered late could not be
+    // told from pass 2's own and would give pass 2's slot away.
+    const token = `tok-${testEnv}`;
+    const hold = holdPassAt(2);
+    setChaosInjector(testEnv, {
+      seed: 9,
+      rate: 1,
+      methods: ["release"],
+      targets: [queueDOName(testEnv, "solo")],
+      modes: ["before"],
+      maxFaults: 3,
+    });
+    const { runId } = await enqueue("gate-hold", { token });
+    await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "waiting");
+    const first = (await itemOf(runId))!;
+    expect(first.state).toBe("executing");
+
+    const completing = complete(token);
+    await hold.reached;
+    await queue().release(runId, undefined, false, undefined, first.lease);
+    expect((await itemOf(runId))!.state).toBe("executing");
+    expect(await queue().stats()).toMatchObject({ executing: 1, parked: 0 });
+    expect((await itemOf(runId))!.lease).toBeGreaterThan(first.lease!);
+
+    hold.open();
+    await completing;
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+    expect(passHold.passes.get(runId)).toBe(2);
     await drained();
   });
 
@@ -696,6 +845,36 @@ describe("releases across a deploy of the dispatch lease", () => {
     // Its release sends no lease, and the item parks as it always did.
     await queue().release(runId, undefined, false);
     expect(await queue().stats()).toMatchObject({ executing: 0, parked: 1 });
+
+    await complete(token);
+    await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");
+  });
+
+  it("an item leased before the number: a new lease is above the stamp it holds", { timeout: 60_000 }, async () => {
+    // An item from before storage v28 holds only its lease stamp, which its
+    // run noted as the dispatch it served. If the queue's clock has since
+    // stepped back, a lease taken from the clock alone would fall below that
+    // stamp, and the run would take a lost dispatch for one it served.
+    const token = `tok-${testEnv}`;
+    const { runId } = await queue().enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "gate",
+      payload: payload({ token }),
+    });
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1);
+    const ahead = Date.now() + 60 * 60_000;
+    await runInDurableObject(queue() as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(
+        `UPDATE queue_item SET dispatch_lease = NULL, leased_at = ? WHERE run_id = ?`,
+        ahead,
+        runId
+      );
+    });
+    const granted = await queue().acquire(runId);
+    expect(typeof granted).toBe("number");
+    expect(granted as number).toBeGreaterThan(ahead);
+    await queue().release(runId, undefined, false, undefined, granted as number);
 
     await complete(token);
     await waitFor(async () => (await runStub(runId).getState()).status, (s) => s === "completed");

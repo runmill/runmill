@@ -93,7 +93,7 @@ afterEach(() => {
 const ns = () => env.RUNMILL_PENDING;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 const run = (runId: RunId) => stub<RunStub>(runDOName(testEnv, runId));
-const queue = (name = "solo") => stub<QueueStub>(touchQueue(queueDOName(testEnv, name)));
+const queue = (name = "solo") => stub<QueueStub>(touchQueue(queueDOName(testEnv, name), ns()));
 
 async function trigger(
   taskId: string,

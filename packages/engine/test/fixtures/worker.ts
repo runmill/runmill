@@ -978,18 +978,27 @@ export const TestRunmillBulk = defineRunmill(registry, {
  * `solo` runs one at a time, so a run holding the slot leaves everything behind
  * it pending with no run object at all, which is exactly the shape a bulk
  * cancel used to skip. `actChunk` is two so the cancel drains over several
- * ticks rather than one.
- *
- * `cancelRecords` is three hundred milliseconds instead of thirty days. A bulk
- * cancel plants a record on every id it is given, so a mistyped id leaves an
- * object holding one row; the record arms its own prune alarm when it is
- * written, and a window this short is what lets a test watch that alarm fire
- * instead of taking the production window on faith.
+ * ticks rather than one. Cancel records keep the default window here: a
+ * canceled run waiting in line must find its record when it is dispatched.
  */
 export const TestRunmillCancel = defineRunmill(registry, {
   binding: "RUNMILL_CANCEL",
   leaseTimeoutMs: 1_000,
   queues: { solo: { concurrency: 1 } },
+  bulk: { actChunk: 2 },
+});
+
+/**
+ * The same, with `cancelRecords` at three hundred milliseconds instead of
+ * thirty days. A bulk cancel plants a record on every id it is given, so a
+ * mistyped id leaves an object holding one row; the record arms its own prune
+ * alarm when it is written, and a window this short is what lets a test watch
+ * that alarm fire instead of taking the production window on faith. Its own
+ * namespace, because in a busy run a backlog takes longer than that to drain.
+ */
+export const TestRunmillCancelExpiry = defineRunmill(registry, {
+  binding: "RUNMILL_CANCEL_EXPIRY",
+  leaseTimeoutMs: 1_000,
   bulk: { actChunk: 2 },
   retention: { cancelRecords: "300ms" },
 });
@@ -1168,6 +1177,7 @@ export const TestRunmillAlert = defineRunmill(registry, {
       { on: "task.missing", channels: ["ops"], throttle: "400ms" },
       // Unthrottled, for the hub's occurrence keys. Silent unless armed.
       { on: "run.failed", channels: ["gate1", "gate2"] },
+      { on: "engine.fault", channels: ["ops"] },
     ],
   },
 });
@@ -1325,6 +1335,20 @@ export const appRegistry: TaskRegistry = {
       return result.ok ? result.output : `err:${result.error.name}`;
     },
   },
+  /** `gate-hold` served by the app: the same `passHold` latch, counted per run. */
+  "app-gate-hold": {
+    id: "app-gate-hold",
+    run: async (payload: { token: string }, { wait, run }: TaskContext) => {
+      const seen = (passHold.passes.get(run.id) ?? 0) + 1;
+      passHold.passes.set(run.id, seen);
+      if (seen === passHold.holdPass) {
+        passHold.reached?.();
+        await passHold.release;
+      }
+      await wait.forToken({ id: payload.token });
+      return `held:${payload.token}`;
+    },
+  },
   "app-fails": {
     id: "app-fails",
     retry: { maxAttempts: 1 },
@@ -1427,5 +1451,20 @@ export const TestRunmillApps = defineRunmill(
     leaseTimeoutMs: 1_000,
     queues: { "app-q": { concurrency: 2 } },
     apps: { fetch: appFetch, sessionGraceMs: 1_500 },
+  }
+);
+
+/**
+ * App passes with the twelve second lease of `TestRunmillLostDispatch`, so a
+ * test can tell a park that landed at once from one the lease watchdog
+ * brought about. `solo` runs one at a time.
+ */
+export const TestRunmillAppsLost = defineRunmill(
+  { simple: registry.simple! },
+  {
+    binding: "RUNMILL_APPS_LOST",
+    leaseTimeoutMs: 12_000,
+    queues: { solo: { concurrency: 1 } },
+    apps: { fetch: appFetch, sessionGraceMs: 5_000 },
   }
 );

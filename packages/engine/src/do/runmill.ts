@@ -17,7 +17,19 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import { CHILD_KEY_PREFIX, SCHEDULE_KEY_PREFIX, childIdemKey } from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
-import { admitDue, countWaiting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "./admission";
+import {
+  admitDue,
+  checkLaneRange,
+  countWaiting,
+  LANE_CHECK_MS,
+  LANE_CHECK_MS_PER_ROW,
+  LANE_CHECK_ROWS,
+  LANE_CHECK_STEP_MS,
+  laneExecuting,
+  laneOf,
+  waitingWake,
+  type Lane,
+} from "./admission";
 import { completeToken } from "../replay/memory-store";
 import type {
   MemoEntry,
@@ -1557,11 +1569,6 @@ const QUEUE_DEPTH_SAMPLES = 288;
  */
 const QUEUE_DEPTH_EXACT_BELOW = 1_000;
 /**
- * Least real time between two checks of a queue shard's lane records against
- * its items. See `#checkLanes`.
- */
-const LANE_CHECK_MS = 5 * 60_000;
-/**
  * Expired index or tag rows one retention cleanup deletes. A cleanup that
  * fills the batch runs again on the next write; one that does not waits for
  * the interval below. Either way a write pays for at most this many rows.
@@ -2084,6 +2091,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** The same for the executing count, paced on its own. */
     #depthExecutingAt?: number;
     #depthCountedExecuting = 0;
+    /**
+     * Dispatches whose run could not be read, by run and lease, with when to
+     * ask again; see `#sweepLostDispatch`. In memory: an evicted instance
+     * asks again on its first dispatch, which is what a backoff starts with.
+     */
+    #unreadable = new Map<string, { streak: number; retryAt: number }>();
     /** Real time of this shard's next lane record check; see `#checkLanes`. */
     #laneCheckAt?: number;
     /**
@@ -2736,7 +2749,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that opens for it writes the stamp down (`#noteDispatch`), and this
      * compares. A pass in flight that still holds its slot answers yes
      * whatever it was started by: it parks or finishes on its own, and the
-     * resume it would be sent is one `#replayPass` turns away. A local pass
+     * resume it would be sent is one `#replayPass` turns away. That yes is
+     * the dispatch reaching the pass, so the pass takes its lease, exactly as
+     * it would from the resume (`#raisePassLease`): the queue never sends
+     * that resume once it hears yes, and a park under the replaced lease
+     * would be set aside as a late copy. A local pass
      * that has already sent its release does no more of the run's work, so
      * it is held to the stamp like an idle run: the queue may have admitted
      * the run again behind it, and the resume a "no" brings is kept as a
@@ -2749,7 +2766,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run) throw new EngineError("run not started");
       this.#assertRole("run", "checkDispatch");
       if (isTerminalStatus(run.status)) return true;
-      if ((this.#localPass && !this.#passReleased) || this.#activeSession()) return true;
+      if ((this.#localPass && !this.#passReleased) || this.#activeSession()) {
+        this.#raisePassLease(args.lease);
+        return true;
+      }
       const noted = metaGet(this.#sql, "dispatch_lease");
       return noted !== undefined && Number(noted) >= args.lease;
     }
@@ -2766,7 +2786,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The queue lease the pass numbered `pass` holds its slot under, which its
      * release carries so the queue can tell it from a release sent for an
      * earlier pass. Undefined when the pass opened without one (a dispatch
-     * from the parked sweep or an older queue, or a slot an older queue
+     * from an older queue, or a slot an older queue
      * granted) or when a later pass has opened since.
      *
      * Kept in storage rather than on the instance, because an app pass
@@ -4872,8 +4892,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // the run again, so it is kept as a pass owed once this one yields.
         // It goes through `#wake`, which asks the queue for the slot first, so
         // a dispatch that was superseded costs one replay and nothing more. A
-        // dispatch with no lease (the parked sweep, an older queue) is left as
-        // it was: it has a keeper in the sweep that sent it.
+        // dispatch with no lease (an older queue) is left as it was: it has a
+        // keeper in the sweep that sent it.
         //
         // A wake carries the lease of the slot it was granted, which is not
         // the pass in flight's: the pass it asks for runs under it later.
@@ -7181,9 +7201,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const row = this.#loadItem(runId);
       if (!row) return true; // An untracked run does not need a queue lease.
-      // The slot is held already, by this run's pass in flight or by a grant
-      // whose reply was lost and is asked for again.
-      if (row.state === "executing") return row.dispatchLease ?? true;
+      // The slot is held already: by a pass whose release never landed (its
+      // instance reset, or every attempt failed), by this run's pass in
+      // flight, or by a grant whose reply was lost and is asked for again.
+      // The pass this grant opens still gets a number of its own. Sharing the
+      // held one, a copy of the earlier pass's release delivered late could
+      // not be told from this pass's and would give its slot away. A pass
+      // still in flight that loses its number this way parks into a set-aside
+      // release, and the pass this grant asked for runs as soon as it yields,
+      // on the slot that was never given back.
+      if (row.state === "executing") {
+        if (row.dispatchLease === undefined) return true;
+        const now = this.#now();
+        const lease = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET leased_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          now,
+          lease,
+          runId
+        );
+        return lease;
+      }
       // A resuming run competes only inside its own lane.
       if (laneExecuting(this.#sql, row.concurrencyKey) < this.#concurrency()) {
         this.#setState(runId, "executing");
@@ -7896,11 +7934,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * than from a row the caller holds: the lost-dispatch sweep waits on the
      * run between reading the item and re-dispatching it, and a slot granted
      * meanwhile has moved the number on.
+     *
+     * An item from before storage v28 holds no number, only the stamp it was
+     * last leased at, which its run may have noted as the dispatch it served.
+     * The next number starts above that stamp too, so a queue clock that has
+     * stepped back since cannot issue one below it.
      */
     #nextLease(runId: RunId, now: number): number {
       const held = this.#sql
-        .exec(`SELECT dispatch_lease FROM queue_item WHERE run_id = ?`, runId)
-        .toArray()[0]?.dispatch_lease;
+        .exec(`SELECT COALESCE(dispatch_lease, leased_at) AS held FROM queue_item WHERE run_id = ?`, runId)
+        .toArray()[0]?.held;
       return held !== null && held !== undefined && Number(held) >= now ? Number(held) + 1 : now;
     }
 
@@ -8093,8 +8136,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * keeps its own recovery: the stale-lease sweep below, on the full lease
      * timeout, which re-kicks with `start` and `resume` because the run object
      * exists and needs another pass rather than a first one.
+     *
+     * A run that cannot be read is asked again on a backoff that starts at
+     * the rescue interval and doubles up to the lease timeout, rather than on
+     * every dispatch: its overdue lease would otherwise set the queue's next
+     * wake in the past, and the alarm would come straight back to ask again
+     * for as long as the run stayed unreadable. Returns the earliest time one
+     * of those is due again when nothing else overdue is left to read now.
      */
-    async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<void> {
+    async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<number | undefined> {
       const overdue = this.#sql
         .exec(
           // A range on the lease time rather than `leased_at + interval`, so
@@ -8112,13 +8162,36 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const r = raw as Record<string, unknown>;
           return { runId: String(r.run_id) as RunId, lease: Number(r.lease) };
         });
-      if (overdue.length === 0) return;
+      if (overdue.length === 0) {
+        this.#unreadable.clear();
+        return undefined;
+      }
+      let deferred: number | undefined;
+      let progressed = false;
       for (const { runId, lease } of overdue) {
+        const key = `${runId}:${lease}`;
+        const backoff = this.#unreadable.get(key);
+        if (backoff !== undefined && backoff.retryAt > now) {
+          deferred = Math.min(deferred ?? backoff.retryAt, backoff.retryAt);
+          continue;
+        }
         const row = this.#loadItem(runId);
         // The item settled while this pass was running. Nothing to rescue.
-        if (!row || row.state !== "executing") continue;
+        if (!row || row.state !== "executing") {
+          this.#unreadable.delete(key);
+          progressed = true;
+          continue;
+        }
         const landed = await this.#readDispatch(runId, lease);
-        if (landed === undefined) continue;
+        if (landed === undefined) {
+          const streak = (backoff?.streak ?? 0) + 1;
+          const retryAt = now + Math.min(leaseTimeoutMs, this.#lostDispatchMs(leaseTimeoutMs) * 2 ** (streak - 1));
+          this.#unreadable.set(key, { streak, retryAt });
+          deferred = Math.min(deferred ?? retryAt, retryAt);
+          continue;
+        }
+        this.#unreadable.delete(key);
+        progressed = true;
         if (landed === true) {
           // The dispatch landed. Record it so this run is never read again,
           // and leave it to the lease timeout if it later goes quiet.
@@ -8179,6 +8252,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           )
         );
       }
+      // A full read that got somewhere may have left overdue leases past its
+      // limit, which the next dispatch should reach at once.
+      return overdue.length === LOST_DISPATCH_SWEEP_LIMIT && progressed ? undefined : deferred;
     }
 
     /**
@@ -8246,7 +8322,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const rate = this.#rateLimit();
       const paused = this.#paused();
       // Before admission, so a record it corrects is admitted from at once.
-      this.#checkLanes();
+      await this.#checkLanes();
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
       const due = paused ? [] : this.#admitDue(now);
@@ -8289,7 +8365,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
-      await this.#sweepLostDispatch(now, leaseTimeoutMs);
+      const unreadableRetryAt = await this.#sweepLostDispatch(now, leaseTimeoutMs);
       // Re-dispatch stale leases because the run object may have reset during
       // execution. `start` is idempotent, and `resume` starts another pass.
       // A stale item still occupies its lane slot, so re-kicking it stays
@@ -8372,12 +8448,38 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the run it was waiting on does not exist, so no release and no finish
       // is ever coming. Without its own wake the rescue would only run when
       // some unrelated enqueue happened to arrive.
-      const nextUnacked =
-        leases.unacked === undefined ? undefined : leases.unacked + this.#lostDispatchMs(leaseTimeout);
+      const lostDispatchMs = this.#lostDispatchMs(leaseTimeout);
+      let nextUnacked =
+        leases.unacked === undefined ? undefined : leases.unacked + lostDispatchMs;
+      // The oldest unacknowledged lease is overdue only when its run could not
+      // be read, and that run is asked again on its backoff. Leases taken
+      // since are still checked on time, so the next of those counts too.
+      if (nextUnacked !== undefined && nextUnacked <= now && unreadableRetryAt !== undefined) {
+        const younger = this.#sql
+          .exec(
+            `SELECT MIN(leased_at) AS at FROM queue_item
+               WHERE state = 'executing' AND dispatch_ack = 0 AND leased_at > ?`,
+            now - lostDispatchMs
+          )
+          .toArray()[0]?.at;
+        nextUnacked =
+          younger === null || younger === undefined
+            ? unreadableRetryAt
+            : Math.min(unreadableRetryAt, Number(younger) + lostDispatchMs);
+      }
       // A shard holding `pending-version` items checks for their tasks on its
       // own ladder, and a shard the queue directory has not listed yet tries
       // to join again. Both are on this queue's clock.
       const pvCheck = metaGet(this.#sql, "pv_check_at");
+      // Something is due and nothing went: a full lane, a spent rate budget,
+      // or a lane record that is wrong. Only the lane check can tell the last
+      // from the others, and on a shard with nothing else going on it would
+      // wait for unrelated traffic, so its next share is a wake as well. The
+      // check's time is real time, and this list is on the queue's clock.
+      const laneCheck =
+        waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
+          ? this.#laneCheckAt + this.#clockOffset
+          : undefined;
       const wake = [
         nextScore,
         nextLease,
@@ -8386,6 +8488,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#nextRateWake(now, rate, paused, waiting.anyDue),
         pvCheck === undefined ? undefined : Number(pvCheck),
         this.#queueDirRetryAt,
+        laneCheck,
       ].filter((at): at is number => at !== undefined);
       if (wake.length > 0) {
         await this.ctx.storage.setAlarm(
@@ -8419,36 +8522,75 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Check the lane records against `queue_item` on a slow pace and correct
-     * any that drifted (see `repairLanes`). The triggers of storage v30 keep
-     * them in step, so a check finds nothing unless something wrote around
-     * them; the check is what keeps a shard from staying wrong if one ever
-     * does. A record too high would hold its lane back for good, and one too
-     * low would run it over its limit.
+     * Check the lane records against `queue_item` a share at a time and
+     * correct any that drifted (see `checkLaneRange`). The triggers of
+     * storage v30 keep them in step, so a check finds nothing unless
+     * something wrote around them; the check is what keeps a shard from
+     * staying wrong if one ever does. A record too high would hold its lane
+     * back for good, and one too low would run it over its limit.
      *
-     * A check reads every executing item, about four rows per lane with a
-     * waiting item and every record, so it waits `LANE_CHECK_MS` of real
-     * time, or ten milliseconds per row its last check read if that is
-     * longer, which keeps its share at about a row read per ten
-     * milliseconds on the largest shard. The time of the next one is kept in
-     * storage, so a shard whose instances come and go is not checked on
-     * every wake.
+     * A share reads at most `LANE_CHECK_ROWS` rows and goes on from the lane
+     * the last one stopped at, which is kept in storage with the time the
+     * next share is due. Shares come a millisecond per row read apart, at
+     * least `LANE_CHECK_STEP_MS`, and a pass that reaches the last lane waits
+     * `LANE_CHECK_MS` before the next one starts. So a dispatch pays for a
+     * bounded share however many lanes the shard holds, and the shard as a
+     * whole spends about a row per millisecond on the check while a pass is
+     * under way.
+     *
+     * The next share's time is written, and made durable, before the share
+     * runs: a share that throws or takes its instance down is tried again
+     * then, not on every dispatch, so it cannot stop the shard dispatching.
+     *
+     * The triggers are meant to make drift impossible, so a record put right
+     * here is a bug in the engine, and it is raised as an `engine.fault`
+     * alert as well as logged.
      */
-    #checkLanes(): void {
+    async #checkLanes(): Promise<void> {
       const real = Date.now();
       this.#laneCheckAt ??= Number(metaGet(this.#sql, "lane_check_at") ?? 0);
       if (real < this.#laneCheckAt) return;
-      const { fixed, rowsRead } = repairLanes(this.#sql);
-      this.#laneCheckAt = real + Math.max(LANE_CHECK_MS, rowsRead * 10);
+      this.#laneCheckAt = real + LANE_CHECK_MS;
+      metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
+      await this.ctx.storage.sync();
+      const after = metaGet(this.#sql, "lane_check_cursor");
+      let result: ReturnType<typeof checkLaneRange>;
+      try {
+        result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS);
+      } catch (err) {
+        console.error(`[runmill] queue ${this.#who().key}: lane record check failed`, err);
+        return;
+      }
+      const { next, rowsRead, fixed } = result;
+      if (next === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'lane_check_cursor'`);
+      else metaSet(this.#sql, "lane_check_cursor", next);
+      this.#laneCheckAt =
+        next === undefined
+          ? Date.now() + LANE_CHECK_MS
+          : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
       metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
-      console.warn(
-        `[runmill] queue ${this.#who().key}: ${fixed.length} lane record(s) disagreed with the queue and ` +
-          `were corrected: ` +
-          fixed
-            .slice(0, 5)
-            .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
-            .join("; ")
+      const detail =
+        `${fixed.length} lane record(s) disagreed with the queue and were corrected: ` +
+        fixed
+          .slice(0, 5)
+          .map((f) => `${JSON.stringify(f.lane ?? null)} ${JSON.stringify(f.was ?? null)} -> ${JSON.stringify(f.now ?? null)}`)
+          .join("; ");
+      console.error(`[runmill] queue ${this.#who().key}: ${detail}`);
+      if (!alertRules.some((r) => r.on === "engine.fault")) return;
+      const env = this.#who().env;
+      const event: AlertEvent = {
+        type: "engine.fault",
+        kind: "queue.lane-record",
+        queue: baseQueueName(this.#who().key),
+        detail,
+        at: this.#now(),
+      };
+      this.ctx.waitUntil(
+        retryDOCall(() => {
+          const hub = this.#stubFor(alertDOName(env)) as AlertStubApi;
+          return hub.notifyAlert({ env, event });
+        }).catch((err) => console.error(`[runmill] engine.fault alert failed`, err))
       );
     }
 
@@ -8506,16 +8648,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         .map((r) => String((r as Record<string, unknown>).run_id) as RunId);
       for (const runId of overdue) {
         const row = this.#loadItem(runId)!;
-        this.#sql.exec(`UPDATE queue_item SET resume_at = ? WHERE run_id = ?`, now, runId);
+        // The re-kick is a dispatch like any other and takes a lease of its
+        // own, which its pass carries back on its release. Without one, a
+        // copy of that release arriving after the run was let in again (an
+        // app pass's settle can still be out when the next pass opens) could
+        // not be told from a current one and would park the newer pass.
+        const lease = this.#nextLease(runId, now);
+        this.#sql.exec(
+          `UPDATE queue_item SET resume_at = ?, dispatch_lease = ? WHERE run_id = ?`,
+          now,
+          lease,
+          runId
+        );
         console.warn(
           `[runmill] queue ${this.#who().key}: parked run ${runId} is past its resume time ` +
             `by ${now - (row.resumeAt ?? now)}ms; re-kicking`
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          const reply = await stub.start(this.#startArgs(runId, row, now));
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease });
           if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply);
-          await this.#finishSettled(runId, await stub.resume());
+          await this.#finishSettled(runId, await stub.resume({ lease }));
         });
         this.ctx.waitUntil(
           kick.catch((err) =>

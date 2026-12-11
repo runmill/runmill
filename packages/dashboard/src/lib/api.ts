@@ -385,6 +385,7 @@ export type AlertEventType =
   | "queue.depth"
   | "run.drifted"
   | "task.missing"
+  | "engine.fault"
   | "test";
 
 /** Latest occurrence stored on an alert group. Fields vary by `type`. */
@@ -399,8 +400,10 @@ export interface AlertEvent {
   queue?: string;
   depth?: number;
   threshold?: number;
-  /** `run.drifted` only. */
-  kind?: "reordered" | "missing";
+  /** `run.drifted` and `engine.fault`. */
+  kind?: "reordered" | "missing" | "queue.lane-record";
+  /** `engine.fault` only. */
+  detail?: string;
   stepIds?: string[];
   pass?: number;
   codeVersion?: string;

@@ -13,7 +13,8 @@ export type AlertEventType =
   | "schedule.missed"
   | "queue.depth"
   | "run.drifted"
-  | "task.missing";
+  | "task.missing"
+  | "engine.fault";
 
 export type AlertEvent =
   | {
@@ -75,6 +76,20 @@ export type AlertEvent =
       queue: string;
       /** The run whose park marked the task on that queue shard. */
       runId: RunId;
+      at: number;
+    }
+  | {
+      /**
+       * The engine found its own state inconsistent and put it right. It is
+       * never expected: each occurrence means an engine bug, worth reporting.
+       */
+      type: "engine.fault";
+      /** What was wrong. `queue.lane-record`: a queue shard's lane record. */
+      kind: "queue.lane-record";
+      /** Queue name without a shard suffix. */
+      queue: string;
+      /** What was found and what it was corrected to. */
+      detail: string;
       at: number;
     }
   | { type: "test"; at: number };
@@ -179,6 +194,8 @@ export function alertGroupKey(event: AlertEvent): string {
     // per shard.
     case "task.missing":
       return `task.missing:${event.taskId}`;
+    case "engine.fault":
+      return `engine.fault:${event.kind}:${event.queue}`;
     case "test":
       return "test";
   }

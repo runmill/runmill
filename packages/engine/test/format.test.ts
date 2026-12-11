@@ -343,8 +343,10 @@ describe("Durable Object migration ladder", () => {
     const meta = memMeta(29);
     expect(ensureFormat(meta, sql, DO_MIGRATIONS, 30)).toBe(30);
     // A new table and its two indexes, the records of the items already
-    // queued in one statement, and the triggers that keep them. Nothing on
-    // `queue_item` itself changes.
+    // queued in one statement, the triggers that keep them, the index the
+    // shard's check of the records counts executing items through, and the
+    // time of that check, a full interval out for a shard that holds items.
+    // No column of `queue_item` changes.
     expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
       "CREATE TABLE IF NOT EXISTS queue_lane",
       "CREATE INDEX IF NOT EXISTS queue_lane_due",
@@ -354,8 +356,10 @@ describe("Durable Object migration ladder", () => {
       "CREATE TRIGGER IF NOT EXISTS queue_lane_delete",
       "CREATE TRIGGER IF NOT EXISTS queue_lane_update",
       "CREATE TRIGGER IF NOT EXISTS queue_lane_move",
+      "CREATE INDEX IF NOT EXISTS queue_item_executing",
+      "INSERT OR REPLACE INTO _rm_meta (key,",
     ]);
-    expect(statements.some((s) => /ALTER TABLE queue_item|INDEX \S+ ON queue_item/.test(s))).toBe(false);
+    expect(statements.some((s) => /ALTER TABLE queue_item/.test(s))).toBe(false);
   });
 
   it("carries a v8 store through every later step in order", () => {
