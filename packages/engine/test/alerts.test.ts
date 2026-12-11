@@ -204,11 +204,12 @@ describe("alerting", () => {
         payload: superjson.stringify({ n: 1 }),
       });
       await until(() => chaosFaults(envName), (f) => f.length === 1);
-      // The lease expires and the run is re-dispatched (start, then resume),
-      // well before the held finish call is sent.
+      // The lease expires and the run is re-dispatched, well before the held
+      // finish call is sent. The start finds the run settled, so the queue
+      // finishes the item itself and sends no resume.
       await until(
         () => chaosMethodCounts(envName),
-        (seen) => (seen["run.resume"] ?? 0) >= 1,
+        (seen) => (seen["run.start"] ?? 0) >= 2,
         8_000
       );
       // Past the held finish, the first drive's own alert, and the 400 ms

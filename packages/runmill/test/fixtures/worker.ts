@@ -561,6 +561,37 @@ export const trigInStep = task({
   },
 });
 
+/** A counted child that fails, alone on a queue of one slot. */
+export const trigFailLeaf = task({
+  id: "trig-fail-leaf",
+  queue: { name: "trig-fail-solo", concurrency: 1 },
+  retry: { maxAttempts: 1 },
+  run: async (payload: { tag: string }) => {
+    trigCounts[payload.tag] = (trigCounts[payload.tag] ?? 0) + 1;
+    throw new Error("child fails");
+  },
+});
+
+/**
+ * Trigger a child that fails inside a step whose first attempt fails after
+ * the trigger, so the second attempt repeats a trigger whose child has
+ * already settled.
+ */
+export const trigFailInStep = task({
+  id: "trig-fail-in-step",
+  run: async (payload: { tag: string; key?: string }, ctx) => {
+    return ctx.step.do("send", { retry: { maxAttempts: 3, minDelay: "1500ms" } }, async ({ attempt }) => {
+      const handle = await trigFailLeaf.trigger(
+        { tag: payload.tag },
+        { env: ctx.env, idempotencyKey: payload.key }
+      );
+      (trigSeen[payload.tag] ??= []).push(handle.runId);
+      if (attempt === 1) throw new Error("flaky after the trigger");
+      return handle.runId;
+    });
+  },
+});
+
 // An app that serves task code over HTTP, run in this isolate. Nothing below
 // registers `appEcho` or `appParent` in the Worker: the engine reaches them
 // through the app's route, and the route reaches the engine back through the
@@ -741,6 +772,8 @@ export const Runmill = createRunmill({
     trigLeaf,
     trigThenWait,
     trigInStep,
+    trigFailLeaf,
+    trigFailInStep,
   ],
   queues: {
     emails: { concurrency: 10 },

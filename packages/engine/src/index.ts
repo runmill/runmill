@@ -39,6 +39,7 @@ export {
   type WaitpointId,
 } from "./id";
 export { hashStepId, shardIndexFor } from "./hash";
+export { CHILD_KEY_PREFIX, childIdemKey } from "./keys";
 export { serializeError, deserializeError, type SerializedError } from "./serialize";
 export { retryDOCall, isRetryableDOError } from "./retry-call";
 export {

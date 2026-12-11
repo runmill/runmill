@@ -1,5 +1,6 @@
 import superjson from "superjson";
 import { type RunId,
+  childIdemKey,
   deriveTriggeredRunId,
   parseDuration,
   queueDOName,
@@ -168,6 +169,7 @@ interface QueueStub {
     runId?: RunId;
     delay?: number;
     idempotencyKey?: string;
+    derived?: boolean;
     tags?: string[];
     concurrencyKey?: string;
     parentRunId?: RunId;
@@ -455,12 +457,12 @@ export class TaskHandle<P, O, Id extends string = string> {
       )
     );
     // A derived run deduplicates on `child:<runId>`, the key the spawn path
-    // uses, so a repeat is a read of the run that exists. A caller's own key
-    // takes its place and keeps its meaning: a run already holding it is the
-    // run this call returns. The queue item is inserted by run id either way,
-    // so a repeat while the run is queued adds nothing.
+    // uses, so a repeat is a read of the run that exists, whatever became of
+    // it. A caller's own key is held beside it and keeps its meaning: a run
+    // already holding it is the run this call returns, and a run that fails
+    // releases it.
     const idempotencyKey =
-      opts.idempotencyKey ?? (childKey !== undefined ? `child:${mintedRunId}` : undefined);
+      opts.idempotencyKey ?? (childKey !== undefined ? childIdemKey(mintedRunId) : undefined);
     const enqueued = retryDOCall(() => {
       const stub = ns.get(
         ns.idFromName(queueDOName(envInfo.name, shardKey))
@@ -473,6 +475,7 @@ export class TaskHandle<P, O, Id extends string = string> {
         runId: mintedRunId,
         delay: opts.delay !== undefined ? parseDuration(opts.delay) : undefined,
         idempotencyKey,
+        derived: childKey !== undefined,
         tags: opts.tags,
         concurrencyKey: opts.concurrencyKey,
         parentRunId: parentRunId !== undefined && isRunId(parentRunId) ? parentRunId : undefined,

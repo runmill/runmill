@@ -14,12 +14,22 @@ import { describe, expect, it } from "vitest";
 import {
   deriveTriggeredRunId,
   hashStepId,
+  queueDOName,
   runDOName,
+  type QueueStats,
   type RunId,
   type RunSnapshot,
   type RunTrace,
 } from "@runmill/engine";
-import { trigControl, trigCounts, trigInStep, trigLeaf, trigSeen, trigThenWait } from "./fixtures/worker";
+import {
+  trigControl,
+  trigCounts,
+  trigFailInStep,
+  trigInStep,
+  trigLeaf,
+  trigSeen,
+  trigThenWait,
+} from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -154,6 +164,40 @@ describe("a trigger inside a step", () => {
     const stepKey = `${hashStepId("send")}#0`;
     expect(childId).toBe(await deriveTriggeredRunId(parent.runId, `${stepKey}/${firstTrigger}`));
   });
+});
+
+describe("a trigger repeated after its child failed", () => {
+  const failQueue = () =>
+    env.RUNMILL.get(env.RUNMILL.idFromName(queueDOName(DO_ENV, "trig-fail-solo"))) as unknown as {
+      stats(): Promise<QueueStats>;
+    };
+  const LEASE_MS = 1_000;
+
+  for (const own of [false, true]) {
+    it(`leaves nothing holding the child's queue${own ? ", with the caller's own key" : ""}`, async () => {
+      // The step triggers a child that fails, then fails itself; its retry
+      // comes after the child has settled and triggers again. Each parent
+      // used to leave one more item on the child's queue, executing for good.
+      for (let i = 0; i < 2; i++) {
+        const tag = tagFor(`failed-${own ? "own" : "derived"}-${i}`);
+        const parent = await trigFailInStep.trigger(
+          { tag, key: own ? `k-${tag}` : undefined },
+          { env: vars() }
+        );
+        const childId = (await parent.result({ timeoutMs: 25_000 })) as RunId;
+        expect(trigSeen[tag]).toEqual([childId, childId]);
+        expect(trigCounts[tag]).toBe(1);
+        expect((await runStub(childId).getState()).status).toBe("failed");
+      }
+      await waitFor(
+        () => failQueue().stats(),
+        (s) => s.executing === 0 && s.pending === 0,
+        3 * LEASE_MS
+      );
+      await new Promise((r) => setTimeout(r, 3 * LEASE_MS));
+      expect(await failQueue().stats()).toMatchObject({ executing: 0, pending: 0 });
+    });
+  }
 });
 
 describe("trigger options inside a run", () => {

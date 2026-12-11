@@ -791,6 +791,29 @@ export const registry: TaskRegistry = {
     },
   },
 
+  /**
+   * Counts its executions and fails, on a queue of one slot, so a test can
+   * tell whether an item left behind for it holds that slot.
+   */
+  "fail-counted": {
+    id: "fail-counted",
+    queue: "solo",
+    retry: { maxAttempts: 1 },
+    run: async (payload: { tag: string }) => {
+      bump(`fail-counted.${payload.tag}`);
+      throw new Error("child fails");
+    },
+  },
+
+  /** Await one child that fails. */
+  "spawn-failing": {
+    id: "spawn-failing",
+    run: async (payload: { tag: string }, ctx: TaskContext) => {
+      const result = await ctx.triggerAndWait("fail-counted", { tag: payload.tag });
+      return result.ok ? result.output : `err:${result.error.name}`;
+    },
+  },
+
   /** The same, failing the body once outside any step after the child returned. */
   "spawn-then-throw": {
     id: "spawn-then-throw",

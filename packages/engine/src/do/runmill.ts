@@ -15,6 +15,7 @@ import {
 import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
+import { CHILD_KEY_PREFIX, childIdemKey } from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import { admitDue, countWaiting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "./admission";
 import { completeToken } from "../replay/memory-store";
@@ -862,7 +863,7 @@ interface BulkMetaRow {
  * not "user data".
  */
 function userIdemKey(key: string | undefined): string | undefined {
-  if (key === undefined || key.startsWith("child:") || key.startsWith("sched:")) return undefined;
+  if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || key.startsWith("sched:")) return undefined;
   return key;
 }
 
@@ -1016,6 +1017,11 @@ const EARLY_APPLY_GUARD_MS = 5_000;
  */
 type StartReply = RunSnapshot & { dispatchServed?: true };
 
+/** What `resume` answers for a run that has settled. */
+interface SettledReply {
+  status: RunStatus;
+}
+
 /** Who to notify when this run settles (triggerAndWait). */
 export interface ParentRef {
   env: string;
@@ -1045,7 +1051,12 @@ interface RunStubApi {
     dequeuedAt?: number;
     lease?: number;
   }): Promise<StartReply>;
-  resume(args?: { lease?: number }): Promise<void>;
+  /**
+   * Answers with the run's status when the run has settled, so the queue
+   * finishes an item that should not be there (see `#finishSettled`). A run
+   * on older code answers nothing, which leaves the item as it always was.
+   */
+  resume(args?: { lease?: number }): Promise<SettledReply | void>;
   /**
    * Whether the dispatch the queue leased at `lease` reached a pass. The
    * queue asks once per lease, and only when a lease it has no
@@ -2593,14 +2604,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       };
     }
 
-    /** Resume a parked run after its queue grants a slot. */
-    async resume(args?: { lease?: number }): Promise<void> {
+    /**
+     * Resume a parked run after its queue grants a slot. A run that has
+     * settled says so, because the item that sent this is one its queue
+     * should not hold (see the queue's `#finishSettled`).
+     */
+    async resume(args?: { lease?: number }): Promise<SettledReply | void> {
       this.#assertRole("run", "resume");
       this.#ensure();
       // The queue reached this run, so whatever the run's own resume retry was
       // waiting for has happened and its backoff starts over.
       this.#clearResumeRetry();
       await this.#replayPass({ lease: args?.lease });
+      const run = this.#loadRun();
+      if (run && isTerminalStatus(run.status)) return { status: run.status };
     }
 
     /**
@@ -5067,7 +5084,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (!route) routes.set(item.taskId, (route = await this.#childRoute(item.taskId)));
         const shardKey = queueShardKey(
           route.queue,
-          shardIndexFor(`child:${item.childRunId}`, route.shards)
+          shardIndexFor(childIdemKey(item.childRunId), route.shards)
         );
         let group = byShard.get(shardKey);
         if (!group) byShard.set(shardKey, (group = []));
@@ -5085,7 +5102,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               taskId: item.taskId,
               payload: item.payload,
               runId: item.childRunId,
-              idempotencyKey: `child:${item.childRunId}`,
+              idempotencyKey: childIdemKey(item.childRunId),
               parent: { env: who.env, runId: run.id, token: `$child:${item.childRunId}` },
               // The parent link travels inside `parent`; only the root has
               // to be passed down, because a child cannot reach it.
@@ -6548,6 +6565,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        */
       idempotencyKey?: string;
       idempotencyTtl?: number;
+      /**
+       * `runId` is derived from the run that triggered it, so a repeat of the
+       * same call names it again. The run also holds `child:<runId>`, which a
+       * failed run keeps, and a repeat is answered with the run whatever
+       * became of it. Needed only beside a caller's own key: without one the
+       * caller sends the `child:` key as the key.
+       */
+      derived?: boolean;
       parent?: ParentRef;
       /** Tags used to filter runs and subscribe to their status changes. */
       tags?: string[];
@@ -6758,6 +6783,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       priority?: number;
       idempotencyKey?: string;
       idempotencyTtl?: number;
+      derived?: boolean;
       parent?: ParentRef;
       tags?: string[];
       replayOf?: RunId;
@@ -6770,8 +6796,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }): { runId: RunId; deduplicated: boolean } {
       validateRunLabels(item.tags, item.concurrencyKey);
       const now = this.#now();
-      if (item.idempotencyKey !== undefined) {
-        const hit = this.#dedupRun(item.idempotencyKey);
+      // A derived run this shard admitted before is the run a repeat of the
+      // call that derived it asks for, before any caller's key is read.
+      const derivedKey =
+        item.derived && item.runId !== undefined ? childIdemKey(item.runId) : undefined;
+      for (const key of [derivedKey, item.idempotencyKey]) {
+        if (key === undefined) continue;
+        const hit = this.#dedupRun(key);
         if (hit !== undefined) return { runId: hit, deduplicated: true };
       }
       const runId = item.runId ?? newRunId();
@@ -6787,16 +6818,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // because then a throw between them would create a run that the key was
       // supposed to deduplicate.
       this.ctx.storage.transactionSync(() => {
-        if (item.idempotencyKey !== undefined) {
+        const keys = [item.idempotencyKey, derivedKey].filter(
+          (key, i, all): key is string => key !== undefined && all.indexOf(key) === i
+        );
+        for (const key of keys) {
           this.#sql.exec(
             `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)
              ON CONFLICT(key) DO UPDATE SET run_id = excluded.run_id, expires_at = excluded.expires_at`,
-            item.idempotencyKey,
+            key,
             runId,
             now + (item.idempotencyTtl ?? DEFAULT_IDEMPOTENCY_TTL_MS)
           );
-          if (!this.#coupledWriteFault("queue-admit")) return;
         }
+        if (keys.length > 0 && !this.#coupledWriteFault("queue-admit")) return;
         // `OR IGNORE` makes a retried enqueue with the same run id a no-op.
         this.#sql.exec(
           `INSERT OR IGNORE INTO queue_item (run_id, task_id, payload, score, state, started, parent, enqueued_at, tags, replay_of, concurrency_key, parent_run_id, root_run_id, batch_id, batch_settle, schedule_tick)
@@ -6823,9 +6857,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Deduplication key this shard holds for a run, whoever set it. Served by
      * `idem_run`; before v26 this read every key the shard had ever stored.
+     * A derived run with a caller's own key holds its `child:` key as well,
+     * and the caller's key is the one read back.
      */
     #idemKey(runId: RunId): string | undefined {
-      const row = this.#sql.exec(`SELECT key FROM idem WHERE run_id = ?`, runId).toArray()[0] as
+      const row = this.#sql
+        .exec(
+          `SELECT key FROM idem WHERE run_id = ?
+             ORDER BY substr(key, 1, ${CHILD_KEY_PREFIX.length}) = ? LIMIT 1`,
+          runId,
+          CHILD_KEY_PREFIX
+        )
+        .toArray()[0] as
         | { key: string }
         | undefined;
       return row ? String(row.key) : undefined;
@@ -7257,11 +7300,45 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void> {
       this.#assertRole("queue", "finish");
       this.#ensure();
-      // Clear the key of a run that produced no result so callers can trigger
-      // the same work again.
-      if (status !== "completed") this.#sql.exec(`DELETE FROM idem WHERE run_id = ?`, runId);
+      // Clear a caller's key of a run that produced no result, so the caller
+      // can trigger the same work again. A derived child's `child:` key is
+      // kept: it names this run and no other, so a repeat of the spawn or
+      // trigger that derived it must read this run, whatever became of it,
+      // rather than queue a second item for a run that will never run again.
+      if (status !== "completed") this.#releaseCallerKeys(runId);
       this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
       await this.#dispatch();
+    }
+
+    /** Delete the keys a run holds, except the `child:` key of a derived run. */
+    #releaseCallerKeys(runId: RunId): void {
+      this.#sql.exec(
+        `DELETE FROM idem WHERE run_id = ? AND substr(key, 1, ${CHILD_KEY_PREFIX.length}) <> ?`,
+        runId,
+        CHILD_KEY_PREFIX
+      );
+    }
+
+    /**
+     * Finish the item a dispatch reached a settled run for.
+     *
+     * A settled run never runs a pass again, so it never calls `finish`
+     * again either: an item that names it, however it got there, would be
+     * re-dispatched by the lease watchdog every lease period for good, and
+     * would hold its slot all that time. Whatever admitted it, the run's
+     * reply to the dispatch says it has settled, and that is when the item
+     * goes. The answer comes to the queue that sent the dispatch, which is
+     * the one holding the item, even when the run itself was first started
+     * through another shard.
+     *
+     * A run that settled during the dispatch's own pass answers the same way,
+     * and its own finish has already come or is on its way; a second one
+     * deletes nothing.
+     */
+    async #finishSettled(runId: RunId, reply: { status?: RunStatus } | void): Promise<void> {
+      const status = reply?.status;
+      if (status !== "completed" && status !== "failed" && status !== "canceled") return;
+      await this.finish(runId, status);
     }
 
     /**
@@ -7277,7 +7354,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const row = this.#loadItem(runId);
       if (!row || row.state === "executing") return false;
       this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
-      this.#sql.exec(`DELETE FROM idem WHERE run_id = ?`, runId);
+      this.#releaseCallerKeys(runId);
       await this.#dispatch();
       return true;
     }
@@ -7332,7 +7409,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           continue;
         }
         const admitted = this.#sql
-          .exec(`SELECT 1 AS n FROM idem WHERE key = ? LIMIT 1`, `child:${runId}`)
+          .exec(`SELECT 1 AS n FROM idem WHERE key = ? LIMIT 1`, childIdemKey(runId))
           .toArray();
         if (admitted.length > 0) found.push(runId);
       }
@@ -7813,7 +7890,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           const kick = retryDOCall(async () => {
             const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-            await stub.resume({ lease: fresh });
+            await this.#finishSettled(runId, await stub.resume({ lease: fresh }));
           });
           this.ctx.waitUntil(
             kick.catch((err) =>
@@ -7839,7 +7916,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start({ ...this.#startArgs(runId, row, now), lease: fresh });
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease: fresh });
+          await this.#finishSettled(runId, reply);
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -7947,8 +8025,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Create a stub for each attempt because a reset invalidates the old stub.
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          if (row.started) return stub.resume({ lease });
-          await stub.start({ ...this.#startArgs(runId, row, now), lease });
+          const reply = row.started
+            ? await stub.resume({ lease })
+            : await stub.start({ ...this.#startArgs(runId, row, now), lease });
+          await this.#finishSettled(runId, reply);
         });
         this.ctx.waitUntil(
           kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
@@ -8003,7 +8083,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // A start that ran a pass for this lease (the run's first pass
           // never opened) has done what the resume would do.
           const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease });
-          if (reply?.dispatchServed !== true) await stub.resume({ lease });
+          if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply);
+          if (reply?.dispatchServed !== true) await this.#finishSettled(runId, await stub.resume({ lease }));
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -8178,8 +8259,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          await stub.start(this.#startArgs(runId, row, now));
-          await stub.resume();
+          const reply = await stub.start(this.#startArgs(runId, row, now));
+          if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply);
+          await this.#finishSettled(runId, await stub.resume());
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -10989,7 +11071,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const runId = (nullableText(raw.run_id) as RunId | undefined) ?? newRunId();
         this.#sql.exec(`UPDATE batch_member SET run_id = ? WHERE ordinal = ?`, runId, ordinal);
         const queue = task.queue ?? taskId;
-        const shardKey = queueShardKey(queue, shardIndexFor(`child:${runId}`, shardsOf(queue)));
+        const shardKey = queueShardKey(queue, shardIndexFor(childIdemKey(runId), shardsOf(queue)));
         let group = byShard.get(shardKey);
         if (!group) byShard.set(shardKey, (group = []));
         group.push({
@@ -11014,7 +11096,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
                 taskId: member.taskId,
                 payload: member.payload,
                 runId: member.runId,
-                idempotencyKey: `child:${member.runId}`,
+                idempotencyKey: childIdemKey(member.runId),
                 tags: member.options?.tags,
                 delay: member.options?.delay,
                 priority: member.options?.priority,
