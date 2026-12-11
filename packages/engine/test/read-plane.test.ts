@@ -46,6 +46,7 @@ interface RunStub {
   completeWaitpoint(tokenId: string, resultJson: string): Promise<boolean>;
   advanceClock(ms: number): Promise<void>;
   destroy(): Promise<unknown>;
+  cancel(): Promise<unknown>;
 }
 
 /** The statuses one index or tag object holds for `runId`. */
@@ -368,6 +369,98 @@ describe("index rows the run must not lose or leave behind", () => {
     );
     expect(done.filter((r) => r.runId === runId)).toHaveLength(1);
     expect(await rowsIn(slowBucket, runId)).toEqual([]);
+  });
+
+  it("a failed move into a newer bucket does not undo a finished write to the same bucket still out", async () => {
+    // The start's first write is slow, so a repeated start runs the pass. Two
+    // buckets later the pass parks and its write moves the row to the newer
+    // bucket; that write hangs and fails. While it is out, a cancel sends the
+    // terminal write to the same bucket, which lands after the failure. The
+    // finished row must be the one listed.
+    const runId = newRunId();
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 300,
+      maxFaults: 1,
+    });
+    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `undo-${testEnv}` }) };
+    const first = run.start(startArgs);
+    await faults(1);
+    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
+    // The pass's `waiting` write into the newer bucket hangs and fails.
+    setChaosInjector(testEnv, {
+      seed: 2,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["timeout"],
+      delayMs: 800,
+      maxFaults: 1,
+    });
+    const second = run.start(startArgs).catch(() => undefined);
+    const newBucket = (await faults(1))[0]!.target;
+    // The cancel's write to that bucket is out when the failure returns.
+    setChaosInjector(testEnv, {
+      seed: 3,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    const canceled = run.cancel();
+    expect((await faults(1))[0]!.target).toBe(newBucket);
+    await Promise.all([first, second, canceled]);
+    setChaosInjector(testEnv, undefined);
+    expect((await run.getState()).status).toBe("canceled");
+
+    const win = { since: Date.now() - parseDuration("1h"), until: Date.now() + 3 * DEFAULT_INDEX_BUCKET_MS };
+    const listed = (await queryRuns(env.RUNMILL, { env: testEnv, ...win })).filter((r) => r.runId === runId);
+    expect(listed.map((r) => r.status)).toEqual(["canceled"]);
+    expect(await rowsIn(newBucket, runId)).toEqual(["canceled"]);
+  });
+
+  it("an older write returning while the newer one is still out keeps its row until the newer one lands", async () => {
+    // The start's first write is slow; a repeated start two buckets later
+    // parks the run, and that write is slower still. When the older write
+    // returns, the newer one has not landed, so the older row is the only
+    // one the run has and has to stay; once the newer one lands it goes.
+    const runId = newRunId();
+    const run = stub<RunStub>(runDOName(testEnv, runId));
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 300,
+      maxFaults: 1,
+    });
+    const startArgs = { env: testEnv, runId, taskId: "gate", payload: payload({ token: `older-${testEnv}` }) };
+    const first = run.start(startArgs);
+    const oldBucket = (await faults(1))[0]!.target;
+    await run.advanceClock(2 * DEFAULT_INDEX_BUCKET_MS);
+    setChaosInjector(testEnv, {
+      seed: 2,
+      rate: 1,
+      methods: ["upsertIndexRun"],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    const second = run.start(startArgs);
+    const newBucket = (await faults(1))[0]!.target;
+    expect(newBucket).not.toBe(oldBucket);
+    // The older write has returned and the newer one is still out.
+    await first;
+    expect(await rowsIn(oldBucket, runId)).toHaveLength(1);
+    expect(await rowsIn(newBucket, runId)).toEqual([]);
+    await second;
+    setChaosInjector(testEnv, undefined);
+    expect(await rowsIn(newBucket, runId)).toEqual(["waiting"]);
+    expect(await rowsIn(oldBucket, runId)).toEqual([]);
   });
 
   it("a clock that steps back does not leave a finished run listed as live", async () => {

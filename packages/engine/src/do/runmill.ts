@@ -2235,8 +2235,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #waiters = new Map<string, Array<(result: WaitPollResult) => void>>();
     /** Set once `#wipeRun` starts; see there. */
     #wiping = false;
-    /** Index writes out per index object name, see `#indexWrite`. */
-    #indexWritesOut = new Map<string, number>();
     /** The duty pass in flight on this run, see `#driveDuties`. */
     #dutyPass?: Promise<boolean>;
     /** A re-drive arrived while the pass was out: run one more after it. */
@@ -4284,10 +4282,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * moved the row on and deleted the old one. The run is the only party that
      * knows which bucket is current, so it records the target before sending
      * (`index_at`, with every bucket it leaves on `index_old`) and checks again
-     * once the write returns: a write whose bucket is no longer current removes
-     * the row it put there, and the current one removes the rows left behind.
-     * Recording first also covers a write that landed while its caller saw a
-     * failure, which would otherwise leave a row no one knows about.
+     * once the write returns. A write to the current bucket that lands records
+     * so (`index_landed`) and removes the rows left behind; a write whose
+     * bucket is no longer current removes the row it put there, but only once
+     * a write to the current bucket has landed, because until then that row
+     * may be the only one the run has. Only a landed write deletes, so a
+     * failed write, which can fail while another to the same bucket is still
+     * out, never removes anything. Recording first also covers a write that
+     * landed while its caller saw a failure, which would otherwise leave a row
+     * no one knows about.
      *
      * Returns whether every row landed. An index failure still never changes
      * the run's execution result, which is why this reports rather than throws:
@@ -4353,7 +4356,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "index_at", name);
       }
       let landed = true;
-      this.#indexWritesOut.set(name, (this.#indexWritesOut.get(name) ?? 0) + 1);
       try {
         await retryDOCall(() => {
           const stub = this.#stubFor(name) as IndexStubApi;
@@ -4363,52 +4365,33 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // An index failure must not change the run's execution result.
         console.error(`[runmill] index write for ${run.id} failed`, err);
         landed = false;
-      } finally {
-        const out = (this.#indexWritesOut.get(name) ?? 1) - 1;
-        if (out === 0) this.#indexWritesOut.delete(name);
-        else this.#indexWritesOut.set(name, out);
       }
       // The run may have moved on while the write was out. A run that was
       // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
-      if (
-        !landed &&
-        !gone &&
-        prev !== undefined &&
-        prev !== name &&
-        metaGet(this.#sql, "index_at") === name &&
-        this.#indexOld().includes(prev)
-      ) {
-        // This write moved the row to a new bucket and failed, and nothing
-        // newer has been sent since. The row it meant to replace is still in
-        // the bucket before, so that one is current again: an older write
-        // returning there now keeps its row instead of deleting the only one
-        // the run has. The new bucket stays on the list, because a write
-        // reported as failed may still have landed.
-        metaSet(this.#sql, "index_at", prev);
-        this.#indexOldEdit((old) => [...old.filter((n) => n !== prev), name]);
-      }
       const current = gone ? undefined : metaGet(this.#sql, "index_at");
       try {
-        if (current !== name) {
-          if (current !== undefined && this.#indexWritesOut.has(current)) {
-            // The write to the current bucket has not returned, and it may yet
-            // fail, which makes this bucket current again (above). So the row
-            // stays, on the list of buckets left behind, and that write
-            // clears it once it lands.
-          } else {
-            // A newer write has a newer bucket, so the row this one just put
-            // here is abandoned. Whatever it carried is older than that write's.
-            await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
-            if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
+        if (current === name) {
+          if (landed) {
+            // This is the current row, so every bucket the run left can go,
+            // and a write returning to one of them later removes its own row.
+            metaSet(this.#sql, "index_landed", name);
+            for (const old of this.#indexOld()) {
+              await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
+              this.#indexOldEdit((list) => list.filter((n) => n !== old));
+            }
           }
-        } else if (landed) {
-          // This is the current row, so every bucket the run left can go.
-          for (const old of this.#indexOld()) {
-            await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
-            this.#indexOldEdit((list) => list.filter((n) => n !== old));
-          }
+        } else if (current === undefined || metaGet(this.#sql, "index_landed") === current) {
+          // A newer write landed in a newer bucket (or the run is gone), so
+          // the row this one put here is abandoned. Whatever it carried is
+          // older than that write's.
+          await retryDOCall(() => (this.#stubFor(name) as IndexStubApi).deleteIndexRun(run.id));
+          if (!gone) this.#indexOldEdit((old) => old.filter((n) => n !== name));
         }
+        // Otherwise no write to the current bucket has landed yet, and it may
+        // never: this row can be the only one the run has, so it stays on the
+        // list of buckets left behind, and the first current write to land
+        // clears it.
       } catch (err) {
         // A bucket left on the list is retried by the next write, and the
         // terminal duty retries a false.

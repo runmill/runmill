@@ -137,8 +137,13 @@ export function formatRefusalEnv(): string | undefined {
  * campaign picks it: it is there for a
  * test that counts the calls an object makes to thousands of targets without
  * creating thousands of objects to receive them.
+ *
+ * `timeout` waits `delayMs` (250 by default) and then throws the permanent
+ * error without reaching the target: a call that hung and failed, so the
+ * caller gives up on it while other calls it sent later are still out. No
+ * campaign picks it either.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after" | "unreached";
+export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after" | "unreached" | "timeout";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -358,6 +363,9 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         if (fault === undefined) return invoke();
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "timeout") {
+          return sleep(state.config.delayMs ?? 250).then(() => Promise.reject(permanentError(where)));
+        }
         if (fault.mode === "unreached") {
           const delayMs = state.config.delayMs;
           return delayMs === undefined ? Promise.resolve(undefined) : sleep(delayMs).then(() => undefined);
