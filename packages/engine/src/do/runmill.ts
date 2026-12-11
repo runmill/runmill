@@ -8908,6 +8908,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
       });
+      // The alarm goes with the state it serves, before anything is awaited:
+      // a reset while the hub call is out leaves a schedule that still fires
+      // and still sends what it owes its directories.
+      await this.#armScheduleAlarm();
       if (next === undefined) await this.#dropHubLease();
       else await this.#keepHubLease(spec.taskId, next, { force: prev?.active !== true });
       await this.#settleScheduleDirectory();
@@ -8919,7 +8923,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * has no next tick, so the time it spends paused is never reported as
      * missed. Resuming restarts the recurrence from now: an interval counts
      * from the moment of the resume, and a cron fires at its next match after
-     * it. Asking for the state the schedule is already in changes nothing.
+     * it. Asking for the state the schedule is already in changes nothing,
+     * and finishes anything the change that put it there left undone.
      */
     async setScheduleActive(args: { active: boolean }): Promise<ScheduleState> {
       this.#ensure();
@@ -8933,7 +8938,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `schedule "${this.#who().key}" is defined in code; use its \`enabled\` option to turn it off`
         );
       }
-      if (prev.active === args.active) return this.#scheduleStateNow();
+      if (prev.active === args.active) {
+        // Nothing to change, but whatever the change that put it in this
+        // state still owes is settled here: the alarm, the hub's lease and the
+        // directories. A reset after that change committed and before it
+        // finished leaves them owed, and the caller's retry lands here.
+        await this.#armScheduleAlarm();
+        const nextRaw = metaGet(this.#sql, "next_tick");
+        if (!prev.active) await this.#dropHubLease();
+        else if (nextRaw !== undefined) await this.#keepHubLease(prev.taskId, Number(nextRaw));
+        await this.#settleScheduleDirectory();
+        return this.#scheduleStateNow();
+      }
       const now = this.#now();
       const spec: ScheduleSpec = {
         ...prev,
@@ -8949,6 +8965,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
       });
+      await this.#armScheduleAlarm();
       if (next === undefined) await this.#dropHubLease();
       else await this.#keepHubLease(spec.taskId, next, { force: true });
       await this.#settleScheduleDirectory();
@@ -9013,6 +9030,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
         );
       });
+      await this.#armScheduleAlarm();
       await this.#dropHubLease();
       await this.#settleScheduleDirectory();
       return existed;

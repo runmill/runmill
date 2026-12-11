@@ -481,3 +481,76 @@ describe("labels", () => {
     await expect(create("bad", { tags: [""] })).rejects.toThrow(/invalid tag/);
   });
 });
+
+describe("a reset between a change and its alarm", () => {
+  /** The schedule object's alarm, read on whatever instance answers now. */
+  const alarmOf = async (id: string): Promise<number | null> => {
+    for (let i = 0; ; i++) {
+      try {
+        return await runInDurableObject(scheduleStub(id) as unknown as DurableObjectStub, (_i, state) =>
+          state.storage.getAlarm()
+        );
+      } catch (err) {
+        // The first call after a reset may land on the dropped instance.
+        if (i >= 5) throw err;
+      }
+    }
+  };
+  /** Start `call`, hold the hub call it makes, and reset the object meanwhile. */
+  const resetDuring = async (id: string, method: string, call: () => Promise<unknown>) => {
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: [method],
+      modes: ["delay"],
+      delayMs: 1_500,
+      maxFaults: 1,
+    });
+    const pending = call().catch(() => undefined);
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 1, `the ${method} call`);
+    await runInDurableObject(scheduleStub(id) as unknown as DurableObjectStub, async (_i, state) => {
+      state.abort("reset while the hub call is out");
+    }).catch(() => undefined);
+    await pending;
+    setChaosInjector(testEnv, undefined);
+  };
+  const registry = () =>
+    runInDurableObject(
+      ns().get(ns().idFromName(alertDOName(testEnv))) as unknown as DurableObjectStub,
+      async (_i, state) => state.storage.sql.exec(`SELECT key FROM schedule_registry`).toArray().map((r) => r.key)
+    );
+
+  it("a create is armed before it calls the hub", async () => {
+    await resetDuring("c", "registerSchedule", () => create("c"));
+    expect((await scheduleStub("c").scheduleState()).active).toBe(true);
+    expect(await alarmOf("c")).not.toBeNull();
+  });
+
+  it("a resume is armed before it calls the hub, and resuming again settles what it still owes", async () => {
+    await create("r", { externalId: "u1" });
+    await scheduleStub("r").setScheduleActive({ active: false });
+    await resetDuring("r", "registerSchedule", () => scheduleStub("r").setScheduleActive({ active: true }));
+    expect(await alarmOf("r")).not.toBeNull();
+    // The SDK retries a call that failed: the schedule is already active, and
+    // the retry finishes what the reset cut off, the hub's lease included.
+    expect(await registry()).toEqual([]);
+    const again = await scheduleStub("r").setScheduleActive({ active: true });
+    expect(again.active).toBe(true);
+    expect(await alarmOf("r")).toBe(again.nextTick);
+    expect(await registry()).toEqual([`${TASK}::r`]);
+  });
+
+  it("a delete of a paused schedule is armed for its directory removals before it calls the hub", async () => {
+    await create("d", { externalId: "u1" });
+    await scheduleStub("d").setScheduleActive({ active: false });
+    // The reset lands before the removals are sent, so the alarm is all that
+    // sends them.
+    await resetDuring("d", "unregisterSchedule", () => scheduleStub("d").deleteSchedule());
+    expect(await alarmOf("d")).not.toBeNull();
+    await until(
+      async () => [...(await shardRows("d")), ...(await ownerRows("u1"))],
+      (rows) => rows.length === 0,
+      "the removals"
+    );
+  });
+});
