@@ -484,6 +484,10 @@ describe("upgrading a run stored at v22", () => {
       // Nor v25's.
       sql.exec(`DROP INDEX queue_item_metered`);
       for (const column of ["token_at", "metered"]) sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
+      // Nor v28's, whose column the ladder adds again without a guard.
+      sql.exec(`ALTER TABLE queue_item DROP COLUMN schedule_tick`);
+      sql.exec(`DROP TABLE sched_dir`);
+      sql.exec(`DROP TABLE sched_dir_gone`);
       sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
