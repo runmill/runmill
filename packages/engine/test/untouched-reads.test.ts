@@ -43,7 +43,7 @@ const storageOf = (name: string) =>
 describe("reads of an object nothing was written to", () => {
   it("an index bucket answers empty to a query, a scan and a metrics read, and is not created", async () => {
     const key = "490000:0";
-    const name = indexDOName(ENV, key);
+    const name = indexDOName(ENV, 490000, 0);
     const window = { env: ENV, key, since: 0, until: Date.now() + 3_600_000 };
 
     expect(await stubOf(name).indexQuery({ ...window, limit: 100 })).toEqual([]);

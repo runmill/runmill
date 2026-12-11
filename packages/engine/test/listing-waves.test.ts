@@ -118,8 +118,10 @@ async function seed(envName: string, rows: IndexRow[]): Promise<void> {
     [...byTarget].map(async ([key, list]) => {
       const [bucket, shard] = key.split(":").map(Number) as [number, number];
       const stub = env.RUNMILL.get(env.RUNMILL.idFromName(indexDOName(envName, bucket, shard)));
-      // Adopt the object, which creates its tables.
-      await (stub as any).indexQuery({ env: envName, key, since: 0, until: 0, limit: 1 });
+      // A write creates the object and its tables (a read of a bucket
+      // nothing was written to does not), and the row goes straight out again.
+      await (stub as any).upsertIndexRun({ env: envName, key, row: list[0] });
+      await (stub as any).deleteIndexRun(list[0]!.runId);
       await runInDurableObject(stub, async (_i, state) => {
         state.storage.transactionSync(() => {
           for (const r of list) {
