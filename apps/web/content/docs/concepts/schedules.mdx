@@ -202,8 +202,11 @@ something different. Schedules created under the old name keep working under
 
 ### Create and update
 
-`update` changes the fields it is given and keeps the rest; `null` clears
-`externalId`, `timezone` or `concurrencyKey`, and it throws
+`update` changes the fields it is given and keeps the rest; a field passed
+as `undefined` counts as left out. `null` clears `externalId`, `timezone` or
+`concurrencyKey`. A schedule always has a payload, so `payload: null` stores
+`null` as its payload (the task receives `null`, and its schema must accept
+it), as `"payload": null` does over HTTP. `update` throws
 `ScheduleNotFoundError` when there is no such schedule:
 
 ```ts

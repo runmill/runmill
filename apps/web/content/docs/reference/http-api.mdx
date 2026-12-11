@@ -1937,7 +1937,9 @@ Changes the fields the body names and keeps the rest, as
 [`schedules.update`](/docs/reference/sdk/runmill#schedulesupdate) does.
 Authentication requires admin credentials. The body takes the fields `PUT`
 takes, all optional; `null` clears `externalId`, `timezone` and
-`concurrencyKey`, and `cron` or `every` replaces the recurrence.
+`concurrencyKey`, and `cron` or `every` replaces the recurrence. The payload
+is kept unless the body names one: `"payload": null` stores `null`, and a
+`payloadSuperjson` that encodes `undefined` keeps it.
 
 ```bash
 curl -X PATCH "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \

@@ -553,6 +553,17 @@ describe("update", () => {
     expect((await schedules.get(schedEcho, { id: "u", env: vars }))!.payload).toEqual({ userId: "v" });
   });
 
+  it("keeps the payload when the change spells it out as undefined, and sets one to null when asked", async () => {
+    const { vars } = freshVars();
+    await schedules.create(schedEcho, { id: "keep", every: "1h", payload: { userId: "k" }, env: vars });
+    const kept = await schedules.update(schedEcho, { id: "keep", payload: undefined, tags: ["t"], env: vars });
+    expect(kept.payload).toEqual({ userId: "k" });
+    expect((await schedules.get(schedEcho, { id: "keep", env: vars }))!.payload).toEqual({ userId: "k" });
+    // null is a payload like any other: the task receives null.
+    const nulled = await schedules.update(schedEcho, { id: "keep", payload: null as never, env: vars });
+    expect(nulled.payload).toBeNull();
+  });
+
   it("two updates of different fields at once both land", async () => {
     const { vars } = freshVars();
     await schedules.create(schedEcho, { id: "both", every: "1h", payload: { userId: "x" }, env: vars });
@@ -799,6 +810,9 @@ describe("HTTP routes and the client", () => {
     expect(updated).toMatchObject({ id, tags: ["patched"], every: "2h", concurrencyKey: "http-owner" });
     expect(updated.externalId).toBeUndefined();
     expect(updated.payload).toEqual({ userId: id, at });
+    // A payload spelled out as undefined is a payload left out.
+    const same = await c.schedules.update("sched-echo", { id, payload: undefined, tags: ["again"] });
+    expect(same.payload).toEqual({ userId: id, at });
     expect(await c.schedules.delete("sched-echo", { id })).toBe(true);
     expect(await c.schedules.get("sched-echo", { id })).toBeUndefined();
     expect(await c.schedules.delete("sched-echo", { id })).toBe(false);
