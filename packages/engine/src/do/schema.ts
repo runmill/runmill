@@ -1115,7 +1115,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 31,
-    describe: "an indexed deadline on the alert hub's schedule registry",
+    describe: "an indexed deadline and a version on the alert hub's schedule registry",
     up: (sql) => {
       // The time past which the hub's watchdog counts a schedule as dead, so
       // a sweep is a range of an index from the oldest deadline up to now and
@@ -1126,6 +1126,10 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
       sql.exec(`UPDATE schedule_registry SET due_at = next_tick + 1800000`);
       sql.exec(`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`);
+      // The schedule's version on its last registration, so a removal sent
+      // before it and arriving after it leaves it. NULL on rows written
+      // before v31, which any removal removes.
+      sql.exec(`ALTER TABLE schedule_registry ADD COLUMN version INTEGER`);
     },
   },
 ];

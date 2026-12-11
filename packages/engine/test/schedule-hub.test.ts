@@ -409,6 +409,26 @@ describe("the lease each schedule holds on the hub", () => {
     }
   });
 
+  it("a removal that reaches the hub after a newer registration leaves that registration", async () => {
+    await create("again", parseDuration("1m"));
+    const s = scheduleStub("tick-log::again");
+    // The delete's removal is held on its way to the hub while the schedule
+    // is created again, which registers it.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["unregisterSchedule"], modes: ["delay"], delayMs: 800, maxFaults: 1 });
+    const deleting = s.deleteSchedule();
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 1, "the held removal");
+    const created = await create("again", parseDuration("1m"));
+    await deleting;
+    expect(created.active).toBe(true);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::again"]);
+    // So a lost alarm is still found.
+    expect(await s.dropAlarm()).toBe(true);
+    await s.advanceClock(parseDuration("2h"));
+    await hubStub().advanceClock(parseDuration("2h"));
+    const after = await until(() => s.scheduleState(), (st) => st.lastTick !== undefined, "the kick");
+    expect(after.active).toBe(true);
+  });
+
   it("a change to a shorter recurrence renews the lease for the new next tick", async () => {
     await create("shorter", parseDuration("1d"));
     const [before] = await registry();

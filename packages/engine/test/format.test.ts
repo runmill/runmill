@@ -367,11 +367,13 @@ describe("Durable Object migration ladder", () => {
     const meta = memMeta(30);
     expect(ensureFormat(meta, sql, DO_MIGRATIONS, 31)).toBe(31);
     // A deadline column on the hub's schedule registry, filled in for the
-    // rows already there, and its index. Nothing else changes.
+    // rows already there, and its index, and a version column. Nothing else
+    // changes.
     expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
       "ALTER TABLE schedule_registry ADD COLUMN due_at",
       "UPDATE schedule_registry SET due_at = next_tick",
       "CREATE INDEX IF NOT EXISTS schedule_registry_due",
+      "ALTER TABLE schedule_registry ADD COLUMN version",
     ]);
   });
 

@@ -1263,8 +1263,9 @@ interface AlertStubApi {
     taskId: string;
     nextTick: number;
     until: number;
+    version?: number;
   }): Promise<void>;
-  unregisterSchedule(args: { env: string; key: string }): Promise<void>;
+  unregisterSchedule(args: { env: string; key: string; version?: number }): Promise<void>;
 }
 
 interface ScheduleStubApi {
@@ -10235,10 +10236,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!opts.force && held !== undefined && next <= Number(held)) return;
       const who = this.#who();
       const until = this.#leaseUntil(next);
+      // Registrations and removals carry this schedule's version, so one that
+      // reaches the hub late cannot undo a newer one.
+      const version = this.#nextScheduleVersion(this.#now());
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick: next, until });
+          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick: next, until, version });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry update for "${who.key}" failed`, err);
@@ -10253,10 +10257,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #dropHubLease(): Promise<void> {
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
       const who = this.#who();
+      const version = this.#nextScheduleVersion(this.#now());
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.unregisterSchedule({ env: who.env, key: who.key });
+          return hub.unregisterSchedule({ env: who.env, key: who.key, version });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry removal for "${who.key}" failed`, err);
@@ -10960,7 +10965,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // a batch at a time: a sweep reads what it kicks and nothing else.
       const overdue = this.#sql
         .exec(
-          `SELECT key, task_id, next_tick FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
+          `SELECT key, task_id, next_tick, version FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
           now,
           SCHEDULE_SWEEP_BATCH
         )
@@ -10971,6 +10976,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             key: String(row.key),
             taskId: row.task_id === null ? undefined : String(row.task_id),
             nextTick: Number(row.next_tick),
+            version: row.version === null ? null : Number(row.version),
           };
         });
       // Each row's deadline moves a sweep out before its kick is sent, so a
@@ -11007,7 +11013,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Kick one overdue schedule for the sweep and record what it answers. */
     async #sweepOne(
       envName: string,
-      row: { key: string; taskId?: string; nextTick: number },
+      row: { key: string; taskId?: string; nextTick: number; version: number | null },
       now: number
     ): Promise<void> {
       const { key, taskId } = row;
@@ -11033,8 +11039,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (kick !== undefined && kick.leaseUntil === undefined) {
         // Paused, deleted, or never configured here: nothing to watch. A
         // pause or delete whose own removal of this row did not land ends
-        // here, rather than being kicked and reported on every sweep.
-        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, key);
+        // here, rather than being kicked and reported on every sweep. A
+        // registration that landed while the kick was out is newer than its
+        // answer, and stays.
+        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version IS ?`, key, row.version);
         return;
       }
       if (kick !== undefined) {
@@ -11093,21 +11101,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       taskId: string;
       nextTick: number;
       until: number;
+      /** The schedule's version when it sent this; see `unregisterSchedule`. */
+      version?: number;
     }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      // An older registration than the row holds is a retry or a straggler.
       this.#sql.exec(
-        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            task_id = excluded.task_id,
            next_tick = excluded.next_tick,
            due_at = excluded.due_at,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           version = excluded.version
+         WHERE COALESCE(excluded.version, 0) >= COALESCE(schedule_registry.version, 0)`,
         args.key,
         args.taskId,
         args.nextTick,
         args.until + SCHEDULE_GRACE_MS,
-        this.#now()
+        this.#now(),
+        args.version ?? null
       );
       await this.#armAlertAlarm();
     }
@@ -11138,11 +11152,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return keys.length > limit ? { keys: page, next: page[page.length - 1] } : { keys: page };
     }
 
-    /** Stop watching a schedule that was deleted or deactivated. */
-    async unregisterSchedule(args: { env: string; key: string }): Promise<void> {
+    /**
+     * Stop watching a schedule that was deleted or deactivated, unless the
+     * row is a registration newer than this removal: a removal held up on
+     * its way here, behind a create that registered the schedule again, must
+     * not take the new registration with it. A removal without a version, from
+     * an engine before versions, removes whatever is there.
+     */
+    async unregisterSchedule(args: { env: string; key: string; version?: number }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, args.key);
+      this.#sql.exec(
+        `DELETE FROM schedule_registry WHERE key = ? AND COALESCE(version, 0) <= ?`,
+        args.key,
+        args.version ?? Number.MAX_SAFE_INTEGER
+      );
     }
 
     /**
