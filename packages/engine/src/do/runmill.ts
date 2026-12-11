@@ -1154,10 +1154,11 @@ interface RunStubApi {
    * Whether the dispatch the queue leased at `lease` reached a pass. The
    * queue asks once per lease, and only when a lease it has no
    * acknowledgement for is overdue, to tell a lost dispatch from a run that
-   * is simply taking its time. Throws the missing-run error for an object
-   * that holds no run.
+   * is simply taking its time. A run that has settled answers with its
+   * status, so the queue finishes the item. Throws the missing-run error for
+   * an object that holds no run.
    */
-  checkDispatch(args: { lease: number }): Promise<boolean>;
+  checkDispatch(args: { lease: number }): Promise<boolean | { settled: RunStatus }>;
   /**
    * Read the run. The lost-dispatch sweep falls back to it for a run object
    * on code that predates `checkDispatch`, where existence is all it can
@@ -2881,15 +2882,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * that has already sent its release does no more of the run's work, so
      * it is held to the stamp like an idle run: the queue may have admitted
      * the run again behind it, and the resume a "no" brings is kept as a
-     * pass owed once it yields. A run that has settled answers yes, as it
-     * has nothing left to dispatch.
+     * pass owed once it yields. A run that has settled answers with its
+     * status: it has nothing left to dispatch, and an item still leased for
+     * it is one whose clearing reply was lost, which the queue finishes now
+     * rather than holding the slot for a whole lease. A queue on older code
+     * reads the answer as yes, as it always did.
      */
-    async checkDispatch(args: { lease: number }): Promise<boolean> {
+    async checkDispatch(args: { lease: number }): Promise<boolean | { settled: RunStatus }> {
       this.#ensure();
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       this.#assertRole("run", "checkDispatch");
-      if (isTerminalStatus(run.status)) return true;
+      if (isTerminalStatus(run.status)) return { settled: run.status };
       if ((this.#localPass && !this.#passReleased) || this.#activeSession()) {
         this.#raisePassLease(args.lease);
         return true;
@@ -8350,6 +8354,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         this.#unreadable.delete(key);
         progressed = true;
+        if (typeof landed === "object") {
+          // The run has settled, so whatever dispatch this lease was for, the
+          // reply that would have cleared the item was lost. Finish it, as a
+          // start or resume reaching a settled run does.
+          this.ctx.waitUntil(
+            this.#finishSettled(runId, { status: landed.settled }).catch((err) =>
+              console.error(`[runmill] queue ${this.#who().key}: finishing settled ${runId} failed`, err)
+            )
+          );
+          continue;
+        }
         if (landed === true) {
           // The dispatch landed. Record it so this run is never read again,
           // and leave it to the lease timeout if it later goes quiet.
@@ -8432,7 +8447,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #readDispatch(
       runId: RunId,
       lease: number
-    ): Promise<true | "idle" | "missing" | undefined> {
+    ): Promise<true | "idle" | "missing" | { settled: RunStatus } | undefined> {
       const stub = () => this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
       const unreadable = (err: unknown): undefined => {
         // The read failed for some other reason, so this tells us nothing
@@ -8445,7 +8460,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return undefined;
       };
       try {
-        return (await retryDOCall(() => stub().checkDispatch({ lease }))) ? true : "idle";
+        const answer = await retryDOCall(() => stub().checkDispatch({ lease }));
+        if (typeof answer === "object") return answer;
+        return answer ? true : "idle";
       } catch (err) {
         if (isMissingRunError(err)) return "missing";
         if (!isUnimplementedMethodError(err)) return unreadable(err);
