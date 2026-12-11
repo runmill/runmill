@@ -414,3 +414,22 @@ export function setTestEnvName(env: string, publicName: string): void {
 export function testEnvName(env: string): string | undefined {
   return envNames.get(env);
 }
+
+/**
+ * Objects whose alarm `dropAlarm` took, by Durable Object id, so
+ * `advanceClock` can tell a lost alarm, which it leaves lost, from one an
+ * earlier advance deleted and was cut off before it woke. Held in memory and
+ * only by those two test methods: a drop and the advances after it run in one
+ * test, in one isolate, and nothing a schedule does in production reads or
+ * writes it.
+ */
+const droppedAlarms = new Set<string>();
+
+export function noteAlarmDropped(id: string, dropped: boolean): void {
+  if (dropped) droppedAlarms.add(id);
+  else droppedAlarms.delete(id);
+}
+
+export function alarmDropped(id: string): boolean {
+  return droppedAlarms.has(id);
+}

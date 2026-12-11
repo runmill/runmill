@@ -85,10 +85,12 @@ export {
 import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
+  alarmDropped,
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
   formatRefusalEnv,
+  noteAlarmDropped,
   stepFailureInjector,
   testEnvName,
   testEnvOverride,
@@ -2574,7 +2576,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.ctx.storage.deleteAlarm();
       // Marked, so `advanceClock` can tell a lost alarm, which it leaves lost,
       // from one an earlier advance deleted and was cut off before it woke.
-      metaSet(this.#sql, "alarm_dropped", "1");
+      noteAlarmDropped(this.ctx.id.toString(), true);
       return true;
     }
 
@@ -2586,6 +2588,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#clockOffset += ms;
       metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
       const pending = await this.ctx.storage.getAlarm();
+      // An alarm set again since a drop (a kick re-arms) is no longer lost.
+      if (pending !== null) noteAlarmDropped(this.ctx.id.toString(), false);
       if (pending !== null) await this.ctx.storage.deleteAlarm();
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
@@ -2595,7 +2599,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // reason is one an advance deleted before it was cut off, and a retry
       // of that advance runs the wake it never ran.
       else if (role === "schedule") {
-        if (pending !== null || metaGet(this.#sql, "alarm_dropped") === undefined) {
+        if (pending !== null || !alarmDropped(this.ctx.id.toString())) {
           await this.#scheduleWake();
         }
       }
@@ -10101,7 +10105,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'alarm_dropped'`);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, at));
     }
 
