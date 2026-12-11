@@ -121,6 +121,21 @@ async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: str
   }
 }
 
+/**
+ * Wait until the shard holds the run's item parked. A run's status flips
+ * before its release reaches the queue, so a read of the shard straight after
+ * the run reports `waiting` can find the item still executing.
+ */
+const parked = (runId: RunId, name = "pf") =>
+  until(
+    () =>
+      runInDurableObject(queue(name) as unknown as DurableObjectStub, async (_instance, state) =>
+        state.storage.sql.exec(`SELECT state FROM queue_item WHERE run_id = ?`, runId).toArray()[0]?.state
+      ),
+    (s) => s === "parked",
+    `${runId} parked on ${name}`
+  );
+
 /** Items a shard holds parked as `pending-version`. */
 const markedItems = (name: string) =>
   runInDurableObject(queue(name) as unknown as DurableObjectStub, async (_instance, state) =>
@@ -165,7 +180,10 @@ describe("the pre-deploy check", () => {
   it("groups unsettled runs by task, state and version, counts drift, and counts what has not started apart", async () => {
     version("v1", "release-1");
     const sleepers = [await trigger(sleeperId), await trigger(sleeperId)];
-    for (const id of sleepers) await waitFor(id, (s) => s.status === "waiting", "waiting");
+    for (const id of sleepers) {
+      await waitFor(id, (s) => s.status === "waiting", "waiting");
+      await parked(id);
+    }
 
     // A run whose task changed shape under it: it drifts on its second pass
     // and parks again, still in flight.
@@ -178,14 +196,17 @@ describe("the pre-deploy check", () => {
     deployedShape.set(key, "v2");
     await run(driftRun).advanceClock(HOUR + 1_000);
     await waitFor(driftRun, (s) => s.status === "waiting" && (s.drift?.length ?? 0) > 0, "drifted and waiting");
+    await parked(driftRun);
 
     const tokenRun = await trigger(tokenId, { token: `tok-${uniq}` });
     await waitFor(tokenRun, (s) => s.status === "waiting", "waiting");
+    await parked(tokenRun);
 
     // Parked before its first pass. It was dispatched, so it counts in
     // flight: only a run its queue never dispatched is "not started".
     const ghost = await trigger(`pf-ghost-${uniq}`);
     await waitFor(ghost, (s) => s.status === "pending-version", "pending-version");
+    await parked(ghost);
     // Queued with a delay, so never dispatched: no run object, still a run.
     await trigger(sleeperId, null, { delay: HOUR });
 
@@ -244,9 +265,11 @@ describe("the pre-deploy check", () => {
     // A run that ran, then found its task removed: in flight, pending-version.
     const ran = await trigger(id);
     await waitFor(ran, (s) => s.status === "waiting", "waiting");
+    await parked(ran);
     delete registry[id];
     await run(ran).advanceClock(HOUR + 1_000);
     await waitFor(ran, (s) => s.status === "pending-version", "pending-version");
+    await parked(ran);
     const after = await check([id]);
     expect(after.tasks[0]).toMatchObject({ taskId: id, inFlight: 1, pendingVersion: 1, notStarted: 1 });
     // A run parked for its task is not waiting on time, so it adds no wait.
@@ -303,6 +326,7 @@ describe("the pre-deploy check", () => {
   it("lists a shard that held items before the upgrade once it next dispatches", async () => {
     const runId = await trigger(sleeperId, null, { queue: "legacy" });
     await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    await parked(runId, "legacy");
     // What a shard upgraded from v22 looks like: items, and no directory entry.
     await runInDurableObject(queue("legacy") as unknown as DurableObjectStub, async (_instance, state) => {
       state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'queue_dir'`);
@@ -367,6 +391,7 @@ describe("the pre-deploy check", () => {
   it("reports an item that has not parked since the upgrade under an unknown version, in flight", async () => {
     const runId = await trigger(sleeperId);
     await waitFor(runId, (s) => s.status === "waiting", "waiting");
+    await parked(runId);
     // What an item written before v24 looks like: no report from its run.
     await runInDurableObject(queue("pf") as unknown as DurableObjectStub, async (_instance, state) => {
       state.storage.sql.exec(
@@ -382,6 +407,7 @@ describe("the pre-deploy check", () => {
     for (const name of ["x", "y"]) {
       const runId = await trigger(sleeperId, null, { queue: name });
       await waitFor(runId, (s) => s.status === "waiting", "waiting");
+      await parked(runId, name);
     }
     const untouched = "z#7";
     const pages = await Promise.all(

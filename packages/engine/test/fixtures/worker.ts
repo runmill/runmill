@@ -955,18 +955,27 @@ export const TestRunmillBulk = defineRunmill(registry, {
  * `solo` runs one at a time, so a run holding the slot leaves everything behind
  * it pending with no run object at all, which is exactly the shape a bulk
  * cancel used to skip. `actChunk` is two so the cancel drains over several
- * ticks rather than one.
- *
- * `cancelRecords` is three hundred milliseconds instead of thirty days. A bulk
- * cancel plants a record on every id it is given, so a mistyped id leaves an
- * object holding one row; the record arms its own prune alarm when it is
- * written, and a window this short is what lets a test watch that alarm fire
- * instead of taking the production window on faith.
+ * ticks rather than one. Cancel records keep the default window here: a
+ * canceled run waiting in line must find its record when it is dispatched.
  */
 export const TestRunmillCancel = defineRunmill(registry, {
   binding: "RUNMILL_CANCEL",
   leaseTimeoutMs: 1_000,
   queues: { solo: { concurrency: 1 } },
+  bulk: { actChunk: 2 },
+});
+
+/**
+ * The same, with `cancelRecords` at three hundred milliseconds instead of
+ * thirty days. A bulk cancel plants a record on every id it is given, so a
+ * mistyped id leaves an object holding one row; the record arms its own prune
+ * alarm when it is written, and a window this short is what lets a test watch
+ * that alarm fire instead of taking the production window on faith. Its own
+ * namespace, because in a busy run a backlog takes longer than that to drain.
+ */
+export const TestRunmillCancelExpiry = defineRunmill(registry, {
+  binding: "RUNMILL_CANCEL_EXPIRY",
+  leaseTimeoutMs: 1_000,
   bulk: { actChunk: 2 },
   retention: { cancelRecords: "300ms" },
 });

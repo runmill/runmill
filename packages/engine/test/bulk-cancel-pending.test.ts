@@ -38,6 +38,7 @@ import { counters, slotHold } from "./fixtures/worker";
 declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL_CANCEL: DurableObjectNamespace;
+    RUNMILL_CANCEL_EXPIRY: DurableObjectNamespace;
   }
 }
 
@@ -95,9 +96,9 @@ async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, ms = 30
 }
 
 /** Start a cancel over the given ids and wait for the action to complete. */
-async function cancelAll(runIds: RunId[]): Promise<BulkRecord> {
+async function cancelAll(runIds: RunId[], on: DurableObjectNamespace = ns()): Promise<BulkRecord> {
   const bulkId = newBulkId();
-  const action = stub<BulkStub>(bulkDOName(testEnv, bulkId));
+  const action = on.get(on.idFromName(bulkDOName(testEnv, bulkId))) as unknown as BulkStub;
   await action.createBulk({ env: testEnv, bulkId, kind: "cancel", runIds });
   return waitFor(
     async () => (await action.bulkRecord({ env: testEnv, bulkId }))!,
@@ -215,11 +216,15 @@ describe("the object a mistyped id leaves behind", () => {
     // the record with `destroy()` is what clears it.
     const watched = newRunId();
     const control = newRunId();
+    // A namespace whose cancel records expire after 300 ms.
+    const expiry = env.RUNMILL_CANCEL_EXPIRY;
+    const at = <T>(name: string) => expiry.get(expiry.idFromName(name)) as unknown as T;
+    const runStub = (runId: RunId) => at<RunStub>(runDOName(testEnv, runId));
 
-    const record = await cancelAll([watched, control]);
+    const record = await cancelAll([watched, control], expiry);
     expect(record.done).toBe(2);
     expect(record.skipped).toBe(0);
-    const { members } = await stub<BulkStub>(bulkDOName(testEnv, record.bulkId)).bulkMembers({
+    const { members } = await at<BulkStub>(bulkDOName(testEnv, record.bulkId)).bulkMembers({
       env: testEnv,
       bulkId: record.bulkId,
     });

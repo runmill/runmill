@@ -57,6 +57,8 @@ interface TokenStub {
 }
 
 const LEASE_MS = 12_000;
+/** Under a lease from when it was taken: the lease watchdog cannot have acted. */
+const BEFORE_WATCHDOG_MS = LEASE_MS - 1_000;
 const ns = () => env.RUNMILL_APPS_LOST;
 const stub = <T>(name: string) => ns().get(ns().idFromName(name)) as unknown as T;
 let uniq = 0;
@@ -189,15 +191,15 @@ describe("an app pass that outlives its lease", () => {
     // The re-dispatch reaches the live session, which serves it and takes its
     // lease (`#remotePass`).
     await expireLease(runId);
+    const redispatchedAt = Date.now();
     const second = (await itemOf(runId))!;
     expect(second.lease).toBeGreaterThan(first.lease);
     await waitFor(() => passLeaseOf(runId), (p) => p?.lease === second.lease, 5_000);
     expect(appControl.calls).toHaveLength(1);
 
-    const openedAt = Date.now();
     hold.open();
-    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);
-    expect(Date.now() - openedAt).toBeLessThan(LEASE_MS / 2);
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, BEFORE_WATCHDOG_MS);
+    expect(Date.now() - redispatchedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
     expect(passHold.passes.get(runId)).toBe(1);
     await finish(runId, token);
   });
@@ -222,16 +224,16 @@ describe("an app pass that outlives its lease", () => {
       maxFaults: 3,
     });
     await expireLease(runId);
+    const redispatchedAt = Date.now();
     await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 3);
     const second = (await itemOf(runId))!;
     expect(second.lease).toBeGreaterThan(first.lease);
     await waitFor(async () => (await itemOf(runId))!.ack, (a) => a === 1, LEASE_MS / 2);
     expect((await passLeaseOf(runId))?.lease).toBe(second.lease);
 
-    const openedAt = Date.now();
     hold.open();
-    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, LEASE_MS / 2);
-    expect(Date.now() - openedAt).toBeLessThan(LEASE_MS / 2);
+    await waitFor(async () => await queue().stats(), (s) => s.parked === 1 && s.executing === 0, BEFORE_WATCHDOG_MS);
+    expect(Date.now() - redispatchedAt).toBeLessThan(BEFORE_WATCHDOG_MS);
     expect(passHold.passes.get(runId)).toBe(1);
     expect(appControl.calls).toHaveLength(1);
     await finish(runId, token);

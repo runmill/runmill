@@ -126,8 +126,10 @@ describe("parked queue items", () => {
     const q = queue("solo");
     const { runId } = await q.enqueue("drip");
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
-    // The item is parked, which is the state with no sweep behind it.
-    expect((await q.stats()).parked).toBe(1);
+    // The item is parked, which is the state with no sweep behind it. The
+    // run reports `waiting` before its release reaches the queue, so this
+    // waits for the release to land.
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
 
     await strand(runId, SLEEP_MS + 1_000);
     // Nothing recovers it on its own: its alarm is gone, and reading the run
@@ -180,6 +182,10 @@ describe("parked queue items", () => {
     const before = counters["parked-probe.body"] ?? 0;
     const { runId } = await q.enqueue("parked-probe");
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
+    // The release lands after the run reports `waiting`. Moving the queue's
+    // clock before it does would find the item still executing and its lease
+    // long expired.
+    await waitFor(() => q.stats(), (s) => s.parked === 1);
     // One body entry, the pass that parked.
     expect((counters["parked-probe.body"] ?? 0) - before).toBe(1);
 
