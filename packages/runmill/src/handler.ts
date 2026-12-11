@@ -1544,7 +1544,11 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       // A schedule this environment never configured reports no task, which is
       // the only way an unknown id differs from a deactivated one.
       if (state.taskId === undefined) return json({ error: `unknown schedule "${id}"` }, 404);
-      return json({ schedule: { id, ...state } });
+      // The fields this route has always answered with. The object's state
+      // now also carries a dynamic schedule's own id and stored payload,
+      // which must not replace the key the caller named or leak out here.
+      const { taskId, active, cron, everyMs, timezone, nextTick } = state;
+      return json({ schedule: { id, taskId, active, cron, everyMs, timezone, nextTick } });
     }
 
     // Everything else under the mount is the dashboard SPA (GET only).

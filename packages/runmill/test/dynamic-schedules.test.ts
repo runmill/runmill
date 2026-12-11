@@ -533,6 +533,23 @@ describe("HTTP routes and the client", () => {
     expect(await c.schedules.pause("sched-echo", id)).toBeUndefined();
   });
 
+  it("kicks a dynamic schedule by the key its row carries, answering in the route's old shape", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const id = `kick-${crypto.randomUUID().slice(0, 6)}`;
+    await schedules.create(schedEcho, { id, externalId: id, every: "2h", payload: { userId: id }, env: vars });
+    const [row] = (await client(id).schedules.list({ externalId: id })).schedules;
+    const res = await SELF.fetch(
+      `https://app/admin/runmill/api/schedules/${encodeURIComponent(row!.key)}/kick`,
+      { method: "POST", headers: { Authorization: "Bearer rm_test_key" } }
+    );
+    expect(res.status).toBe(200);
+    const { schedule } = (await res.json()) as { schedule: Record<string, unknown> };
+    expect(Object.keys(schedule).sort()).toEqual(
+      ["active", "everyMs", "id", "nextTick", "taskId"].filter((k) => schedule[k] !== undefined).sort()
+    );
+    expect(schedule).toMatchObject({ id: `sched-echo::${id}`, taskId: "sched-echo", active: true, everyMs: 7_200_000 });
+  });
+
   it("answers 400 for a bad schedule and 404 for an unknown task", async () => {
     const c = client("bad");
     await expect(c.schedules.create("sched-echo", "fast", { every: "1s", payload: { userId: "x" } })).rejects.toMatchObject({
