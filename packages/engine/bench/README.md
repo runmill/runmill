@@ -20,6 +20,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts index.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts queue.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts migrate.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set
@@ -60,6 +61,13 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
 - `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
   rows in each of `index_run`, `idem` and `queue_item` to storage v26, and the
   extra rows a new object writes when it bootstraps to v26 rather than v25.
+
+- `schedule.measure.ts`: dynamic schedules at a fixed 100,000 schedules over
+  10,000 owners (it ignores `BENCH_SIZES`). Rows per object for one create
+  (a new schedule object, its directory shard, its owner directory and the
+  alert hub), one update of it, one tick, one owner page and one page of
+  everything, first and from the middle. It fails if a tick touches a
+  directory.
 
 `worker.ts` defines the Worker and the queues the cases use: `narrow` with
 one slot, `lanes` with one slot per concurrency key, and `rated` with a budget

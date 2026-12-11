@@ -9082,9 +9082,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       after?: ScheduleDirCursor;
       limit?: number;
     }): Promise<ScheduleDirRow[]> {
-      if (!this.#hasStorage()) return [];
-      this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      // A directory that was never written has no tables at all. Asking for
+      // its role is one row read where it exists and a "no such table" where
+      // it does not, which is cheaper than looking the table up in
+      // `sqlite_master` on every page: a listing of everything asks sixteen.
+      let role: string | undefined;
+      try {
+        role = metaGet(this.#sql, "do_role");
+      } catch {
+        return [];
+      }
+      if (role === undefined) return [];
       this.#adoptScheduleDir(args, "scheduleDirList");
       return scheduleDirPage(
         this.#sql,
