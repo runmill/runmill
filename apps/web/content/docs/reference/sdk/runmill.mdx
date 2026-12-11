@@ -233,6 +233,11 @@ class RunHandle<O = unknown> {
   hands it back on every pass and a token per pass per child would be minted
   for nothing; reading `publicAccessToken` there throws, and `publicToken()`
   mints one.
+- A handle spread, sent as JSON, or returned from `step.do` or a task is plain
+  data: `{ runId, taskId, deduplicated, publicAccessToken }`, the token only
+  when the handle carried one. It has no methods. To mint a token from it
+  inside a Worker, call `publicToken({ run: runId })` (see
+  [publicToken](#publictoken)).
 - `publicToken(opts?)` mints another token for reading this run with an
   optional custom expiry, which defaults to the trigger's
   `publicTokenExpiresIn`.

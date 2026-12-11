@@ -728,6 +728,31 @@ export const spawnAfterToken = task({
   },
 });
 
+/** What a handle looks like in a body, and after a step returned it, on each pass. */
+export const handleShapes: Record<string, unknown[]> = {};
+export const handleShape = task({
+  id: "handle-shape",
+  run: async (payload: { tag: string }, ctx) => {
+    const shape = (h: object) => {
+      let read: string;
+      try {
+        read = typeof (h as { publicAccessToken?: unknown }).publicAccessToken;
+      } catch {
+        read = "throws";
+      }
+      return { keys: Object.keys(h).sort(), json: JSON.parse(JSON.stringify(h)), read };
+    };
+    const inBody = await trigLeaf.trigger({ tag: `${payload.tag}/body` }, { env: ctx.env });
+    const kept = await ctx.step.do("keep", () => trigLeaf.trigger({ tag: `${payload.tag}/step` }, { env: ctx.env }));
+    (handleShapes[payload.tag] ??= []).push({
+      body: shape(inBody),
+      kept: { ...shape(kept), handle: kept.constructor.name },
+    });
+    await wait.for(30);
+    return "done";
+  },
+});
+
 /** Two identical triggerAndWait calls, then waits, reporting the children. */
 export const spawnTwice = task({
   id: "spawn-twice",
@@ -999,6 +1024,7 @@ export const Runmill = createRunmill({
     spawnFork,
     spawnDrifting,
     spawnAfterToken,
+    handleShape,
     spawnTwice,
   ],
   queues: {

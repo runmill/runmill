@@ -246,8 +246,30 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
 }
 
 export class RunHandle<O = unknown> {
+  readonly #backend: RunBackend;
+  /** Lifetime `publicToken()` mints with when it is given none. */
+  readonly #tokenExpiresIn: DurationInput | undefined;
+
+  /**
+   * JWT that grants read access to this run, minted with the trigger. In
+   * keyless non-production deployments, Runmill still returns a token but
+   * does not require it.
+   *
+   * It is a plain property of the handle, so it is kept when the handle is
+   * spread, sent as JSON, or returned from a step or a task.
+   *
+   * A handle that `trigger` returns inside a task body has none. A replay
+   * hands that handle back on every pass, and a token minted on every pass
+   * for every recorded child would cost a signature each time, and in an
+   * app a call to the engine. Reading it there throws: call
+   * `await handle.publicToken()`, which mints one when it is needed. Such a
+   * handle, spread, sent as JSON, or returned from a step or a task, has no
+   * `publicAccessToken` key at all.
+   */
+  declare readonly publicAccessToken: string;
+
   constructor(
-    private readonly backend: RunBackend,
+    backend: RunBackend,
     readonly runId: RunId,
     readonly taskId: string,
     /**
@@ -258,33 +280,24 @@ export class RunHandle<O = unknown> {
      */
     readonly deduplicated: boolean,
     token: string | undefined,
-    /** Lifetime `publicToken()` mints with when it is given none. */
-    private readonly tokenExpiresIn?: DurationInput
+    tokenExpiresIn?: DurationInput
   ) {
-    this.#token = token;
-  }
-
-  readonly #token: string | undefined;
-
-  /**
-   * JWT that grants read access to this run, minted with the trigger. In
-   * keyless non-production deployments, Runmill still returns a token but
-   * does not require it.
-   *
-   * A handle that `trigger` returns inside a task body has none. A replay
-   * hands that handle back on every pass, and a token minted on every pass
-   * for every recorded child would cost a signature each time, and in an
-   * app a call to the engine. Reading it there throws: call
-   * `await handle.publicToken()`, which mints one when it is needed.
-   */
-  get publicAccessToken(): string {
-    if (this.#token === undefined) {
-      throw new Error(
-        `run ${this.runId}: a handle that trigger() returned inside a task body carries no ` +
-          `publicAccessToken. Call await handle.publicToken() to mint one.`
-      );
+    this.#backend = backend;
+    this.#tokenExpiresIn = tokenExpiresIn;
+    if (token !== undefined) {
+      Object.defineProperty(this, "publicAccessToken", { value: token, enumerable: true });
+    } else {
+      Object.defineProperty(this, "publicAccessToken", {
+        enumerable: false,
+        get: () => {
+          throw new Error(
+            `run ${runId}: a handle that trigger() returned inside a task body carries no ` +
+              `publicAccessToken. Call await handle.publicToken() to mint one, or ` +
+              `publicToken({ run: handle.runId }) from "runmill" where only the run id is kept.`
+          );
+        },
+      });
     }
-    return this.#token;
   }
 
   /**
@@ -293,11 +306,11 @@ export class RunHandle<O = unknown> {
    * `expiresIn` it lasts as long as the trigger's `publicTokenExpiresIn`.
    */
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
-    return this.backend.token(opts.expiresIn ?? this.tokenExpiresIn);
+    return this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
   }
 
   async state(): Promise<RunSnapshot> {
-    return this.backend.state();
+    return this.#backend.state();
   }
 
   /**
