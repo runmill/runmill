@@ -8,7 +8,7 @@ import { type BatchId,
   LIST_LOOKAHEAD_MS,
   MAX_LIST_LIMIT,
   parseSince,
-  queryRuns,
+  queryRunsPage,
   queueDOName,
   queueShardDOName,
   queueShardKey,
@@ -20,6 +20,7 @@ import { type BatchId,
   type SinceInput,
   type IndexRow,
   type RunsCursor,
+  type RunsPage,
   type ReplaySource,
   type RunCancelResult,
   type RunSnapshot,
@@ -41,7 +42,9 @@ export interface RunsListOptions {
   /**
    * How far back to list: a duration window ending now (`"24h"`), or an
    * absolute start as a `Date` or datetime string. Defaults to `"24h"` and
-   * does not apply to tag queries.
+   * does not apply to tag queries. Any window is accepted, up to 366 days
+   * back from its end; one call reads at most the read budget of index
+   * objects and returns `next` for the rest.
    */
   since?: SinceInput;
   /**
@@ -79,9 +82,10 @@ export interface RunsListOptions {
   /** Rows to return, 100 by default and at most 1,000 (`MAX_LIST_LIMIT`). */
   limit?: number;
   /**
-   * The last row of the previous page, to read the rows after it. Pass
-   * `{ updatedAt, runId }` of that row. A run whose row moved while you paged
-   * can show up on two pages; keep the first.
+   * Where the previous page ended: pass its `next` to read the rows after
+   * it. A cursor `{ updatedAt, runId }` naming a row also works. A run
+   * updated while you paged moves above the cursor: it is skipped, or, if an
+   * earlier page held it, shows up twice; keep the first.
    */
   after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */
@@ -143,7 +147,14 @@ export interface ReplayOptions {
 }
 
 export const runs = {
-  async list(opts: RunsListOptions = {}): Promise<IndexRow[]> {
+  /**
+   * One page of runs, newest update first, with `next` to pass as `after`
+   * for the rest. `next` is set when the page is full, or when the request
+   * spent its read budget (`index.maxQueryTargets`) before reaching the start
+   * of the window, in which case the page can be short, even empty, and the
+   * listing is not over. Its absence means the end.
+   */
+  async list(opts: RunsListOptions = {}): Promise<RunsPage> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
     const limit = opts.limit ?? 100;
     if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
@@ -171,21 +182,27 @@ export const runs = {
             batchKey: opts.batchKey,
             drifted: opts.drifted,
             codeVersion: opts.codeVersion,
-            before: after === undefined ? undefined : { at: after.updatedAt, runId: after.runId },
+            // A cursor without a run id takes nothing at its stamp.
+            before: after === undefined ? undefined : { at: after.updatedAt, runId: after.runId ?? "" },
             limit,
           });
         });
         // A tag object on older code ignores `before`.
-        return after === undefined
-          ? rows
-          : rows.filter(
-              (r) =>
-                r.updatedAt < after.updatedAt ||
-                (r.updatedAt === after.updatedAt && r.runId < after.runId)
-            );
+        const page =
+          after === undefined
+            ? rows
+            : rows.filter(
+                (r) =>
+                  r.updatedAt < after.updatedAt ||
+                  (r.updatedAt === after.updatedAt && after.runId !== undefined && r.runId < after.runId)
+              );
+        const last = page[page.length - 1];
+        return page.length >= limit && last !== undefined
+          ? { runs: page, next: { updatedAt: last.updatedAt, runId: last.runId } }
+          : { runs: page };
       } catch (err) {
         // An unused tag has no Durable Object state and represents an empty list.
-        if (err instanceof Error && err.message.includes("not initialized")) return [];
+        if (err instanceof Error && err.message.includes("not initialized")) return { runs: [] };
         throw err;
       }
     }
@@ -193,7 +210,7 @@ export const runs = {
     const until =
       opts.until === undefined ? Date.now() + LIST_LOOKAHEAD_MS : parseSince(opts.until);
     const since = parseSince(opts.since ?? "24h");
-    return queryRuns(ns, {
+    return queryRunsPage(ns, {
       env: envName,
       since,
       until,

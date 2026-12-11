@@ -355,11 +355,6 @@ export interface SchedulesListParams {
 export interface EnvironmentInfo {
   name: string;
   isProduction: boolean;
-  /**
-   * The longest relative window a run listing can read on this deployment's
-   * index layout. Absent from a server older than the field.
-   */
-  listWindowMs?: number;
 }
 
 export interface AlertChannelInfo {
@@ -611,11 +606,22 @@ export interface TriggerOptions {
 
 export const api = {
   runs: {
-    list: async (opts: RunsListParams = {}) => {
+    /**
+     * Runs matching `opts`, newest update first, and `next`, where the listing
+     * stopped. Pages of at most `RUNS_PAGE_MAX` are read one after another
+     * until `limit` rows or the start of the window. One request reads at most
+     * the server's read budget of index objects, and a request that spends it
+     * first answers a short page with a `next`; `reads` is how many of those
+     * to follow (1 by default), so a sparse filter over a long window answers
+     * with what it found and a `next` instead of reading the whole window.
+     */
+    page: async (
+      opts: RunsListParams & { reads?: number } = {}
+    ): Promise<{ runs: RunListRow[]; next?: string }> => {
       const params = new URLSearchParams();
       // `root` is a flag the API reads as the literal "1", and the two key
       // filters have shorter names on the wire than in this client.
-      const { root, drifted, concurrencyKey, scheduleKey, limit, ...rest } = opts;
+      const { root, drifted, concurrencyKey, scheduleKey, limit, reads, ...rest } = opts;
       for (const [k, v] of Object.entries(rest)) {
         if (v !== undefined) params.set(k, String(v));
       }
@@ -623,24 +629,28 @@ export const api = {
       if (drifted === true) params.set("drifted", "1");
       if (concurrencyKey !== undefined) params.set("ckey", concurrencyKey);
       if (scheduleKey !== undefined) params.set("schedule", scheduleKey);
-      // Pages of at most `RUNS_PAGE_MAX`, each after the last row of the one
-      // before, until `limit` rows or the end. A run whose row moved while the
-      // pages were read can come back twice; the first one counts.
+      // A run whose row moved while the pages were read can come back twice;
+      // the first one counts.
       const want = limit ?? 100;
       const rows: RunListRow[] = [];
       const seen = new Set<string>();
+      let short = 0;
       for (;;) {
-        params.set("limit", String(Math.min(RUNS_PAGE_MAX, want - rows.length)));
+        const pageLimit = Math.min(RUNS_PAGE_MAX, want - rows.length);
+        params.set("limit", String(pageLimit));
         const page = await call<{ runs: RunListRow[]; next?: string }>(`/api/runs?${params}`);
         for (const row of page.runs) {
           if (seen.has(row.runId)) continue;
           seen.add(row.runId);
           rows.push(row);
         }
-        if (page.next === undefined || rows.length >= want) return rows;
+        if (page.next === undefined || rows.length >= want) return { runs: rows, next: page.next };
+        if (page.runs.length < pageLimit && ++short >= (reads ?? 1)) return { runs: rows, next: page.next };
         params.set("after", page.next);
       }
     },
+    /** The rows of `page`, for a caller that reads a short window. */
+    list: (opts: RunsListParams = {}) => api.runs.page(opts).then((p) => p.runs),
     get: (runId: string, withLogs = false) =>
       call<{ run: RunDetail; logs?: LogLine[] }>(
         `/api/runs/${encodeURIComponent(runId)}${withLogs ? "?logs=1" : ""}`

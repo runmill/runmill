@@ -466,7 +466,7 @@ export const Runmill = createRunmill({ tasks: [sendReceipt, importCsv, nightlyRe
 | `tasks` | `Array<TaskHandle<any, any>>` | required | Every task and schedule available in this deployment. A `ScheduleHandle` is also a `TaskHandle`. |
 | `binding` | `string` | `"RUNMILL"` | Durable Object namespace binding name. |
 | `queues` | `Record<string, QueueSettings> \| QueueHandle[]` | per-queue defaults | Queues not attached to a task. Pass `queue()` handles or a map from name to `{ concurrency?, rateLimit?, shards? }`. Conflicting concurrency values, rate limits, or shard counts for the same name throw `EngineError`. |
-| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `maxQueryTargets` is the most index objects one listing may read, 800 by default and at most 5,000, which with hourly buckets accepts up to 30 shards; see [Limits](/docs/reference/limits). Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
+| `index` | `IndexConfig` | `{ shards: 4, bucketMs: 3_600_000 }` | Run-list index layout. `shards` distributes writes and `bucketMs` sets the time-bucket width. `maxQueryTargets` is the read budget, the most index objects one listing request reads, 800 by default and at most 5,000: a listing of any window reads at most that many per request, newest bucket first, and returns a `next` cursor for the rest, so a first page of a 30 day listing on a busy deployment costs 8 object calls on the default layout and a sparse filter over 30 days costs four requests of at most 800. `shards` must be at most the budget; see [Limits](/docs/reference/limits). Run objects write by it and every reader (`runs.list`, `metrics.runs`, `batches.get`, bulk filters, environment destroy, the test engine) reads by it. See [Changing the index layout](#changing-the-index-layout) before changing it on a deployment that already has runs. |
 | `schedules` | `{ minInterval?: DurationInput }` | `{ minInterval: "1m" }` | Shortest `every` that `schedules.create` accepts. Schedules defined in code are not held to it. A value below one second, or one that does not parse, throws `EngineError`. |
 | `pendingVersion` | `{ firstCheck?: DurationInput; maxCheck?: DurationInput }` | `{ firstCheck: "1m", maxCheck: "1h" }` | How often a queue shard holding `pending-version` runs checks whether their task is back. The first check comes `firstCheck` after a task's first run parks on the shard, and the interval doubles up to `maxCheck`, where it stays for as long as such runs remain. A duration shorter than 1ms throws `EngineError`. See [How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover). |
 | `leaseTimeoutMs` | `number` | `60_000` | Age at which an active queue lease is treated as stale and dispatched again after an interrupted run. A lease the queue has no acknowledgement for is checked much sooner, at one twelfth of this, so a dispatch that never landed is recovered in about five seconds rather than sixty. |
@@ -585,7 +585,7 @@ The handler serves these routes relative to its mount path:
 | `POST /api/alerts/groups/:key/snooze` | key only | Silences a group until `{ until }` epoch ms or for `{ for: "2h" }`. An invalid body returns `400`. |
 | `GET /api/alerts/channels` | key only | Returns configured channel names and types. It never returns secrets. |
 | `GET /api/tasks` | key only | Returns the deployment registry as `{ id, queue, kind: "task" \| "schedule" }`. |
-| `GET /api/environment` | key only | Returns `{ name, isProduction, listWindowMs }` for the environment this deployment serves. `listWindowMs` is the longest `since` a run listing with the default end can read on this index layout; the dashboard offers only the time presets within it. |
+| `GET /api/environment` | key only | Returns `{ name, isProduction }` for the environment this deployment serves. |
 | `GET /api/queues` | key only | Returns every known queue with its depth, lanes, paused flag, and configured limits. |
 | `POST /api/queues/:name/pause` and `/resume` | key only | Stops or restarts admissions and returns `{ queue }` with fresh stats. An unknown queue returns `404`. |
 | `GET /api/metrics/runs` | key only | Returns `{ metrics }`: runs by status over `range`, plus per-task duration percentiles. A `range` outside `6h`, `12h`, `24h` returns `400`. |
@@ -937,11 +937,23 @@ and throws if neither exists.
 ### runs.list
 
 ```ts
-runs.list(opts?: RunsListOptions): Promise<IndexRow[]>
+runs.list(opts?: RunsListOptions): Promise<{ runs: IndexRow[]; next?: RunsCursor }>
 ```
 
+One page of runs, newest update first. Pass `next` back as `after` for the
+rest; its absence means the end. Any window is accepted, up to 366 days back
+from its end, and one call reads at most the read budget of index objects
+(`index.maxQueryTargets`, 800 by default). A call that spends it before the
+page is full returns the rows it found, possibly none, and a `next` at the
+time it stopped, so a sparse filter over a long window takes several calls.
+A run updated between two calls moves above the cursor: it is skipped, or, if
+an earlier page held it, returned twice; keep the first. A run parked for
+weeks lists under the time it parked, so look for it with a window that
+reaches back that far and `status: "waiting"`, following `next` to the end, or
+by a tag.
+
 For a tag filter, Runmill ignores `since` and returns the retained rows for that
-tag. A tag with no runs returns an empty list.
+tag, one object read per call. A tag with no runs returns an empty page.
 
 ### RunsListOptions
 
@@ -949,7 +961,7 @@ tag. A tag with no runs returns an empty list.
 | --- | --- | --- | --- |
 | `task` | `string` | none | Filter by task id. |
 | `status` | `RunStatus` | none | Filter by status. |
-| `since` | `SinceInput` | `"24h"` | Window over last activity, or an absolute start as a `Date` or datetime string. Ignored for tag queries. |
+| `since` | `SinceInput` | `"24h"` | Window over last activity, or an absolute start as a `Date` or datetime string. A start more than 366 days before the end is read as 366 days. Ignored for tag queries. |
 | `until` | `SinceInput` | an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List runs with this tag. |
 | `rootOnly` | `boolean` | none | Keep only runs that no other run triggered. |
@@ -959,7 +971,7 @@ tag. A tag with no runs returns an empty list.
 | `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
 | `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. |
 | `limit` | `number` | `100` | Max rows, at most 1,000. A larger value throws `EngineError`. |
-| `after` | `{ updatedAt: number; runId: RunId }` | none | The last row of the previous page; the listing returns the rows after it. A run whose row moved while you paged can appear on two pages, so keep the first. |
+| `after` | `RunsCursor` | none | The previous page's `next`; the listing returns the rows after it. `{ updatedAt, runId }` names a row; `{ updatedAt }` alone is a time, and the rows updated before it follow. |
 | `env` | `unknown` | ambient context | Explicit Worker environment for calls outside `withRunmill`. |
 
 `rootOnly`, `concurrencyKey`, and `scheduleKey` read index columns that arrived
@@ -2307,6 +2319,12 @@ does not retry these errors.
 ### queryRuns
 
 ```ts
+function queryRunsPage(
+  ns: DurableObjectNamespace,
+  query: RunsQuery,
+  config?: IndexConfig
+): Promise<{ runs: IndexRow[]; next?: RunsCursor }>
+
 function queryRuns(
   ns: DurableObjectNamespace,
   query: RunsQuery,
@@ -2314,16 +2332,18 @@ function queryRuns(
 ): Promise<IndexRow[]>
 ```
 
-Queries the sharded run index. It reads each time bucket and shard in
-the requested window, removes duplicate rows, sorts by `updatedAt` descending,
-and applies `limit`, which defaults to 100. It throws `EngineError` if the
-window spans more than 500 bucket and shard combinations (or
-`config.maxQueryTargets`, when set), which keeps one
-listing inside half the 1,000 Durable Object calls a request can count on (see
-[Limits](/docs/reference/limits#fan-out-on-a-single-request)). Pass the `index`
-you gave `createRunmill` as `config`: without it the default layout is read,
-which misses rows written under any other layout. `runs.list` provides the
-same rows without requiring a namespace and index configuration.
+`queryRunsPage` reads one page of the sharded run index: newest bucket first,
+duplicate rows removed, sorted by `updatedAt` descending, at most `limit` rows
+(100 by default). It reads at most 800 index objects (or
+`config.maxQueryTargets`), which keeps one request inside the 1,000 Durable
+Object calls it can count on (see
+[Limits](/docs/reference/limits#fan-out-on-a-single-request)), and returns
+`next` when the page is full or the budget ran out first; pass it as `after`.
+`queryRuns` returns the rows of one page and throws `EngineError` when the
+budget ran out before the page filled. Pass the `index` you gave
+`createRunmill` as `config`: without it the default layout is read, which
+misses rows written under any other layout. `runs.list` provides the same
+pages without requiring a namespace and index configuration.
 
 ### RunsQuery
 

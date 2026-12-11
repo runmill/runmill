@@ -13316,11 +13316,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and run id order inside each shard. Buckets give the members a roughly
      * chronological order; run id order inside a shard is not creation order,
      * because a derived child's id is a hash, but it never changes, which is
-     * what gives the walk a cursor that survives a reset. An arbitrary
-     * time range is legal here in a way it is not for `queryRuns`: that
-     * function fans out to every target at once and caps the count, while this
-     * one reads a bounded number of targets per tick and takes as many ticks as
-     * the range needs.
+     * what gives the walk a cursor that survives a reset. Like a run listing
+     * (`queryRunsPage`), it takes an arbitrary time range by reading a bounded
+     * number of targets per step, here per tick, as many ticks as the range
+     * needs.
      *
      * A shard that cannot be read throws out of the tick rather than being
      * skipped. The runtime retries the alarm, and the snapshot stays honest:

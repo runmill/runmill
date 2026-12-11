@@ -377,7 +377,7 @@ describe("ctx.schedule", () => {
     const obj = scheduleObj(name, "heartbeat");
     await obj.advanceClock(15 * 60_000 + 1000);
     await obj.advanceClock(15 * 60_000);
-    const listRuns = () => runs.list({ env: vars, task: "heartbeat", since: "2h", limit: 10 });
+    const listRuns = () => runs.list({ env: vars, task: "heartbeat", since: "2h", limit: 10 }).then((p) => p.runs);
     const rows = await until(
       listRuns,
       (r) => r.filter((x) => x.status === "completed").length === 2,

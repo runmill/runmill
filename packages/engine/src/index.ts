@@ -291,6 +291,7 @@ export {
 } from "./destroy";
 export {
   queryRuns,
+  queryRunsPage,
   shardOf,
   indexTargets,
   validateIndexConfig,
@@ -300,11 +301,12 @@ export {
   DEFAULT_INDEX_SHARDS,
   DEFAULT_INDEX_BUCKET_MS,
   afterCursor,
-  listWindowMs,
+  MAX_LIST_SPAN_MS,
   type IndexRow,
   type IndexConfig,
   type IndexTarget,
   type RunsCursor,
+  type RunsPage,
   type RunsQuery,
 } from "./read/index-plane";
 export {

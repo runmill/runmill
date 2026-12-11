@@ -175,9 +175,9 @@ describe("destroyEnvironment", () => {
     // agree unless something was already gone.
     expect(final.matched).toBeGreaterThanOrEqual(summary.runs);
 
-    expect(await runs.list({ env: vars, since: "2h", limit: 100 })).toEqual([]);
+    expect((await runs.list({ env: vars, since: "2h", limit: 100 })).runs).toEqual([]);
     expect(await runs.get(seeded.completedRunId, { env: vars })).toBeUndefined();
-    expect(await runs.list({ env: vars, tag: seeded.tag })).toEqual([]);
+    expect((await runs.list({ env: vars, tag: seeded.tag })).runs).toEqual([]);
 
     // Batch objects are reached through the directory, and the directory goes
     // with them, so neither the listing nor the batch itself survives.

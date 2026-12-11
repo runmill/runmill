@@ -170,6 +170,8 @@ export interface ClientRunsListOptions {
   /** Only runs whose most recent pass ran on this code version id. Sent as `codeVersion=`. */
   codeVersion?: string;
   limit?: number;
+  /** A page's `next`, to read the rows after it. */
+  after?: string;
 }
 
 /**
@@ -391,14 +393,18 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
         return body.runId;
       },
 
-      async list(listOpts: ClientRunsListOptions = {}): Promise<IndexRow[]> {
+      /**
+       * One page of runs, and `next` to pass as `after` for the rest: set on
+       * a full page, and on a short or empty one when the request spent its
+       * read budget before reaching the start of the window. Absent at the end.
+       */
+      async list(listOpts: ClientRunsListOptions = {}): Promise<{ runs: IndexRow[]; next?: string }> {
         const params = new URLSearchParams();
         for (const [k, v] of Object.entries(listOpts)) {
           if (v !== undefined) params.set(k, v instanceof Date ? v.toISOString() : String(v));
         }
         const qs = params.size > 0 ? `?${params}` : "";
-        const body = await expectOk<{ runs: IndexRow[] }>(await call(`/api/runs${qs}`));
-        return body.runs;
+        return expectOk<{ runs: IndexRow[]; next?: string }>(await call(`/api/runs${qs}`));
       },
     },
 

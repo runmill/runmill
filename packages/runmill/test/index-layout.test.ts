@@ -76,7 +76,7 @@ describe("readers of the run index use the configured layout", () => {
     expect(ids.some((id) => shardOf(id, LAYOUT.shards) >= 4)).toBe(true);
 
     const listed = await until(
-      () => runs.list({ env: testVars(), since: new Date(since), limit: 1_000 }),
+      () => runs.list({ env: testVars(), since: new Date(since), limit: 1_000 }).then((p) => p.runs),
       (rows) =>
         hasAll(ids, rows) &&
         rows.filter((r) => ids.includes(r.runId)).every((r) => r.status === "completed")

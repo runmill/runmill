@@ -206,7 +206,20 @@ describe("HTTP handler", () => {
     ).json()) as { runs: IndexRow[]; next?: string };
     expect(second.runs.map((r) => r.runId)).toEqual([all[2]!.runId]);
     expect(second.next).toBeUndefined();
+
+    // A cursor that is a time alone, the kind a page the read budget cut
+    // short hands back, resumes below that time.
+    const below = (await (
+      await api(`/api/runs?ckey=${key}&since=1h&status=completed&after=${all[1]!.updatedAt}`)
+    ).json()) as { runs: IndexRow[]; next?: string };
+    expect(below.runs.map((r) => r.runId)).toEqual(
+      all.filter((r) => r.updatedAt < all[1]!.updatedAt).map((r) => r.runId)
+    );
+    for (const bad of [`${all[1]!.updatedAt}:`, `${all[1]!.updatedAt}:nope`, "-5", "1.5"]) {
+      expect((await api(`/api/runs?since=1h&after=${encodeURIComponent(bad)}`)).status, bad).toBe(400);
+    }
   });
+
 
   it("filters the runs list by concurrency key", async () => {
     const key = `ckey-${crypto.randomUUID().slice(0, 8)}`;
@@ -457,14 +470,7 @@ describe("environment endpoint", () => {
   it("names the environment this deployment serves", async () => {
     const res = await api("/api/environment");
     expect(res.status).toBe(200);
-    // `listWindowMs` on the fixture's layout of 6 shards and 2 hour buckets:
-    // 132 windows' worth of buckets fit under the 800 index objects a
-    // listing reads (133 buckets on 6 shards is 798), less the hour ahead.
-    expect(await res.json()).toEqual({
-      name: "sdktest",
-      isProduction: false,
-      listWindowMs: 132 * 2 * 3_600_000 - 3_600_000,
-    });
+    expect(await res.json()).toEqual({ name: "sdktest", isProduction: false });
   });
 
   it("requires the API key", async () => {

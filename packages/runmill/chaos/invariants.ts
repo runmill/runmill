@@ -32,12 +32,30 @@ import {
   type BatchProgress,
   type BulkRecord,
   type ChaosFault,
+  type IndexRow,
   type QueueStats,
+  type RunsCursor,
   type RunId,
   type RunSnapshot,
 } from "@runmill/engine";
 import type { TestEngine } from "../src/test";
 import { batches, bulk, queues, runs, schedules, waitpoints, type DynamicSchedule } from "../src/index";
+
+/**
+ * Every run the index lists in the last day, read page by page: one listing
+ * returns at most 1,000 rows and reads at most the read budget of index
+ * objects. A run whose row moved between two pages can come back twice.
+ */
+async function listAllRuns(env: unknown): Promise<IndexRow[]> {
+  const rows: IndexRow[] = [];
+  let after: RunsCursor | undefined;
+  for (;;) {
+    const page = await runs.list({ env, limit: 1_000, since: "24h", after });
+    rows.push(...page.runs);
+    if (page.next === undefined) return rows;
+    after = page.next;
+  }
+}
 import { DYN_SCHEDULE_OWNERS, knownBatches } from "./generator";
 import { summarizeModel, type ChaosModel } from "./model";
 import { cxAlerts } from "./worker";
@@ -423,7 +441,7 @@ export async function checkInvariants(
   }
   if (chainParents.size > 0 || fireParents.size > 0) {
     try {
-      const listed = await runs.list({ env, limit: 10_000, since: "24h" });
+      const listed = await listAllRuns(env);
       for (const row of listed) {
         if (row.parentRunId === undefined) continue;
         const waited = chainParents.get(row.parentRunId);
@@ -602,9 +620,9 @@ export async function checkInvariants(
   // Soft sweep. Nothing below can fail an episode.
   let indexRows = 0;
   try {
-    const listed = await runs.list({ env, limit: 10_000, since: "24h" });
-    indexRows = listed.length;
+    const listed = await listAllRuns(env);
     const indexed = new Set(listed.map((row) => row.runId));
+    indexRows = indexed.size;
     const expected = [...model.runs.keys()].filter(
       (id) => model.runs.get(id)!.error === undefined
     );
@@ -658,7 +676,7 @@ export async function checkInvariants(
   for (const tag of tagSample) {
     try {
       const listed = await runs.list({ env, tag, limit: 100 });
-      if (listed.length === 0) tagMisses += 1;
+      if (listed.runs.length === 0) tagMisses += 1;
     } catch {
       tagMisses += 1;
     }

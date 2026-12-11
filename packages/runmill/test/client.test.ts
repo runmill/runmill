@@ -102,7 +102,7 @@ describe("runmill/client", () => {
     // The tag index may update after the run status, so poll for both.
     const deadline = Date.now() + 20_000;
     for (;;) {
-      const rows = await client.runs.list({ tag: `key:${key}` });
+      const { runs: rows } = await client.runs.list({ tag: `key:${key}` });
       if (rows.some((r) => r.runId === first.runId && r.status === "completed")) {
         expect(rows.map((r) => r.runId)).toEqual([first.runId]);
         break;
@@ -195,7 +195,7 @@ describe("runmill/client", () => {
     expect(detail.source).toBe("object");
     // Live progress from the batch object rides alongside the headline.
     expect(detail.progress).toMatchObject({ batchId, done: true, total: 2, succeeded: 2 });
-    const members = await client.runs.list({ batch: batchId as BatchId, since: "1h" });
+    const { runs: members } = await client.runs.list({ batch: batchId as BatchId, since: "1h" });
     expect(members.map((r) => r.runId).sort()).toEqual(detail.runs.map((r) => r.runId).sort());
 
     // Outcomes page in ordinal order, with the outputs decoded on arrival.
