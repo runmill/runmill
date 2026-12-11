@@ -52,6 +52,13 @@ with daylight saving time. Around a change:
   that time happens twice, it fires the first time. If it does not exist that
   day, such as `30 2 * * *` in `America/New_York` in March, it fires when the
   missing hour ends (03:00 local).
+- An expression that lists several hours or minutes, such as `0 2,14 * * *` or
+  `0,30 1 * * *`, does not get that rule. A listed time that does not exist
+  that day is skipped: `0 2,14 * * *` in `America/New_York` fires only at
+  14:00 on the March change, and `0,30 2 * * *` does not fire that day. A
+  listed time in a repeated hour fires in both occurrences: `0 1,13 * * *`
+  fires three times on the November change. If that matters, use one
+  schedule per time of day, or run the schedule in UTC.
 
 The next tick is always after the moment it is worked out from, so a schedule
 created, updated or resumed inside a repeated hour never fires at once for an
@@ -114,6 +121,14 @@ deterministic idempotency key, so two alarms for the same tick cannot create
 duplicate runs. The missed count is exact, except for a cron more than 1,000
 ticks behind, whose count past those is worked out from their spacing.
 
+A tick that cannot be handed to its queue (the queue shard or R2 is down)
+is tried again on the schedule's own alarm, backing off to once every five
+minutes, for as long as it takes. When it goes through, the same rule
+applies: one run for the latest tick then due, and the ticks that came due
+meanwhile reported as missed. A schedule whose tick has been failing for 15
+minutes is reported once, as `schedule.missed` with `overdueMs`, and not
+again until a tick has gone through.
+
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator
 attention:
@@ -171,8 +186,11 @@ await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 
 `id` is the schedule's key. It is unique within its task and environment, not
 across tasks: the same `id` on two tasks names two schedules. It is at most
-256 characters, with no `::` and no control characters; `externalId` is at
-most 256 characters. Either one out of bounds throws an `EngineError`, and
+256 characters, with no `::`, no control characters and no half of a
+surrogate pair, and is not `.` or `..` (a URL drops those path segments, so
+the HTTP routes could never reach such a schedule); `externalId` is at most
+256 characters, with no half of a surrogate pair. Either one out of bounds
+throws an `EngineError`, and
 `PUT /api/schedules/:task/:id` answers 400. Creating with an
 `id` that exists updates that schedule instead of adding another. `get`,
 `pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
@@ -194,8 +212,11 @@ something different. Schedules created under the old name keep working under
 
 ### Create and update
 
-`update` changes the fields it is given and keeps the rest; `null` clears
-`externalId`, `timezone` or `concurrencyKey`, and it throws
+`update` changes the fields it is given and keeps the rest; a field passed
+as `undefined` counts as left out. `null` clears `externalId`, `timezone` or
+`concurrencyKey`. A schedule always has a payload, so `payload: null` stores
+`null` as its payload (the task receives `null`, and its schema must accept
+it), as `"payload": null` does over HTTP. `update` throws
 `ScheduleNotFoundError` when there is no such schedule:
 
 ```ts
@@ -223,17 +244,27 @@ one minute unless `createRunmill({ schedules: { minInterval } })` sets
 another; it cannot be set below one second. `every` must be at least the
 floor. A cron expression may not fire two runs closer together than the
 floor: Runmill accepts five-field expressions, which fire at most once a
-minute, and six- or seven-field ones whose seconds field matches one second
-of the minute (`30 * * * * *`), and refuses one such as `* * * * * *` that
-would fire every second. Under a floor other than one minute, Runmill checks
-the gaps between the expression's next 100 runs. Schedules defined in code are
-not held to the floor.
+minute, and six-field ones whose seconds field matches one second of the
+minute (`30 * * * * *`), and refuses one such as `* * * * * *` that would fire
+every second. Under a floor other than one minute, Runmill checks the gaps
+between the expression's first 100 runs, counted from a fixed date rather than
+from the day you ask, so an expression accepted once is accepted every day of
+the year. Gaps are measured on the schedule's own clock, between the
+wall-clock times the expression names, so the hour a daylight-saving change
+takes out of a day does not count against it: `0 0 * * *` in
+`America/New_York` is a day apart every day and passes a one-day floor. The
+schedule's object holds dynamic schedules to the same floor, whatever called
+it; an `update` that leaves the recurrence alone is not held to a floor raised
+since. Schedules defined in code are not held to the floor.
 
 The recurrence and the `timezone` are checked before anything is stored,
 paused or not: a cron that does not parse, one that never fires (such as
 `0 0 30 2 *`) and a time zone the runtime does not know each throw an
 `EngineError` that says which, and `PUT /api/schedules/:task/:id` answers 400
-with the same message.
+with the same message. A seven-field expression, whose last field is a year,
+is refused too, here and for schedules defined in code: a schedule recurs, and
+one that runs out of runs would keep its alarm and its rows for nothing. A
+one-off run at a set time is a `trigger` with a `delay`.
 
 The payload is validated against the task's schema once, when the schedule is
 created, the way a trigger validates its payload. Each tick enqueues the
@@ -249,6 +280,16 @@ serialized; a larger one throws `PayloadTooLargeError` (an `EngineError`) and
 threshold is kept in R2 for as long as the schedule holds it, and each tick's
 run stores its own copy, so changing or deleting the schedule never takes a
 run's payload with it.
+
+Those copies live under `runmill/spill/<env>/schedules/` in the bucket. Do not
+put a lifecycle or expiry rule on that prefix: the copy is the schedule's
+payload for as long as the schedule exists, however old it is. A copy the
+schedule no longer uses (after a change or a delete) is deleted by the
+schedule itself, retried on its alarm until the delete lands. If a schedule's
+copy is gone anyway, the schedule keeps working without it: `get` returns it
+with `payloadMissing: true` and no `payload`, `pause`, `resume`, `update` and
+`delete` work as usual, and its ticks fire no run, reported once as
+`schedule.missed`. An `update` with a `payload` repairs it.
 
 `tags` and `concurrencyKey` are applied to every run the schedule creates,
 with the same limits a trigger has. Pass the owner's id as `concurrencyKey`

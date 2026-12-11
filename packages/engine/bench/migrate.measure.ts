@@ -46,14 +46,16 @@ describe("storage v26 migration cost", () => {
           state.storage.transactionSync(() => {
             for (let i = done; i < Math.min(K, done + 10_000); i++) {
               const at = now - i;
-              // Nine in ten index rows finished, the shape of a busy bucket.
+              // Nine in ten index rows finished, the shape of a busy bucket,
+              // and one in ten started by one of 50 schedules.
               sql.exec(
-                `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at)
-                   VALUES (?, 't', ?, ?, ?)`,
+                `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at, schedule_key)
+                   VALUES (?, 't', ?, ?, ?, ?)`,
                 `run_i${i}`,
                 i % 10 === 0 ? "running" : "completed",
                 at,
-                at
+                at,
+                i % 10 === 5 ? `t::s${i % 50}` : null
               );
               sql.exec(`INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`, `k${i}`, `run_d${i}`, at);
               // Half the queue waiting, across 100 lanes and the unkeyed one.

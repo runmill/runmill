@@ -56,7 +56,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume, up to the ceiling in the next row. Lowering `shards` or changing `bucketMs` on a deployment with runs hides older rows from listings; see [Changing the index layout](/docs/reference/sdk/runmill#changing-the-index-layout) |
 | Index objects per run listing request | 800 | The read budget. A listing reads one Durable Object per index shard per bucket, newest bucket first, and keeps 200 of the 1,000 subrequests a request can count on for retries and the request's own calls (see [Fan-out on a single request](#fan-out-on-a-single-request)). Any window is accepted, up to 366 days back from its end: one request stops when its page is full or when it has read 800 objects, and then answers the rows it found and a `next` cursor to continue from, so a caller pages through any window with bounded work per request. On the default layout a first page of 100 on a busy deployment reads 8 objects, whether the window is 7 days or 30; a filter that matches one run 20 days back reads all 2,888 objects of a 30 day window in four requests (800, 800, 800, 488). `index.shards` must be at most 800, since a request reads every shard of a bucket at once, and `createRunmill` rejects a layout above that. `metrics.runs` reads its whole window at once, 96 objects for `24h` on the default layout (24 hourly buckets on 4 shards), and answers an error naming a narrower window when that would exceed the budget (a layout of more than 33 shards with 1 hour buckets). On the Workers Paid plan, where a request gets 10,000 subrequests by default, `index.maxQueryTargets` raises the budget, up to 5,000; keep it at or under half the account's subrequest limit |
 | Rows per run listing | 100 by default, 1,000 maximum | `runs.list` throws and `GET /api/runs` answers 400 above 1,000. Read further with the page's `next`, passed back as `after`. A run updated between two pages moves above the cursor, so it is skipped or, if an earlier page held it, seen twice. A listing holds about 20,000 rows at most while it merges (one bucket of `index.shards × limit` when that is more), whatever its window |
-| Dynamic schedule interval | `every` at least 1 minute by default, configurable via `schedules.minInterval` down to 1 second | `schedules.create` rejects a shorter interval. Cron schedules and schedules defined in code are not held to it |
+| Dynamic schedule interval | `every`, and the gap between two runs of a `cron`, at least 1 minute by default, configurable via `schedules.minInterval` down to 1 second | `schedules.create`, `schedules.update` and the schedule object itself reject a shorter one. A cron's gaps are measured on its own wall clock, so a daylight-saving change does not shorten them. Schedules defined in code are not held to it |
 | Dynamic schedules | none | There is no cap on how many schedules an environment, task, or owner holds. Each schedule is its own object, and the directories that list them hold one small row per schedule. Every active schedule also holds a lease on the environment's alert hub; see [the alert hub](#the-alert-hub-and-schedules) for what that costs |
 | Schedules per listing | 100 by default, 500 maximum | `schedules.list` and `GET /api/schedules` page with a cursor. A listing by `externalId` reads one owner directory; a listing without one reads all sixteen directory shards |
 | Dynamic schedule tags and `concurrencyKey` | the trigger's limits: 10 tags of 1 to 128 characters, a key of 1 to 128 characters | `schedules.create` rejects the schedule |
@@ -185,13 +185,14 @@ registered:
 
 | Operation | How often | Hub rows read | Hub rows written |
 |---|---|---|---|
-| A schedule renews its lease | About once an hour per active schedule; every tick for a schedule whose ticks are more than an hour apart; and on a create, resume, pause, delete or change of recurrence | 6 | 2 |
-| A schedule that fires every minute, per tick | (the renewal above, spread over an hour of ticks) | 0.1 | 0.03 |
-| A watchdog sweep | Every 15 minutes, reading only leases more than 15 minutes overdue, through an index, 100 at a time | 9 with one overdue lease | 3 |
+| A schedule is created | Once | 6 | 3 |
+| A schedule renews its lease | About once an hour per active schedule (every 60 to 75 minutes: each schedule's lease runs up to 15 minutes longer than an hour, by an amount fixed per schedule, so leases taken in the same minute do not all end in the same minute); every tick for a schedule whose ticks are more than an hour apart; and on a resume, pause, delete or change of recurrence | 7 | 2 |
+| A schedule that fires every minute, per tick | (the renewal above, spread over an hour or more of ticks) | 0.1 | 0.02 |
+| A watchdog sweep | Every 15 minutes, reading only leases more than 15 minutes overdue, through an index, 100 at a time, kicking ten schedules at once and giving up on a kick after 15 seconds; while overdue leases remain, the next sweep follows at once | 11 with one overdue lease | 3 |
 
 So the hub's schedule load is about one call per active schedule per hour:
-100,000 minute-schedules cost it about 28 calls a second, a million about
-280. Ticks themselves never touch the hub between renewals, and the directory
+100,000 minute-schedules cost it about 25 calls a second, a million about
+250. Ticks themselves never touch the hub between renewals, and the directory
 shards and owner directories are not touched by ticks at all. Before leases
 the hub was called on every tick and counted its whole registry on each call
 (100,008 rows read per tick at 100,000 schedules).

@@ -247,6 +247,11 @@ export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
   concurrencyKey?: string;
   /** When the last tick that fired was scheduled for. */
   lastScheduledAt?: number;
+  /**
+   * The payload's copy in R2 is gone: `payload` is undefined and the
+   * schedule fires nothing until `update` gives it a payload again.
+   */
+  payloadMissing?: boolean;
 }
 
 export interface ClientSchedulesListOptions {
@@ -276,7 +281,11 @@ export interface ClientScheduleCreateOptions<P = unknown> extends ClientSchedule
   concurrencyKey?: string;
 }
 
-/** What `schedules.update` changes. Left out, a field is kept; `null` clears it. */
+/**
+ * What `schedules.update` changes. Left out or `undefined`, a field is kept;
+ * `null` clears `externalId`, `timezone` and `concurrencyKey`, and stores a
+ * `null` payload for `payload`.
+ */
 export interface ClientScheduleChanges<P = unknown> extends ClientScheduleRef {
   externalId?: string | null;
   cron?: string;
@@ -498,7 +507,8 @@ export function createClient<M = Record<string, unknown>>(opts: ClientOptions) {
           method: "PATCH",
           body: JSON.stringify({
             ...rest,
-            ...("payload" in changes ? { payloadSuperjson: superjson.stringify(payload) } : {}),
+            // Left out and `undefined` both keep it.
+            ...(payload !== undefined ? { payloadSuperjson: superjson.stringify(payload) } : {}),
           }),
         });
         return decodeSchedule((await expectOk<{ schedule: RawScheduleDetail }>(res)).schedule);

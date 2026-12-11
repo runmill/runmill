@@ -399,6 +399,7 @@ describe("Durable Object migration ladder", () => {
     expect(statements).toEqual([
       "CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)",
       "CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at) WHERE status IN ('completed', 'canceled', 'failed')",
+      "CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
       "CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)",
       "CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)",
       "CREATE INDEX IF NOT EXISTS queue_item_lane ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending'",
@@ -446,11 +447,13 @@ describe("Durable Object migration ladder", () => {
     const meta = memMeta(30);
     expect(ensureFormat(meta, sql, DO_MIGRATIONS, 31)).toBe(31);
     // A deadline column on the hub's schedule registry, filled in for the
-    // rows already there, and its index. Nothing else changes.
+    // rows already there, and its index, and a version column. Nothing else
+    // changes.
     expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
       "ALTER TABLE schedule_registry ADD COLUMN due_at",
       "UPDATE schedule_registry SET due_at = next_tick",
       "CREATE INDEX IF NOT EXISTS schedule_registry_due",
+      "ALTER TABLE schedule_registry ADD COLUMN version",
     ]);
   });
 
@@ -494,12 +497,13 @@ describe("the v26 rung on a store that holds rows", () => {
       state.storage.transactionSync(() => {
         for (let i = 0; i < 500; i++) {
           sql.exec(
-            `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at)
-               VALUES (?, 't', ?, ?, ?)`,
+            `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at, schedule_key)
+               VALUES (?, 't', ?, ?, ?, ?)`,
             `run_i${i}`,
             i % 2 ? "completed" : "running",
             i,
-            i
+            i,
+            i % 3 ? null : `t::s${i % 4}`
           );
           sql.exec(`INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`, `k${i}`, `run_q${i}`, i);
           sql.exec(
@@ -517,7 +521,7 @@ describe("the v26 rung on a store that holds rows", () => {
       const after = [count("index_run"), count("idem"), count("queue_item")];
       const indexes = sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
-                 ('index_run_updated', 'index_run_expiry', 'idem_run', 'idem_expiry',
+                 ('index_run_updated', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
                   'queue_item_lane', 'queue_item_resumable', 'queue_item_due') ORDER BY name`)
         .toArray()
         .map((r) => r.name);
@@ -532,6 +536,9 @@ describe("the v26 rung on a store that holds rows", () => {
         after,
         indexes,
         listing: plan(`SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 9 ORDER BY updated_at DESC LIMIT 5`),
+        scheduleListing: plan(
+          `SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 900 AND schedule_key = 't::s1' ORDER BY updated_at DESC LIMIT 5`
+        ),
         keyOfRun: plan(`SELECT key FROM idem WHERE run_id = 'run_q1'`),
         freeKey: plan(`DELETE FROM idem WHERE run_id = 'run_q1'`),
       };
@@ -541,6 +548,7 @@ describe("the v26 rung on a store that holds rows", () => {
       "idem_expiry",
       "idem_run",
       "index_run_expiry",
+      "index_run_schedule",
       "index_run_updated",
       "queue_item_due",
       "queue_item_lane",
@@ -549,6 +557,8 @@ describe("the v26 rung on a store that holds rows", () => {
     // The statements that read whole tables before v26.
     expect(result.listing).toContain("USING INDEX index_run_updated");
     expect(result.listing).not.toContain("TEMP B-TREE");
+    expect(result.scheduleListing).toContain("USING INDEX index_run_schedule");
+    expect(result.scheduleListing).not.toContain("TEMP B-TREE");
     expect(result.keyOfRun).toContain("USING INDEX idem_run");
     expect(result.freeKey).toContain("USING INDEX idem_run");
   });

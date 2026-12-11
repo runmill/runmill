@@ -23,6 +23,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts lanecheck.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts sweep.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set
@@ -64,7 +65,8 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   per enqueue. `full-due`: every lane is at its limit with two due items
   behind it. `delayed`: every lane holds one item that is not due yet.
 - `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
-  rows in each of `index_run`, `idem` and `queue_item` to storage v26; time
+  rows in each of `index_run` (one in ten started by a schedule), `idem` and
+  `queue_item` to storage v26; time
   and rows for upgrading a v29 queue shard holding K items to v30, which
   builds its lane records (`few`: about 100 lanes, `many`: one lane per ten
   items); the extra rows a new object writes when it bootstraps to v30
@@ -90,6 +92,11 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   alert hub), one update of it, one tick, one owner page and one page of
   everything, first and from the middle. It fails if a tick touches a
   directory.
+- `sweep.measure.ts`: how long the alert hub's watchdog takes to clear a
+  backlog of overdue leases (`BENCH_SWEEP` schedules, default 500, all made
+  overdue at once): wall time, the time spent sweeping and the time spent
+  waiting for the next sweep. Much above 1,000 the local runtime runs out of
+  memory for the live schedule objects.
 
 `worker.ts` defines the Worker and the queues the cases use: `narrow` with
 one slot, `lanes` with one slot per concurrency key, and `rated` with a budget

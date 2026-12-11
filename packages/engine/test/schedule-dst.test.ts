@@ -12,7 +12,9 @@
  * than hourly keeps its spacing in real time through both transitions, an
  * hourly one fires in both occurrences of a repeated hour, and a daily one
  * fires once on each transition day, at the end of the gap when its time does
- * not exist that day.
+ * not exist that day. An expression that lists several hours or minutes is
+ * different: a listed time that does not exist is skipped and one in a
+ * repeated hour fires twice (the last block).
  */
 import { describe, expect, it } from "vitest";
 import { nextScheduleTick } from "../src/index";
@@ -126,5 +128,56 @@ describe.each(zones)("cron in $zone", (z) => {
     expect(got).toContain(z.gapRun);
     expect(got).toHaveLength(2);
     agrees(z.gapTime, z.zone, new Date(from).toISOString(), until);
+  });
+});
+
+// An expression that lists several hours or minutes does not get the
+// one-time-of-day rule above: croner moves a missing time to the end of the gap
+// only when the expression names a single time. These pin what a listing does
+// instead, which the schedules page documents.
+describe("cron listing several times in America/New_York", () => {
+  const zone = "America/New_York";
+
+  it("skips a listed time that does not exist on the spring-forward day", () => {
+    // 02:00 local does not exist on 14 March 2027; 14:00 local is 18:00Z.
+    expect(ticks("0 2,14 * * *", zone, "2027-03-13T12:00:00Z", "2027-03-15T12:00:00Z")).toEqual([
+      "2027-03-13T19:00Z",
+      "2027-03-14T18:00Z",
+      "2027-03-15T06:00Z",
+    ]);
+    // Listed minutes in the missing hour are all skipped, so the day has none.
+    expect(ticks("0,30 2 * * *", zone, "2027-03-13T12:00:00Z", "2027-03-15T12:00:00Z")).toEqual([
+      "2027-03-15T06:00Z",
+      "2027-03-15T06:30Z",
+    ]);
+    // A single time is moved to the end of the gap instead.
+    expect(ticks("0 2 * * *", zone, "2027-03-13T12:00:00Z", "2027-03-15T12:00:00Z")).toEqual([
+      "2027-03-14T07:00Z",
+      "2027-03-15T06:00Z",
+    ]);
+  });
+
+  it("fires a listed time in the repeated hour in both occurrences on the fall-back day", () => {
+    // 01:00 local happens at 05:00Z (EDT) and again at 06:00Z (EST).
+    expect(ticks("0 1,13 * * *", zone, "2027-11-06T12:00:00Z", "2027-11-08T12:00:00Z")).toEqual([
+      "2027-11-06T17:00Z",
+      "2027-11-07T05:00Z",
+      "2027-11-07T06:00Z",
+      "2027-11-07T18:00Z",
+      "2027-11-08T06:00Z",
+    ]);
+    expect(ticks("0,30 1 * * *", zone, "2027-11-06T12:00:00Z", "2027-11-08T12:00:00Z")).toEqual([
+      "2027-11-07T05:00Z",
+      "2027-11-07T05:30Z",
+      "2027-11-07T06:00Z",
+      "2027-11-07T06:30Z",
+      "2027-11-08T06:00Z",
+      "2027-11-08T06:30Z",
+    ]);
+    // A single time fires once, the first time.
+    expect(ticks("0 1 * * *", zone, "2027-11-06T12:00:00Z", "2027-11-08T12:00:00Z")).toEqual([
+      "2027-11-07T05:00Z",
+      "2027-11-08T06:00Z",
+    ]);
   });
 });

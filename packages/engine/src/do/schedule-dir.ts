@@ -116,7 +116,7 @@ export function nextScheduleTick(
     let probe = from;
     for (const step of [1_000, 60_000, 3_600_000]) {
       const next = cron.nextRun(new Date(probe));
-      if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+      if (!next) throw new ScheduleEndedError(`cron "${spec.cron}" has no future run`);
       if (next.getTime() > from) return next.getTime();
       probe = Math.max(probe, next.getTime()) + step;
     }
@@ -129,6 +129,18 @@ export function nextScheduleTick(
   return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
 }
 
+/**
+ * A cron with no run after the time asked about. Validation refuses every
+ * expression that can end (see `validateRecurrence`), so only a schedule
+ * stored before it did can meet this; its tick fires what is due and stops.
+ */
+export class ScheduleEndedError extends EngineError {
+  override readonly name = "ScheduleEndedError";
+}
+
+/** Half a UTF-16 surrogate pair: a string with one has no UTF-8 form. */
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
 /** Longest `id` or `externalId` a dynamic schedule takes, in characters. */
 export const SCHEDULE_ID_MAX = 256;
 
@@ -136,8 +148,9 @@ export const SCHEDULE_ID_MAX = 256;
  * Check a dynamic schedule's `id` and `externalId` before anything is stored,
  * throwing an `EngineError` that says what is wrong. `id` is non-empty, at
  * most `SCHEDULE_ID_MAX` characters, without `::` (the separator in the
- * schedule's key, `taskId::id`) and without control characters. `externalId`,
- * when given, is non-empty and at most `SCHEDULE_ID_MAX` characters.
+ * schedule's key, `taskId::id`), without control characters or half a
+ * surrogate pair, and not `.` or `..`. `externalId`, when given, is non-empty,
+ * at most `SCHEDULE_ID_MAX` characters, and without half a surrogate pair.
  */
 export function validateScheduleIds(
   ids: { id: unknown; externalId?: unknown },
@@ -152,9 +165,18 @@ export function validateScheduleIds(
   }
   if (id.includes("::")) throw new EngineError(`${what}: id must not contain "::"`);
   if (/\p{Cc}/u.test(id)) throw new EngineError(`${what}: id must not contain control characters`);
+  // An id is a path segment over HTTP. A URL drops a `.` or `..` segment,
+  // and half a surrogate pair has no UTF-8 form (`encodeURIComponent` throws
+  // on it), so a schedule under either could be created and never reached.
+  if (id === "." || id === "..") throw new EngineError(`${what}: id must not be "." or ".."`);
+  if (LONE_SURROGATE.test(id)) throw new EngineError(`${what}: id must not contain a lone surrogate`);
   if (externalId === undefined) return;
   if (typeof externalId !== "string" || externalId.length === 0) {
     throw new EngineError(`${what}: externalId must be a non-empty string`);
+  }
+  // A query string carries it, which turns half a surrogate pair into U+FFFD.
+  if (LONE_SURROGATE.test(externalId)) {
+    throw new EngineError(`${what}: externalId must not contain a lone surrogate`);
   }
   if ([...externalId].length > SCHEDULE_ID_MAX) {
     throw new EngineError(
@@ -238,8 +260,13 @@ export function dueScheduleTicks(
   };
 }
 
-/** Upcoming runs a cron's gaps are checked over when a floor applies. */
+/** Runs a cron's gaps are checked over when a floor applies. */
 const CRON_GAP_SAMPLE = 100;
+/**
+ * Where that check starts: a fixed moment rather than now, so whether an
+ * expression is accepted does not depend on the day it is asked.
+ */
+const CRON_GAP_FROM = Date.UTC(2001, 0, 1);
 
 /**
  * Check a schedule's recurrence before anything is stored, and throw an
@@ -251,14 +278,20 @@ const CRON_GAP_SAMPLE = 100;
  *   schedule); at least one otherwise.
  * - `timezone`, when set, is an IANA time zone this runtime knows.
  * - `everyMs` is a whole number of milliseconds, at least `minIntervalMs`.
- * - `cron` parses, has a run in the future, and, when `minIntervalMs` is set,
- *   never fires two runs closer together than that. A five-field expression
- *   never fires closer than a minute apart; one with a seconds field can, and
- *   any seconds field that matches two seconds shows it within its first three
- *   runs, which is all the default floor of exactly one minute needs. Any
- *   other floor is checked over the next hundred runs: a gap that first shows
- *   up later than that is not seen. A thousand runs would cost 40 to 80 ms of
- *   CPU per create.
+ * - `cron` parses, has no year field, fires at all, and, when `minIntervalMs`
+ *   is set, never fires two runs closer together than that on its own clock.
+ *   The gaps are measured between the expression's wall-clock times, as if
+ *   its zone kept no daylight saving (its runs worked out in UTC), so the hour
+ *   a daylight-saving change takes out of one day does not count against it:
+ *   `0 0 * * *` is a day apart every day, whatever the zone. And they are
+ *   checked from a fixed moment (`CRON_GAP_FROM`), not from now, so the same
+ *   expression gets the same answer every day of the year. A five-field
+ *   expression never fires closer than a minute apart; one with a seconds
+ *   field can, and any seconds field that matches two seconds shows it within
+ *   its first three runs, which is all the default floor of exactly one minute
+ *   needs. Any other floor is checked over the first hundred runs: a gap that
+ *   first shows up later than that is not seen. A thousand runs would cost 40
+ *   to 80 ms of CPU per create.
  */
 export function validateRecurrence(
   r: { cron?: unknown; everyMs?: unknown; timezone?: unknown },
@@ -305,9 +338,21 @@ export function validateRecurrence(
   if (typeof r.cron !== "string" || r.cron.trim() === "") {
     throw new EngineError(`${what}: cron must be a non-empty string`);
   }
+  // A seventh field is a year, which is how an expression stops recurring.
+  // A schedule recurs: a schedule whose last run has passed would hold a
+  // lease, an alarm and a directory row for nothing, so the year is refused.
+  if (r.cron.trim().split(/\s+/).length >= 7) {
+    throw new EngineError(
+      `${what}: cron "${r.cron}" has a year field. A schedule recurs and cannot end; ` +
+        `for a one-off run, trigger the task with a \`delay\` instead.`
+    );
+  }
   let cron: Cron;
   try {
-    cron = new Cron(r.cron, { timezone: r.timezone as string | undefined });
+    // Parsed in its zone to check the expression and the zone together, but
+    // its runs are worked out in UTC: see the function's comment.
+    new Cron(r.cron, { timezone: r.timezone as string | undefined });
+    cron = new Cron(r.cron, { timezone: "UTC" });
   } catch (err) {
     throw new EngineError(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
@@ -316,7 +361,7 @@ export function validateRecurrence(
   const sample = floor === undefined ? 1 : floor === 60_000 ? 3 : CRON_GAP_SAMPLE;
   let runs: Date[];
   try {
-    runs = cron.nextRuns(sample);
+    runs = cron.nextRuns(sample, new Date(CRON_GAP_FROM));
   } catch (err) {
     throw new EngineError(
       `${what}: invalid cron "${r.cron}": ${err instanceof Error ? err.message : String(err)}`
@@ -328,7 +373,7 @@ export function validateRecurrence(
     const gap = runs[i]!.getTime() - runs[i - 1]!.getTime();
     if (gap < floor) {
       throw new EngineError(
-        `${what}: cron "${r.cron}" fires ${gap} ms apart (at ${runs[i]!.toISOString()}), ` +
+        `${what}: cron "${r.cron}" fires ${gap} ms apart on its own clock, ` +
           `closer than the ${floor} ms floor. Set schedules.minInterval on createRunmill to change it.`
       );
     }
@@ -336,15 +381,31 @@ export function validateRecurrence(
 }
 
 /**
- * Write a row unless this directory already holds the same schedule at the
- * same or a newer version, or removed it at one. Returns whether it applied.
- * The caller runs it inside one transaction.
+ * A directory's answer to a write. `stale` marks one refused because the
+ * directory holds a strictly newer version; a write at the version it already
+ * holds (a retry whose answer was lost) is refused without it.
  */
-export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: number): boolean {
+export interface ScheduleDirAnswer {
+  applied: boolean;
+  stale?: true;
+}
+
+/** Refuse a write at `version` when the directory holds `held`, or undefined to let it through. */
+function refusal(held: number | undefined, version: number): ScheduleDirAnswer | undefined {
+  if (held === undefined || held < version) return undefined;
+  return held > version ? { applied: false, stale: true } : { applied: false };
+}
+
+/**
+ * Write a row unless this directory already holds the same schedule at the
+ * same or a newer version, or removed it at one. The caller runs it inside
+ * one transaction.
+ */
+export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: number): ScheduleDirAnswer {
   const gone = versionOf(sql, "sched_dir_gone", entry.taskId, entry.id);
-  if (gone !== undefined && gone >= entry.version) return false;
   const current = versionOf(sql, "sched_dir", entry.taskId, entry.id);
-  if (current !== undefined && current >= entry.version) return false;
+  const refused = refusal(gone, entry.version) ?? refusal(current, entry.version);
+  if (refused) return refused;
   sql.exec(
     `INSERT INTO sched_dir (task_id, schedule_id, external_id, active, cron, every_ms, timezone, anchor, created_at, updated_at, version)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -378,23 +439,24 @@ export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: nu
     );
   }
   pruneGone(sql, now);
-  return true;
+  return { applied: true };
 }
 
 /**
  * Remove a row unless the directory holds it at a newer version than the
- * removal, and remember the removal so an older write cannot undo it. Returns
- * whether it applied. The caller runs it inside one transaction.
+ * removal, and remember the removal so an older write cannot undo it. The
+ * caller runs it inside one transaction.
  */
 export function scheduleDirRemove(
   sql: SqlStorage,
   args: { taskId: string; id: string; version: number },
   now: number
-): boolean {
+): ScheduleDirAnswer {
   const current = versionOf(sql, "sched_dir", args.taskId, args.id);
-  if (current !== undefined && current > args.version) return false;
+  if (current !== undefined && current > args.version) return { applied: false, stale: true };
   const gone = versionOf(sql, "sched_dir_gone", args.taskId, args.id);
-  if (gone !== undefined && gone >= args.version) return false;
+  const refused = refusal(gone, args.version);
+  if (refused) return refused;
   if (current !== undefined) {
     sql.exec(
       `DELETE FROM sched_dir WHERE task_id = ? AND schedule_id = ?`,
@@ -413,7 +475,7 @@ export function scheduleDirRemove(
     now
   );
   pruneGone(sql, now);
-  return true;
+  return { applied: true };
 }
 
 /**

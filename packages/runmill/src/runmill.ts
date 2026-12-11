@@ -14,6 +14,7 @@ import {
   configureSdk,
   DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
   SCHEDULE_MIN_INTERVAL_FLOOR_MS,
+  sdkConfig,
 } from "./config";
 import { runTaskBody } from "./context";
 import {
@@ -227,6 +228,13 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     bulk: config.bulk,
     apps: config.apps,
     pendingVersion: config.pendingVersion,
+    // The schedule object holds dynamic schedules to the same floor the SDK
+    // checks, read live so the two can never disagree.
+    schedules: {
+      get minIntervalMs() {
+        return sdkConfig().scheduleMinIntervalMs;
+      },
+    },
   });
 }
 

@@ -322,6 +322,7 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
     tags: schedule.tags,
     concurrencyKey: schedule.concurrencyKey,
     lastScheduledAt: schedule.lastScheduledAt?.getTime(),
+    ...(schedule.payloadMissing ? { payloadMissing: true } : {}),
   };
 }
 
@@ -1615,7 +1616,6 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       ) {
         return json({ error: "tags must be an array of strings" }, 400);
       }
-      const hasPayload = "payload" in body || body.payloadSuperjson !== undefined;
       let payload: unknown;
       try {
         payload =
@@ -1623,6 +1623,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       } catch {
         return json({ error: "payloadSuperjson is not valid SuperJSON" }, 400);
       }
+      // A PATCH keeps the payload unless it names one: `"payload": null`
+      // stores null, and SuperJSON for `undefined` is no payload at all.
+      const hasPayload = ("payload" in body || body.payloadSuperjson !== undefined) && payload !== undefined;
       const fields = {
         externalId: body.externalId as string | undefined,
         cron: body.cron as string | undefined,

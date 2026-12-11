@@ -238,18 +238,20 @@ curl -X POST "https://myapp.com/admin/runmill/api/alerts/groups/0%3Asend-receipt
 
 Every active schedule holds a lease with the alert hub: it tells the hub when
 to expect it to call again, and calls before then. A schedule renews its
-lease about once an hour, on the last tick before the lease runs out, so one
-that fires every minute calls the hub once an hour, not sixty times. A
+lease about once an hour (every 60 to 75 minutes, by an amount fixed per
+schedule, so leases taken together do not all end together), on the last tick
+before the lease runs out, so one that fires every minute calls the hub about
+once an hour, not sixty times. A
 schedule whose ticks are more than an hour apart renews on every tick. Pausing
 or deleting a schedule ends its lease; creating or resuming one starts it.
 
 The hub sweeps its leases every 15 minutes. A lease more than 15 minutes past
 its end belongs to a schedule that has lost its own alarm, or whose renewal
 did not reach the hub. The hub then kicks the schedule, which re-arms it and
-fires its latest due tick. A lost alarm is found between 15 and 90 minutes
-after the first tick it missed: up to an hour for the lease to run out, the
+fires its latest due tick. A lost alarm is found between 15 and 105 minutes
+after the first tick it missed: up to 75 minutes for the lease to run out, the
 15-minute grace, and up to 15 minutes until the next sweep. A schedule whose
-ticks are an hour or more apart is found 15 to 30 minutes after it.
+ticks are more than 75 minutes apart is found 15 to 30 minutes after it.
 
 Recovery runs whenever schedules are registered, with or without an alert
 rule. Only the notification depends on a rule: with a `schedule.missed` rule,

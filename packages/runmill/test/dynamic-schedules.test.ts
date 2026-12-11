@@ -11,7 +11,14 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createClient } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
-import { EngineError, MAX_INLINE_BYTES, PayloadTooLargeError, scheduleDOName, type ScheduleState } from "@runmill/engine";
+import {
+  EngineError,
+  MAX_INLINE_BYTES,
+  PayloadTooLargeError,
+  scheduleDOName,
+  validateRecurrence,
+  type ScheduleState,
+} from "@runmill/engine";
 import { runs, ScheduleNotFoundError, schedules, type DynamicSchedule } from "../src/index";
 import {
   appControl,
@@ -514,6 +521,39 @@ describe("the interval floor", () => {
     await create("five-secs", "*/5 * * * * *");
   });
 
+  it("judges a cron's gaps on its own clock, so the answer does not depend on the date", async () => {
+    const { vars } = freshVars();
+    configureSdk({ scheduleMinIntervalMs: 86_400_000 });
+    const create = (id: string, cron: string, timezone?: string) =>
+      schedules.create(schedEcho, { id, cron, timezone, payload: { userId: "f" }, env: vars });
+    // A spring-forward day is 23 hours long, but a daily cron is a day apart
+    // on its own clock, every day of the year.
+    expect((await create("daily-ny", "0 0 * * *", "America/New_York")).cron).toBe("0 0 * * *");
+    expect((await create("daily-lon", "30 1 * * *", "Europe/London")).cron).toBe("30 1 * * *");
+    await expect(create("twice", "0 0,12 * * *", "America/New_York")).rejects.toThrow(/43200000 ms apart/);
+    // Asked in December, the next hundred runs take in a spring-forward day,
+    // which measured in elapsed time is 23 hours.
+    expect(() =>
+      validateRecurrence({ cron: "0 0 * * *", timezone: "America/New_York" }, { what: "x", minIntervalMs: 86_400_000 })
+    ).not.toThrow();
+  });
+
+  it("is held by the schedule object too, at the instance's floor, for dynamic schedules", async () => {
+    const { name } = freshVars();
+    const obj = scheduleObj(name, "sched-echo::direct-floor");
+    const args = { env: name, key: "sched-echo::direct-floor", taskId: "sched-echo", queue: "sched-echo", id: "direct-floor", payloadJson: "{}" };
+    await expect(obj.configureSchedule({ ...args, everyMs: 1_000 })).rejects.toThrow(/at least 60000 ms/);
+    await expect(obj.configureSchedule({ ...args, cron: "*/10 * * * * *" })).rejects.toThrow(/closer than the 60000 ms floor/);
+    await obj.configureSchedule({ ...args, everyMs: 60_000 });
+    // An update that leaves the recurrence alone is not held to a floor raised since.
+    configureSdk({ scheduleMinIntervalMs: 5 * 60_000 });
+    const stub = obj as unknown as { updateSchedule(a: Record<string, unknown>): Promise<ScheduleState> };
+    expect((await stub.updateSchedule({ env: name, key: args.key, changes: { tags: ["t"] } })).tags).toEqual(["t"]);
+    await expect(stub.updateSchedule({ env: name, key: args.key, changes: { everyMs: 120_000 } })).rejects.toThrow(
+      /at least 300000 ms/
+    );
+  });
+
   it("leaves schedules defined in code unrestricted", async () => {
     const { name } = freshVars();
     const state = await scheduleObj(name, "every-second").configureSchedule({
@@ -601,6 +641,17 @@ describe("update", () => {
     expect((await schedules.get(schedEcho, { id: "u", env: vars }))!.payload).toEqual({ userId: "v" });
   });
 
+  it("keeps the payload when the change spells it out as undefined, and sets one to null when asked", async () => {
+    const { vars } = freshVars();
+    await schedules.create(schedEcho, { id: "keep", every: "1h", payload: { userId: "k" }, env: vars });
+    const kept = await schedules.update(schedEcho, { id: "keep", payload: undefined, tags: ["t"], env: vars });
+    expect(kept.payload).toEqual({ userId: "k" });
+    expect((await schedules.get(schedEcho, { id: "keep", env: vars }))!.payload).toEqual({ userId: "k" });
+    // null is a payload like any other: the task receives null.
+    const nulled = await schedules.update(schedEcho, { id: "keep", payload: null as never, env: vars });
+    expect(nulled.payload).toBeNull();
+  });
+
   it("two updates of different fields at once both land", async () => {
     const { vars } = freshVars();
     await schedules.create(schedEcho, { id: "both", every: "1h", payload: { userId: "x" }, env: vars });
@@ -649,6 +700,13 @@ describe("ids", () => {
     ["an id longer than 256 characters", "x".repeat(257), undefined, /at most 256 characters \(got 257\)/],
     ["an empty externalId", "ok", "", /externalId must be a non-empty string/],
     ["an externalId longer than 256 characters", "ok", "u".repeat(257), /externalId must be at most 256/],
+    // A URL path drops `.` and `..` segments, so the client could never reach these.
+    ["the id .", ".", undefined, /id must not be "." or ".."/],
+    ["the id ..", "..", undefined, /id must not be "." or ".."/],
+    // encodeURIComponent throws on half a surrogate pair, and a query string
+    // turns one into U+FFFD, so neither could be named over HTTP.
+    ["an id with half a surrogate pair", "a\uD800b", undefined, /lone surrogate/],
+    ["an externalId with half a surrogate pair", "ok", "\uDC00u", /externalId must not contain a lone surrogate/],
   ])("refuses %s with an EngineError, storing nothing", async (_what, id, externalId, message) => {
     const err = await make(id, externalId).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(EngineError);
@@ -660,6 +718,22 @@ describe("ids", () => {
     const astral = "\u{1F600}".repeat(256);
     expect((await make(astral)).id).toBe(astral);
     expect((await make("a:b")).id).toBe("a:b");
+  });
+
+  it("reaches every id it takes over HTTP, dots, slashes and reserved characters included", async () => {
+    const vars = env as unknown as Record<string, unknown>;
+    const c = createClient({
+      url: "https://app/admin/runmill",
+      apiKey: "rm_test_key",
+      fetch: (input, init) => SELF.fetch(input, { ...init, headers: new Headers(init?.headers) }),
+    });
+    const tag = crypto.randomUUID().slice(0, 6);
+    for (const id of [`...${tag}`, `.${tag}`, `${tag}/..`, `a/./b${tag}`, `%2e%2e${tag}`, `?#${tag}&=`, `\\${tag}`]) {
+      await schedules.create(schedEcho, { id, every: "1h", payload: { userId: "x" }, env: vars });
+      expect((await c.schedules.get("sched-echo", { id }))?.id, id).toBe(id);
+      expect(await c.schedules.delete("sched-echo", { id }), id).toBe(true);
+      expect(await schedules.get(schedEcho, { id, env: vars }), id).toBeUndefined();
+    }
   });
 
   it("answers 400 over HTTP", async () => {
@@ -878,6 +952,9 @@ describe("HTTP routes and the client", () => {
     expect(updated).toMatchObject({ id, tags: ["patched"], every: "2h", concurrencyKey: "http-owner" });
     expect(updated.externalId).toBeUndefined();
     expect(updated.payload).toEqual({ userId: id, at });
+    // A payload spelled out as undefined is a payload left out.
+    const same = await c.schedules.update("sched-echo", { id, payload: undefined, tags: ["again"] });
+    expect(same.payload).toEqual({ userId: id, at });
     expect(await c.schedules.delete("sched-echo", { id })).toBe(true);
     expect(await c.schedules.get("sched-echo", { id })).toBeUndefined();
     expect(await c.schedules.delete("sched-echo", { id })).toBe(false);

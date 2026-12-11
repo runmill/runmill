@@ -157,6 +157,63 @@ describe("index and tag objects", () => {
     });
   }
 
+  for (const role of ["index", "tag"] as const) {
+    it(`a ${role} listing of one schedule's runs reads its rows, not the 5,000 others`, async () => {
+      const envName = `bounds-sched-${role}-${++seq}`;
+      const key = role === "index" ? "1:0" : "t";
+      const name = role === "index" ? indexDOName(envName, 1, 0) : tagDOName(envName, key);
+      const stub = stubOf(env.RUNMILL, name);
+      await (role === "index"
+        ? stub.upsertIndexRun({ env: envName, key, row: row("completed") })
+        : stub.upsertTagRun({ env: envName, key, row: row("completed") }));
+      const now = Date.now();
+      // Newer runs from other schedules and from no schedule, and the three
+      // runs of the one asked about older than all of them, so a read that
+      // walks the time index newest first passes every other row first.
+      await fill(
+        stub,
+        `INSERT INTO index_run (run_id, task_id, status, queue, created_at, updated_at, attempts, schedule_key)
+           VALUES (?, 'simple', 'completed', 'q', ?, ?, 1, ?)`,
+        5_003,
+        (i) => {
+          const at = now - i;
+          const scheduleKey = i >= 5_000 ? "simple::wanted" : i % 2 === 0 ? `simple::other${i % 7}` : null;
+          return [`run_fill${i}`, at, at, scheduleKey];
+        }
+      );
+      const plan = await runInDurableObject(stub as DurableObjectStub, async (_i, state) =>
+        state.storage.sql
+          .exec(
+            `EXPLAIN QUERY PLAN SELECT * FROM index_run
+               WHERE updated_at >= ? AND updated_at <= ? AND schedule_key = ?
+               ORDER BY updated_at DESC LIMIT ?`,
+            0,
+            now,
+            "simple::wanted",
+            50
+          )
+          .toArray()
+          .map((r) => String(r.detail))
+      );
+      expect(plan.join("; ")).toContain("index_run_schedule");
+      await watch(stub);
+      const listed =
+        role === "index"
+          ? await stub.indexQuery({
+              env: envName,
+              key,
+              since: now - 3_600_000,
+              until: now + 1_000,
+              scheduleKey: "simple::wanted",
+              limit: 50,
+            })
+          : await stub.tagQuery({ env: envName, key, scheduleKey: "simple::wanted", limit: 50 });
+      expect(listed.map((r: IndexRow) => r.runId).sort()).toEqual(["run_fill5000", "run_fill5001", "run_fill5002"]);
+      const cost = await reads(stub);
+      expect(cost.read, JSON.stringify(cost.by)).toBeLessThanOrEqual(10);
+    });
+  }
+
   it("the retention cleanup deletes expired rows a bounded batch per write until none are left", async () => {
     // RUNMILL_PRUNE keeps completed runs 300 ms and failed runs 600 ms.
     const envName = `bounds-prune-${++seq}`;

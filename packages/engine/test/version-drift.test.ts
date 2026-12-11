@@ -460,6 +460,7 @@ describe("upgrading a run stored at v22", () => {
       // Nor v31's, whose column the ladder adds again without a guard.
       sql.exec(`DROP INDEX schedule_registry_due`);
       sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`);
+      sql.exec(`ALTER TABLE schedule_registry DROP COLUMN version`);
       // Nor v30's, whose triggers name `queue_item` columns the steps below
       // drop; SQLite refuses to drop a column a trigger reads.
       for (const trigger of ["queue_lane_insert", "queue_lane_delete", "queue_lane_update", "queue_lane_move"]) {
@@ -482,6 +483,7 @@ describe("upgrading a run stored at v22", () => {
       for (const index of [
         "index_run_updated",
         "index_run_expiry",
+        "index_run_schedule",
         "idem_run",
         "idem_expiry",
         "queue_item_lane",

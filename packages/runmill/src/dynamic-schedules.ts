@@ -77,9 +77,12 @@ export interface DynamicScheduleOptions<P> {
 }
 
 /**
- * What `schedules.update` changes. A field left out keeps its value; `null`
- * clears `externalId`, `timezone` and `concurrencyKey`. Passing `cron` or
- * `every` replaces the recurrence, whichever of the two the schedule had.
+ * What `schedules.update` changes. A field left out, or passed as
+ * `undefined`, keeps its value; `null` clears `externalId`, `timezone` and
+ * `concurrencyKey`. Passing `cron` or `every` replaces the recurrence,
+ * whichever of the two the schedule had. A schedule always has a payload:
+ * `payload: null` stores `null` as it, which the task then receives (and its
+ * schema must accept), the same as `"payload": null` over HTTP.
  */
 export interface DynamicScheduleChanges<P> {
   /** The schedule to change. */
@@ -136,6 +139,12 @@ export interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
    * started. Undefined until one has.
    */
   lastScheduledAt?: Date;
+  /**
+   * The payload's copy in R2 (kept there above the spill threshold) is gone:
+   * `payload` is undefined, and the schedule fires nothing, reporting
+   * `schedule.missed` once, until `update` gives it a payload again.
+   */
+  payloadMissing?: boolean;
 }
 
 export interface SchedulesListOptions {
@@ -244,6 +253,7 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
     tags: state.tags ?? [],
     concurrencyKey: state.concurrencyKey,
     lastScheduledAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
+    ...(state.payloadMissing ? { payloadMissing: true } : {}),
   };
 }
 
@@ -354,7 +364,8 @@ export const schedules = {
       externalId: changes.externalId,
       tags: changes.tags,
       concurrencyKey: changes.concurrencyKey,
-      ...("payload" in changes
+      // Left out and `undefined` both keep it; `null` is a payload like any other.
+      ...(changes.payload !== undefined
         ? { payloadJson: await schedulePayloadJson(handle, changes.payload, "update") }
         : {}),
     };

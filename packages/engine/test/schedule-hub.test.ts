@@ -13,6 +13,7 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
+  chaosFaults,
   chaosMethodCounts,
   queryRuns,
   parseDuration,
@@ -221,6 +222,56 @@ describe("the hub at 100,000 registered schedules", () => {
   }, 300_000);
 });
 
+describe("the watchdog sweep with a backlog", () => {
+  const overdueCount = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).toArray()[0];
+      const now = Date.now() + Number(row?.value ?? 0);
+      return Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM schedule_registry WHERE due_at <= ?`, now).one().n);
+    });
+
+  it("sweeps a backlog back to back, not a batch a minute", async () => {
+    await create("first");
+    // 350 leases overdue, of schedules this environment no longer has, so
+    // each kick answers at once and its row goes.
+    await seedRegistry(350, () => Date.now() - 1);
+    await hubStub().advanceClock(parseDuration("2h"));
+    // No further advance: the sweeps that follow run on their own.
+    await until(registry, (rows) => rows.length === 1, "the backlog clearing");
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("kicks in parallel, and a kick that hangs neither holds up the others nor stays first in line", async () => {
+    await create("first");
+    await seedRegistry(40, (i) => Date.now() - 1_000 + i);
+    // Every kick takes 400 ms, and the first one hangs.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 400, maxFaults: 1_000 });
+    const started = Date.now();
+    const sweeping = hubStub().advanceClock(parseDuration("2h"));
+    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the first kick");
+    // The rows were moved out of the way before any kick was sent.
+    expect(await overdueCount()).toBe(0);
+    await sweeping;
+    // Forty 400 ms kicks one after another would take 16 s.
+    expect(Date.now() - started).toBeLessThan(8_000);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("gives up on a kick that does not answer and asks again on a later sweep", async () => {
+    await create("first");
+    await seedRegistry(5, () => Date.now() - 1);
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 60_000, maxFaults: 1 });
+    const started = Date.now();
+    await hubStub().advanceClock(parseDuration("2h"));
+    expect(Date.now() - started).toBeLessThan(30_000);
+    const left = await registry();
+    // The four that answered are gone; the one that did not is due again a sweep out.
+    expect(left).toHaveLength(2);
+    const hung = left.find((r) => r.key !== "tick-log::first")!;
+    expect(hung.dueAt).toBeGreaterThan(await hubNow());
+  }, 60_000);
+});
+
 describe("the lease each schedule holds on the hub", () => {
   it("a schedule that fires every minute calls the hub about once an hour", async () => {
     await create("minute", parseDuration("1m"));
@@ -343,6 +394,51 @@ describe("the lease each schedule holds on the hub", () => {
     expect(events[0]!.missedTicks).toBe((after.lastTick! - created.nextTick!) / 60_000);
     expect(events[0]!.lastMissedAt).toBe(after.lastTick! - 60_000);
   }, 120_000);
+
+  it("leases taken in the same minute end spread over a quarter of an hour, the same for each schedule every time", async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `spread-${i}`);
+    for (const id of ids) await create(id, parseDuration("1m"));
+    const first = new Map((await registry()).map((r) => [r.key, r.dueAt]));
+    const due = [...first.values()];
+    expect(Math.max(...due) - Math.min(...due)).toBeGreaterThan(parseDuration("10m"));
+    expect(Math.max(...due) - Math.min(...due)).toBeLessThanOrEqual(parseDuration("15m") + 5_000);
+    // A schedule's place in the spread is its own: renewing again lands it there again.
+    for (const id of ids.slice(0, 5)) await create(id, parseDuration("2m"));
+    for (const row of (await registry()).filter((r) => ids.slice(0, 5).includes(r.key.slice("tick-log::".length)))) {
+      expect(Math.abs(row.dueAt - first.get(row.key)!)).toBeLessThan(5_000);
+    }
+  });
+
+  it("a removal that reaches the hub after a newer registration leaves that registration", async () => {
+    await create("again", parseDuration("1m"));
+    const s = scheduleStub("tick-log::again");
+    // The delete's removal is held on its way to the hub while the schedule
+    // is created again, which registers it.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["unregisterSchedule"], modes: ["delay"], delayMs: 800, maxFaults: 1 });
+    const deleting = s.deleteSchedule();
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 1, "the held removal");
+    const created = await create("again", parseDuration("1m"));
+    await deleting;
+    expect(created.active).toBe(true);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::again"]);
+    // So a lost alarm is still found.
+    expect(await s.dropAlarm()).toBe(true);
+    await s.advanceClock(parseDuration("2h"));
+    await hubStub().advanceClock(parseDuration("2h"));
+    const after = await until(() => s.scheduleState(), (st) => st.lastTick !== undefined, "the kick");
+    expect(after.active).toBe(true);
+  });
+
+  it("a change to a shorter recurrence renews the lease for the new next tick", async () => {
+    await create("shorter", parseDuration("1d"));
+    const [before] = await registry();
+    expect(before!.dueAt).toBeGreaterThan(Date.now() + parseDuration("24h"));
+    // Every minute from now on: the lease must not still run a day out, or a
+    // lost alarm goes unseen for most of it.
+    await create("shorter", parseDuration("1m"));
+    const [after] = await registry();
+    expect(after!.dueAt - (await hubNow())).toBeLessThanOrEqual(parseDuration("1h") + parseDuration("30m"));
+  });
 
   it("a schedule stored before leases renews on its next tick", async () => {
     await create("old", parseDuration("1m"));

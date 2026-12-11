@@ -916,7 +916,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 26,
-    describe: "indexes for bounded index cleanup, idempotency lookups and expiry, and lane admission",
+    describe: "indexes for bounded index cleanup, schedule listings, idempotency lookups and expiry, and lane admission",
     up: (sql) => {
       // Indexes only: no table changes and no data rewritten. On an object
       // that already holds rows each statement builds its index in one pass
@@ -932,6 +932,14 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(
         `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
            WHERE status IN ('completed', 'canceled', 'failed')`
+      );
+      //    And the runs of one schedule, newest first, which through the
+      //    time index alone read every newer row of every other run. Only
+      //    rows a schedule started are indexed, so a run without one never
+      //    writes to it.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
+           WHERE schedule_key IS NOT NULL`
       );
       // 3. Queue shards. The key a run was admitted under, looked up by run
       //    id when the run is dispatched and when a run that produced no
@@ -1115,7 +1123,7 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 31,
-    describe: "an indexed deadline on the alert hub's schedule registry",
+    describe: "an indexed deadline and a version on the alert hub's schedule registry",
     up: (sql) => {
       // The time past which the hub's watchdog counts a schedule as dead, so
       // a sweep is a range of an index from the oldest deadline up to now and
@@ -1126,6 +1134,10 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
       sql.exec(`UPDATE schedule_registry SET due_at = next_tick + 1800000`);
       sql.exec(`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`);
+      // The schedule's version on its last registration, so a removal sent
+      // before it and arriving after it leaves it. NULL on rows written
+      // before v31, which any removal removes.
+      sql.exec(`ALTER TABLE schedule_registry ADD COLUMN version INTEGER`);
     },
   },
 ];

@@ -92,10 +92,12 @@ export {
 import { ensureFormat, ENGINE_FORMAT_VERSION, RUN_FORMAT } from "../storage/format";
 import { isRetryableDOError, retryDOCall } from "../retry-call";
 import {
+  alarmDropped,
   chaosArmed,
   chaosWrap,
   coupledWriteInjector,
   formatRefusalEnv,
+  noteAlarmDropped,
   stepFailureInjector,
   testEnvName,
   testEnvOverride,
@@ -211,11 +213,13 @@ import {
   validateScheduleIds,
   type DueTicks,
   nextScheduleTick,
+  ScheduleEndedError,
   scheduleDirPage,
   scheduleDirPut,
   scheduleDirRemove,
   validateRecurrence,
   type ScheduleDirCursor,
+  type ScheduleDirAnswer,
   type ScheduleDirEntry,
   type ScheduleDirRow,
   type ScheduleTick,
@@ -407,6 +411,14 @@ export interface RunmillOptions {
    * `advanceClock` on the queue rather than waiting it out.
    */
   pendingVersion?: { firstCheck?: DurationInput; maxCheck?: DurationInput };
+  /**
+   * Dynamic schedules. `minIntervalMs` is the shortest gap between two of a
+   * dynamic schedule's ticks that the schedule object accepts (see
+   * `validateRecurrence`); unset, it accepts any. It is read on every
+   * create and change, not once, so it may be a getter over the instance's
+   * live setting. Schedules defined in code are not held to it.
+   */
+  schedules?: { readonly minIntervalMs?: number };
 }
 
 /** Error record stored on a canceled run and sent to a waiting parent. */
@@ -767,6 +779,11 @@ export interface ScheduleState {
   concurrencyKey?: string;
   /** SuperJSON payload of a dynamic schedule. */
   payloadJson?: string;
+  /**
+   * The payload's copy in R2 is gone, so `payloadJson` is absent and the
+   * schedule fires nothing until a change gives it a payload again.
+   */
+  payloadMissing?: boolean;
   createdAt?: number;
   updatedAt?: number;
   /** The last tick that fired. */
@@ -1308,8 +1325,9 @@ interface AlertStubApi {
     taskId: string;
     nextTick: number;
     until: number;
+    version?: number;
   }): Promise<void>;
-  unregisterSchedule(args: { env: string; key: string }): Promise<void>;
+  unregisterSchedule(args: { env: string; key: string; version?: number }): Promise<void>;
 }
 
 interface ScheduleStubApi {
@@ -1411,7 +1429,7 @@ interface ScheduleDirStubApi {
     role: "schedowner" | "schedshard";
     key: string;
     entry: ScheduleDirEntry;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<ScheduleDirAnswer>;
   scheduleDirRemove(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -1419,7 +1437,7 @@ interface ScheduleDirStubApi {
     taskId: string;
     id: string;
     version: number;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<ScheduleDirAnswer>;
   scheduleDirList(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -1645,7 +1663,9 @@ const PARKED_SWEEP_LIMIT = 20;
  */
 type ScheduleDirOp =
   | { op: "put"; v: number }
-  | { op: "del"; taskId: string; id: string; v: number };
+  | { op: "del"; taskId: string; id: string; v: number }
+  /** Under `spill:<key>`: delete a payload copy in R2 that nothing refers to. */
+  | { op: "drop"; v: number };
 
 /**
  * Everything a schedule owes its directories, by target: `shard`, or
@@ -1657,6 +1677,31 @@ interface ScheduleDirOwed {
   ops: Record<string, ScheduleDirOp>;
   a: number;
   at?: number;
+}
+
+/**
+ * A schedule's tick that keeps failing: `a` attempts so far, `since` the
+ * first failure (virtual time), `at` the retry (real time), and `alerted` once
+ * it has been reported. Cleared by the first tick that goes through, and by
+ * any change that sets a new next tick.
+ */
+interface ScheduleTickFail {
+  a: number;
+  since: number;
+  at: number;
+  alerted?: boolean;
+}
+
+/**
+ * What a change of a schedule's state tells the hub: drop its lease, keep it
+ * for the next tick (`force` renews one already held), or nothing.
+ */
+type ScheduleHubPlan = "drop" | { taskId: string; next: number; force?: boolean } | undefined;
+
+/** What a schedule's wake did: ticks it found late, or why its tick failed. */
+interface ScheduleWake {
+  late?: ScheduleKick["late"];
+  error?: unknown;
 }
 
 /**
@@ -2057,23 +2102,29 @@ interface DutyRecord {
  * How long a schedule's lease on the alert hub's watchdog registry lasts. A
  * schedule tells the hub "expect to hear from me by T" and calls again by T,
  * which it does on the tick before T, so a schedule that fires every minute
- * calls the hub about once an hour instead of on every tick. One whose ticks
- * are further apart than this calls on every tick, by its next tick.
+ * calls the hub about once an hour (60 to 75 minutes, with its jitter) instead
+ * of on every tick. One whose ticks are further apart than this calls on every
+ * tick, by its next tick.
  */
 const SCHEDULE_LEASE_MS = 3_600_000;
+/** Most a schedule's lease is lengthened by, per schedule, to spread renewals. */
+const SCHEDULE_LEASE_JITTER_MS = 900_000;
 /** Time past its lease before the hub counts a schedule as dead. */
 const SCHEDULE_GRACE_MS = 900_000;
 /**
  * Interval between watchdog sweeps of the schedule registry. A lost alarm is
- * found at most lease + grace + sweep after the tick it lost (90 minutes),
+ * found at most lease + jitter + grace + sweep after the tick it lost (105
+ * minutes),
  * and grace after it at the least, for a schedule whose ticks are an hour or
  * more apart.
  */
 const SCHEDULE_SWEEP_MS = 900_000;
 /** Overdue registry rows one sweep reads and kicks. */
 const SCHEDULE_SWEEP_BATCH = 100;
-/** Time to the next sweep when one left overdue rows behind. */
-const SCHEDULE_SWEEP_SOON_MS = 60_000;
+/** Kicks one sweep has out at a time. */
+const SCHEDULE_SWEEP_PARALLEL = 10;
+/** How long a sweep waits for one kick before it counts the schedule unreachable. */
+const SCHEDULE_KICK_TIMEOUT_MS = 15_000;
 
 /**
  * Create the Durable Object class that runs the task registry. Every engine
@@ -2116,6 +2167,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
   const spill = opts.payloads
     ? { binding: opts.payloads.spillTo, threshold: spillThreshold }
     : undefined;
+  // Kept whole and read at each use: `minIntervalMs` may be a live getter.
+  const scheduleSettings = opts.schedules;
   const logCap = opts.logs?.keep ?? DEFAULT_LOG_CAP;
   if (!Number.isInteger(logCap) || logCap < 1) {
     throw new EngineError(
@@ -2228,6 +2281,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * fetch.
      */
     #spilled = new Map<string, string>();
+    /** Schedule payload copies being written to R2, not yet committed or dropped. */
+    #spillInFlight = new Set<string>();
     /**
      * Newest depth reading this queue shard stored, so a dispatch that cannot
      * change the row skips the write. Eviction clears it, which costs one
@@ -2618,7 +2673,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.ctx.storage.deleteAlarm();
       // Marked, so `advanceClock` can tell a lost alarm, which it leaves lost,
       // from one an earlier advance deleted and was cut off before it woke.
-      metaSet(this.#sql, "alarm_dropped", "1");
+      noteAlarmDropped(this.ctx.id.toString(), true);
       return true;
     }
 
@@ -2630,6 +2685,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#clockOffset += ms;
       metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
       const pending = await this.ctx.storage.getAlarm();
+      // An alarm set again since a drop (a kick re-arms) is no longer lost.
+      if (pending !== null) noteAlarmDropped(this.ctx.id.toString(), false);
       if (pending !== null) await this.ctx.storage.deleteAlarm();
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
@@ -2639,7 +2696,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // reason is one an advance deleted before it was cut off, and a retry
       // of that advance runs the wake it never ran.
       else if (role === "schedule") {
-        if (pending !== null || metaGet(this.#sql, "alarm_dropped") === undefined) {
+        if (pending !== null || !alarmDropped(this.ctx.id.toString())) {
           await this.#scheduleWake();
         }
       }
@@ -9676,7 +9733,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         return await this.#configureScheduleStored(args, payloadJson, () => (committed = true));
       } finally {
-        if (!committed && payloadJson !== args.payloadJson) this.#dropSchedulePayload(payloadJson);
+        this.#payloadSettled(payloadJson, committed);
       }
     }
 
@@ -9730,18 +9787,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           tags: changes.tags ?? prev.tags,
           concurrencyKey: keep(changes.concurrencyKey, prev.concurrencyKey),
         };
-        this.#validateScheduleArgs(merged);
+        this.#validateScheduleArgs(merged, {
+          keepsRecurrence: changes.cron === undefined && changes.everyMs === undefined,
+        });
         return await this.#configureScheduleStored(merged, merged.payloadJson, () => (committed = true));
       } finally {
-        if (!committed && payloadJson !== changes.payloadJson) this.#dropSchedulePayload(payloadJson);
+        this.#payloadSettled(payloadJson, committed);
       }
     }
 
-    /** Everything `configureSchedule` checks before it stores anything. */
-    #validateScheduleArgs(args: ConfigureScheduleArgs): void {
+    /**
+     * Everything `configureSchedule` checks before it stores anything. A
+     * dynamic schedule is held to the instance's interval floor whatever
+     * called it, unless `keepsRecurrence` says the call leaves a recurrence
+     * already accepted as it was.
+     */
+    #validateScheduleArgs(args: ConfigureScheduleArgs, opts: { keepsRecurrence?: boolean } = {}): void {
       // Whether or not the schedule is to be active: a paused schedule with a
       // recurrence that cannot run would fail every later resume.
-      validateRecurrence(args, { what: `schedule "${args.key}"`, exactlyOne: args.id !== undefined });
+      validateRecurrence(args, {
+        what: `schedule "${args.key}"`,
+        exactlyOne: args.id !== undefined,
+        minIntervalMs: args.id !== undefined && !opts.keepsRecurrence ? scheduleSettings?.minIntervalMs : undefined,
+      });
       if (args.id !== undefined) {
         validateRunLabels(args.tags, args.concurrencyKey);
         validateScheduleIds({ id: args.id, externalId: args.externalId }, `schedule "${args.key}"`);
@@ -9795,25 +9863,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         : heldRaw !== undefined
           ? Number(heldRaw)
           : this.#nextTick(spec, now);
-      this.ctx.storage.transactionSync(() => {
-        if (spec.id !== undefined) {
-          spec.version = this.#nextScheduleVersion(now);
-          this.#oweDirectoryState(spec, prev);
-        }
-        metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
-        if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
-        else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
-      });
-      onCommit();
-      if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
-      // The alarm goes with the state it serves, before anything is awaited:
-      // a reset while the hub call is out leaves a schedule that still fires
-      // and still sends what it owes its directories.
-      await this.#armScheduleAlarm();
-      if (next === undefined) await this.#dropHubLease();
-      else await this.#keepHubLease(spec.taskId, next, { force: prev?.active !== true });
-      await this.#settleScheduleDirectory();
+      await this.#commitSchedule(
+        () => {
+          if (spec.id !== undefined) {
+            spec.version = this.#nextScheduleVersion(now);
+            this.#oweDirectoryState(spec, prev);
+          }
+          metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
+          if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+          else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+          this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
+          // A tick that was failing is one this change replaced, unless it kept it.
+          if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+          // The payload's copy is the schedule's now, and the one it
+          // replaced is owed a delete.
+          this.#unowePayloadDrop(payloadJson);
+          if (prev?.payloadJson !== payloadJson) {
+            this.#owePayloadDrop(prev?.payloadJson);
+            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_payload_missing'`);
+          }
+          // A next tick this change did not keep needs a lease of its own,
+          // whatever the held one says: a shorter recurrence would otherwise
+          // keep a lease taken for a tick a day out.
+          return next === undefined ? "drop" : { taskId: spec.taskId, next, force: heldRaw === undefined };
+        },
+        { committed: onCommit }
+      );
       return this.#scheduleStateRead();
     }
 
@@ -9835,31 +9910,87 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (bytes <= spill.threshold) return payloadJson;
       const key = scheduleSpillKey(this.#who().env, this.#who().key);
-      await spillBucket(this.env, spill.binding).put(key, payloadJson);
-      return spillRefString({ key, bytes });
+      const stored = spillRefString({ key, bytes });
+      // Owed a delete from before it is written until the change that
+      // stores it commits, so a reset in between, or a change that fails,
+      // leaves no copy behind for good: the alarm deletes it. While this
+      // call is out, the alarm leaves it alone.
+      this.#spillInFlight.add(key);
+      this.#owePayloadDrop(stored);
+      try {
+        await this.#armScheduleAlarm();
+        await spillBucket(this.env, spill.binding).put(key, payloadJson);
+      } catch (err) {
+        this.#spillInFlight.delete(key);
+        throw err;
+      }
+      return stored;
+    }
+
+    /** A change that stored `payloadJson` (see above) has committed it, or given up. */
+    #payloadSettled(payloadJson: string | undefined, committed: boolean): void {
+      const ref = payloadJson === undefined ? undefined : spillRef(payloadJson);
+      if (ref === undefined) return;
+      this.#spillInFlight.delete(ref.key);
+      // One that did not commit is still owed its delete, and the alarm
+      // armed when it was written sends it.
+      if (!committed) this.#spilled.delete(ref.key);
     }
 
     /**
-     * Delete a schedule payload's R2 copy once nothing refers to it. A tick
-     * that read the old reference before the change and finds the object gone
-     * sees the change and stands down, so this need not wait for it.
+     * Owe a delete of a payload's R2 copy, now that nothing refers to it. The
+     * delete is sent with the directory writes, and retried on the alarm with
+     * them until it lands. A tick that read the old reference before the change
+     * and finds the copy gone sees the change and stands down.
      */
-    #dropSchedulePayload(stored: string | undefined): void {
+    #owePayloadDrop(stored: string | undefined): void {
       const ref = stored === undefined ? undefined : spillRef(stored);
       if (ref === undefined || !spill) return;
       this.#spilled.delete(ref.key);
-      this.ctx.waitUntil(
-        spillBucket(this.env, spill.binding)
-          .delete(ref.key)
-          .catch((err) => console.error(`[runmill] deleting schedule payload ${ref.key} failed`, err))
-      );
+      const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
+      owed.ops[`spill:${ref.key}`] = { op: "drop", v: 0 };
+      const at = Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS;
+      this.#saveDirOwed({ ...owed, at: owed.at === undefined ? at : Math.min(owed.at, at) });
     }
 
-    /** The schedule's state with its payload read back from R2 if it is there. */
+    /** The copy `stored` refers to is in use: it is owed no delete. */
+    #unowePayloadDrop(stored: string | undefined): void {
+      const ref = stored === undefined ? undefined : spillRef(stored);
+      const owed = ref === undefined ? undefined : this.#loadDirOwed();
+      if (owed === undefined || !(`spill:${ref!.key}` in owed.ops)) return;
+      delete owed.ops[`spill:${ref!.key}`];
+      this.#saveDirOwed(owed);
+    }
+
+    /**
+     * A schedule payload as it is to be enqueued, read back from R2 when it
+     * is kept there, or undefined when that copy is gone. Anything else that
+     * goes wrong reading it throws.
+     */
+    async #schedulePayload(stored: string): Promise<string | undefined> {
+      const ref = spillRef(stored);
+      if (ref === undefined) return stored;
+      const cached = this.#spilled.get(ref.key);
+      if (cached !== undefined) return cached;
+      if (!spill) return this.#resolve(stored);
+      const object = await spillBucket(this.env, spill.binding).get(ref.key);
+      if (!object) return undefined;
+      const value = await object.text();
+      this.#spilled.set(ref.key, value);
+      return value;
+    }
+
+    /**
+     * The schedule's state with its payload read back from R2 if it is kept
+     * there, or marked missing when that copy is gone.
+     */
     async #scheduleStateRead(): Promise<ScheduleState> {
       const state = this.#scheduleStateNow();
       if (state.payloadJson === undefined || spillRef(state.payloadJson) === undefined) return state;
-      return { ...state, payloadJson: await this.#resolve(state.payloadJson) };
+      const payloadJson = await this.#schedulePayload(state.payloadJson);
+      return payloadJson === undefined
+        ? { ...state, payloadJson: undefined, payloadMissing: true }
+        : { ...state, payloadJson };
     }
 
     /**
@@ -9888,11 +10019,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // state still owes is settled here: the alarm, the hub's lease and the
         // directories. A reset after that change committed and before it
         // finished leaves them owed, and the caller's retry lands here.
-        await this.#armScheduleAlarm();
         const nextRaw = metaGet(this.#sql, "next_tick");
-        if (!prev.active) await this.#dropHubLease();
-        else if (nextRaw !== undefined) await this.#keepHubLease(prev.taskId, Number(nextRaw));
-        await this.#settleScheduleDirectory();
+        await this.#settleSchedule(
+          !prev.active
+            ? "drop"
+            : nextRaw !== undefined
+              ? { taskId: prev.taskId, next: Number(nextRaw) }
+              : undefined
+        );
         return this.#scheduleStateRead();
       }
       const now = this.#now();
@@ -9903,17 +10037,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         updatedAt: now,
       };
       const next = spec.active ? this.#nextTick(spec, now) : undefined;
-      this.ctx.storage.transactionSync(() => {
+      await this.#commitSchedule(() => {
         spec.version = this.#nextScheduleVersion(now);
         this.#oweDirectoryState(spec, prev);
         metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+        return next === undefined ? "drop" : { taskId: spec.taskId, next, force: true };
       });
-      await this.#armScheduleAlarm();
-      if (next === undefined) await this.#dropHubLease();
-      else await this.#keepHubLease(spec.taskId, next, { force: true });
-      await this.#settleScheduleDirectory();
       return this.#scheduleStateRead();
     }
 
@@ -9933,7 +10065,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #scheduleStateNow(): ScheduleState {
       const spec = this.#loadScheduleSpec();
-      const pending = this.#loadDirOwed() !== undefined;
+      const pending = Object.keys(this.#loadDirOwed()?.ops ?? {}).some((target) => !target.startsWith("spill:"));
       if (!spec) return pending ? { active: false, directoryPending: true } : { active: false };
       const nextRaw = metaGet(this.#sql, "next_tick");
       const lastRaw = metaGet(this.#sql, "last_tick");
@@ -9972,21 +10104,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const existed = spec !== undefined;
       const now = this.#now();
-      this.ctx.storage.transactionSync(() => {
-        const version = this.#nextScheduleVersion(now);
-        if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
-        this.#sql.exec(
-          `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
-        );
-        // What is left is the version a later create must stay above, for as
-        // long as a directory may hold this removal's tombstone. After that
-        // any version will do, and the object clears its storage.
-        metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
-      });
-      this.#dropSchedulePayload(spec?.payloadJson);
-      await this.#armScheduleAlarm();
-      await this.#dropHubLease();
-      await this.#settleScheduleDirectory();
+      await this.#commitSchedule(
+        () => {
+          const version = this.#nextScheduleVersion(now);
+          if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
+          this.#owePayloadDrop(spec?.payloadJson);
+          this.#sql.exec(
+            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail', 'sched_payload_missing')`
+          );
+          // What is left is the version a later create must stay above, for as
+          // long as a directory may hold this removal's tombstone. After that
+          // any version will do, and the object clears its storage.
+          metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
+          return "drop";
+        },
+      );
       return existed;
     }
 
@@ -10004,13 +10136,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const owners = new Set<string>();
       if (spec?.externalId !== undefined) owners.add(spec.externalId);
+      const copies = new Set<string>();
+      const current = spec?.payloadJson === undefined ? undefined : spillRef(spec.payloadJson);
+      if (current !== undefined) copies.add(current.key);
       for (const target of Object.keys(this.#loadDirOwed()?.ops ?? {})) {
         if (target.startsWith("owner:")) owners.add(target.slice("owner:".length));
+        if (target.startsWith("spill:")) copies.add(target.slice("spill:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail', 'sched_payload_missing')`
       );
-      this.#dropSchedulePayload(spec?.payloadJson);
+      // Nothing is left to retry these, so they are sent once, as the
+      // destroyer's own sweep of the environment's copies would be.
+      if (spill && copies.size > 0) {
+        for (const key of copies) this.#spilled.delete(key);
+        this.ctx.waitUntil(
+          spillBucket(this.env, spill.binding)
+            .delete([...copies])
+            .catch((err) => console.error(`[runmill] deleting schedule payloads failed`, err))
+        );
+      }
       await this.ctx.storage.deleteAlarm();
       return { owners: [...owners] };
     }
@@ -10034,10 +10179,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "kickSchedule");
       const fromHub = args.fromHub === true;
-      const late = await this.#scheduleWake({ viaHub: fromHub });
+      const { late, error } = await this.#scheduleWake({ viaHub: fromHub });
       // The wake may have found a long-deleted schedule and cleared it.
       if (this.#neverStored()) return { active: false };
-      if (!fromHub) return this.#scheduleStateRead();
+      if (!fromHub) {
+        // A kick by hand says why the tick failed; its retry is armed.
+        if (error !== undefined) throw error;
+        return this.#scheduleStateRead();
+      }
       // The hub has no use for the payload, so it is not sent.
       const { payloadJson: _payload, ...state } = this.#scheduleStateNow();
       if (!state.active || state.nextTick === undefined) {
@@ -10054,13 +10203,84 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * schedule predates them, send whatever it still owes them, fire the tick
      * if one is due, and set the alarm for whichever comes next.
      */
-    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
-      this.#adoptLegacyDynamic();
-      await this.#driveScheduleDirectory();
-      if (await this.#clearIfLongGone()) return undefined;
-      const late = await this.#scheduleTick(tickOpts);
+    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleWake> {
+      let late: ScheduleKick["late"];
+      try {
+        this.#adoptLegacyDynamic();
+        await this.#driveScheduleDirectory();
+        if (await this.#clearIfLongGone()) return {};
+        late = await this.#scheduleTick(tickOpts);
+        this.#tickRecovered();
+      } catch (err) {
+        // Never out of the alarm: the platform retries a throwing alarm a
+        // handful of times and then drops it until something sets another,
+        // which for a schedule is nothing. The schedule keeps its own retry
+        // instead, and the tick's idempotency key makes a retry of a tick
+        // whose enqueue landed a no-op.
+        await this.#tickFailed(err, tickOpts);
+        await this.#armScheduleAlarm();
+        return { error: err };
+      }
       await this.#armScheduleAlarm();
-      return late;
+      return { late };
+    }
+
+    /**
+     * Record a tick that threw and set when it is tried again, on the run
+     * retry ladder (at most five minutes apart). Ticks that come due while it
+     * retries are treated as any late wake treats them: the retry that lands
+     * fires one run, for the latest due tick, and reports the rest missed. A
+     * schedule failing for longer than the hub's grace is reported once, as
+     * missed ticks with how overdue the first is, and not again until a tick
+     * has gone through.
+     */
+    async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
+      const key = this.#who().key;
+      const prev = this.#loadTickFail();
+      const now = this.#now();
+      const fail: ScheduleTickFail = {
+        a: (prev?.a ?? 0) + 1,
+        since: prev?.since ?? now,
+        at: Date.now() + runRetryBackoff((prev?.a ?? 0) + 1),
+        ...(prev?.alerted ? { alerted: true } : {}),
+      };
+      console.error(
+        `[runmill] schedule ${key}: tick failed (attempt ${fail.a}); retrying in ${fail.at - Date.now()} ms`,
+        err
+      );
+      const spec = this.#loadScheduleSpec();
+      const nextRaw = metaGet(this.#sql, "next_tick");
+      const alert =
+        !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
+        now - fail.since >= SCHEDULE_GRACE_MS;
+      if (alert) fail.alerted = true;
+      metaSet(this.#sql, "sched_tick_fail", JSON.stringify(fail));
+      if (!alert) return;
+      const first = Number(nextRaw);
+      let due: DueTicks | undefined;
+      try {
+        due = dueScheduleTicks(spec, first, now, (from) => this.#nextTickOrEnd(spec, from));
+      } catch {
+        // Reported on what is stored.
+      }
+      await this.#alertScheduleMissed(spec, {
+        missedTicks: due?.count ?? 1,
+        lastMissedAt: due?.last ?? first,
+        overdueMs: now - first,
+      });
+    }
+
+    /** A tick went through: forget the failures before it. */
+    #tickRecovered(): void {
+      const fail = this.#loadTickFail();
+      if (fail === undefined) return;
+      console.warn(`[runmill] schedule ${this.#who().key}: tick went through after ${fail.a} failed attempt(s)`);
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+    }
+
+    #loadTickFail(): ScheduleTickFail | undefined {
+      const raw = metaGet(this.#sql, "sched_tick_fail");
+      return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleTickFail);
     }
 
     /**
@@ -10101,7 +10321,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let at: number | undefined;
       const spec = this.#loadScheduleSpec();
       const nextRaw = metaGet(this.#sql, "next_tick");
-      if (spec?.active && nextRaw !== undefined) at = Number(nextRaw) - this.#clockOffset;
+      if (spec?.active && nextRaw !== undefined) {
+        // A tick that failed is due already; its retry is what comes next.
+        at = this.#loadTickFail()?.at ?? Number(nextRaw) - this.#clockOffset;
+      }
       const owed = this.#loadDirOwed();
       if (owed !== undefined) {
         const retry = owed.at ?? Date.now();
@@ -10113,18 +10336,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'alarm_dropped'`);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, at));
     }
 
     /**
-     * Arm the alarm, send what the directories are owed, and arm again for
-     * whatever is left. The first arm is what makes the owed writes survive
-     * this object being reset while the sends are out.
+     * Commit a change to this schedule's state, then settle what it owes
+     * (`#settleSchedule`). Every change goes through here, so every change
+     * does those steps in the same order. `write` runs inside the transaction
+     * and says what the hub is to be told; `committed` runs once it has
+     * committed, before anything is awaited. A tick owes the directories
+     * nothing, and leaves a write they are owed to the wake's backoff.
      */
-    async #settleScheduleDirectory(): Promise<void> {
+    async #commitSchedule(
+      write: () => ScheduleHubPlan,
+      opts: { committed?: () => void; tick?: boolean } = {}
+    ): Promise<void> {
+      let plan: ScheduleHubPlan = undefined;
+      this.ctx.storage.transactionSync(() => {
+        plan = write();
+      });
+      opts.committed?.();
+      await this.#settleSchedule(plan, { directories: !opts.tick });
+    }
+
+    /**
+     * What every change of a schedule's state does once it has committed:
+     * arm the alarm for the state it serves, tell the hub (`"drop"` the
+     * lease, keep it for a next tick, or nothing), send what the directories
+     * are owed, and arm again for whatever is left. The first arm comes before
+     * anything is awaited, so a reset while the hub or a directory call is out
+     * leaves a schedule that still fires and still sends what it owes.
+     */
+    async #settleSchedule(plan: ScheduleHubPlan, opts: { directories?: boolean } = {}): Promise<void> {
       await this.#armScheduleAlarm();
-      if (this.#loadDirOwed() === undefined) return;
+      if (plan === "drop") await this.#dropHubLease();
+      else if (plan !== undefined) await this.#keepHubLease(plan.taskId, plan.next, { force: plan.force });
+      if (opts.directories === false || this.#loadDirOwed() === undefined) return;
       await this.#driveScheduleDirectory();
       await this.#armScheduleAlarm();
     }
@@ -10187,6 +10434,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const env = this.#who().env;
       let failed = false;
       for (const [target, op] of Object.entries(owed.ops)) {
+        // A copy still being written is left until its change settles.
+        if (target.startsWith("spill:") && this.#spillInFlight.has(target.slice("spill:".length))) {
+          failed = true;
+          continue;
+        }
         try {
           await this.#sendDirectoryWrite(env, target, op);
         } catch (err) {
@@ -10212,6 +10464,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** One owed directory write. Throws when it did not land. */
     async #sendDirectoryWrite(env: string, target: string, op: ScheduleDirOp): Promise<void> {
+      if (op.op === "drop") {
+        const key = target.slice("spill:".length);
+        const current = this.#loadScheduleSpec()?.payloadJson;
+        // In use after all (a change stored it again): nothing to delete.
+        if (current !== undefined && spillRef(current)?.key === key) return;
+        if (spill) await spillBucket(this.env, spill.binding).delete(key);
+        return;
+      }
       const role = target === "shard" ? "schedshard" : "schedowner";
       const owner = role === "schedowner" ? target.slice("owner:".length) : undefined;
       if (op.op === "del") {
@@ -10294,7 +10554,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `#keepHubLease`), so it keeps the promise while its alarm works.
      */
     #leaseUntil(next: number): number {
-      return Math.max(next, this.#now() + SCHEDULE_LEASE_MS);
+      return Math.max(next, this.#now() + SCHEDULE_LEASE_MS + this.#leaseJitter());
+    }
+
+    /**
+     * Up to a quarter of the lease added to it, the same for this schedule
+     * every time, from its key. Schedules created or renewed in the same
+     * minute (a deploy, a hub that answers again after an outage) would
+     * otherwise all end their leases in the same minute, and renew together
+     * every hour after.
+     */
+    #leaseJitter(): number {
+      const steps = SCHEDULE_LEASE_JITTER_MS / 1_000;
+      return shardIndexFor(`lease:${this.#who().key}`, steps) * 1_000;
     }
 
     /**
@@ -10313,10 +10585,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!opts.force && held !== undefined && next <= Number(held)) return;
       const who = this.#who();
       const until = this.#leaseUntil(next);
+      // Registrations and removals carry this schedule's version, so one that
+      // reaches the hub late cannot undo a newer one.
+      const version = this.#nextScheduleVersion(this.#now());
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick: next, until });
+          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick: next, until, version });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry update for "${who.key}" failed`, err);
@@ -10331,10 +10606,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #dropHubLease(): Promise<void> {
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
       const who = this.#who();
+      const version = this.#nextScheduleVersion(this.#now());
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.unregisterSchedule({ env: who.env, key: who.key });
+          return hub.unregisterSchedule({ env: who.env, key: who.key, version });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry removal for "${who.key}" failed`, err);
@@ -10348,6 +10624,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #nextTick(spec: ScheduleSpec, from: number): number {
       return nextScheduleTick(spec, from);
+    }
+
+    /**
+     * The next tick, or `Infinity` for a cron that has none. Validation
+     * refuses such a cron, so only one stored before it did gets here.
+     */
+    #nextTickOrEnd(spec: ScheduleSpec, from: number): number {
+      try {
+        return nextScheduleTick(spec, from);
+      } catch (err) {
+        if (err instanceof ScheduleEndedError) return Number.POSITIVE_INFINITY;
+        throw err;
+      }
     }
 
     /**
@@ -10365,19 +10654,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       if (!spec?.active) return undefined;
       const now = this.#now();
-      const stored = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
+      const nextOf = (from: number) => this.#nextTickOrEnd(spec, from);
+      const storedRaw = metaGet(this.#sql, "next_tick");
+      const stored = storedRaw !== undefined ? Number(storedRaw) : nextOf(now);
       // However far behind, one run fires, for the latest due tick, and the
       // rest expire: a schedule woken days late does not fire once per
       // thousand ticks until it catches up.
-      const due = dueScheduleTicks(spec, stored, now, (from) => this.#nextTick(spec, from));
+      const due = dueScheduleTicks(spec, stored, now, nextOf);
       const next = due?.next ?? stored;
-      if (due !== undefined && due.count > 1) {
-        console.warn(
-          `[runmill] schedule ${this.#who().key}: ${due.count - 1}${due.exact ? "" : " (about)"} stale tick(s) expired`
-        );
-        // Report expired ticks because no run will exist for them.
-        if (!tickOpts.viaHub) await this.#alertScheduleMissed(spec, due);
-      }
+      // The due ticks a run was enqueued for: none when the payload's copy
+      // is gone, which skips them.
+      let fired = due;
       if (due !== undefined) {
         const who = this.#who();
         const tick = due.last;
@@ -10417,26 +10704,43 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // a run's payload with it. A change that lands while it is read may
         // delete the copy this tick started from; the tick then stands down
         // and the alarm the change armed fires it with the new spec.
-        let payload: string;
+        let payload: string | undefined;
         try {
           payload =
             spec.payloadJson === undefined
               ? superjson.stringify({ scheduledAt: new Date(tick) })
-              : await this.#resolve(spec.payloadJson);
+              : await this.#schedulePayload(spec.payloadJson);
         } catch (err) {
           if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
           throw err;
         }
-        await queue.enqueue({
-          env: who.env,
-          queue: shardKey,
-          taskId: spec.taskId,
-          payload,
-          idempotencyKey,
-          tags: spec.tags,
-          concurrencyKey: spec.concurrencyKey,
-          scheduleTick,
-        });
+        if (payload === undefined) {
+          if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
+          fired = undefined;
+          await this.#payloadGone(spec, due, tickOpts);
+        } else {
+          await queue.enqueue({
+            env: who.env,
+            queue: shardKey,
+            taskId: spec.taskId,
+            payload,
+            idempotencyKey,
+            tags: spec.tags,
+            concurrencyKey: spec.concurrencyKey,
+            scheduleTick,
+          });
+        }
+      }
+      // Reported once the run for the latest is in, so a tick that fails and
+      // is retried reports its expired ticks once, when it goes through.
+      if (fired !== undefined && fired.count > 1) {
+        console.warn(
+          `[runmill] schedule ${this.#who().key}: ${fired.count - 1}${fired.exact ? "" : " (about)"} stale tick(s) expired`
+        );
+        // Report expired ticks because no run will exist for them.
+        if (!tickOpts.viaHub) {
+          await this.#alertScheduleMissed(spec, { missedTicks: fired.count - 1, lastMissedAt: fired.beforeLast! });
+        }
       }
       // A pause, delete or update can land while the tick awaits the queue
       // or the hub. The run it enqueued stands, but the tick times worked out
@@ -10447,24 +10751,73 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // no last tick.
       if (metaGet(this.#sql, "schedule_spec") !== specRaw) {
         const current = this.#loadScheduleSpec();
-        if (due !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
-          metaSet(this.#sql, "last_tick", String(due.last));
+        if (fired !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
+          metaSet(this.#sql, "last_tick", String(fired.last));
         }
         return undefined;
       }
-      this.ctx.storage.transactionSync(() => {
-        if (due !== undefined) metaSet(this.#sql, "last_tick", String(due.last));
-        metaSet(this.#sql, "next_tick", String(next));
-      });
-      if (!tickOpts.viaHub) {
-        await this.#keepHubLease(spec.taskId, next);
+      if (next === Number.POSITIVE_INFINITY) {
+        await this.#endSchedule(spec, fired?.last, tickOpts);
         return undefined;
       }
+      // The hub is awaiting a tick it kicked, so it is told nothing: it reads
+      // the lease from the kick's answer.
+      await this.#commitSchedule(() => {
+        if (fired !== undefined) metaSet(this.#sql, "last_tick", String(fired.last));
+        metaSet(this.#sql, "next_tick", String(next));
+        return tickOpts.viaHub ? undefined : { taskId: spec.taskId, next };
+      }, { tick: true });
+      if (!tickOpts.viaHub) return undefined;
       // The hub kicked this schedule because its lease ran out. Ticks a grace
       // period or more overdue are ones its lost alarm never fired; anything
       // less is a schedule that is alive and only failed to renew.
-      if (due === undefined || now - due.first < SCHEDULE_GRACE_MS) return undefined;
-      return { ticks: due.count, first: due.first, last: due.last };
+      if (fired === undefined || now - fired.first < SCHEDULE_GRACE_MS) return undefined;
+      return { ticks: fired.count, first: fired.first, last: fired.last };
+    }
+
+    /**
+     * The tick found its payload's copy in R2 gone. It fires nothing (a run
+     * without its payload is not the run the schedule was asked for), and
+     * the ticks are skipped rather than retried, since nothing short of a new
+     * payload brings the copy back. That is reported once per lost copy; a
+     * change that gives the schedule a payload ends it.
+     */
+    async #payloadGone(spec: ScheduleSpec, due: DueTicks, tickOpts: { viaHub?: boolean }): Promise<void> {
+      const key = spillRef(spec.payloadJson!)?.key ?? "";
+      console.error(
+        `[runmill] schedule ${this.#who().key}: its payload copy "${key}" is gone from R2, so ${due.count} ` +
+          `tick(s) fired nothing. Update the schedule with a payload to repair it.`
+      );
+      if (tickOpts.viaHub || metaGet(this.#sql, "sched_payload_missing") === key) return;
+      metaSet(this.#sql, "sched_payload_missing", key);
+      await this.#alertScheduleMissed(spec, { missedTicks: due.count, lastMissedAt: due.last });
+    }
+
+    /**
+     * Stop a schedule whose cron has no run left, after its last due tick
+     * fired: it is paused, with nothing armed and no lease, and a dynamic
+     * one's directories list it paused. Only a cron stored before the year
+     * field was refused can get here.
+     */
+    async #endSchedule(
+      spec: ScheduleSpec,
+      lastTick: number | undefined,
+      tickOpts: { viaHub?: boolean }
+    ): Promise<void> {
+      console.warn(`[runmill] schedule ${this.#who().key}: cron "${spec.cron}" has no run left; paused it`);
+      const now = this.#now();
+      const ended: ScheduleSpec = { ...spec, active: false, updatedAt: spec.id !== undefined ? now : spec.updatedAt };
+      await this.#commitSchedule(() => {
+        if (ended.id !== undefined) {
+          ended.version = this.#nextScheduleVersion(now);
+          this.#oweDirectoryState(ended, spec);
+        }
+        metaSet(this.#sql, "schedule_spec", JSON.stringify(ended));
+        if (lastTick !== undefined) metaSet(this.#sql, "last_tick", String(lastTick));
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('next_tick', 'sched_tick_fail')`);
+        // A kick from the hub learns it from the answer, and drops the row.
+        return tickOpts.viaHub ? undefined : "drop";
+      });
     }
 
     // Schedule directory methods (the `schedowner` and `schedshard` roles)
@@ -10475,13 +10828,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       role: "schedowner" | "schedshard";
       key: string;
       entry: ScheduleDirEntry;
-    }): Promise<{ applied: boolean }> {
+    }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirPut");
-      let applied = false;
-      this.ctx.storage.transactionSync(() => {
-        applied = scheduleDirPut(this.#sql, args.entry, Date.now());
-      });
-      return { applied };
+      return this.ctx.storage.transactionSync(() => scheduleDirPut(this.#sql, args.entry, Date.now()));
     }
 
     /** Remove one dynamic schedule's row, unless this directory holds a newer one. */
@@ -10492,17 +10841,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       taskId: string;
       id: string;
       version: number;
-    }): Promise<{ applied: boolean }> {
+    }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirRemove");
-      let applied = false;
-      this.ctx.storage.transactionSync(() => {
-        applied = scheduleDirRemove(
-          this.#sql,
-          { taskId: args.taskId, id: args.id, version: args.version },
-          Date.now()
-        );
-      });
-      return { applied };
+      return this.ctx.storage.transactionSync(() =>
+        scheduleDirRemove(this.#sql, { taskId: args.taskId, id: args.id, version: args.version }, Date.now())
+      );
     }
 
     /**
@@ -10546,15 +10889,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** Emit `schedule.missed` without allowing alert errors to block the tick. */
-    async #alertScheduleMissed(spec: ScheduleSpec, due: DueTicks): Promise<void> {
+    async #alertScheduleMissed(
+      spec: ScheduleSpec,
+      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number }
+    ): Promise<void> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return;
       const who = this.#who();
       const event: AlertEvent = {
         type: "schedule.missed",
         scheduleId: who.key,
         taskId: spec.taskId,
-        missedTicks: due.count - 1,
-        lastMissedAt: due.beforeLast!,
+        ...missed,
         at: this.#now(),
       };
       try {
@@ -10989,86 +11334,129 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (stored !== undefined && now < Number(stored)) return;
       const envName = this.#who().env;
       // The overdue rows, oldest deadline first, through the deadline index,
-      // a batch at a time: a sweep reads what it kicks and nothing else. A
-      // full batch leaves more behind, so the next sweep comes soon.
+      // a batch at a time: a sweep reads what it kicks and nothing else.
       const overdue = this.#sql
         .exec(
-          `SELECT key, task_id, next_tick FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
+          `SELECT key, task_id, next_tick, version FROM schedule_registry WHERE due_at <= ? ORDER BY due_at LIMIT ?`,
           now,
           SCHEDULE_SWEEP_BATCH
         )
-        .toArray();
-      metaSet(
-        this.#sql,
-        "sweep_at",
-        String(now + (overdue.length === SCHEDULE_SWEEP_BATCH ? SCHEDULE_SWEEP_SOON_MS : SCHEDULE_SWEEP_MS))
-      );
-      for (const raw of overdue) {
-        const row = raw as Record<string, unknown>;
-        const key = String(row.key);
-        const taskId = row.task_id === null ? undefined : String(row.task_id);
-        let kick: ScheduleKick | undefined;
-        try {
-          kick = await retryDOCall(() =>
-            (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule({ fromHub: true })
-          );
-        } catch (err) {
-          console.error(`[runmill] re-arming schedule "${key}" failed`, err);
-        }
-        if (kick !== undefined && kick.leaseUntil === undefined) {
-          // Paused, deleted, or never configured here: nothing to watch. A
-          // pause or delete whose own removal of this row did not land ends
-          // here, rather than being kicked and reported on every sweep.
-          this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, key);
-          continue;
-        }
-        if (kick !== undefined) {
+        .toArray()
+        .map((raw) => {
+          const row = raw as Record<string, unknown>;
+          return {
+            key: String(row.key),
+            taskId: row.task_id === null ? undefined : String(row.task_id),
+            nextTick: Number(row.next_tick),
+            version: row.version === null ? null : Number(row.version),
+          };
+        });
+      // Each row's deadline moves a sweep out before its kick is sent, so a
+      // kick that hangs, or a hub reset mid-sweep, leaves it behind the rows
+      // that have not been tried rather than first in line again. A kick
+      // that answers sets the real one.
+      this.ctx.storage.transactionSync(() => {
+        for (const row of overdue) {
           this.#sql.exec(
-            `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
-            kick.nextTick ?? kick.leaseUntil!,
-            kick.leaseUntil! + SCHEDULE_GRACE_MS,
+            `UPDATE schedule_registry SET due_at = ?, updated_at = ? WHERE key = ?`,
+            now + SCHEDULE_SWEEP_MS,
             now,
-            key
+            row.key
           );
-          // Alive, with nothing late: the schedule's renewal never reached
-          // this hub, and the kick renewed it. Nothing was missed.
-          if (kick.late === undefined) continue;
-          console.warn(
-            `[runmill] schedule "${key}" lost its alarm: ${kick.late.ticks} tick(s) late; re-armed it`
-          );
-          if (!alertRules.some((rule) => rule.on === "schedule.missed")) continue;
-          await this.#routeAlert(envName, {
-            type: "schedule.missed",
-            scheduleId: key,
-            taskId,
-            missedTicks: kick.late.ticks,
-            lastMissedAt: kick.late.last,
-            overdueMs: now - kick.late.first,
-            at: now,
-          });
-          continue;
         }
-        // The schedule could not be reached, so it is reported on what this
-        // hub knows, and asked again next sweep: a schedule that stays
-        // unreachable is reported at most once per sweep.
-        const lastKnown = Number(row.next_tick);
+        // A full batch leaves more behind: the next sweep is the next alarm,
+        // which starts with a subrequest budget of its own.
+        metaSet(
+          this.#sql,
+          "sweep_at",
+          String(overdue.length === SCHEDULE_SWEEP_BATCH ? now : now + SCHEDULE_SWEEP_MS)
+        );
+      });
+      // A few kicks at a time, each given up on after a while: at most a
+      // batch of kicks (each tried up to three times) per alarm, well inside
+      // an invocation's subrequest limit.
+      let i = 0;
+      const lane = async () => {
+        while (i < overdue.length) await this.#sweepOne(envName, overdue[i++]!, now);
+      };
+      await Promise.all(Array.from({ length: SCHEDULE_SWEEP_PARALLEL }, lane));
+    }
+
+    /** Kick one overdue schedule for the sweep and record what it answers. */
+    async #sweepOne(
+      envName: string,
+      row: { key: string; taskId?: string; nextTick: number; version: number | null },
+      now: number
+    ): Promise<void> {
+      const { key, taskId } = row;
+      let kick: ScheduleKick | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        kick = await Promise.race([
+          retryDOCall(() =>
+            (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule({ fromHub: true })
+          ),
+          new Promise<undefined>((resolve) => {
+            timer = setTimeout(() => {
+              console.error(`[runmill] re-arming schedule "${key}" timed out`);
+              resolve(undefined);
+            }, SCHEDULE_KICK_TIMEOUT_MS);
+          }),
+        ]);
+      } catch (err) {
+        console.error(`[runmill] re-arming schedule "${key}" failed`, err);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      if (kick !== undefined && kick.leaseUntil === undefined) {
+        // Paused, deleted, or never configured here: nothing to watch. A
+        // pause or delete whose own removal of this row did not land ends
+        // here, rather than being kicked and reported on every sweep. A
+        // registration that landed while the kick was out is newer than its
+        // answer, and stays.
+        this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ? AND version IS ?`, key, row.version);
+        return;
+      }
+      if (kick !== undefined) {
         this.#sql.exec(
-          `UPDATE schedule_registry SET due_at = ?, updated_at = ? WHERE key = ?`,
-          now + SCHEDULE_SWEEP_MS,
+          `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
+          kick.nextTick ?? kick.leaseUntil!,
+          kick.leaseUntil! + SCHEDULE_GRACE_MS,
           now,
           key
         );
-        if (!alertRules.some((rule) => rule.on === "schedule.missed")) continue;
+        // Alive, with nothing late: the schedule's renewal never reached
+        // this hub, and the kick renewed it. Nothing was missed.
+        if (kick.late === undefined) return;
+        console.warn(
+          `[runmill] schedule "${key}" lost its alarm: ${kick.late.ticks} tick(s) late; re-armed it`
+        );
+        if (!alertRules.some((rule) => rule.on === "schedule.missed")) return;
         await this.#routeAlert(envName, {
           type: "schedule.missed",
           scheduleId: key,
           taskId,
-          missedTicks: 1,
-          lastMissedAt: lastKnown,
-          overdueMs: now - lastKnown,
+          missedTicks: kick.late.ticks,
+          lastMissedAt: kick.late.last,
+          overdueMs: now - kick.late.first,
           at: now,
         });
+        return;
       }
+      // The schedule could not be reached, or did not answer in time, so it
+      // is reported on what this hub knows. Its deadline already moved a
+      // sweep out, so it is asked again then: a schedule that stays
+      // unreachable is reported at most once per sweep.
+      if (!alertRules.some((rule) => rule.on === "schedule.missed")) return;
+      await this.#routeAlert(envName, {
+        type: "schedule.missed",
+        scheduleId: key,
+        taskId,
+        missedTicks: 1,
+        lastMissedAt: row.nextTick,
+        overdueMs: now - row.nextTick,
+        at: now,
+      });
     }
 
     /**
@@ -11085,21 +11473,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       taskId: string;
       nextTick: number;
       until: number;
+      /** The schedule's version when it sent this; see `unregisterSchedule`. */
+      version?: number;
     }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
+      // An older registration than the row holds is a retry or a straggler.
       this.#sql.exec(
-        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO schedule_registry (key, task_id, next_tick, due_at, updated_at, version) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(key) DO UPDATE SET
            task_id = excluded.task_id,
            next_tick = excluded.next_tick,
            due_at = excluded.due_at,
-           updated_at = excluded.updated_at`,
+           updated_at = excluded.updated_at,
+           version = excluded.version
+         WHERE COALESCE(excluded.version, 0) >= COALESCE(schedule_registry.version, 0)`,
         args.key,
         args.taskId,
         args.nextTick,
         args.until + SCHEDULE_GRACE_MS,
-        this.#now()
+        this.#now(),
+        args.version ?? null
       );
       await this.#armAlertAlarm();
     }
@@ -11130,11 +11524,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return keys.length > limit ? { keys: page, next: page[page.length - 1] } : { keys: page };
     }
 
-    /** Stop watching a schedule that was deleted or deactivated. */
-    async unregisterSchedule(args: { env: string; key: string }): Promise<void> {
+    /**
+     * Stop watching a schedule that was deleted or deactivated, unless the
+     * row is a registration newer than this removal: a removal held up on
+     * its way here, behind a create that registered the schedule again, must
+     * not take the new registration with it. A removal without a version, from
+     * an engine before versions, removes whatever is there.
+     */
+    async unregisterSchedule(args: { env: string; key: string; version?: number }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, args.key);
+      this.#sql.exec(
+        `DELETE FROM schedule_registry WHERE key = ? AND COALESCE(version, 0) <= ?`,
+        args.key,
+        args.version ?? Number.MAX_SAFE_INTEGER
+      );
     }
 
     /**
