@@ -30,6 +30,7 @@ import {
   type StepOptions,
   type TaskContext,
   type TokenOptions,
+  type TriggeredChild,
 } from "./types";
 
 export const DEFAULT_RETRY: ResolvedRetry = {
@@ -85,6 +86,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   let done = false; // the pass returned (any outcome)
   let driftWarned = false;
   let executing: string | null = null;
+  /** Memo key of the step whose body is running, for a `trigger` made inside it. */
+  let executingKey: string | null = null;
+  /** Triggers the running step attempt has made so far, per task id. */
+  const stepTriggers = new Map<string, number>();
   /**
    * True once the body did something no earlier pass recorded: started a step
    * for the first time, or parked on (or passed) a sleep or token wait it had
@@ -279,6 +284,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       );
     }
     executing = entry.id;
+    executingKey = entry.key;
+    stepTriggers.clear();
     entry.attempts += 1;
     const execution = entry.attempts;
     const startedAt = now();
@@ -344,6 +351,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       return suspend({ type: "suspended", reason: "retry", key: entry.key, resumeAt, runAttempts });
     } finally {
       executing = null;
+      executingKey = null;
     }
   }
 
@@ -814,6 +822,75 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return memoized as BatchTriggerResult;
   }
 
+  /**
+   * Record a child started with `trigger`, so a replay that reaches the call
+   * returns the run the first pass started instead of starting another.
+   *
+   * The entry is a completed `$trigger:<taskId>` step holding the run id. It
+   * is written after `start` returns, so a pass that loses the reply, or a
+   * run reset before the write, reaches the call again with nothing recorded.
+   * The child key is the entry's memo key either way, so that pass derives
+   * the same run id and the queue answers it with the run that exists.
+   *
+   * A trigger takes no position in the pass. Engines before this one did not
+   * record triggers at all, so a run started on one has no entry where this
+   * code now writes one, and a position taken here would move every step
+   * after it and read as reordering. For the same reason it is not new work
+   * (`progressed`), and the entry is stored as unordered, so its own place is
+   * never judged either. It does not count as outstanding: nothing about the
+   * other operations' positions depends on when its reply comes back.
+   *
+   * Inside a step body there is no entry to write, since the step's result is
+   * the memo. The key is then the step's own key plus the call's place among
+   * that task's triggers in this attempt of the step, which every attempt
+   * reaches the same way, so a retried step asks for the same children.
+   *
+   * A call made after the pass ended (a branch the body left running, or
+   * code that runs after the body returned) still starts its child, the way
+   * an unawaited trigger always has, but records nothing: the pass that owns
+   * the memo is over. A later pass that reaches it derives the same id.
+   */
+  function recordTrigger(
+    taskId: string,
+    start: (childKey: string) => Promise<TriggeredChild>
+  ): Promise<TriggeredChild> {
+    const stepId = `$trigger:${taskId}`;
+    if (executingKey !== null) {
+      const n = stepTriggers.get(taskId) ?? 0;
+      stepTriggers.set(taskId, n + 1);
+      return start(`${executingKey}/${hashStepId(stepId)}#${n}`);
+    }
+    const key = peekKey(stepId);
+    counters.set(stepId, (counters.get(stepId) ?? 0) + 1);
+    const existing = entries.get(key);
+    if (existing) {
+      encountered.add(key);
+      if (existing.status === "completed" && existing.result !== undefined) {
+        return Promise.resolve(superjson.parse(existing.result) as TriggeredChild);
+      }
+    }
+    if (closed || done) return start(key);
+    encountered.add(key);
+    const createdAt = now();
+    const position = seq;
+    return start(key).then((child) => {
+      if (!closed && !done) {
+        persist({
+          key,
+          id: stepId,
+          kind: "step",
+          seq: UNORDERED_SEQ + position,
+          status: "completed",
+          attempts: 1,
+          result: superjson.stringify({ runId: child.runId, deduplicated: child.deduplicated }),
+          createdAt,
+          bodyAttempt: runAttempts,
+        });
+      }
+      return child;
+    });
+  }
+
   async function* iterateSource(name: string, source: unknown): AsyncGenerator<unknown> {
     const s = source as
       | (AsyncIterable<unknown> & Iterable<unknown> & { getReader?: () => ReadableStreamDefaultReader })
@@ -937,6 +1014,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],
     batchTriggerAndWait: batchTriggerAndWait as TaskContext["batchTriggerAndWait"],
     batchTrigger: batchTrigger as TaskContext["batchTrigger"],
+    recordTrigger,
   };
 
   const bodyP: Promise<ReplayOutcome> = (async () => {

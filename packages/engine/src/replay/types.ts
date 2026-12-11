@@ -145,6 +145,13 @@ export type ChildResult =
   | { ok: true; output: unknown }
   | { ok: false; error: { name: string; message: string } };
 
+/** The run a `trigger` inside a task body started, as its memo entry records it. */
+export interface TriggeredChild {
+  runId: RunId;
+  /** True when the run already existed under the trigger's own idempotency key. */
+  deduplicated: boolean;
+}
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 export interface LoggerApi {
@@ -280,6 +287,21 @@ export interface TaskContext<Env = unknown> {
   batchTrigger(
     items: Array<{ taskId: string; payload: unknown; options?: BatchMemberOptions }>
   ): Promise<BatchTriggerResult>;
+  /**
+   * Record a child started without waiting, so replay hands back the same
+   * run. `start` creates the child and is told the key its run id derives
+   * from (see `deriveTriggeredRunId`). It runs on the pass that first reaches
+   * the call and is skipped on every pass after the result is recorded.
+   * Inside a `step.do` body nothing is recorded, because the step's own
+   * result is, and the key comes from the step, so a retried step asks for
+   * the same child. A throw from `start` records nothing and reaches the
+   * caller as it is. The SDK's `task.trigger` calls this; a task body has no
+   * reason to.
+   */
+  recordTrigger?(
+    taskId: string,
+    start: (childKey: string) => Promise<TriggeredChild>
+  ): Promise<TriggeredChild>;
 }
 
 /**

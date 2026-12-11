@@ -453,6 +453,114 @@ const captureChannel = (name: string): AlertChannel => ({
   },
 });
 
+/** Executions of `trig-leaf` per tag, so a test can tell one child from two. */
+export const trigCounts: Record<string, number> = {};
+/** What `trigger` returned to each pass of a triggering parent, per tag. */
+export const trigSeen: Record<string, string[]> = {};
+/**
+ * Faults on the enqueue behind a trigger, for parents that pass `lossy`. The
+ * engine's chaos injector wraps only the stubs the engine itself makes, and a
+ * trigger's enqueue goes through the SDK's own stub, so the fault sits on the
+ * namespace the task passes as `env`. `drop` lets the enqueue land and then
+ * throws in place of its reply; `holdMs` lets it land and holds the reply,
+ * the window a reset has to fall in, with `held` set while it waits.
+ */
+export const trigControl = { drop: 0, holdMs: 0, held: false };
+
+export const trigLeaf = task({
+  id: "trig-leaf",
+  run: async (payload: { tag: string }) => {
+    trigCounts[payload.tag] = (trigCounts[payload.tag] ?? 0) + 1;
+    return payload.tag;
+  },
+});
+
+/** The run's bindings with the enqueue reply subject to `trigControl`. */
+function lossyEnv(env: unknown): Record<string, unknown> {
+  const vars = env as Record<string, unknown>;
+  const ns = vars.RUNMILL as DurableObjectNamespace;
+  const wrap = (stub: DurableObjectStub) =>
+    new Proxy(stub, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (prop !== "enqueue") return value;
+        return async (...args: unknown[]) => {
+          const reply = await (target as unknown as { enqueue(...a: unknown[]): Promise<unknown> }).enqueue(...args);
+          if (trigControl.drop > 0) {
+            trigControl.drop -= 1;
+            throw new Error("enqueue reply lost (test)");
+          }
+          if (trigControl.holdMs > 0) {
+            const ms = trigControl.holdMs;
+            trigControl.holdMs = 0;
+            trigControl.held = true;
+            await new Promise((r) => setTimeout(r, ms));
+          }
+          return reply;
+        };
+      },
+    });
+  const lossy = new Proxy(ns, {
+    get(target, prop) {
+      if (prop === "get") return (id: DurableObjectId) => wrap(target.get(id));
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return { ...vars, RUNMILL: lossy };
+}
+
+interface TrigOptions {
+  key?: string;
+  delay?: string;
+  tags?: string[];
+  concurrencyKey?: string;
+  queue?: string;
+}
+
+/**
+ * Trigger a counted child and then wait `waits` times, one pass per wait. A
+ * body attempt that lost its trigger's reply throws, and the retry is the
+ * next pass. Returns the handle the last pass saw.
+ */
+export const trigThenWait = task({
+  id: "trig-then-wait",
+  retry: { maxAttempts: 3, minDelay: "20ms" },
+  run: async (
+    payload: { tag: string; waits: number; lossy?: boolean; opts?: TrigOptions },
+    ctx
+  ) => {
+    const o = payload.opts ?? {};
+    const handle = await trigLeaf.trigger(
+      { tag: payload.tag },
+      {
+        env: payload.lossy ? lossyEnv(ctx.env) : ctx.env,
+        idempotencyKey: o.key,
+        delay: o.delay,
+        tags: o.tags,
+        concurrencyKey: o.concurrencyKey,
+        queue: o.queue,
+      }
+    );
+    (trigSeen[payload.tag] ??= []).push(handle.runId);
+    for (let i = 0; i < payload.waits; i++) await wait.for(30);
+    return { runId: handle.runId, deduplicated: handle.deduplicated, token: handle.publicAccessToken };
+  },
+});
+
+/** Trigger inside a step whose first attempt fails after the trigger. */
+export const trigInStep = task({
+  id: "trig-in-step",
+  run: async (payload: { tag: string }, ctx) => {
+    return ctx.step.do("send", { retry: { maxAttempts: 3, minDelay: "20ms" } }, async ({ attempt }) => {
+      const handle = await trigLeaf.trigger({ tag: payload.tag }, { env: ctx.env });
+      (trigSeen[payload.tag] ??= []).push(handle.runId);
+      if (attempt === 1) throw new Error("flaky after the trigger");
+      return handle.runId;
+    });
+  },
+});
+
 // An app that serves task code over HTTP, run in this isolate. Nothing below
 // registers `appEcho` or `appParent` in the Worker: the engine reaches them
 // through the app's route, and the route reaches the engine back through the
@@ -464,6 +572,10 @@ export const appControl: {
   approvalPasses: number;
   /** `ctx.schedule` of each app-echo pass, by run id. */
   schedules: Map<string, ScheduleInfo | undefined>;
+  /** Let the next trigger call from the app land, then throw in place of its reply. */
+  dropTriggerReply?: boolean;
+  /** Strip the child key from the app's trigger calls, as an engine before it would ignore it. */
+  oldEngine?: boolean;
 } = {
   passes: 0,
   approvalPasses: 0,
@@ -540,17 +652,43 @@ export const appParent = task({
   },
 });
 
+/**
+ * Trigger a Worker child from an app pass, then fail the body until its third
+ * attempt, so the trigger line runs on three passes.
+ */
+export const appTrigRetry = task({
+  id: "app-trig-retry",
+  retry: { maxAttempts: 3, minDelay: "20ms" },
+  run: async (payload: { tag: string }, ctx) => {
+    const fired = await sendDigest.trigger({ userId: payload.tag });
+    (trigSeen[payload.tag] ??= []).push(fired.runId);
+    if (ctx.run.attempt < 3) throw new Error(`attempt ${ctx.run.attempt} fails`);
+    return { runId: fired.runId, deduplicated: fired.deduplicated };
+  },
+});
+
 const ENGINE_URL = "https://app/admin/runmill";
 const APP_URL = "https://bots.local/api/runmill";
 
 /** The Worker's own handler, called in process, as the app's fetch. */
 const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
-  return worker.fetch(new Request(url, init), appControl.env, ctx);
+  const isTrigger = /\/api\/tasks\/[^/]+\/trigger$/.test(new URL(url).pathname);
+  if (isTrigger && appControl.oldEngine && typeof init?.body === "string") {
+    const body = JSON.parse(init.body) as Record<string, unknown>;
+    delete body.childKey;
+    init = { ...init, body: JSON.stringify(body) };
+  }
+  const res = await worker.fetch(new Request(url, init), appControl.env, ctx);
+  if (isTrigger && appControl.dropTriggerReply && res.ok) {
+    appControl.dropTriggerReply = false;
+    throw new Error("trigger reply lost (test)");
+  }
+  return res;
 };
 
 export const appHandler = createServeHandler({
-  tasks: { appEcho, appParent, appApproval, appFanout, appWide },
+  tasks: { appEcho, appParent, appApproval, appFanout, appWide, appTrigRetry },
   url: ENGINE_URL,
   apiKey: "rm_test_key",
   app: "bots",
@@ -600,6 +738,9 @@ export const Runmill = createRunmill({
     approvals,
     awaitToken,
     driftShape,
+    trigLeaf,
+    trigThenWait,
+    trigInStep,
   ],
   queues: {
     emails: { concurrency: 10 },

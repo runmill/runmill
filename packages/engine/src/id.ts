@@ -3,8 +3,9 @@
 // prefix makes an id self-describing wherever it appears (logs, URLs, support
 // requests), and the UUIDv7 suffix sorts ids of the same type by creation
 // time at millisecond granularity. The derived ids below
-// (a run's batches and `triggerAndWait` children) keep the shape and give up
-// that ordering; see `deriveBatchId`. Implemented here rather than via the
+// (a run's batches, its `triggerAndWait` children, and the children it starts
+// with `trigger`) keep the shape and give up that ordering; see
+// `deriveBatchId`. Implemented here rather than via the
 // typeid-js package because its transitive ESM imports do not resolve under
 // vitest-pool-workers, which runmill/test users depend on.
 
@@ -161,6 +162,25 @@ export async function deriveChildRunId(
   position: number
 ): Promise<RunId> {
   return `run_${await derivedSuffix(`runmill/child/v1\n${parentRunId}\n${memoKey}\n${position}`)}`;
+}
+
+/**
+ * Derive the run id of a child a task body starts with `trigger`, from the
+ * run that made the call and the call's child key.
+ *
+ * The key is what the executor hands the call: the memo key of its
+ * `$trigger:<taskId>` entry, or, for a call made inside a `step.do` body, the
+ * step's memo key and the call's place among that task's triggers in the
+ * step attempt. Every pass, and every attempt of a step, that reaches the same
+ * call derives the same id, so a call whose reply was lost, or whose run reset
+ * before the memo recorded it, asks the queue for the run that already exists
+ * instead of a second one.
+ *
+ * The prefix differs from `deriveChildRunId`'s so a trigger and a
+ * `triggerAndWait` never derive the same id, whatever keys they hold.
+ */
+export async function deriveTriggeredRunId(parentRunId: string, childKey: string): Promise<RunId> {
+  return `run_${await derivedSuffix(`runmill/trigger/v1\n${parentRunId}\n${childKey}`)}`;
 }
 
 /** 128 bits of SHA-256 over `input`, shaped as a TypeID suffix. */

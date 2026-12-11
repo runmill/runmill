@@ -57,6 +57,45 @@ The child's id comes from the parent's id and the call's place in the task
 body, so a parent interrupted after starting the child and before storing its
 id asks for the same child again and gets the one that already exists.
 
+## `trigger` inside a task
+
+A `trigger` from inside a task body is recorded the same way, even though the
+parent does not wait. The first pass that reaches the call starts the child.
+Every later pass, after a wait, a retry, or a deploy, gets the same `RunHandle`
+back and starts nothing.
+
+```ts
+export const placeOrder = task({
+  id: "place-order",
+  run: async (payload: { orderId: string }, { env, wait }) => {
+    const receipt = await sendReceipt.trigger({ orderId: payload.orderId }, { env });
+    await wait.for("1h");
+    // The pass after the wait gets the same receipt run back.
+    return { receiptRunId: receipt.runId };
+  },
+});
+```
+
+The child's id comes from the parent's id and the call's place in the body, so
+a call whose reply was lost, or a parent that restarted before it recorded the
+call, asks for the same child and gets the one that already exists. Inside a
+`step.do` callback the step's result is what gets recorded, and the child's id
+comes from the step and the call's place in that attempt, so a retried step
+gets the same child back.
+
+Every trigger option still applies. With an `idempotencyKey`, a run that
+already holds the key is the run the call returns, and the one that is
+recorded.
+
+A trigger nobody awaits is recorded only if the queue answers before the pass
+ends. If the run parks first, the next pass makes the call again and gets the
+same child back. A run that was already in flight when you upgraded has no
+record of its earlier triggers, so each one it replays starts once more and is
+recorded from then on.
+
+Outside a task, in a request handler or cron code, every `trigger` starts a
+new run.
+
 ## Batches
 
 A batch is the set of runs one call creates together. To fan out, bind payloads

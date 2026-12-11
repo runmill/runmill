@@ -180,6 +180,10 @@ When the payload type is `void`, omit the payload argument. For example, call
   `TaskDisabledError` unless `opts.force` is true. A schema rejection throws
   `PayloadValidationError` before enqueueing. Inside `withRunmill`, Runmill
   registers the enqueue with `waitUntil` even if the caller does not await it.
+  Inside a task body the call is recorded in the run's memo: a replay returns
+  the same `RunHandle` and starts nothing, and the child's id is derived from
+  the parent run and the call. Outside a task every call starts a run. See
+  [Child runs](/docs/concepts/child-runs#trigger-inside-a-task).
 - `triggerAndWait(payload)` starts this task as a child from inside another
   task and waits for it. It returns `{ ok: false, error }` for a failed child
   rather than throwing that child error. The parent releases its queue slot
@@ -958,9 +962,10 @@ type RunId = `run_${string}`;
 function isRunId(value: string): value is RunId;
 ```
 
-Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. A child started by
-`triggerAndWait` is the exception: its suffix has the same shape but is derived
-from the parent run and the call, so it does not sort by creation time. The
+Run ids are TypeIDs: `run_` followed by a base32 UUIDv7. A child started from
+inside a task body, by `triggerAndWait` or `trigger`, is the exception: its
+suffix has the same shape but is derived from the parent run and the call, so
+it does not sort by creation time. The
 `RunId` type keeps a waitpoint id or an arbitrary string from compiling where a
 run id belongs. A `run_`-prefixed string literal or an id returned by the SDK needs
 no cast. Narrow an untrusted string, such as a URL segment or a value from
@@ -1540,7 +1545,10 @@ type BatchId = `batch_${string}`;
 ```
 
 A TypeID: the prefix `batch_` and a base32-encoded UUIDv7, so ids sort by
-creation time. `isBatchId(value)` narrows an untrusted string.
+creation time. A batch started from inside a task body is the exception: its
+suffix has the same shape but is derived from the run and the call, so a
+retried call names the same batch, and it does not sort by creation time.
+`isBatchId(value)` narrows an untrusted string.
 
 ## Bulk actions API
 

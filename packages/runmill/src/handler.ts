@@ -109,6 +109,13 @@ interface AlertHubStub {
 const alertHub = (ns: DurableObjectNamespace, envName: string): AlertHubStub =>
   ns.get(ns.idFromName(alertDOName(envName))) as unknown as AlertHubStub;
 
+/**
+ * Longest child key the trigger route accepts. The executor's keys are a few
+ * dozen characters; this only stops a request from deriving ids out of
+ * arbitrary blobs.
+ */
+const MAX_CHILD_KEY_LENGTH = 256;
+
 const json = (body: unknown, status = 200): Response =>
   Response.json(body, { status });
 
@@ -433,6 +440,12 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         /** Parentage, sent by a task body running in an app. Admin only. */
         parentRunId?: string;
         rootRunId?: string;
+        /**
+         * The call's key inside `parentRunId`, which the child's run id is
+         * derived from, so an app pass that triggers again after a lost reply
+         * reaches the same run. Admin only, and only with `parentRunId`.
+         */
+        childKey?: string;
       };
       try {
         const text = await req.text();
@@ -442,6 +455,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       }
       const payload =
         body.payloadSuperjson !== undefined ? superjson.parse(body.payloadSuperjson) : body.payload;
+      const parentRunId = isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined;
+      const childKey =
+        parentRunId !== undefined &&
+        typeof body.childKey === "string" &&
+        body.childKey.length > 0 &&
+        body.childKey.length <= MAX_CHILD_KEY_LENGTH
+          ? body.childKey
+          : undefined;
       try {
         const run = await task.trigger(payload, {
           env: vars,
@@ -452,8 +473,9 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           queue: body.queue,
           publicTokenExpiresIn: body.publicTokenExpiresIn,
           force: body.force,
-          parentRunId: isAdmin && isRunId(body.parentRunId ?? "") ? body.parentRunId : undefined,
+          parentRunId,
           rootRunId: isAdmin && isRunId(body.rootRunId ?? "") ? body.rootRunId : undefined,
+          childKey,
         });
         // Exchange a trigger token for a run token with the same expiry so
         // the browser can subscribe to the run it started. Admin and open-mode
