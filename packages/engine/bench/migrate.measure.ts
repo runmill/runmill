@@ -146,4 +146,27 @@ describe("storage v26 migration cost", () => {
     out.push(line);
     console.log(out.join("\n"));
   });
+
+  it("an object's first wake: fresh, and upgraded from v25 with empty tables", async () => {
+    // Through the object's own transaction, as `#ensure` runs the ladder.
+    const wake = async (name: string, from: number | null) =>
+      runInDurableObject(stub(`${name}-${Date.now()}`), async (_i, state) => {
+        const sql = state.storage.sql;
+        if (from !== null) ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, from);
+        const before = sql.databaseSize;
+        const c = counted(sql, () =>
+          ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, undefined, (apply) =>
+            state.storage.transactionSync(apply)
+          )
+        );
+        return { ...c, bytes: sql.databaseSize - before };
+      });
+    const fresh = await wake("bench-first-fresh", null);
+    const upgraded = await wake("bench-first-v25", 25);
+    const line =
+      `fresh object to v${DO_MIGRATIONS.length}: read=${fresh.read} written=${fresh.written} ` +
+      `bytes=${fresh.bytes}; v25 -> v${DO_MIGRATIONS.length} with empty tables: ` +
+      `read=${upgraded.read} written=${upgraded.written} bytes=${upgraded.bytes}`;
+    console.log(line);
+  });
 });

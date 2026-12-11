@@ -116,6 +116,7 @@ export function mergePreflightPages(pages) {
   const known = pages.filter((p) => p.knownTasks !== undefined);
   if (known.length > 0) merged.knownTasks = [...new Set(known.flatMap((p) => p.knownTasks))].sort();
   if (last.next !== undefined) merged.next = last.next;
+  if (last.storageFormat !== undefined) merged.storageFormat = last.storageFormat;
   return merged;
 }
 
@@ -176,6 +177,11 @@ export function formatPreflight(report, opts = {}) {
   }
   lines.push("");
   lines.push(`checked ${plural(report.shards, "queue shard")} in ${report.env}`);
+  // A deploy whose engine writes a higher format migrates every object it
+  // wakes, and the Worker cannot then be rolled back past it.
+  if (report.storageFormat !== undefined) {
+    lines.push(`deployed engine storage format: v${report.storageFormat}`);
+  }
   if (report.next !== undefined) {
     lines.push(`more queue shards remain after ${report.next}; this is not the whole environment`);
   }

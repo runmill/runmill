@@ -56,7 +56,7 @@ as SuperJSON in `payloadSuperjson`.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `idempotencyKey` | `string` | none | Task and environment-scoped deduplication key. A match returns the original run with `deduplicated: true`. |
+| `idempotencyKey` | `string` | none | Deduplication key. A match returns the original run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). |
 | `delay` | `string` | none | Delay before dispatch, e.g. `"5m"`. |
 | `tags` | `string[]` | none | Labels used for subscriptions and filters. Maximum 10. |
 | `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
@@ -111,10 +111,26 @@ trace?.spans.filter((span) => span.kind === "step");
 ## client.runs.list
 
 ```ts
-runs.list(listOpts?: ClientRunsListOptions): Promise<IndexRow[]>
+runs.list(listOpts?: ClientRunsListOptions): Promise<{ runs: IndexRow[]; next?: string }>
 ```
 
-Returns `IndexRow` objects ordered by newest activity. Each row contains
+Returns one page of `IndexRow` objects ordered by newest activity, and `next`
+when the page is full: pass it back as `after` for the rows after it, until a
+page comes back without it. A run whose row moved while you paged can appear on
+two pages, so keep the first. A window wider than one listing of the index can
+read throws `RunmillClientError` with status `400` and a message that says how
+wide it may be (about 198 hours on the default layout).
+
+```ts
+let after: string | undefined;
+do {
+  const page = await client.runs.list({ task: "send-receipt", since: "7d", limit: 1000, after });
+  for (const row of page.runs) handle(row);
+  after = page.next;
+} while (after !== undefined);
+```
+
+Each row contains
 `runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `updatedAt`,
 `batchKey?` for a run a batch trigger started, `drifted?` for a run that
 recorded replay drift, `codeVersion?`, the code version id of its latest
@@ -132,7 +148,10 @@ pass, and `codeTag?`, that version's tag when the deploy set one.
 | `batch` | `BatchId` | none | List the runs one batch trigger started. A malformed id throws with status `400`. |
 | `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
 | `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match. |
-| `limit` | `number` | server default `100` | Max rows. |
+| `schedule` | `{ task: string; id: string }` | none | Runs one dynamic schedule produced. Sent as `scheduleTask` and `scheduleId`. |
+| `scheduleKey` | `string` | none | Runs one schedule produced, by a listed schedule's `key` (a code-defined schedule's id). Sent as `schedule`. A filter that cannot match throws with status `400`. |
+| `limit` | `number` | server default `100` | Max rows, at most 1,000; more throws with status `400`. |
+| `after` | `string` | none | The `next` of the previous page. |
 
 ## client.runs.cancel
 

@@ -88,7 +88,9 @@ export const MIGRATIONS: Migration[] = [
  * Migrate a Durable Object's storage to `target` on its first access per wake.
  * Reject storage written by a newer engine version without changing it.
  *
- * Each rung runs with its version bump inside one transaction. A migration is
+ * On stored data, each rung runs with its version bump inside one
+ * transaction. (A fresh object, with no version yet, runs the whole ladder in
+ * one transaction and writes its version once.) A migration is
  * not reentrant: `ALTER TABLE ... ADD COLUMN` fails on a column that already
  * exists. So if a rung's statements landed and the version bump then threw, the
  * next wake would replay that rung and die on a duplicate column, and it would
@@ -104,7 +106,8 @@ export function ensureFormat<DB>(
   target: number = ENGINE_FORMAT_VERSION,
   transaction: FormatTransaction = runDirectly
 ): number {
-  const current = meta.getFormatVersion() ?? 0;
+  const stored = meta.getFormatVersion();
+  const current = stored ?? 0;
   if (current > target) {
     throw new EngineFormatError(
       `[${FORMAT_REFUSAL_CODE}] storage format is v${current}, but this engine only ` +
@@ -112,7 +115,34 @@ export function ensureFormat<DB>(
         `redeploy the newer version.`
     );
   }
-  let version = current;
+  // A fresh object has nothing a rung could leave half done, so its whole
+  // ladder is one transaction with one version write, rather than a write
+  // per rung on every object ever created. A fault rolls all of it back and
+  // the next wake starts the fresh object over.
+  if (stored === null) {
+    transaction(() => {
+      const reached = climb(0, db, migrations, target, (up) => up());
+      meta.setFormatVersion(reached);
+    });
+    return target;
+  }
+  return climb(current, db, migrations, target, (up, to) =>
+    transaction(() => {
+      up();
+      meta.setFormatVersion(to);
+    })
+  );
+}
+
+/** Apply the rungs from `from` to `target` in order, each through `step`. */
+function climb<DB>(
+  from: number,
+  db: DB,
+  migrations: Migration<DB>[],
+  target: number,
+  step: (up: () => void, to: number) => void
+): number {
+  let version = from;
   for (const m of migrations) {
     if (m.to <= version) continue;
     if (m.to > target) break;
@@ -121,12 +151,8 @@ export function ensureFormat<DB>(
         `migration sequence is broken: at v${version}, next migration produces v${m.to}`
       );
     }
-    const to = m.to;
-    transaction(() => {
-      m.up(db);
-      meta.setFormatVersion(to);
-    });
-    version = to;
+    step(() => m.up(db), m.to);
+    version = m.to;
   }
   if (version !== target) {
     throw new EngineError(`migration sequence is incomplete: reached v${version}, need v${target}`);

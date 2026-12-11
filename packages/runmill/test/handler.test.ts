@@ -6,6 +6,7 @@ import { env, SELF } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
+  ENGINE_FORMAT_VERSION,
   isBatchId,
   newBatchId,
   newRunId,
@@ -181,6 +182,12 @@ describe("HTTP handler", () => {
       expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
     }
     expect((await api(`/api/runs?since=1h&after=nope`)).status).toBe(400);
+    // A window wider than one listing can read is the caller's to narrow.
+    const wide = await api(`/api/runs?since=14d`);
+    expect(wide.status).toBe(400);
+    const { error } = (await wide.json()) as { error: string };
+    expect(error).toContain("at most 264 hours");
+    expect(error).toContain("index.maxQueryTargets");
 
     const key = `page-${crypto.randomUUID().slice(0, 8)}`;
     const ids: string[] = [];
@@ -234,6 +241,31 @@ describe("HTTP handler", () => {
 
     const none = await listRuns(`/api/runs?ckey=${key}-nobody&since=1h`);
     expect(none).toHaveLength(0);
+  });
+
+  it("scopes an idempotency key sent to the trigger route to its task", async () => {
+    const key = `route:${crypto.randomUUID()}`;
+    const trigger = (task: string, payload: unknown) =>
+      api(`/api/tasks/${task}/trigger`, {
+        method: "POST",
+        body: JSON.stringify({ payload, idempotencyKey: key }),
+      }).then(async (res) => {
+        expect(res.status).toBe(200);
+        return (await res.json()) as { runId: string; deduplicated?: boolean };
+      });
+    const a = await trigger("bulk-noop", null);
+    const b = await trigger("batch-leaf", { row: 3 });
+    expect(b.runId).not.toBe(a.runId);
+    expect((await trigger("batch-leaf", { row: 4 })).runId).toBe(b.runId);
+    // The run reports the caller's key, not the form the queue stores it in.
+    const run = await pollRunDetail(b.runId, (r) => r.status === "completed");
+    expect(run.idempotencyKey).toBe(key);
+    // A key in the stored form's reserved prefix is the caller's mistake.
+    const reserved = await api(`/api/tasks/bulk-noop/trigger`, {
+      method: "POST",
+      body: JSON.stringify({ payload: null, idempotencyKey: "task:1:x:y" }),
+    });
+    expect(reserved.status).toBe(400);
   });
 
   it("filters the runs list to root runs with root=1", async () => {
@@ -464,6 +496,9 @@ describe("environment endpoint", () => {
       name: "sdktest",
       isProduction: false,
       listWindowMs: 132 * 2 * 3_600_000 - 3_600_000,
+      // The storage format the engine writes, so an upgrade that moves it
+      // (the one-way kind) can be told from one that does not.
+      storageFormat: ENGINE_FORMAT_VERSION,
     });
   });
 

@@ -40,7 +40,11 @@ import {
   type RunStatus,
 } from "@runmill/engine";
 import {
+  ENGINE_FORMAT_VERSION,
   HEADERS,
+  IndexWindowTooWideError,
+  MAX_QUERY_TARGETS,
+  MAX_QUERY_TARGETS_LIMIT,
   MAX_LIST_LIMIT,
   PREFLIGHT_PAGE_MAX,
   ReservedIdempotencyKeyError,
@@ -74,7 +78,7 @@ import { bulk, startBulk } from "./bulk";
 import { metrics } from "./metrics";
 import { preflight } from "./preflight";
 import { queues } from "./queues";
-import { runs } from "./runs";
+import { runs, scheduleFilterKey } from "./runs";
 import { waitpoints } from "./waitpoints";
 import { allRegisteredSchedules, ScheduleHandle } from "./schedule";
 import {
@@ -644,16 +648,33 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         }
         after = { updatedAt, runId };
       }
+      // `schedule` is a schedule's key; `scheduleTask` with `scheduleId`
+      // names a dynamic schedule. A filter that can match nothing is a 400.
+      const scheduleTask = url.searchParams.get("scheduleTask") ?? undefined;
+      const scheduleId = url.searchParams.get("scheduleId") ?? undefined;
+      if ((scheduleTask === undefined) !== (scheduleId === undefined)) {
+        return json({ error: "scheduleTask and scheduleId go together" }, 400);
+      }
+      const scheduleFilter = {
+        task: url.searchParams.get("task") ?? undefined,
+        scheduleKey: url.searchParams.get("schedule") ?? undefined,
+        schedule:
+          scheduleTask === undefined ? undefined : { task: scheduleTask, id: scheduleId! },
+      };
+      try {
+        scheduleFilterKey(scheduleFilter);
+      } catch (err) {
+        return json({ error: (err as Error).message }, 400);
+      }
       const rows = await runs.list({
         env: vars,
-        task: url.searchParams.get("task") ?? undefined,
+        ...scheduleFilter,
         status: (url.searchParams.get("status") as RunStatus | null) ?? undefined,
         since: sinceRead.value ?? "24h",
         until: untilRead.value,
         tag: url.searchParams.get("tag") ?? undefined,
         rootOnly,
         concurrencyKey: url.searchParams.get("ckey") ?? undefined,
-        scheduleKey: url.searchParams.get("schedule") ?? undefined,
         batchKey: batchParam,
         drifted,
         codeVersion: url.searchParams.get("codeVersion") ?? undefined,
@@ -1313,11 +1334,14 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (!isAdmin) return json({ error: "unauthorized" }, 401);
       // `listWindowMs` is the longest `since` a run listing with the default
       // end can read on this index layout, so the dashboard offers only
-      // windows that will be answered.
+      // windows that will be answered. `storageFormat` is the storage format
+      // this engine migrates objects to: an upgrade that raises it cannot be
+      // rolled back past, so a deploy can be checked for it.
       return json({
         name: envInfo.name,
         isProduction: envInfo.isProduction,
         listWindowMs: listWindowMs(sdkConfig().index),
+        storageFormat: ENGINE_FORMAT_VERSION,
       });
     }
 
@@ -1339,14 +1363,17 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > PREFLIGHT_PAGE_MAX)) {
         return json({ error: `limit must be a whole number from 1 to ${PREFLIGHT_PAGE_MAX}` }, 400);
       }
-      return json(
-        await preflight({
+      return json({
+        ...(await preflight({
           env: vars,
           tasks: tasks.length > 0 ? tasks : undefined,
           cursor: url.searchParams.get("cursor") ?? undefined,
           limit,
-        })
-      );
+        })),
+        // The deployed engine's storage format, which `runmill preflight`
+        // prints, so a deploy can be compared against it before it ships.
+        storageFormat: ENGINE_FORMAT_VERSION,
+      });
     }
 
     // GET /api/queues lists every known queue with its depth and limits.
@@ -1696,6 +1723,20 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
       return await route(req, env);
     } catch (err) {
       if (isFormatRefusal(err)) return json({ error: (err as Error).message }, 409);
+      // A runs listing or metrics read over a window wider than one read of
+      // the index may touch is the caller's to narrow, not a server fault.
+      if (err instanceof IndexWindowTooWideError) {
+        const ceiling = sdkConfig().index?.maxQueryTargets ?? MAX_QUERY_TARGETS;
+        return json(
+          {
+            error:
+              `${err.message} On the Workers Paid plan, index.maxQueryTargets ` +
+              `(createRunmill({ index: { maxQueryTargets } })) raises the limit from ${ceiling} up to ` +
+              `${MAX_QUERY_TARGETS_LIMIT}; keep it at or under half the account's subrequest limit.`,
+          },
+          400
+        );
+      }
       console.error("[runmill] request failed", err);
       return json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }

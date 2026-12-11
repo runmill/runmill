@@ -31,7 +31,8 @@ export const Runmill = createRunmill({
 
 ## Events
 
-Five event types exist:
+Six event types exist. The first five are about your runs, schedules and
+queues; the sixth, `engine.fault`, is about Runmill itself and is opt-in:
 
 - **`run.failed`.** Fires after Runmill exhausts retries and marks the run
   failed. A step that fails twice and succeeds on its third attempt does not
@@ -55,6 +56,12 @@ Five event types exist:
 - **`task.missing`.** Fires when runs of a task start parking as
   `pending-version` on a queue because nothing deployed serves the task. See
   [Missing tasks](#missing-tasks).
+- **`engine.fault`.** Fires when the engine finds its own state inconsistent
+  and corrects it. Today the only kind is `queue.lane-record`: a queue shard's
+  periodic check found a lane record that disagreed with the queue's items.
+  It is never expected; each one is an engine bug worth reporting. Without a
+  rule for `engine.fault` the correction is still made and logged with
+  `console.error`, and nothing is sent.
 
 ## Replay drift
 

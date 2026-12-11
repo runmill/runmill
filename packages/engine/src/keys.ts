@@ -19,12 +19,44 @@ export function childIdemKey(runId: string): string {
 export const SCHEDULE_KEY_PREFIX = "sched:";
 
 /**
+ * Prefix of the form a caller's idempotency key is stored under on a queue
+ * shard, `task:<length of task id>:<task id>:<key>`, which makes a caller's
+ * key unique per task. The length makes the form unambiguous whatever either
+ * part contains, so no two (task, key) pairs share a stored key.
+ */
+export const TASK_KEY_PREFIX = "task:";
+
+/** The stored form of a caller's idempotency key for `taskId`. */
+export function taskIdemKey(taskId: string, key: string): string {
+  return `${TASK_KEY_PREFIX}${taskId.length}:${taskId}:${key}`;
+}
+
+/**
+ * The caller's key a stored `task:` key was made from, or undefined for any
+ * other stored key.
+ */
+export function callerKeyOf(stored: string): string | undefined {
+  if (!stored.startsWith(TASK_KEY_PREFIX)) return undefined;
+  const colon = stored.indexOf(":", TASK_KEY_PREFIX.length);
+  if (colon === -1) return undefined;
+  const length = Number(stored.slice(TASK_KEY_PREFIX.length, colon));
+  if (!Number.isInteger(length) || length < 0) return undefined;
+  const keyAt = colon + 1 + length + 1;
+  if (stored[keyAt - 1] !== ":") return undefined;
+  return stored.slice(keyAt);
+}
+
+/**
  * Every prefix the engine writes deduplication keys under. A caller's own key
  * may not start with one: the engine's keys are predictable from ids a caller
  * can see, and a caller's key that took one first would make the engine's
  * own call deduplicate onto the caller's run.
  */
-export const ENGINE_KEY_PREFIXES: readonly string[] = [CHILD_KEY_PREFIX, SCHEDULE_KEY_PREFIX];
+export const ENGINE_KEY_PREFIXES: readonly string[] = [
+  CHILD_KEY_PREFIX,
+  SCHEDULE_KEY_PREFIX,
+  TASK_KEY_PREFIX,
+];
 
 /** The engine prefix `key` starts with, if any. */
 export function reservedKeyPrefix(key: string): string | undefined {

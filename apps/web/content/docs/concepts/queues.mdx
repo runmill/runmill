@@ -117,8 +117,11 @@ A concurrency key effectively creates a copy of the queue for each unique key
 value, each copy carrying the queue's full concurrency limit. It never raises
 or lowers the limit itself, it only chooses which lane the run competes in.
 
-Deduplication is unaffected: an `idempotencyKey` matches across the whole
-queue, whatever concurrency keys the triggers carried.
+On a queue with one shard, deduplication is unaffected: an `idempotencyKey`
+matches whatever concurrency keys the triggers carried. On a sharded queue a
+trigger routes by its concurrency key when it has one (see
+[Routing](#routing)), so an idempotency key deduplicates only among triggers
+that carry the same concurrency key, or none.
 
 ## Rate limits
 
@@ -192,9 +195,11 @@ Each trigger picks its shard by hashing the first value it has of
 
 - **A concurrency key always lands on the same shard.** A lane never spans
   shards, so lane fairness still holds inside the shard that owns the lane.
-- **An idempotency key always lands on the same shard.** Deduplication keeps
-  working because the shard that holds the key is the shard every trigger
-  carrying that key reaches.
+- **An idempotency key lands on the same shard when the concurrency key does.**
+  Among triggers with no concurrency key, or the same one, the shard that holds
+  the idempotency key is the shard every trigger carrying it reaches, so
+  deduplication works. The same idempotency key sent with two different
+  concurrency keys may reach two shards and start two runs.
 
 Runs with neither key route by run id, which spreads them evenly. Child runs
 from `triggerAndWait` and `batch.triggerAndWait` route by their own internal

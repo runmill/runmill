@@ -136,20 +136,20 @@ describe("code versions and replay drift", () => {
 
     // The index row lands after the run settles, so both filters poll.
     const drifted = await until(
-      () => client.runs.list({ drifted: true, task: "drift-shape", since: "1h" }),
+      async () => (await client.runs.list({ drifted: true, task: "drift-shape", since: "1h" })).runs,
       (rows) => rows.some((r) => r.runId === runId),
       "drifted filter"
     );
     expect(drifted.every((r) => r.drifted === true)).toBe(true);
     const byVersion = await until(
-      () => client.runs.list({ codeVersion: metadata.id, since: "1h" }),
+      async () => (await client.runs.list({ codeVersion: metadata.id, since: "1h" })).runs,
       (rows) => rows.some((r) => r.runId === runId),
       "version filter"
     );
     expect(byVersion.map((r) => r.runId)).toEqual([runId]);
     expect(byVersion[0]!.codeVersion).toBe(metadata.id);
     // The first version is not the latest, so it matches nothing.
-    expect(await client.runs.list({ codeVersion: first, since: "1h" })).toEqual([]);
+    expect((await client.runs.list({ codeVersion: first, since: "1h" })).runs).toEqual([]);
 
     // The raw query string, for anyone not using the typed client.
     const res = await SELF.fetch(

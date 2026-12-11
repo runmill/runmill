@@ -138,7 +138,7 @@ JSON returns `400`.
 |---|---|---|---|
 | `payload` | any JSON | No | The task payload |
 | `payloadSuperjson` | string | No | SuperJSON-encoded payload used by `runmill/client`. It preserves values such as `Date`, `Map`, and `BigInt` and takes precedence over `payload`. |
-| `idempotencyKey` | string | No | Deduplication key. A repeat trigger with a key that already produced a run returns that run with `deduplicated: true`. Failed runs clear their key |
+| `idempotencyKey` | string | No | Deduplication key. A repeat trigger of the same task with a key that already produced a run returns that run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). Failed runs clear their key. A key starting `child:`, `sched:` or `task:` is a 400 |
 | `delay` | string | No | Duration before the run starts, such as `"30s"`, `"10m"`, or `"2 days"` |
 | `tags` | string[] | No | Tags used to filter runs and maintain live tag lists |
 | `concurrencyKey` | string | No | Fairness lane on the queue. Runs sharing a key share one concurrency budget, and every distinct key gets the queue's full limit. 1 to 128 characters |
@@ -250,11 +250,29 @@ Query parameters:
 | `tag` | string | No | Filter by tag. Runmill returns that tag's retained live list |
 | `root` | string | No | Set `root=1` to keep only runs that no other run triggered. Any other value leaves parentage unfiltered |
 | `ckey` | string | No | Exact `concurrencyKey` the run dispatched through |
-| `schedule` | string | No | Exact id of the schedule that produced the run |
+| `schedule` | string | No | Runs one schedule produced, by its key: a code-defined schedule's id, or a dynamic schedule's `key`, `<task id>::<id>` (on `ctx.schedule.key` and every schedule row). A dynamic schedule's bare `id` matches nothing; use `scheduleTask` and `scheduleId` for that |
+| `scheduleTask`, `scheduleId` | string | No | Runs one dynamic schedule produced, by its task id and `id`. Both or neither, and not with `schedule` |
 | `batch` | string | No | Batch id whose members to list: the runs one `batch.triggerAndWait` call started |
 | `drifted` | string | No | Set `drifted=1` (or `true`) to keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift) |
 | `codeVersion` | string | No | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match |
-| `limit` | number | No | Max rows. Default `100` |
+| `limit` | number | No | Max rows, from 1 to 1,000. Default `100`. Anything else is a `400`; read further with `after` |
+| `after` | string | No | The `next` of the previous page: the rows after it. A malformed value is a `400` |
+
+A full page carries `next`; pass it back as `after` for the rows after it, and
+stop when a page comes back without `next`. A run whose row moved while you
+paged can appear on two pages, so keep the first.
+
+Without `tag`, a listing reads every index object its window touches, and one
+listing reads at most 800 of them (`index.maxQueryTargets`). On the default
+layout of 4 shards and hourly buckets that is a window of about 199 hours, or
+about 198 hours with the default end an hour past now (`listWindowMs` on
+[`GET /api/environment`](#get-apienvironment) says exactly). A wider window is
+a `400` whose message says how wide it may be; on the Workers Paid plan,
+raising `index.maxQueryTargets` (up to 5,000) widens it.
+
+A schedule filter that cannot match any run is a `400` rather than an empty
+list: `schedule` with `scheduleTask`, one of `scheduleTask` and `scheduleId`
+without the other, or a schedule of a task other than `task`.
 
 `root`, `ckey`, and `schedule` read index columns that arrived in storage
 format v11. A run recorded before that format matches none of the three. The
@@ -312,6 +330,8 @@ Response `200` contains index rows:
 | `drifted` | boolean? | `true` when the run recorded replay drift |
 | `codeVersion` | string? | Code version id of the run's latest pass. Absent when it reported none |
 | `codeTag` | string? | Tag of that version, when the Worker deploy set one with `--tag`. Absent for an untagged version, an app deployment, and rows written before storage format v24 |
+
+| `next` | string? | On the response, beside `runs`: present when the page is full. Pass it as `after` |
 
 A tag that has never been attached to a run returns `{ "runs": [] }`.
 
@@ -946,13 +966,15 @@ curl https://example.com/admin/runmill/api/environment \
 Response `200`:
 
 ```json
-{ "name": "production", "isProduction": true }
+{ "name": "production", "isProduction": true, "listWindowMs": 712800000, "storageFormat": 31 }
 ```
 
 | Field | Type | Description |
 |---|---|---|
 | `name` | string | Resolved environment name. Runmill checks `RUNMILL_ENV`, then `WORKERS_CI_BRANCH`, then uses `"production"` |
 | `isProduction` | boolean | `true` when `name` is `"production"` |
+| `listWindowMs` | number | Longest `since` a run listing with the default end can read on this index layout |
+| `storageFormat` | number | Storage format this engine migrates Durable Objects to. A deploy that raises it cannot be rolled back past; see [Storage upgrades](/docs/guides/deploy#storage-upgrades) |
 
 ## GET /api/preflight
 
@@ -1022,6 +1044,7 @@ Response `200`:
 | `knownTasks` | string[]? | Present when the request named tasks: those of them the deployment serves, through the Worker's own tasks or a registered app. A requested id missing here and from `tasks` is most likely misspelled |
 | `shards` | number | Queue shards this page read |
 | `next` | string? | Present when more queue shards remain. Pass it as `cursor` for the next page, and add the pages up. A response with `next` is not the whole environment |
+| `storageFormat` | number | Storage format the deployed engine migrates objects to, as on `GET /api/environment` |
 
 The check reads the queues and never opens a run. Every run that has not
 finished holds an item on the queue shard that dispatched it until it settles,
@@ -1557,7 +1580,7 @@ window:
 | `taskId` | string | Exact task id |
 | `rootOnly` | boolean | Keep only runs no other run triggered |
 | `concurrencyKey` | string | Exact fairness lane |
-| `scheduleKey` | string | Exact id of the schedule that produced the run |
+| `scheduleKey` | string | Key of the schedule that produced the run: a code-defined schedule's id, or a dynamic schedule's `<task id>::<id>` |
 | `batchKey` | string | Exact batch id |
 
 ```bash

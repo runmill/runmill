@@ -1579,6 +1579,10 @@ function scheduleInfoOf(tick: ScheduleTickInfo | undefined): ScheduleInfo | unde
   if (typeof tick.id !== "string" || typeof tick.scheduledAt !== "number") return undefined;
   return {
     id: tick.id,
+    // A tick without its key is from an engine before ticks carried one, on
+    // a run with no schedule origin to take it from: a code-defined
+    // schedule's key is its id.
+    key: typeof tick.key === "string" ? tick.key : tick.id,
     externalId: typeof tick.externalId === "string" ? tick.externalId : undefined,
     scheduledAt: new Date(tick.scheduledAt),
     lastScheduledAt:

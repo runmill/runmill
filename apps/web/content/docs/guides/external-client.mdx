@@ -65,14 +65,15 @@ const run = await client.runs.get(runId);
 // run.status, run.output (decoded, typed via runs.get<"send-receipt">(id)),
 // run.error, run.metadata, run.tags, run.steps
 
-const rows = await client.runs.list({
+const { runs: rows, next } = await client.runs.list({
   task: "send-receipt",
   status: "failed",
   since: "24h",   // window over last activity, or a Date / ISO datetime; default "24h"
   tag: "org:acme",
   limit: 100,
 });
-// IndexRow[] with runId, taskId, status, and timestamps
+// rows: IndexRow[] with runId, taskId, status, and timestamps.
+// next: present when the page is full; pass it as `after` for the next page.
 ```
 
 `runs.get` returns the full run with SuperJSON-decoded output and metadata.

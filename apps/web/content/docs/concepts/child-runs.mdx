@@ -171,11 +171,14 @@ await reminder.trigger({ userId, at: new Date() }, { env, idempotencyKey: `remin
 
 Pass an `idempotencyKey` whenever the payload carries a time, a random value,
 an id the body generates, or anything read outside a step, or when calls with
-different payloads must count as the same child. The key also does what it
-does outside a run: a run that already holds the key, in this task and
-environment, is the run the call returns, and a run that fails releases its
-key. Keys that start with `child:` or `sched:` are reserved for the engine and
-refused.
+different payloads must count as the same child. On `trigger` the key also
+does what it does outside a run: a run of the same task that already holds the
+key on the queue shard the call reaches is the run the call returns, and a run
+that fails releases its key (see [Idempotency](/docs/concepts/tasks#idempotency)
+for the scope). On `triggerAndWait` and in a batch the key only names the call
+inside the run; the child itself is deduplicated by the id the run derives for
+it. Keys that start with `child:`, `sched:` or `task:` are reserved for the
+engine and refused.
 
 ### Calls the run does not wait for
 

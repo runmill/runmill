@@ -14,7 +14,8 @@ import {
 } from "../src/worker";
 import { configureSdk, sdkConfig } from "../src/config";
 import { resolvePayloadSettings } from "../src/payloads";
-import { receipts, sendReceipt, doomed, slowGreet } from "./fixtures/worker";
+import { shardIndexFor } from "@runmill/engine";
+import { receipts, sendReceipt, doomed, slowGreet, bulkNoop, batchLeaf, spreadNoop } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -115,6 +116,43 @@ describe("idempotency", () => {
     expect(again.runId).toBe(first.runId);
     expect(again.deduplicated).toBe(true);
     expect(receipts.filter((r) => r.startsWith("o-idem")).length).toBe(1);
+  });
+
+  it("scopes a key to its task: two tasks on one queue each get a run", async () => {
+    const key = `order:${crypto.randomUUID()}`;
+    // Both tasks share the `bulk` queue, which has one shard.
+    const a = await bulkNoop.trigger(undefined as void, { env: testVars(), idempotencyKey: key });
+    const b = await batchLeaf.trigger({ row: 1 }, { env: testVars(), idempotencyKey: key });
+    expect(b.runId).not.toBe(a.runId);
+    expect(b.deduplicated).toBe(false);
+    expect(await b.result()).toEqual({ doubled: 2 });
+    const again = await batchLeaf.trigger({ row: 2 }, { env: testVars(), idempotencyKey: key });
+    expect(again.runId).toBe(b.runId);
+    expect(again.deduplicated).toBe(true);
+  });
+
+  it("deduplicates on a sharded queue only among triggers that reach the same shard", async () => {
+    // A trigger with a concurrency key routes by it, not by its idempotency
+    // key, so one key sent with two concurrency keys on different shards is
+    // two runs. This pins the documented rule; changing it is a decision.
+    const key = `shard:${crypto.randomUUID()}`;
+    let other = 0;
+    while (shardIndexFor(`lane-${other}`, 2) === shardIndexFor("lane-a", 2)) other++;
+    const first = await spreadNoop.trigger(
+      { tag: "x" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: "lane-a" }
+    );
+    const sameLane = await spreadNoop.trigger(
+      { tag: "y" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: "lane-a" }
+    );
+    expect(sameLane.runId).toBe(first.runId);
+    const otherShard = await spreadNoop.trigger(
+      { tag: "z" },
+      { env: testVars(), idempotencyKey: key, concurrencyKey: `lane-${other}` }
+    );
+    expect(otherShard.runId).not.toBe(first.runId);
+    expect(otherShard.deduplicated).toBe(false);
   });
 
   it("releases an idempotency key after failure", async () => {

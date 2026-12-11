@@ -128,6 +128,7 @@ export { resolveEnvInfo, type EnvInfo } from "./env";
 export {
   AbortRunError,
   EngineError,
+  IndexWindowTooWideError,
   PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,

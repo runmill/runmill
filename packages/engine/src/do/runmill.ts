@@ -14,7 +14,14 @@ import {
 import { parseDuration, type DurationInput } from "../duration";
 import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeError } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
-import { CHILD_KEY_PREFIX, SCHEDULE_KEY_PREFIX, childIdemKey } from "../keys";
+import {
+  CHILD_KEY_PREFIX,
+  SCHEDULE_KEY_PREFIX,
+  callerKeyOf,
+  childIdemKey,
+  reservedKeyPrefix,
+  taskIdemKey,
+} from "../keys";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import {
   admitDue,
@@ -933,7 +940,18 @@ interface BulkMetaRow {
  */
 function userIdemKey(key: string | undefined): string | undefined {
   if (key === undefined || key.startsWith(CHILD_KEY_PREFIX) || key.startsWith(SCHEDULE_KEY_PREFIX)) return undefined;
-  return key;
+  // A caller's key is stored per task; a row from before that holds it raw.
+  return callerKeyOf(key) ?? key;
+}
+
+/**
+ * The key a queue shard stores an enqueue's idempotency key under. A caller's
+ * key is made unique per task, so two tasks sharing a queue can use the same
+ * key. An engine key (`child:`, `sched:`) names one run already and is stored
+ * as it is.
+ */
+function storedIdemKey(taskId: string, key: string): string {
+  return reservedKeyPrefix(key) === undefined ? taskIdemKey(taskId, key) : key;
 }
 
 /**
@@ -1126,6 +1144,8 @@ interface RunStubApi {
    * on older code answers nothing, which leaves the item as it always was.
    */
   resume(args?: { lease?: number }): Promise<SettledReply | void>;
+  /** The result this run's notify would send its parent, once it has settled. */
+  settledOutcome(): Promise<string | undefined>;
   /**
    * Whether the dispatch the queue leased at `lease` reached a pass. The
    * queue asks once per lease, and only when a lease it has no
@@ -1458,6 +1478,14 @@ const DEFAULT_STREAM_CAP = 10_000; // persisted chunks per stream; live delivery
 const DEFAULT_TRACE_CAP = 20_000; // Maximum persisted span rows per run.
 const SPAWN_CHUNK = 100; // Maximum children sent in one `enqueueMany` call.
 const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease age.
+
+/**
+ * How far out an alarm puts itself back when it cannot open its object's
+ * storage: written by a newer engine (a rollback), or a migration rung that
+ * failed. Long enough that a refused object costs one short wake a minute,
+ * short enough that its timers are barely late once a readable engine is back.
+ */
+const FORMAT_RETRY_MS = 60_000;
 /**
  * How long an app pass may go without a frame before it counts as lost. The
  * app heartbeats every five seconds while its body is busy, so six missed
@@ -2458,7 +2486,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async alarm(): Promise<void> {
-      this.#ensure();
+      if (!(await this.#openForAlarm())) return;
       // A run canceled before it was ever dispatched has no identity. Its only
       // alarm is the retention sweep of the cancellation record.
       if (metaGet(this.#sql, "do_role") === undefined) {
@@ -2483,6 +2511,47 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (await this.#sessionWatchdog()) return;
         await this.#wake();
       }
+    }
+
+    /**
+     * Open storage for an alarm, or put the alarm back and report false.
+     *
+     * An alarm that throws is retried a few times by the platform and then
+     * never fires again until something sets one, so an object this engine
+     * refuses (storage a newer engine migrated, after a rollback) or cannot
+     * migrate (a rung that throws) would lose its timer for good: a sleeping
+     * run, a schedule's next tick, a finished run's retention. Instead the
+     * alarm logs the error and puts itself back `FORMAT_RETRY_MS` out, and
+     * does nothing else: no SQL write, so storage a newer engine owns is left
+     * exactly as it was. Once an engine that can open the storage is deployed,
+     * the next firing does the work that was due.
+     *
+     * A rung that runs out of CPU ends the isolate with no chance to catch
+     * anything, so an alarm about to migrate puts itself back before the
+     * ladder runs, makes that durable, and takes it back once the ladder is
+     * through. That costs one alarm write per object per upgrade, and nothing
+     * on a wake that has nothing to migrate.
+     */
+    async #openForAlarm(): Promise<boolean> {
+      const stored = this.#ready ? undefined : metaGet(this.#sql, "format_version");
+      const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
+      if (migrating) {
+        await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        await this.ctx.storage.sync();
+      }
+      try {
+        this.#ensure();
+      } catch (err) {
+        console.error(
+          `[runmill] alarm could not open this object's storage; it fires again in ` +
+            `${FORMAT_RETRY_MS / 1000}s`,
+          err
+        );
+        if (!migrating) await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        return false;
+      }
+      if (migrating) await this.ctx.storage.deleteAlarm();
+      return true;
     }
 
     /**
@@ -2983,7 +3052,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (kept >= MAX_KEPT_COMPLETIONS) {
         // Refusing the new one would lose a completion the run is about to
         // need for the sake of ones it never will (see
-        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead.
+        // `MAX_KEPT_COMPLETIONS`), so the oldest go instead. One of them can
+        // still be a child the run will park on, whose notify is already
+        // spent, so from now on a child wait with nothing kept asks the child
+        // (see `#pullChildCompletion`).
+        metaSet(this.#sql, "kept_evicted", "1");
         const evicted = this.#sql
           .exec(
             `DELETE FROM kept_completion WHERE token_id IN
@@ -3620,6 +3693,40 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           canceled: progress.canceled,
         }),
       };
+    }
+
+    /**
+     * Ask an awaited child for its outcome, for a run that has evicted a kept
+     * completion: the evicted one may be this child's, whose notify was
+     * answered "kept" and so will not come again. Undefined while the child
+     * is still going, whose own notify then wakes this run as usual, and on
+     * a failed read, which leaves the wait as it was.
+     */
+    async #pullChildCompletion(
+      tokenId: string
+    ): Promise<{ tokenId: string; result: string } | undefined> {
+      const childId = tokenId.slice("$child:".length) as RunId;
+      const who = this.#who();
+      try {
+        const result = await retryDOCall(() => {
+          const stub = this.#stubFor(runDOName(who.env, childId)) as RunStubApi;
+          return stub.settledOutcome();
+        });
+        return result === undefined ? undefined : { tokenId, result };
+      } catch (err) {
+        console.error(`[runmill] child ${childId}: parent could not read its outcome`, err);
+        return undefined;
+      }
+    }
+
+    /** The result this run's notify sends its parent, once it has settled. */
+    async settledOutcome(): Promise<string | undefined> {
+      this.#ensure();
+      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      this.#assertRole("run", "settledOutcome");
+      const run = this.#loadRun();
+      if (!run || !isTerminalStatus(run.status)) return undefined;
+      return superjson.stringify(await this.#terminalResult(run));
     }
 
     /**
@@ -5346,8 +5453,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         concurrencyKey: metaGet(this.#sql, "concurrency_key"),
         rootId: this.#rootRunId(run.id),
         env: testEnvName(who.env) ?? who.env,
-        schedule: parseScheduleTick(metaGet(this.#sql, "schedule_tick")),
+        schedule: this.#runScheduleTick(),
       };
+    }
+
+    /**
+     * The tick this run is for, with its schedule's key. A tick enqueued
+     * before ticks carried the key takes it from the run's schedule origin,
+     * which dispatch stamped from the tick's deduplication key.
+     */
+    #runScheduleTick(): ScheduleTick | undefined {
+      const tick = parseScheduleTick(metaGet(this.#sql, "schedule_tick"));
+      if (tick === undefined || tick.key !== undefined) return tick;
+      const key = metaGet(this.#sql, "schedule_key");
+      return key === undefined ? tick : { ...tick, key };
     }
 
     /**
@@ -5757,6 +5876,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (isEngineWaitToken(tokenId)) {
         const kept = this.#keptCompletion(tokenId);
         if (kept !== undefined) return { early: kept };
+      }
+      if (tokenId.startsWith("$child:") && metaGet(this.#sql, "kept_evicted") !== undefined) {
+        return { early: await this.#pullChildCompletion(tokenId) };
       }
       if (tokenId.startsWith("$batch:")) return { early: await this.#pullBatchCompletion(tokenId) };
       return {};
@@ -6925,7 +7047,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       /** Virtual time shift in milliseconds. Higher values dispatch sooner. */
       priority?: number;
       /**
-       * Deduplication key scoped to this queue's environment. While the key is
+       * Deduplication key. A caller's key is stored per task (`task:` form),
+       * so another task on this shard using the same key gets its own run;
+       * an engine key (`child:`, `sched:`) is stored as sent. While the key is
        * valid, another enqueue returns the original run id. A failed run
        * clears the key.
        */
@@ -7122,14 +7246,34 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * its key is checked first and nothing is written for it.
      */
     async #spillTriggerPayload<
-      T extends { payload: string; runId?: RunId; idempotencyKey?: string },
+      T extends { taskId: string; payload: string; runId?: RunId; idempotencyKey?: string },
     >(item: T): Promise<T> {
-      if (item.idempotencyKey !== undefined && this.#dedupRun(item.idempotencyKey) !== undefined) {
+      if (
+        item.idempotencyKey !== undefined &&
+        this.#keyedRun(item.taskId, item.idempotencyKey) !== undefined
+      ) {
         return item;
       }
       const runId = item.runId ?? newRunId();
       const payload = await this.#spill("payload", runId, item.payload);
       return payload === item.payload ? { ...item, runId } : { ...item, runId, payload };
+    }
+
+    /**
+     * Run id held by an enqueue's idempotency key for `taskId`, if it has not
+     * expired. A caller's key is looked up in its stored form, then raw: a
+     * shard upgraded from storage version 25 or earlier holds caller keys as
+     * sent, and such a row still answers a repeat of its key, whichever task
+     * repeats it, as it did when it was written. Every such row expires
+     * within `DEFAULT_IDEMPOTENCY_TTL_MS` (30 days, the only TTL an enqueue
+     * can get) of being written, so the raw lookup can be deleted once every
+     * deployment has run an engine that stores scoped keys for 30 days. A
+     * caller's key cannot start with `task:`, so the raw lookup never finds
+     * a scoped row.
+     */
+    #keyedRun(taskId: string, key: string): RunId | undefined {
+      const stored = storedIdemKey(taskId, key);
+      return this.#dedupRun(stored) ?? (stored === key ? undefined : this.#dedupRun(key));
     }
 
     /** Run id held by a deduplication key that has not expired. */
@@ -7168,7 +7312,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         item.derived && item.runId !== undefined ? childIdemKey(item.runId) : undefined;
       for (const key of [derivedKey, item.idempotencyKey]) {
         if (key === undefined) continue;
-        const hit = this.#dedupRun(key);
+        const hit = this.#keyedRun(item.taskId, key);
         if (hit !== undefined) return { runId: hit, deduplicated: true };
       }
       const runId = item.runId ?? newRunId();
@@ -7184,9 +7328,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // because then a throw between them would create a run that the key was
       // supposed to deduplicate.
       this.ctx.storage.transactionSync(() => {
-        const keys = [item.idempotencyKey, derivedKey].filter(
-          (key, i, all): key is string => key !== undefined && all.indexOf(key) === i
-        );
+        const keys = [item.idempotencyKey, derivedKey]
+          .filter((key): key is string => key !== undefined)
+          .map((key) => storedIdemKey(item.taskId, key))
+          .filter((key, i, all) => all.indexOf(key) === i);
         for (const key of keys) {
           this.#sql.exec(
             `INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)
@@ -10163,6 +10308,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const lastRaw = metaGet(this.#sql, "last_tick");
         const scheduleTick: ScheduleTick = {
           id: spec.id ?? who.key,
+          key: who.key,
           scheduledAt: tick,
           ...(spec.externalId !== undefined ? { externalId: spec.externalId } : {}),
           ...(lastRaw !== undefined ? { lastScheduledAt: Number(lastRaw) } : {}),
