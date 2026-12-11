@@ -182,6 +182,7 @@ describe("suspect 8: spawnChildren then recordChild", () => {
       chaos: { methods: ["enqueueMany"], modes: ["after", "before"] },
       weights: {
         "trigger-chain": 20,
+        "trigger-fork": 10,
         "batch-trigger-and-wait": 16,
         "batch-fire-and-forget": 8,
         settle: 8,

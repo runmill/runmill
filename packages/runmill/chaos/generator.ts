@@ -37,6 +37,7 @@ import {
   cxBatchFire,
   cxBatchWait,
   cxChain,
+  cxFork,
   cxFail,
   cxFire,
   cxGate,
@@ -74,6 +75,7 @@ export const ACTION_NAMES = [
   "trigger-timed-wait",
   "trigger-chain",
   "trigger-fire",
+  "trigger-fork",
   "batch-trigger-and-wait",
   "batch-fire-and-forget",
   "batch-from-outside",
@@ -359,6 +361,22 @@ const ACTIONS: Action[] = [
       recordRun(ctx.model, {
         runId: run.runId as RunId,
         taskId: "cx-fire",
+        queue: "cx-main",
+        tags: [],
+        canceled: false,
+      });
+      ctx.live.push(run.runId as RunId);
+    },
+  },
+  {
+    name: "trigger-fork",
+    weight: 2,
+    async go(ctx) {
+      const run = await attempt(ctx, "trigger cx-fork", () => ctx.engine.trigger(cxFork, {}));
+      if (!run) return;
+      recordRun(ctx.model, {
+        runId: run.runId as RunId,
+        taskId: "cx-fork",
         queue: "cx-main",
         tags: [],
         canceled: false,

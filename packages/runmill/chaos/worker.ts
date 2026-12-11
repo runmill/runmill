@@ -140,6 +140,40 @@ export const cxChain = task({
   },
 });
 
+/** Passes this isolate has given each `cx-fork` run. */
+const forkPasses = new Map<string, number>();
+
+/**
+ * Two branches that each wait on a child of `cx-leaf`, the shape whose calls
+ * a later pass can reach in another order than the pass that made them. On a
+ * run's first pass the first-listed branch is held outside the engine, so the
+ * second branch spawns its child first and the pass parks on it before the
+ * first branch gets to its call; on every later pass the first branch reaches
+ * its call first. Each branch must still get its own child: `a` is 0 and `b`
+ * is 2. The hold is longer than a faulted spawn takes, because two spawns that
+ * are both new in one pass may not overlap.
+ */
+export const cxFork = task({
+  id: "cx-fork",
+  queue: cxMain,
+  run: async (_payload: Record<string, never>, ctx) => {
+    const pass = (forkPasses.get(ctx.run.id) ?? 0) + 1;
+    forkPasses.set(ctx.run.id, pass);
+    const branch = async (n: number) => {
+      const result = await cxLeaf.triggerAndWait({ n });
+      return result.ok ? result.output.doubled : -1;
+    };
+    const [a, b] = await Promise.all([
+      (async () => {
+        if (pass === 1) await new Promise((r) => setTimeout(r, 2_000));
+        return branch(0);
+      })(),
+      branch(1),
+    ]);
+    return { a, b };
+  },
+});
+
 /**
  * The run's bindings with the engine namespace's stubs wrapped by the chaos
  * injector. The engine wraps every stub it makes itself, but a task body's
@@ -270,6 +304,7 @@ export const Runmill = createRunmill({
     cxLeaf,
     cxChain,
     cxFire,
+    cxFork,
     cxBatchWait,
     cxBatchFire,
     cxBeat,
