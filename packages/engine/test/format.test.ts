@@ -328,6 +328,16 @@ describe("Durable Object migration ladder", () => {
     ]);
   });
 
+  it("applies only v28 to storage already at v27", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(27);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 28)).toBe(28);
+    // One nullable column on the queue item. An item admitted before the
+    // upgrade holds no lease, which accepts any release as before, until its
+    // next admission or grant gives it one.
+    expect(statements).toEqual(["ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER"]);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);
