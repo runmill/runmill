@@ -168,7 +168,11 @@ await schedules.delete(weeklyReport, { id: `weekly:${userId}` });
 `id` is the schedule's key. It is unique within its task and environment, not
 across tasks: the same `id` on two tasks names two schedules. Creating with an
 `id` that exists updates that schedule instead of adding another. `get`,
-`pause`, `resume` and `delete` take the task and `{ id }`.
+`pause`, `resume` and `delete` take the task and `{ id }`. Reading or acting
+on an `id` that does not exist stores nothing. A deleted schedule's object
+keeps a few rows for seven days, while the listings may still remember the
+deletion, and then clears its storage; a create with the same `id` at any
+point works.
 
 `externalId` is an optional owner label, such as a user or org id. It is not
 unique: many schedules can share one, and `list({ externalId })` returns them.

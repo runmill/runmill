@@ -67,6 +67,7 @@ interface ScheduleStub {
   deleteSchedule(): Promise<boolean>;
   advanceClock(ms: number): Promise<void>;
   dropAlarm(): Promise<boolean>;
+  kickSchedule(args?: { fromHub?: boolean }): Promise<ScheduleState>;
 }
 
 interface DirStub {
@@ -362,6 +363,64 @@ describe("the directory's version check", () => {
       state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()
     );
     expect(tables).toEqual([]);
+  });
+});
+
+describe("a schedule that does not exist, and one deleted long ago", () => {
+  const tablesOf = (stub: ScheduleStub) =>
+    runInDurableObject(stub as unknown as DurableObjectStub, async (_i, state) =>
+      state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table'`).toArray()
+    );
+
+  it("a read, pause, resume, delete or kick of one that never existed stores nothing", async () => {
+    const stub = scheduleStub("never");
+    expect(await stub.scheduleState()).toEqual({ active: false });
+    expect(await stub.setScheduleActive({ active: false })).toEqual({ active: false });
+    expect(await stub.setScheduleActive({ active: true })).toEqual({ active: false });
+    expect(await stub.kickSchedule()).toEqual({ active: false });
+    expect(await stub.kickSchedule({ fromHub: true })).toEqual({ active: false });
+    expect((await tablesOf(stub)).length).toBe(0);
+    expect(await stub.deleteSchedule()).toBe(false);
+    expect(await tablesOf(stub)).toEqual([]);
+  });
+
+  it("clears its storage once the removals have landed and the directories forgot them", async () => {
+    const stub = scheduleStub("gone");
+    await create("gone", { externalId: "u1" });
+    const before = await shardRows("gone");
+    expect(await stub.deleteSchedule()).toBe(true);
+    await until(() => stub.scheduleState(), (s) => s.directoryPending !== true, "the removals");
+    expect(await shardRows("gone")).toEqual([]);
+    expect(await tablesOf(stub)).not.toEqual([]);
+    // Within the directories' memory of the removal, the object keeps the
+    // version it must stay above.
+    await stub.advanceClock(parseDuration("6d"));
+    expect(await tablesOf(stub)).not.toEqual([]);
+    await stub.advanceClock(parseDuration("2d"));
+    expect(await tablesOf(stub)).toEqual([]);
+    const alarm = await runInDurableObject(stub as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm());
+    expect(alarm).toBeNull();
+
+    // Created again, it lists, with a version above the one it had.
+    const again = await create("gone", { externalId: "u1" });
+    expect(again.active).toBe(true);
+    await until(() => shardRows("gone"), (rows) => rows.length === 1, "the new row");
+    const version = await runInDurableObject(stub as unknown as DurableObjectStub, (_i, state) =>
+      Number(state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'sched_version'`).one().value)
+    );
+    expect(before).toHaveLength(1);
+    expect(version).toBeGreaterThan(0);
+  });
+
+  it("a create before the storage is cleared keeps it", async () => {
+    const stub = scheduleStub("back");
+    await create("back");
+    await stub.deleteSchedule();
+    await until(() => stub.scheduleState(), (s) => s.directoryPending !== true, "the removals");
+    await create("back");
+    await stub.advanceClock(parseDuration("8d"));
+    expect((await stub.scheduleState()).active).toBe(true);
+    expect(await tablesOf(stub)).not.toEqual([]);
   });
 });
 

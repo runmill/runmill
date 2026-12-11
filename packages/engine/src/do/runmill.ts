@@ -184,6 +184,7 @@ import {
 } from "../protocol";
 import { shardIndexFor } from "../hash";
 import {
+  SCHEDULE_DIR_GONE_MS,
   SCHEDULE_LIST_LIMIT_MAX,
   clampLimit,
   nextScheduleTick,
@@ -8948,6 +8949,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
       });
       onCommit();
       if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
@@ -9015,6 +9017,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * and finishes anything the change that put it there left undone.
      */
     async setScheduleActive(args: { active: boolean }): Promise<ScheduleState> {
+      if (this.#neverStored()) return { active: false };
       this.#ensure();
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "setScheduleActive");
@@ -9061,8 +9064,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async scheduleState(): Promise<ScheduleState> {
+      // A schedule absent from this environment has no stored state or ticks,
+      // and reading it must not store any.
+      if (this.#neverStored()) return { active: false };
       this.#ensure();
-      // A schedule absent from this environment has no stored state or ticks.
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "scheduleState");
       // A read is a wake too. A schedule stored before the directories existed
@@ -9106,6 +9111,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the version) until both land, and only then holds nothing.
      */
     async deleteSchedule(): Promise<boolean> {
+      if (this.#neverStored()) return false;
       this.#assertRole("schedule", "deleteSchedule");
       this.#ensure();
       this.#adoptLegacyDynamic();
@@ -9113,10 +9119,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const existed = spec !== undefined;
       const now = this.#now();
       this.ctx.storage.transactionSync(() => {
-        if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, this.#nextScheduleVersion(now));
+        const version = this.#nextScheduleVersion(now);
+        if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
         this.#sql.exec(
           `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
         );
+        // What is left is the version a later create must stay above, for as
+        // long as a directory may hold this removal's tombstone. After that
+        // any version will do, and the object clears its storage.
+        metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
       });
       this.#dropSchedulePayload(spec?.payloadJson);
       await this.#armScheduleAlarm();
@@ -9162,6 +9173,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * its lease itself.
      */
     async kickSchedule(args: { fromHub?: boolean } = {}): Promise<ScheduleKick> {
+      if (this.#neverStored()) return { active: false };
       this.#ensure();
       // The watchdog may hold a registry row for a schedule this deployment no
       // longer configures. Report it as inactive instead of throwing.
@@ -9169,6 +9181,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("schedule", "kickSchedule");
       const fromHub = args.fromHub === true;
       const late = await this.#scheduleWake({ viaHub: fromHub });
+      // The wake may have found a long-deleted schedule and cleared it.
+      if (this.#neverStored()) return { active: false };
       if (!fromHub) return this.#scheduleStateRead();
       // The hub has no use for the payload, so it is not sent.
       const { payloadJson: _payload, ...state } = this.#scheduleStateNow();
@@ -9189,9 +9203,39 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
       this.#adoptLegacyDynamic();
       await this.#driveScheduleDirectory();
+      if (await this.#clearIfLongGone()) return undefined;
       const late = await this.#scheduleTick(tickOpts);
       await this.#armScheduleAlarm();
       return late;
+    }
+
+    /**
+     * A deleted schedule whose removals have landed, once no directory can
+     * still hold their tombstones, clears its storage and its alarm. A create
+     * after that starts from nothing, and its version, taken from the clock,
+     * is above the removal's.
+     */
+    async #clearIfLongGone(): Promise<boolean> {
+      if (this.#loadScheduleSpec() !== undefined || this.#loadDirOwed() !== undefined) return false;
+      const clearRaw = metaGet(this.#sql, "sched_clear_at");
+      if (clearRaw === undefined || Number(clearRaw) > this.#now()) return false;
+      await this.#clearStorage();
+      return true;
+    }
+
+    /**
+     * Whether this object has never stored anything, found without creating
+     * its tables: a read or an action on a schedule that does not exist
+     * leaves no storage behind.
+     */
+    #neverStored(): boolean {
+      if (this.#ready) return false;
+      try {
+        metaGet(this.#sql, "do_role");
+        return false;
+      } catch {
+        return true;
+      }
     }
 
     /**
@@ -9209,6 +9253,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const retry = owed.at ?? Date.now();
         at = at === undefined ? retry : Math.min(at, retry);
       }
+      const clearRaw = spec === undefined ? metaGet(this.#sql, "sched_clear_at") : undefined;
+      if (at === undefined && clearRaw !== undefined) at = Number(clearRaw) - this.#clockOffset;
       if (at === undefined) {
         await this.ctx.storage.deleteAlarm();
         return;
