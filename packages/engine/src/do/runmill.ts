@@ -723,6 +723,27 @@ export interface ScheduleState {
   directoryPending?: boolean;
 }
 
+/**
+ * What a kick from the alert hub's watchdog found, besides the schedule's
+ * state. The hub cannot work either out for itself: it hears from a schedule
+ * about once an hour, so its row does not know the schedule's ticks.
+ */
+export interface ScheduleKick extends ScheduleState {
+  /**
+   * The time this schedule now promises to call the hub by, while it is
+   * active. Absent when it is paused, deleted or was never configured, which
+   * tells the hub to stop watching it.
+   */
+  leaseUntil?: number;
+  /**
+   * The ticks the schedule did not fire on time because its alarm was lost:
+   * the kick fired the latest and expired the rest. Absent when nothing was
+   * late, which is a schedule whose lease ran out only because a refresh did
+   * not reach the hub.
+   */
+  late?: { ticks: number; first: number; last: number };
+}
+
 interface RunRow {
   id: RunId;
   taskId: string;
@@ -1180,12 +1201,13 @@ interface AlertStubApi {
     key: string;
     taskId: string;
     nextTick: number;
+    until: number;
   }): Promise<void>;
   unregisterSchedule(args: { env: string; key: string }): Promise<void>;
 }
 
 interface ScheduleStubApi {
-  kickSchedule(): Promise<ScheduleState>;
+  kickSchedule(args?: { fromHub?: boolean }): Promise<ScheduleKick>;
 }
 
 interface BatchStubApi {
@@ -1822,10 +1844,23 @@ interface DutyRecord {
   a: number;
 }
 
-/** Time past its next tick before a schedule counts as dead. */
-const SCHEDULE_GRACE_MS = 1_800_000;
-/** Interval between watchdog sweeps of the schedule registry. */
-const SCHEDULE_SWEEP_MS = 3_600_000;
+/**
+ * How long a schedule's lease on the alert hub's watchdog registry lasts. A
+ * schedule tells the hub "expect to hear from me by T" and calls again by T,
+ * which it does on the tick before T, so a schedule that fires every minute
+ * calls the hub about once an hour instead of on every tick. One whose ticks
+ * are further apart than this calls on every tick, by its next tick.
+ */
+const SCHEDULE_LEASE_MS = 3_600_000;
+/** Time past its lease before the hub counts a schedule as dead. */
+const SCHEDULE_GRACE_MS = 900_000;
+/**
+ * Interval between watchdog sweeps of the schedule registry. A lost alarm is
+ * found at most lease + grace + sweep after the tick it lost (90 minutes),
+ * and grace after it at the least, for a schedule whose ticks are an hour or
+ * more apart.
+ */
+const SCHEDULE_SWEEP_MS = 900_000;
 /** Overdue registry rows one sweep reads and kicks. */
 const SCHEDULE_SWEEP_BATCH = 100;
 /** Time to the next sweep when one left overdue rows behind. */
@@ -2328,7 +2363,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (pending !== null) await this.ctx.storage.deleteAlarm();
       const role = this.#who().role;
       if (role === "queue") await this.#dispatch();
-      else if (role === "schedule") await this.#scheduleWake();
+      // A schedule runs the wake its alarm was armed for. One whose alarm was
+      // lost (`dropAlarm`) stays lost while time moves, as it would for real,
+      // until the hub's watchdog kicks it.
+      else if (role === "schedule") {
+        if (pending !== null) await this.#scheduleWake();
+      }
       // The hub keeps digest windows, outbox retries, and watchdog sweeps on
       // its own clock, so an advance runs all three and rebuilds the alarm.
       else if (role === "alert") await this.#alertAlarm();
@@ -8868,8 +8908,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
       });
-      if (next === undefined) await this.#unregisterWithHub();
-      else await this.#registerWithHub(spec.taskId, next);
+      if (next === undefined) await this.#dropHubLease();
+      else await this.#keepHubLease(spec.taskId, next, { force: prev?.active !== true });
       await this.#settleScheduleDirectory();
       return this.#scheduleStateNow();
     }
@@ -8909,8 +8949,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
       });
-      if (next === undefined) await this.#unregisterWithHub();
-      else await this.#registerWithHub(spec.taskId, next);
+      if (next === undefined) await this.#dropHubLease();
+      else await this.#keepHubLease(spec.taskId, next, { force: true });
       await this.#settleScheduleDirectory();
       return this.#scheduleStateNow();
     }
@@ -8973,7 +9013,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
         );
       });
-      await this.#unregisterWithHub();
+      await this.#dropHubLease();
       await this.#settleScheduleDirectory();
       return existed;
     }
@@ -8996,7 +9036,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (target.startsWith("owner:")) owners.add(target.slice("owner:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease')`
       );
       await this.ctx.storage.deleteAlarm();
       return { owners: [...owners] };
@@ -9004,17 +9044,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Run the tick and re-arm the alarm on demand. The alert hub's watchdog
-     * calls this to revive a schedule whose own alarm never fired, because one
-     * Durable Object cannot invoke another object's `alarm()`.
+     * calls this, with `fromHub`, to revive a schedule whose lease on it ran
+     * out, because one Durable Object cannot invoke another object's
+     * `alarm()`. The hub is awaiting the answer, so the schedule does not call
+     * it back: it answers with its new lease and with the ticks it found late,
+     * which only it can work out, and the hub records and reports them.
+     *
+     * A kick by hand is an ordinary wake: it reports missed ticks and renews
+     * its lease itself.
      */
-    async kickSchedule(): Promise<ScheduleState> {
+    async kickSchedule(args: { fromHub?: boolean } = {}): Promise<ScheduleKick> {
       this.#ensure();
       // The watchdog may hold a registry row for a schedule this deployment no
       // longer configures. Report it as inactive instead of throwing.
       if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
       this.#assertRole("schedule", "kickSchedule");
-      await this.#scheduleWake({ viaHub: true });
-      return this.#scheduleStateNow();
+      const fromHub = args.fromHub === true;
+      const late = await this.#scheduleWake({ viaHub: fromHub });
+      const state = this.#scheduleStateNow();
+      if (!fromHub) return state;
+      if (!state.active || state.nextTick === undefined) {
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
+        return state;
+      }
+      const leaseUntil = this.#leaseUntil(state.nextTick);
+      metaSet(this.#sql, "hub_lease", String(leaseUntil));
+      return { ...state, leaseUntil, ...(late !== undefined ? { late } : {}) };
     }
 
     /**
@@ -9022,11 +9077,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * schedule predates them, send whatever it still owes them, fire the tick
      * if one is due, and set the alarm for whichever comes next.
      */
-    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<void> {
+    async #scheduleWake(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
       this.#adoptLegacyDynamic();
       await this.#driveScheduleDirectory();
-      await this.#scheduleTick(tickOpts);
+      const late = await this.#scheduleTick(tickOpts);
       await this.#armScheduleAlarm();
+      return late;
     }
 
     /**
@@ -9222,22 +9278,48 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Keep the hub's watchdog registry current. A failed update only costs
-     * detection accuracy, so it never blocks the schedule.
+     * The time this schedule promises the hub to call again by, when it calls
+     * with `next` as its next tick: an hour from now, or its next tick when
+     * that is further. It calls on the last tick at or before that time (see
+     * `#keepHubLease`), so it keeps the promise while its alarm works.
      */
-    async #registerWithHub(taskId: string, nextTick: number): Promise<void> {
+    #leaseUntil(next: number): number {
+      return Math.max(next, this.#now() + SCHEDULE_LEASE_MS);
+    }
+
+    /**
+     * Keep this schedule's lease on the hub's watchdog registry. The lease
+     * held is the time this schedule promised to call again by; a tick whose
+     * next tick still falls inside it has nothing to say, and the tick whose
+     * next tick falls past it renews it. `force` renews it whatever it holds,
+     * for a schedule that was not active a moment ago.
+     *
+     * A failed renewal only costs detection: the lease runs out, the hub kicks
+     * a schedule that turns out to be fine, and the kick renews it. So it
+     * never blocks the schedule, and it is tried again on the next tick.
+     */
+    async #keepHubLease(taskId: string, next: number, opts: { force?: boolean } = {}): Promise<void> {
+      const held = metaGet(this.#sql, "hub_lease");
+      if (!opts.force && held !== undefined && next <= Number(held)) return;
       const who = this.#who();
+      const until = this.#leaseUntil(next);
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick });
+          return hub.registerSchedule({ env: who.env, key: who.key, taskId, nextTick: next, until });
         });
       } catch (err) {
         console.error(`[runmill] schedule registry update for "${who.key}" failed`, err);
+        return;
       }
+      // A pause or delete that landed while the call was out dropped the
+      // lease; it must not come back.
+      if (this.#loadScheduleSpec()?.active) metaSet(this.#sql, "hub_lease", String(until));
     }
 
-    async #unregisterWithHub(): Promise<void> {
+    /** Stop the hub watching this schedule, which is paused or gone. */
+    async #dropHubLease(): Promise<void> {
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
       const who = this.#who();
       try {
         await retryDOCall(() => {
@@ -9264,12 +9346,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * alarm fires twice. The caller arms the alarm afterwards.
      *
      * `viaHub` marks a tick the alert hub started. The hub is awaiting this
-     * call, so calling back into it would deadlock: it keeps its own registry
-     * row and reports the missed ticks itself.
+     * call, so calling back into it would deadlock: the tick reports the ticks
+     * it found late to the caller instead, which records the lease and reports
+     * them.
      */
-    async #scheduleTick(tickOpts: { viaHub?: boolean } = {}): Promise<void> {
+    async #scheduleTick(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
       const spec = this.#loadScheduleSpec();
-      if (!spec?.active) return;
+      if (!spec?.active) return undefined;
       const now = this.#now();
       let next = Number(metaGet(this.#sql, "next_tick") ?? this.#nextTick(spec, now));
       const due: number[] = [];
@@ -9330,7 +9413,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metaSet(this.#sql, "last_tick", String(tick));
       }
       metaSet(this.#sql, "next_tick", String(next));
-      if (!tickOpts.viaHub) await this.#registerWithHub(spec.taskId, next);
+      if (!tickOpts.viaHub) {
+        await this.#keepHubLease(spec.taskId, next);
+        return undefined;
+      }
+      // The hub kicked this schedule because its lease ran out. Ticks a grace
+      // period or more overdue are ones its lost alarm never fired; anything
+      // less is a schedule that is alive and only failed to renew.
+      if (due.length === 0 || now - due[0]! < SCHEDULE_GRACE_MS) return undefined;
+      return { ticks: due.length, first: due[0]!, last: due[due.length - 1]! };
     }
 
     // Schedule directory methods (the `schedowner` and `schedshard` roles)
@@ -9770,27 +9861,55 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       for (const raw of overdue) {
         const row = raw as Record<string, unknown>;
         const key = String(row.key);
-        const nextTick = Number(row.next_tick);
-        console.warn(
-          `[runmill] schedule "${key}" is ${now - nextTick} ms past its tick; re-arming it`
-        );
-        let armed: number | undefined;
+        const taskId = row.task_id === null ? undefined : String(row.task_id);
+        let kick: ScheduleKick | undefined;
         try {
-          armed = (
-            await retryDOCall(() =>
-              (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule()
-            )
-          ).nextTick;
+          kick = await retryDOCall(() =>
+            (this.#stubFor(scheduleDOName(envName, key)) as ScheduleStubApi).kickSchedule({ fromHub: true })
+          );
         } catch (err) {
           console.error(`[runmill] re-arming schedule "${key}" failed`, err);
         }
-        // A schedule that stays dead is reported at most once per sweep, not on
-        // every sweep, so pushing the row a full interval ahead is enough.
-        const swept = armed !== undefined && armed > now ? armed : now + SCHEDULE_SWEEP_MS;
+        if (kick !== undefined && kick.leaseUntil === undefined) {
+          // Paused, deleted, or never configured here: nothing to watch. A
+          // pause or delete whose own removal of this row did not land ends
+          // here, rather than being kicked and reported on every sweep.
+          this.#sql.exec(`DELETE FROM schedule_registry WHERE key = ?`, key);
+          continue;
+        }
+        if (kick !== undefined) {
+          this.#sql.exec(
+            `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
+            kick.nextTick ?? kick.leaseUntil!,
+            kick.leaseUntil! + SCHEDULE_GRACE_MS,
+            now,
+            key
+          );
+          // Alive, with nothing late: the schedule's renewal never reached
+          // this hub, and the kick renewed it. Nothing was missed.
+          if (kick.late === undefined) continue;
+          console.warn(
+            `[runmill] schedule "${key}" lost its alarm: ${kick.late.ticks} tick(s) late; re-armed it`
+          );
+          if (!alertRules.some((rule) => rule.on === "schedule.missed")) continue;
+          await this.#routeAlert(envName, {
+            type: "schedule.missed",
+            scheduleId: key,
+            taskId,
+            missedTicks: kick.late.ticks,
+            lastMissedAt: kick.late.last,
+            overdueMs: now - kick.late.first,
+            at: now,
+          });
+          continue;
+        }
+        // The schedule could not be reached, so it is reported on what this
+        // hub knows, and asked again next sweep: a schedule that stays
+        // unreachable is reported at most once per sweep.
+        const lastKnown = Number(row.next_tick);
         this.#sql.exec(
-          `UPDATE schedule_registry SET next_tick = ?, due_at = ?, updated_at = ? WHERE key = ?`,
-          swept,
-          swept + SCHEDULE_GRACE_MS,
+          `UPDATE schedule_registry SET due_at = ?, updated_at = ? WHERE key = ?`,
+          now + SCHEDULE_SWEEP_MS,
           now,
           key
         );
@@ -9798,25 +9917,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#routeAlert(envName, {
           type: "schedule.missed",
           scheduleId: key,
-          taskId: row.task_id === null ? undefined : String(row.task_id),
+          taskId,
           missedTicks: 1,
-          lastMissedAt: nextTick,
-          overdueMs: now - nextTick,
+          lastMissedAt: lastKnown,
+          overdueMs: now - lastKnown,
           at: now,
         });
       }
     }
 
     /**
-     * Record a schedule's next tick for the watchdog. Schedules refresh this
-     * on every configure and tick, which keeps the hub current without polling
-     * every schedule object on every sweep.
+     * Record a schedule's lease for the watchdog: it will call again by
+     * `until`, and the sweep kicks it once `until` and a grace period have
+     * passed without that. Schedules renew it about once an hour, or on every
+     * tick when their ticks are further apart, and whenever they are created
+     * or resumed. `nextTick` is the schedule's next tick when it called, kept
+     * for reports about a schedule that cannot be reached.
      */
     async registerSchedule(args: {
       env: string;
       key: string;
       taskId: string;
       nextTick: number;
+      until: number;
     }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
@@ -9830,7 +9953,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         args.key,
         args.taskId,
         args.nextTick,
-        args.nextTick + SCHEDULE_GRACE_MS,
+        args.until + SCHEDULE_GRACE_MS,
         this.#now()
       );
       await this.#armAlertAlarm();

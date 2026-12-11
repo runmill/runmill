@@ -73,7 +73,13 @@ describe("dynamic schedule cost at 100,000 schedules over 10,000 owners", () => 
     }
     // The hub's registry: one row per schedule, none of them overdue.
     const hubName = `${e}:alert:hub`;
-    await stub(hubName).registerSchedule({ env: e, key: "noop::boot", taskId: "noop", nextTick: now + 86_400_000 });
+    await stub(hubName).registerSchedule({
+      env: e,
+      key: "noop::boot",
+      taskId: "noop",
+      nextTick: now + 86_400_000,
+      until: now + 86_400_000,
+    });
     const hubColumns = await runInDurableObject(stub(hubName), async (_i, state) =>
       state.storage.sql
         .exec(`SELECT name FROM pragma_table_info('schedule_registry')`)
@@ -216,6 +222,7 @@ describe("dynamic schedule cost at 100,000 schedules over 10,000 owners", () => 
       line("tick: owner directory", tick.owner),
       line("tick: all 16 shards", tick.shards),
       line("watchdog sweep: alert hub", sweep),
+      line(`1-minute schedule: hub, ${MINUTE_TICKS} ticks`, minute),
       line(`1-minute schedule: hub per tick`, minute, MINUTE_TICKS),
       line("owner page (101 asked)", ownerPage),
       line("everything, first page (16x101)", first),

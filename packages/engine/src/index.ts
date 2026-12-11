@@ -198,6 +198,7 @@ export type {
   QueueDepthSample,
   ScheduleSpec,
   ScheduleState,
+  ScheduleKick,
   ParentRef,
   LogLine,
   WaitpointRow,
