@@ -225,6 +225,11 @@ export interface ClientScheduleDetail<P = unknown> extends ClientSchedule {
   concurrencyKey?: string;
   /** When the last tick that fired was scheduled for. */
   lastScheduledAt?: number;
+  /**
+   * The payload's copy in R2 is gone: `payload` is undefined and the
+   * schedule fires nothing until `update` gives it a payload again.
+   */
+  payloadMissing?: boolean;
 }
 
 export interface ClientSchedulesListOptions {

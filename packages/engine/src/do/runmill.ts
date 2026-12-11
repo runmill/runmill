@@ -761,6 +761,11 @@ export interface ScheduleState {
   concurrencyKey?: string;
   /** SuperJSON payload of a dynamic schedule. */
   payloadJson?: string;
+  /**
+   * The payload's copy in R2 is gone, so `payloadJson` is absent and the
+   * schedule fires nothing until a change gives it a payload again.
+   */
+  payloadMissing?: boolean;
   createdAt?: number;
   updatedAt?: number;
   /** The last tick that fired. */
@@ -1593,7 +1598,9 @@ const PARKED_SWEEP_LIMIT = 20;
  */
 type ScheduleDirOp =
   | { op: "put"; v: number }
-  | { op: "del"; taskId: string; id: string; v: number };
+  | { op: "del"; taskId: string; id: string; v: number }
+  /** Under `spill:<key>`: delete a payload copy in R2 that nothing refers to. */
+  | { op: "drop"; v: number };
 
 /**
  * Everything a schedule owes its directories, by target: `shard`, or
@@ -2193,6 +2200,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * fetch.
      */
     #spilled = new Map<string, string>();
+    /** Schedule payload copies being written to R2, not yet committed or dropped. */
+    #spillInFlight = new Set<string>();
     /**
      * Newest depth reading this queue shard stored, so a dispatch that cannot
      * change the row skips the write. Eviction clears it, which costs one
@@ -9478,7 +9487,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         return await this.#configureScheduleStored(args, payloadJson, () => (committed = true));
       } finally {
-        if (!committed && payloadJson !== args.payloadJson) this.#dropSchedulePayload(payloadJson);
+        this.#payloadSettled(payloadJson, committed);
       }
     }
 
@@ -9535,7 +9544,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#validateScheduleArgs(merged);
         return await this.#configureScheduleStored(merged, merged.payloadJson, () => (committed = true));
       } finally {
-        if (!committed && payloadJson !== changes.payloadJson) this.#dropSchedulePayload(payloadJson);
+        this.#payloadSettled(payloadJson, committed);
       }
     }
 
@@ -9609,17 +9618,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
           // A tick that was failing is one this change replaced, unless it kept it.
           if (heldRaw === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
+          // The payload's copy is the schedule's now, and the one it
+          // replaced is owed a delete.
+          this.#unowePayloadDrop(payloadJson);
+          if (prev?.payloadJson !== payloadJson) {
+            this.#owePayloadDrop(prev?.payloadJson);
+            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_payload_missing'`);
+          }
           // A next tick this change did not keep needs a lease of its own,
           // whatever the held one says: a shorter recurrence would otherwise
           // keep a lease taken for a tick a day out.
           return next === undefined ? "drop" : { taskId: spec.taskId, next, force: heldRaw === undefined };
         },
-        {
-          committed: () => {
-            onCommit();
-            if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
-          },
-        }
+        { committed: onCommit }
       );
       return this.#scheduleStateRead();
     }
@@ -9642,31 +9653,87 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (bytes <= spill.threshold) return payloadJson;
       const key = scheduleSpillKey(this.#who().env, this.#who().key);
-      await spillBucket(this.env, spill.binding).put(key, payloadJson);
-      return spillRefString({ key, bytes });
+      const stored = spillRefString({ key, bytes });
+      // Owed a delete from before it is written until the change that
+      // stores it commits, so a reset in between, or a change that fails,
+      // leaves no copy behind for good: the alarm deletes it. While this
+      // call is out, the alarm leaves it alone.
+      this.#spillInFlight.add(key);
+      this.#owePayloadDrop(stored);
+      try {
+        await this.#armScheduleAlarm();
+        await spillBucket(this.env, spill.binding).put(key, payloadJson);
+      } catch (err) {
+        this.#spillInFlight.delete(key);
+        throw err;
+      }
+      return stored;
+    }
+
+    /** A change that stored `payloadJson` (see above) has committed it, or given up. */
+    #payloadSettled(payloadJson: string | undefined, committed: boolean): void {
+      const ref = payloadJson === undefined ? undefined : spillRef(payloadJson);
+      if (ref === undefined) return;
+      this.#spillInFlight.delete(ref.key);
+      // One that did not commit is still owed its delete, and the alarm
+      // armed when it was written sends it.
+      if (!committed) this.#spilled.delete(ref.key);
     }
 
     /**
-     * Delete a schedule payload's R2 copy once nothing refers to it. A tick
-     * that read the old reference before the change and finds the object gone
-     * sees the change and stands down, so this need not wait for it.
+     * Owe a delete of a payload's R2 copy, now that nothing refers to it. The
+     * delete is sent with the directory writes, and retried on the alarm with
+     * them until it lands. A tick that read the old reference before the change
+     * and finds the copy gone sees the change and stands down.
      */
-    #dropSchedulePayload(stored: string | undefined): void {
+    #owePayloadDrop(stored: string | undefined): void {
       const ref = stored === undefined ? undefined : spillRef(stored);
       if (ref === undefined || !spill) return;
       this.#spilled.delete(ref.key);
-      this.ctx.waitUntil(
-        spillBucket(this.env, spill.binding)
-          .delete(ref.key)
-          .catch((err) => console.error(`[runmill] deleting schedule payload ${ref.key} failed`, err))
-      );
+      const owed = this.#loadDirOwed() ?? { ops: {}, a: 0 };
+      owed.ops[`spill:${ref.key}`] = { op: "drop", v: 0 };
+      const at = Date.now() + SCHEDULE_DIR_FIRST_RETRY_MS;
+      this.#saveDirOwed({ ...owed, at: owed.at === undefined ? at : Math.min(owed.at, at) });
     }
 
-    /** The schedule's state with its payload read back from R2 if it is there. */
+    /** The copy `stored` refers to is in use: it is owed no delete. */
+    #unowePayloadDrop(stored: string | undefined): void {
+      const ref = stored === undefined ? undefined : spillRef(stored);
+      const owed = ref === undefined ? undefined : this.#loadDirOwed();
+      if (owed === undefined || !(`spill:${ref!.key}` in owed.ops)) return;
+      delete owed.ops[`spill:${ref!.key}`];
+      this.#saveDirOwed(owed);
+    }
+
+    /**
+     * A schedule payload as it is to be enqueued, read back from R2 when it
+     * is kept there, or undefined when that copy is gone. Anything else that
+     * goes wrong reading it throws.
+     */
+    async #schedulePayload(stored: string): Promise<string | undefined> {
+      const ref = spillRef(stored);
+      if (ref === undefined) return stored;
+      const cached = this.#spilled.get(ref.key);
+      if (cached !== undefined) return cached;
+      if (!spill) return this.#resolve(stored);
+      const object = await spillBucket(this.env, spill.binding).get(ref.key);
+      if (!object) return undefined;
+      const value = await object.text();
+      this.#spilled.set(ref.key, value);
+      return value;
+    }
+
+    /**
+     * The schedule's state with its payload read back from R2 if it is kept
+     * there, or marked missing when that copy is gone.
+     */
     async #scheduleStateRead(): Promise<ScheduleState> {
       const state = this.#scheduleStateNow();
       if (state.payloadJson === undefined || spillRef(state.payloadJson) === undefined) return state;
-      return { ...state, payloadJson: await this.#resolve(state.payloadJson) };
+      const payloadJson = await this.#schedulePayload(state.payloadJson);
+      return payloadJson === undefined
+        ? { ...state, payloadJson: undefined, payloadMissing: true }
+        : { ...state, payloadJson };
     }
 
     /**
@@ -9741,7 +9808,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #scheduleStateNow(): ScheduleState {
       const spec = this.#loadScheduleSpec();
-      const pending = this.#loadDirOwed() !== undefined;
+      const pending = Object.keys(this.#loadDirOwed()?.ops ?? {}).some((target) => !target.startsWith("spill:"));
       if (!spec) return pending ? { active: false, directoryPending: true } : { active: false };
       const nextRaw = metaGet(this.#sql, "next_tick");
       const lastRaw = metaGet(this.#sql, "last_tick");
@@ -9784,8 +9851,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         () => {
           const version = this.#nextScheduleVersion(now);
           if (spec?.id !== undefined) this.#oweDirectoryRemoval(spec, version);
+          this.#owePayloadDrop(spec?.payloadJson);
           this.#sql.exec(
-            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail')`
+            `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_tick_fail', 'sched_payload_missing')`
           );
           // What is left is the version a later create must stay above, for as
           // long as a directory may hold this removal's tombstone. After that
@@ -9793,7 +9861,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
           return "drop";
         },
-        { committed: () => this.#dropSchedulePayload(spec?.payloadJson) }
       );
       return existed;
     }
@@ -9812,13 +9879,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const owners = new Set<string>();
       if (spec?.externalId !== undefined) owners.add(spec.externalId);
+      const copies = new Set<string>();
+      const current = spec?.payloadJson === undefined ? undefined : spillRef(spec.payloadJson);
+      if (current !== undefined) copies.add(current.key);
       for (const target of Object.keys(this.#loadDirOwed()?.ops ?? {})) {
         if (target.startsWith("owner:")) owners.add(target.slice("owner:".length));
+        if (target.startsWith("spill:")) copies.add(target.slice("spill:".length));
       }
       this.#sql.exec(
-        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail')`
+        `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease', 'sched_tick_fail', 'sched_payload_missing')`
       );
-      this.#dropSchedulePayload(spec?.payloadJson);
+      // Nothing is left to retry these, so they are sent once, as the
+      // destroyer's own sweep of the environment's copies would be.
+      if (spill && copies.size > 0) {
+        for (const key of copies) this.#spilled.delete(key);
+        this.ctx.waitUntil(
+          spillBucket(this.env, spill.binding)
+            .delete([...copies])
+            .catch((err) => console.error(`[runmill] deleting schedule payloads failed`, err))
+        );
+      }
       await this.ctx.storage.deleteAlarm();
       return { owners: [...owners] };
     }
@@ -10098,6 +10178,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const env = this.#who().env;
       let failed = false;
       for (const [target, op] of Object.entries(owed.ops)) {
+        // A copy still being written is left until its change settles.
+        if (target.startsWith("spill:") && this.#spillInFlight.has(target.slice("spill:".length))) {
+          failed = true;
+          continue;
+        }
         try {
           await this.#sendDirectoryWrite(env, target, op);
         } catch (err) {
@@ -10123,6 +10208,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** One owed directory write. Throws when it did not land. */
     async #sendDirectoryWrite(env: string, target: string, op: ScheduleDirOp): Promise<void> {
+      if (op.op === "drop") {
+        const key = target.slice("spill:".length);
+        const current = this.#loadScheduleSpec()?.payloadJson;
+        // In use after all (a change stored it again): nothing to delete.
+        if (current !== undefined && spillRef(current)?.key === key) return;
+        if (spill) await spillBucket(this.env, spill.binding).delete(key);
+        return;
+      }
       const role = target === "shard" ? "schedshard" : "schedowner";
       const owner = role === "schedowner" ? target.slice("owner:".length) : undefined;
       if (op.op === "del") {
@@ -10313,6 +10406,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // thousand ticks until it catches up.
       const due = dueScheduleTicks(spec, stored, now, nextOf);
       const next = due?.next ?? stored;
+      // The due ticks a run was enqueued for: none when the payload's copy
+      // is gone, which skips them.
+      let fired = due;
       if (due !== undefined) {
         const who = this.#who();
         const tick = due.last;
@@ -10351,36 +10447,42 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // a run's payload with it. A change that lands while it is read may
         // delete the copy this tick started from; the tick then stands down
         // and the alarm the change armed fires it with the new spec.
-        let payload: string;
+        let payload: string | undefined;
         try {
           payload =
             spec.payloadJson === undefined
               ? superjson.stringify({ scheduledAt: new Date(tick) })
-              : await this.#resolve(spec.payloadJson);
+              : await this.#schedulePayload(spec.payloadJson);
         } catch (err) {
           if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
           throw err;
         }
-        await queue.enqueue({
-          env: who.env,
-          queue: shardKey,
-          taskId: spec.taskId,
-          payload,
-          idempotencyKey,
-          tags: spec.tags,
-          concurrencyKey: spec.concurrencyKey,
-          scheduleTick,
-        });
+        if (payload === undefined) {
+          if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
+          fired = undefined;
+          await this.#payloadGone(spec, due, tickOpts);
+        } else {
+          await queue.enqueue({
+            env: who.env,
+            queue: shardKey,
+            taskId: spec.taskId,
+            payload,
+            idempotencyKey,
+            tags: spec.tags,
+            concurrencyKey: spec.concurrencyKey,
+            scheduleTick,
+          });
+        }
       }
       // Reported once the run for the latest is in, so a tick that fails and
       // is retried reports its expired ticks once, when it goes through.
-      if (due !== undefined && due.count > 1) {
+      if (fired !== undefined && fired.count > 1) {
         console.warn(
-          `[runmill] schedule ${this.#who().key}: ${due.count - 1}${due.exact ? "" : " (about)"} stale tick(s) expired`
+          `[runmill] schedule ${this.#who().key}: ${fired.count - 1}${fired.exact ? "" : " (about)"} stale tick(s) expired`
         );
         // Report expired ticks because no run will exist for them.
         if (!tickOpts.viaHub) {
-          await this.#alertScheduleMissed(spec, { missedTicks: due.count - 1, lastMissedAt: due.beforeLast! });
+          await this.#alertScheduleMissed(spec, { missedTicks: fired.count - 1, lastMissedAt: fired.beforeLast! });
         }
       }
       // A pause, delete or update can land while the tick awaits the queue
@@ -10392,19 +10494,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // no last tick.
       if (metaGet(this.#sql, "schedule_spec") !== specRaw) {
         const current = this.#loadScheduleSpec();
-        if (due !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
-          metaSet(this.#sql, "last_tick", String(due.last));
+        if (fired !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
+          metaSet(this.#sql, "last_tick", String(fired.last));
         }
         return undefined;
       }
       if (next === Number.POSITIVE_INFINITY) {
-        await this.#endSchedule(spec, due?.last, tickOpts);
+        await this.#endSchedule(spec, fired?.last, tickOpts);
         return undefined;
       }
       // The hub is awaiting a tick it kicked, so it is told nothing: it reads
       // the lease from the kick's answer.
       await this.#commitSchedule(() => {
-        if (due !== undefined) metaSet(this.#sql, "last_tick", String(due.last));
+        if (fired !== undefined) metaSet(this.#sql, "last_tick", String(fired.last));
         metaSet(this.#sql, "next_tick", String(next));
         return tickOpts.viaHub ? undefined : { taskId: spec.taskId, next };
       }, { tick: true });
@@ -10412,8 +10514,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub kicked this schedule because its lease ran out. Ticks a grace
       // period or more overdue are ones its lost alarm never fired; anything
       // less is a schedule that is alive and only failed to renew.
-      if (due === undefined || now - due.first < SCHEDULE_GRACE_MS) return undefined;
-      return { ticks: due.count, first: due.first, last: due.last };
+      if (fired === undefined || now - fired.first < SCHEDULE_GRACE_MS) return undefined;
+      return { ticks: fired.count, first: fired.first, last: fired.last };
+    }
+
+    /**
+     * The tick found its payload's copy in R2 gone. It fires nothing (a run
+     * without its payload is not the run the schedule was asked for), and
+     * the ticks are skipped rather than retried, since nothing short of a new
+     * payload brings the copy back. That is reported once per lost copy; a
+     * change that gives the schedule a payload ends it.
+     */
+    async #payloadGone(spec: ScheduleSpec, due: DueTicks, tickOpts: { viaHub?: boolean }): Promise<void> {
+      const key = spillRef(spec.payloadJson!)?.key ?? "";
+      console.error(
+        `[runmill] schedule ${this.#who().key}: its payload copy "${key}" is gone from R2, so ${due.count} ` +
+          `tick(s) fired nothing. Update the schedule with a payload to repair it.`
+      );
+      if (tickOpts.viaHub || metaGet(this.#sql, "sched_payload_missing") === key) return;
+      metaSet(this.#sql, "sched_payload_missing", key);
+      await this.#alertScheduleMissed(spec, { missedTicks: due.count, lastMissedAt: due.last });
     }
 
     /**

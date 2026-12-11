@@ -131,6 +131,12 @@ export interface DynamicScheduleDetail<P = unknown> extends DynamicSchedule {
    * started. Undefined until one has.
    */
   lastScheduledAt?: Date;
+  /**
+   * The payload's copy in R2 (kept there above the spill threshold) is gone:
+   * `payload` is undefined, and the schedule fires nothing, reporting
+   * `schedule.missed` once, until `update` gives it a payload again.
+   */
+  payloadMissing?: boolean;
 }
 
 export interface SchedulesListOptions {
@@ -239,6 +245,7 @@ function toDetail<P>(state: ScheduleState): DynamicScheduleDetail<P> {
     tags: state.tags ?? [],
     concurrencyKey: state.concurrencyKey,
     lastScheduledAt: state.lastTick === undefined ? undefined : new Date(state.lastTick),
+    ...(state.payloadMissing ? { payloadMissing: true } : {}),
   };
 }
 

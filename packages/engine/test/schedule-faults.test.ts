@@ -23,6 +23,8 @@ declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_ALERT: DurableObjectNamespace;
+    RUNMILL_SPILL: DurableObjectNamespace;
+    R2_PAYLOADS: R2Bucket;
   }
 }
 
@@ -173,5 +175,102 @@ describe("a tick whose enqueue keeps failing", () => {
     await s.advanceClock(parseDuration("1m"));
     await until(runs, (r) => r.length === 2, "the next tick");
     expect(missed()).toHaveLength(2);
+  });
+});
+
+describe("a schedule whose payload copy in R2 is gone", () => {
+  const spillNs = () => env.RUNMILL_SPILL;
+  const sp = (id: string) =>
+    spillNs().get(spillNs().idFromName(scheduleDOName(testEnv, key(id)))) as unknown as ScheduleStub & {
+      updateSchedule(args: Record<string, unknown>): Promise<ScheduleState & { payloadMissing?: boolean }>;
+    };
+  const big = (fill: string) => superjson.stringify({ blob: fill.repeat(2_000) });
+  const copies = async () =>
+    (await env.R2_PAYLOADS.list({ prefix: `runmill/spill/${testEnv}/schedules/` })).objects.map((o) => o.key);
+  const spillRuns = () =>
+    queryRuns(spillNs(), {
+      env: testEnv,
+      taskId: TASK,
+      since: Date.now() - 3_600_000,
+      until: Date.now() + 7_200_000,
+      limit: 50,
+    });
+  const createBig = (id: string, payloadJson: string) =>
+    sp(id).configureSchedule({
+      env: testEnv,
+      key: key(id),
+      taskId: TASK,
+      queue: TASK,
+      everyMs: parseDuration("1h"),
+      payloadJson,
+      id,
+    });
+
+  it("still answers, pauses, resumes and ticks without throwing, reports once, and an update repairs it", async () => {
+    await createBig("lost", big("a"));
+    const [copy] = await copies();
+    await env.R2_PAYLOADS.delete(copy!);
+    // A fresh instance, so no copy is cached in memory.
+    await runInDurableObject(sp("lost") as unknown as DurableObjectStub, async (_i, state) => state.abort("reset")).catch(
+      () => undefined
+    );
+    // The first call after the reset may land on the dropped instance.
+    let read: ScheduleState & { payloadMissing?: boolean };
+    for (let i = 0; ; i++) {
+      try {
+        read = await sp("lost").scheduleState();
+        break;
+      } catch (err) {
+        if (i >= 5 || !String(err).includes("reset")) throw err;
+      }
+    }
+    const s = sp("lost");
+    expect(read).toMatchObject({ active: true, payloadMissing: true, payloadJson: undefined });
+    expect(await s.setScheduleActive({ active: false })).toMatchObject({ active: false, payloadMissing: true });
+    expect(await s.setScheduleActive({ active: true })).toMatchObject({ active: true, payloadMissing: true });
+    // Two ticks: no run without its payload, and one report.
+    await s.advanceClock(parseDuration("61m"));
+    await s.advanceClock(parseDuration("60m"));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(await spillRuns()).toEqual([]);
+    expect(missed()).toHaveLength(1);
+    expect(
+      await runInDurableObject(s as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
+    ).not.toBeNull();
+    // An update with a payload repairs it, and the next tick fires with it.
+    const second = big("b");
+    const repaired = await s.updateSchedule({ env: testEnv, key: key("lost"), changes: { payloadJson: second } });
+    expect(repaired.payloadMissing).toBeUndefined();
+    expect(repaired.payloadJson).toBe(second);
+    await s.advanceClock(parseDuration("60m"));
+    await until(spillRuns, (r) => r.length === 1, "the run once the payload is back");
+    expect(missed()).toHaveLength(1);
+    // Deleting it works too, and leaves no copy.
+    expect(await s.deleteSchedule()).toBe(true);
+    await until(copies, (keys) => keys.length === 0, "the copy's removal");
+  });
+
+  it("a copy whose delete failed is deleted later, from what the schedule owes", async () => {
+    await createBig("orphan", big("a"));
+    const [first] = await copies();
+    const s = sp("orphan");
+    // R2 refuses deletes while the payload is replaced.
+    await runInDurableObject(s as unknown as DurableObjectStub, async (instance) => {
+      const bucket = (instance as unknown as { env: { R2_PAYLOADS: R2Bucket & { __del?: unknown } } }).env.R2_PAYLOADS;
+      bucket.__del = bucket.delete;
+      bucket.delete = async () => {
+        throw new Error("R2 unavailable");
+      };
+    });
+    await createBig("orphan", big("b"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect((await copies()).includes(first!)).toBe(true);
+    await runInDurableObject(s as unknown as DurableObjectStub, async (instance) => {
+      const bucket = (instance as unknown as { env: { R2_PAYLOADS: R2Bucket & { __del?: R2Bucket["delete"] } } }).env.R2_PAYLOADS;
+      bucket.delete = bucket.__del!;
+    });
+    // The schedule's own alarm finishes it.
+    await runDurableObjectAlarm(s as unknown as DurableObjectStub);
+    await until(copies, (keys) => keys.length === 1 && keys[0] !== first, "the orphan's removal");
   });
 });

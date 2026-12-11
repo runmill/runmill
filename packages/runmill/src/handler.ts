@@ -319,6 +319,7 @@ function dynamicScheduleDetail(schedule: DynamicScheduleDetail): Record<string, 
     tags: schedule.tags,
     concurrencyKey: schedule.concurrencyKey,
     lastScheduledAt: schedule.lastScheduledAt?.getTime(),
+    ...(schedule.payloadMissing ? { payloadMissing: true } : {}),
   };
 }
 

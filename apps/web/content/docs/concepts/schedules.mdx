@@ -261,6 +261,16 @@ threshold is kept in R2 for as long as the schedule holds it, and each tick's
 run stores its own copy, so changing or deleting the schedule never takes a
 run's payload with it.
 
+Those copies live under `runmill/spill/<env>/schedules/` in the bucket. Do not
+put a lifecycle or expiry rule on that prefix: the copy is the schedule's
+payload for as long as the schedule exists, however old it is. A copy the
+schedule no longer uses (after a change or a delete) is deleted by the
+schedule itself, retried on its alarm until the delete lands. If a schedule's
+copy is gone anyway, the schedule keeps working without it: `get` returns it
+with `payloadMissing: true` and no `payload`, `pause`, `resume`, `update` and
+`delete` work as usual, and its ticks fire no run, reported once as
+`schedule.missed`. An `update` with a `payload` repairs it.
+
 `tags` and `concurrencyKey` are applied to every run the schedule creates,
 with the same limits a trigger has. Pass the owner's id as `concurrencyKey`
 to give each owner a lane of its own on the task's queue, so one owner with

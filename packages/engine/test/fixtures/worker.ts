@@ -1069,6 +1069,13 @@ export const TestRunmillSpill = defineRunmill(registry, {
   binding: "RUNMILL_SPILL",
   leaseTimeoutMs: 1_000,
   payloads: { spillTo: "R2_PAYLOADS", threshold: 256 },
+  // For a schedule whose payload copy is gone, which reports it.
+  alerts: {
+    channels: {
+      ops: { type: "capture", send: async (delivery) => void alertDeliveries.push({ channel: "ops", delivery }) },
+    },
+    rules: [{ on: "schedule.missed", channels: ["ops"] }],
+  },
 });
 
 /** Reads version metadata under a name of its own, as `versionBinding` allows. */
