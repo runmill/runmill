@@ -148,9 +148,40 @@ export type ChildResult =
 /** The run a `trigger` inside a task body started, as its memo entry records it. */
 export interface TriggeredChild {
   runId: RunId;
-  /** True when the run already existed under the trigger's own idempotency key. */
+  /** True when the queue answered the call with a run that already existed. */
   deduplicated: boolean;
 }
+
+/**
+ * What names a `trigger` inside its scope: the caller's idempotency key when
+ * it gave one, and otherwise the payload, serialized.
+ */
+export type TriggerIdentity = { idempotencyKey: string } | { payload: string };
+
+/**
+ * Record a `trigger` made inside a task body, so every pass, and every
+ * attempt of a step, that makes the same call gets the same child.
+ *
+ * A call is identified within its scope, which is the run body or the step
+ * the call is inside, by its task id and either the caller's idempotency key
+ * or the payload's digest and the call's occurrence among identical calls in
+ * that scope during this execution. Order does not matter, so concurrent
+ * branches that reach their triggers in a different order than an earlier
+ * attempt still each find their own child; a payload that matches nothing
+ * recorded is a new child. `start` creates the child and is told the key its
+ * run id derives from (see `deriveTriggeredRunId`).
+ *
+ * In the run body the call is recorded in the memo once `start` answers, and
+ * a pass that finds it recorded skips `start`. Inside a step nothing is
+ * recorded, because the step's own result is, and every attempt of the step
+ * derives the same key, so a retried step asks for the same children. A throw
+ * from `start` records nothing and reaches the caller as it is.
+ */
+export type RecordTrigger = (
+  taskId: string,
+  identity: TriggerIdentity,
+  start: (childKey: string) => Promise<TriggeredChild>
+) => Promise<TriggeredChild>;
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -289,19 +320,12 @@ export interface TaskContext<Env = unknown> {
   ): Promise<BatchTriggerResult>;
   /**
    * Record a child started without waiting, so replay hands back the same
-   * run. `start` creates the child and is told the key its run id derives
-   * from (see `deriveTriggeredRunId`). It runs on the pass that first reaches
-   * the call and is skipped on every pass after the result is recorded.
-   * Inside a `step.do` body nothing is recorded, because the step's own
-   * result is, and the key comes from the step, so a retried step asks for
-   * the same child. A throw from `start` records nothing and reaches the
-   * caller as it is. The SDK's `task.trigger` calls this; a task body has no
-   * reason to.
+   * run (see `RecordTrigger`). This one records calls the run body makes;
+   * a call inside a `step.do` body uses the step's own, which the SDK reads
+   * with `stepRecordTrigger`. The SDK's `task.trigger` calls these; a task
+   * body has no reason to.
    */
-  recordTrigger?(
-    taskId: string,
-    start: (childKey: string) => Promise<TriggeredChild>
-  ): Promise<TriggeredChild>;
+  recordTrigger?: RecordTrigger;
 }
 
 /**

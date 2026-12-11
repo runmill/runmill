@@ -10,6 +10,7 @@ import {
   chaosFaults,
   deriveChildRunId,
   deriveTriggeredRunId,
+  digest128,
   hashStepId,
   HEADERS,
   protocolSecret,
@@ -248,7 +249,7 @@ describe("an app registered with the engine", () => {
     expect(receipts.filter((r) => r === orderId)).toHaveLength(1);
     const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
     expect(trace.children.filter((c) => c.waited).map((c) => c.runId)).toEqual([
-      await deriveChildRunId(runId, `${hashStepId("$spawn")}#0`, 0),
+      await deriveChildRunId(runId, "send-receipt", `${hashStepId("$spawn")}#0`, 0),
     ]);
   });
 
@@ -267,7 +268,8 @@ describe("an app registered with the engine", () => {
     await waitRun(out.runId, (r) => r.status === "completed", "child completed");
     return { runId, done, out };
   }
-  const appTrigger = `${hashStepId("$trigger:send-digest")}#0`;
+  const appTrigger = (tag: string) =>
+    `body/p:${digest128(superjson.stringify({ userId: tag }))}#0`;
 
   it("starts a plain trigger's child once across the passes of an app run", async () => {
     const tag = `app-trig-${Date.now()}`;
@@ -275,7 +277,7 @@ describe("an app registered with the engine", () => {
     expect(done.runAttempts).toBe(2);
     expect(digests.filter((d) => d === tag)).toHaveLength(1);
     expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
-    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)), deduplicated: false });
     const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
     expect(trace.children.map((c) => [c.runId, c.waited])).toEqual([[out.runId, false]]);
     expect(done.drift ?? []).toEqual([]);
@@ -289,7 +291,7 @@ describe("an app registered with the engine", () => {
     expect(digests.filter((d) => d === tag)).toHaveLength(1);
     // The first attempt threw on the lost reply before it saw a handle.
     expect(trigSeen[tag]).toEqual([out.runId, out.runId]);
-    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)), deduplicated: false });
   });
 
   it("still records the trigger against an engine that ignores the child key", async () => {
@@ -299,7 +301,7 @@ describe("an app registered with the engine", () => {
     appControl.oldEngine = true;
     try {
       const { runId, out } = await trigRetry(tag);
-      expect(out.runId).not.toBe(await deriveTriggeredRunId(runId, appTrigger));
+      expect(out.runId).not.toBe(await deriveTriggeredRunId(runId, "send-digest", appTrigger(tag)));
       expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
       expect(digests.filter((d) => d === tag)).toHaveLength(1);
     } finally {

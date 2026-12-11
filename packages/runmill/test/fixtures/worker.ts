@@ -561,6 +561,72 @@ export const trigInStep = task({
   },
 });
 
+const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * A step that fans out a trigger per item after a lookup whose timing
+ * depends on the attempt. The first attempt triggers b and a, then fails
+ * looking up c; the retry reaches c, a, b in that order.
+ */
+export const trigFanOut = task({
+  id: "trig-fan-out",
+  run: async (payload: { tag: string }, ctx) => {
+    const order: Record<number, Record<string, number>> = {
+      1: { b: 0, a: 15, c: 30 },
+      2: { c: 0, a: 15, b: 30 },
+    };
+    return ctx.step.do("fan-out", { retry: { maxAttempts: 3, minDelay: "20ms" } }, async ({ attempt }) => {
+      const handles = await Promise.all(
+        ["a", "b", "c"].map(async (item) => {
+          await pause(order[attempt]![item]!);
+          if (attempt === 1 && item === "c") throw new Error("lookup of c failed");
+          return trigLeaf.trigger({ tag: `${payload.tag}:${item}` }, { env: ctx.env });
+        })
+      );
+      return handles.map((h) => h.runId);
+    });
+  },
+});
+
+/** A trigger made beside a step that is still running, then two waits. */
+export const trigBesideStep = task({
+  id: "trig-beside-step",
+  run: async (payload: { tag: string }, ctx) => {
+    const [, handle] = await Promise.all([
+      ctx.step.do("save", async () => {
+        await pause(30);
+        return "saved";
+      }),
+      trigLeaf.trigger({ tag: payload.tag }, { env: ctx.env }),
+    ]);
+    (trigSeen[payload.tag] ??= []).push(handle.runId);
+    await wait.for(30);
+    await wait.for(30);
+    return handle.runId;
+  },
+});
+
+/**
+ * Two identical triggers, then waits. With `vary`, every pass changes the
+ * options (and, with a key, the payload) the calls are made with.
+ */
+export const trigTwice = task({
+  id: "trig-twice",
+  run: async (payload: { tag: string; key?: string }, ctx) => {
+    const pass = (trigSeen[`${payload.tag}/passes`] ??= []);
+    pass.push("x");
+    const n = pass.length;
+    const opts = { env: ctx.env, tags: [`pass-${n}`], delay: `${n * 10}ms` };
+    const handles = payload.key
+      ? [await trigLeaf.trigger({ tag: payload.tag, n } as { tag: string }, { ...opts, idempotencyKey: payload.key })]
+      : [await trigLeaf.trigger({ tag: payload.tag }, opts), await trigLeaf.trigger({ tag: payload.tag }, opts)];
+    (trigSeen[payload.tag] ??= []).push(handles.map((h) => h.runId).join());
+    await wait.for(30);
+    await wait.for(30);
+    return handles.map((h) => h.runId);
+  },
+});
+
 /** A counted child that fails, alone on a queue of one slot. */
 export const trigFailLeaf = task({
   id: "trig-fail-leaf",
@@ -774,6 +840,9 @@ export const Runmill = createRunmill({
     trigInStep,
     trigFailLeaf,
     trigFailInStep,
+    trigFanOut,
+    trigBesideStep,
+    trigTwice,
   ],
   queues: {
     emails: { concurrency: 10 },
