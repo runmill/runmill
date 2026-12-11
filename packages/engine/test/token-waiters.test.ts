@@ -17,8 +17,7 @@
  *
  * Now every run that registers is remembered until a completion reaches it,
  * a completion goes to every one still waiting, and a completion that none of
- * them takes is held for the next run to park, exactly as one that arrives
- * before anyone parked.
+ * them takes is held for a run created before it that has not parked yet.
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
@@ -50,6 +49,13 @@ interface RunStub {
 
 interface TokenStub {
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey?: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
 }
 
 interface DirectoryStub {
@@ -158,7 +164,7 @@ describe("a completion the registered run no longer needs", () => {
     expect(output(await runStub(first).getState())).toEqual({ token: key, decision: { note: "one" } });
   });
 
-  it("is held for the next run when the registered run was canceled", { timeout: 60_000 }, async () => {
+  it("is held when the registered run was canceled", { timeout: 60_000 }, async () => {
     const key = "canceled-gate";
     const canceled = "run_gate-canceled" as RunId;
     expect((await startGate(canceled, key)).status).toBe("waiting");
@@ -168,10 +174,13 @@ describe("a completion the registered run no longer needs", () => {
     expect(await listed(key)).toMatchObject({ tokenId: key, state: "buffered" });
     expect((await runStub(canceled).getState()).status).toBe("canceled");
 
-    // A replay of the canceled run parks on the same id and takes it.
+    // A replay of the canceled run made after the completion waits for its
+    // own: the id has been used, and the completion came before it.
     const replay = await startGate("run_gate-canceled-replay" as RunId, key);
-    expect(replay.status).toBe("completed");
-    expect(output(replay)).toEqual({ token: key, decision: { note: "after cancel" } });
+    expect(replay.status).toBe("waiting");
+    expect(await complete(key, { note: "for the replay" })).toBe(true);
+    const done = await waitFor(() => runStub("run_gate-canceled-replay" as RunId).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "for the replay" } });
   });
 
   it("does not replace the result a held completion already holds", async () => {
@@ -183,7 +192,14 @@ describe("a completion the registered run no longer needs", () => {
     expect(await complete(key, { note: "first" })).toBe(true);
     // The first completion is held, so this one is refused, as it always was.
     expect(await complete(key, { note: "second" })).toBe(false);
-    const next = await startGate("run_held-first-next" as RunId, key);
-    expect(output(next)).toEqual({ token: key, decision: { note: "first" } });
+    // A run created before it takes the first.
+    const early = await stub<TokenStub>(tokenDOName(testEnv, key)).registerToken({
+      env: testEnv,
+      key,
+      runId: "run_held-first-next" as RunId,
+      waitKey: "k",
+      createdAt: 0,
+    });
+    expect(early).toEqual({ buffered: superjson.stringify({ note: "first" }) });
   });
 });

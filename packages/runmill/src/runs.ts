@@ -303,8 +303,9 @@ export const runs = {
    * The run object is marked first, which makes a dispatch that races this
    * call find a canceled run and refuse to execute it. A run that was still
    * queued has no object state, so the object keeps a cancellation record the
-   * first dispatch honours, `pending` reports that, and the queue item is
-   * swept afterwards so nothing is left to dispatch at all.
+   * first dispatch honours, `pending` reports that, and the queue holding
+   * the item then settles the run as canceled (so a parent or batch waiting
+   * on it hears of it) and takes the item out of line.
    *
    * The cancel itself is what decides whether the run had started. Asking the
    * run first, as this used to, answered a moment earlier than the cancel

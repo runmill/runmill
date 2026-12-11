@@ -576,7 +576,7 @@ The handler serves these routes relative to its mount path:
 | `POST /api/runs/:id/replay` | key only | Starts the same task again and returns `{ runId }` for the new run. An empty body reuses the stored payload; `{ payload }` or `{ payloadSuperjson }` replaces it and takes the trigger route's validation, so a schema rejection returns `400` with `issues`. An unknown source run returns `404`. |
 | `GET /api/runs/:id/stream` | key or `run:<id>` | Sends a WebSocket snapshot followed by delta frames. |
 | `GET /api/tags/:tag/stream` | key or `tag:<tag>` | Sends a live WebSocket list for a tag. Clients can subscribe before any run has the tag. |
-| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run is waiting on the id and the token directory stores it for the next run that parks there, and `404` while an earlier completion of the id is still stored. |
+| `POST /api/waitpoints/:id/complete` | key or `waitpoint:<id>` | The request body is the completion payload. An empty body becomes `{}` and malformed JSON returns `400`. The route returns `200` when the completion is accepted, including when no run is waiting on the id and the token directory stores it for a run that parks there later (see `wait.complete`), and `404` when no waiting run took it and an earlier completion of the id is still stored. |
 | `POST /api/tokens` | key only | Mints a scoped public token from `{ scope, expiresIn? }` and returns `{ token }`. An unknown scope prefix, an invalid duration, or malformed JSON returns `400`. |
 | `POST /api/alerts/test` | key only | Send a test delivery through the channel named in `{ channel }`. |
 | `GET /api/alerts/activity` | key only | Returns recent deliveries, newest first. The optional `limit` query parameter controls the count. |
@@ -720,11 +720,15 @@ interface TokenOptions {
   Without a task context, `withRunmill`, and `opts.env`, it throws.
 - `wait.complete(tokenId, payload, opts?)` completes a named waitpoint from
   application code. It resumes every run waiting on the id: the first 50 before
-  it returns, and any more in the background, 400 at a time. A completion that
-  no waiting run takes, such as one that arrives before any run parks on the
-  id, is stored for the next run that does, so it returns `false` only while an
-  earlier completion of the id is still stored or still being delivered. The method needs the environment from
-  `withRunmill` or `opts.env`.
+  it returns, and any more in the background, 400 at a time. Waiting runs get
+  it even when an earlier completion is stored. A completion that no waiting
+  run takes is stored: on an id no run has waited on, for the first run that
+  parks there; on an id runs have waited on before, only for a run created
+  before the completion arrived, so a duplicate never resumes a later run. It
+  returns `false` only when no waiting run took it and an earlier completion of
+  the id is still stored or still being delivered. An id per wait avoids these
+  questions entirely. The method needs the environment from `withRunmill` or
+  `opts.env`.
 
 ```ts
 // in a task
@@ -1034,8 +1038,9 @@ Stops a run that has not finished. `canceled` is `false` when the run already
 completed, failed, or was canceled, so repeating the call is safe.
 
 The run object is marked first, so a dispatch racing the call finds a canceled
-run and refuses to execute it. A queued run is then removed from its queue. A
-running or waiting run releases its queue slot, stores the error
+run and refuses to execute it. A queued run is then settled as canceled
+without running, so a parent or batch waiting on it hears of it, and its queue
+item is removed. A running or waiting run releases its queue slot, stores the error
 `{ name: "RunCanceled", message: "run canceled" }`, broadcasts the status
 change on its live tail, and reports `{ ok: false }` to a parent waiting on it.
 

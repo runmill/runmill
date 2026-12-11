@@ -54,6 +54,7 @@ interface QueueStub {
     queue: string;
     taskId: string;
     payload: string;
+    runId?: RunId;
   }): Promise<{ runId: RunId }>;
   stats(): Promise<QueueStats>;
 }
@@ -450,5 +451,60 @@ describe("a start whose run row landed without its first pass", () => {
     // A repeat once a pass has opened is the idempotent start it always was.
     await runStub(runId).start(args);
     expect((await runStub(runId).getState()).steps).toHaveLength(1);
+  });
+});
+
+describe("a dispatch to a run that has settled, whose reply was lost", () => {
+  /**
+   * An item can name a run that has settled (see `settled-run-items.test.ts`),
+   * and the dispatch that reaches the run is what finishes it. When that
+   * dispatch's reply is lost, the rescue read used to answer yes, as for any
+   * run a dispatch reached, and the item held its slot until the lease ran
+   * out. The read now says the run has settled, and the rescue finishes it.
+   */
+  it("is finished by the rescue rather than at the lease timeout", { timeout: 60_000 }, async () => {
+    const { runId } = await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 3 }),
+    });
+    await waitFor(
+      async () => {
+        try {
+          return (await runStub(runId).getState()).status;
+        } catch {
+          return "missing";
+        }
+      },
+      (s) => s === "completed"
+    );
+    await waitFor(async () => await queue("solo").stats(), (s) => s.executing === 0 && s.pending === 0);
+
+    setChaosInjector(testEnv, {
+      seed: 23,
+      rate: 1,
+      modes: ["after"],
+      roles: ["run"],
+      methods: ["start"],
+      maxFaults: 1,
+    });
+    // Anything that names the run again lands an item for it.
+    await queue("solo").enqueue({
+      env: testEnv,
+      queue: "solo",
+      taskId: "simple",
+      payload: payload({ n: 3 }),
+      runId,
+    });
+    await waitFor(async () => chaosFaults(testEnv).length, (n) => n === 1, 5_000);
+    const faulted = Date.now();
+    expect((await queue("solo").stats()).executing).toBe(1);
+    await waitFor(
+      async () => await queue("solo").stats(),
+      (s) => s.executing === 0 && s.pending === 0,
+      LEASE_MS - 2_000
+    );
+    expect(Date.now() - faulted).toBeLessThan(LEASE_MS);
   });
 });

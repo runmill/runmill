@@ -695,8 +695,8 @@ curl https://example.com/admin/runmill/api/waitpoints/approval-42 \
 }
 ```
 
-`buffered` is true when a completion is being held for the first run that parks
-on the id. A `404` means the directory does not list the id, which is also what
+`buffered` is true when a completion is being held for a run that has not
+parked on the id yet. A `404` means the directory does not list the id, which is also what
 a completed, timed out, or never registered token looks like. Completing by id
 does not depend on this route.
 
@@ -721,12 +721,18 @@ curl -X POST https://example.com/admin/runmill/api/waitpoints/approval-42/comple
 Response:
 
 - `200 { "completed": true }` means the completion was accepted. Either every
-  run waiting on the id resumed with it, or no run was waiting (none has parked
-  yet, or the runs that did are past their wait) and the token directory stored
-  the result for the next run that parks on the id. A stored result is single
-  use and expires after 30 days.
-- `404 { "completed": false }` means an earlier completion of the id is still
-  stored and not yet consumed. The first completion wins.
+  run waiting on the id resumes with it, or no run was waiting and the token
+  directory stored the result. On an id no run has waited on, the first run
+  that parks there gets it. On an id runs have waited on before, only a run
+  created before the completion arrived gets it (a replay that has not parked
+  yet, say), so a duplicate request never resumes a later, unrelated run. A
+  stored result is single use and expires after 30 days.
+- `404 { "completed": false }` means no waiting run took it and an earlier
+  completion of the id is still stored and not yet consumed. The first
+  completion wins. Waiting runs always get a new completion, stored or not.
+
+An id per wait (for example `approval-42-attempt-2`) avoids these questions
+entirely.
 
 ## POST /api/alerts/test
 

@@ -9,7 +9,7 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { afterEach, describe, expect, it } from "vitest";
-import { chaosMethodCounts, setChaosInjector, tokenDOName, type RunId } from "../src/index";
+import { chaosMethodCounts, runDOName, setChaosInjector, tokenDOName, type RunId } from "../src/index";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -101,6 +101,7 @@ async function measure(n: number): Promise<{ call: Cost; alarms: Cost[]; finishe
         );
       }
       sql.exec(`INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('token_waiter_seq', ?)`, String(n));
+      if (n === 0) sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_waiter:run_w000000'`);
     });
   });
   expect(await waitersLeft(stub)).toBe(n);
@@ -144,7 +145,7 @@ async function measure(n: number): Promise<{ call: Cost; alarms: Cost[]; finishe
 }
 
 describe("delivery cost by number of waiters", () => {
-  for (const n of [1, 100, 2_000, 10_000]) {
+  for (const n of [0, 1, 100, 2_000, 10_000]) {
     it(`${n} waiters`, { timeout: 300_000 }, async () => {
       const r = await measure(n);
       const alarmCalls = r.alarms.map((a) => a.calls);
@@ -163,4 +164,30 @@ describe("delivery cost by number of waiters", () => {
       for (const calls of alarmCalls) expect(calls).toBeLessThanOrEqual(400);
     });
   }
+});
+
+describe("delivery cost to one run that takes it", () => {
+  it("1 waiting run", async () => {
+    testEnv = `tokmeasure${++uniq}`;
+    const key = "taken-1";
+    const token = tokenStub(key);
+    const stub = token as unknown as DurableObjectStub;
+    const runId = "run_taker" as RunId;
+    const run = env.RUNMILL.get(env.RUNMILL.idFromName(runDOName(testEnv, runId))) as unknown as {
+      start(o: { env: string; runId: RunId; taskId: string; payload: string }): Promise<{ status: string }>;
+      getState(): Promise<{ status: string }>;
+    };
+    expect(
+      (await run.start({ env: testEnv, runId, taskId: "gate-echo", payload: superjson.stringify({ token: key }) }))
+        .status
+    ).toBe("waiting");
+    let answer = false;
+    const cost = await watch(stub, async () => {
+      answer = await token.completeTokenById({ env: testEnv, key, resultJson: superjson.stringify({ n: 1 }) });
+    });
+    console.log(`[measure] taken waiters=1 answer=${answer} read=${cost.read} written=${cost.written} ms=${cost.ms}`);
+    expect(answer).toBe(true);
+    expect(await waitersLeft(stub)).toBe(0);
+    expect(await held(stub)).toBe(false);
+  });
 });

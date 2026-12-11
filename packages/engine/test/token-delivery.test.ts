@@ -40,7 +40,13 @@ interface RunStub {
 }
 
 interface TokenStub {
-  registerToken(args: { env: string; key: string; runId: RunId; waitKey?: string }): Promise<{ buffered?: string }>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey?: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
 }
 
@@ -66,6 +72,14 @@ const start = (runId: RunId, key: string, taskId = "gate-echo", extra: object = 
 
 const complete = (key: string, payload: unknown): Promise<boolean> =>
   tokenObj(key).completeTokenById({ env: testEnv, key, resultJson: superjson.stringify(payload) });
+
+/**
+ * Register a run created at `createdAt` (by default before anything in the
+ * test), as a replay whose registration lands late does: on an id runs have
+ * used, a held completion goes only to a run created before it arrived.
+ */
+const registerEarly = (key: string, runId: string, createdAt = 0) =>
+  tokenObj(key).registerToken({ env: testEnv, key, runId: runId as RunId, waitKey: "k", createdAt });
 
 const output = (s: RunSnapshot) => (s.output === undefined ? undefined : superjson.parse(s.output));
 const settled = (s: RunSnapshot) => s.status !== "waiting" && s.status !== "running";
@@ -187,11 +201,12 @@ describe("a delivery larger than one wave", () => {
     await waitFor(async () => chaosFaults(testEnv).length, (n) => n >= 50, 5_000);
     await abort(key);
     expect(await call).toBe("failed");
-    // The completion still ends held, and the next run to park takes it.
+    // The completion still ends held, for a run created before it.
     await waitFor(() => waiterRows(key), (rows) => rows.length === 0);
-    await start("run_next-held" as RunId, key);
-    const done = await waitFor(() => runStub("run_next-held" as RunId).getState(), settled, 10_000);
-    expect(output(done)).toEqual({ token: key, decision: { note: "keep me" } });
+    await waitFor(() => delivering(key), (out) => !out);
+    expect(await registerEarly(key, "run_next-held")).toEqual({
+      buffered: superjson.stringify({ note: "keep me" }),
+    });
   });
 
   it("hands the completion to a run that registers while the delivery is out", async () => {
@@ -218,10 +233,9 @@ describe("a delivery larger than one wave", () => {
     expect(await complete(key, { note: "second" })).toBe(false);
     expect(await complete(key, { note: "first" })).toBe(true);
     expect(await delivering(key)).toBe(true);
-    // Nobody took it, so it ends held, and the next run to park takes it.
+    // Nobody took it, so it ends held.
     await waitFor(() => delivering(key), (out) => !out);
-    const next = await start("run_next" as RunId, key);
-    expect(output(next)).toEqual({ token: key, decision: { note: "first" } });
+    expect(await registerEarly(key, "run_next")).toEqual({ buffered: superjson.stringify({ note: "first" }) });
   });
 });
 
@@ -271,10 +285,9 @@ describe("a wait that ends without the token", () => {
     expect(await waiterRows(key)).toEqual([runId]);
     await runStub(runId).cancel();
     await waitFor(() => waiterRows(key), (rows) => rows.length === 0);
-    // Nobody waits now, so a completion is held for the next run.
+    // Nobody waits now, so a completion is held, for a run created before it.
     expect(await complete(key, { note: "held" })).toBe(true);
-    const next = await start("run_after-cancel" as RunId, key);
-    expect(output(next)).toEqual({ token: key, decision: { note: "held" } });
+    expect(await registerEarly(key, "run_after-cancel")).toEqual({ buffered: superjson.stringify({ note: "held" }) });
   });
 
   it("keeps the row of a later wait on the same token", async () => {

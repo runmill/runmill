@@ -249,10 +249,11 @@ const { canceled } = await runs.cancel(runId); // false when the run settled alr
 const replay = await runs.replay(runId);       // undefined when the run is unknown
 ```
 
-`runs.cancel` removes a queued run from its queue and marks a running or
-waiting run `canceled` with the error `RunCanceled`. The run releases its queue
-slot, broadcasts the status change on its live tail, and reports
-`{ ok: false }` to a parent waiting on it. A step already executing finishes,
+`runs.cancel` marks a run `canceled` with the error `RunCanceled`, whether it
+was still queued, running, or waiting. A queued run leaves its queue without
+running; a running or waiting run releases its queue slot. Either way the run
+broadcasts the status change on its live tail and reports `{ ok: false }` to a
+parent waiting on it. A step already executing finishes,
 and its result is discarded.
 
 `runs.replay` starts a new run of the same task with the same payload and tags,
