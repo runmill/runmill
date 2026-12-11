@@ -2015,15 +2015,19 @@ interface DutyRecord {
  * How long a schedule's lease on the alert hub's watchdog registry lasts. A
  * schedule tells the hub "expect to hear from me by T" and calls again by T,
  * which it does on the tick before T, so a schedule that fires every minute
- * calls the hub about once an hour instead of on every tick. One whose ticks
- * are further apart than this calls on every tick, by its next tick.
+ * calls the hub about once an hour (60 to 75 minutes, with its jitter) instead
+ * of on every tick. One whose ticks are further apart than this calls on every
+ * tick, by its next tick.
  */
 const SCHEDULE_LEASE_MS = 3_600_000;
+/** Most a schedule's lease is lengthened by, per schedule, to spread renewals. */
+const SCHEDULE_LEASE_JITTER_MS = 900_000;
 /** Time past its lease before the hub counts a schedule as dead. */
 const SCHEDULE_GRACE_MS = 900_000;
 /**
  * Interval between watchdog sweeps of the schedule registry. A lost alarm is
- * found at most lease + grace + sweep after the tick it lost (90 minutes),
+ * found at most lease + jitter + grace + sweep after the tick it lost (105
+ * minutes),
  * and grace after it at the least, for a schedule whose ticks are an hour or
  * more apart.
  */
@@ -10198,7 +10202,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `#keepHubLease`), so it keeps the promise while its alarm works.
      */
     #leaseUntil(next: number): number {
-      return Math.max(next, this.#now() + SCHEDULE_LEASE_MS);
+      return Math.max(next, this.#now() + SCHEDULE_LEASE_MS + this.#leaseJitter());
+    }
+
+    /**
+     * Up to a quarter of the lease added to it, the same for this schedule
+     * every time, from its key. Schedules created or renewed in the same
+     * minute (a deploy, a hub that answers again after an outage) would
+     * otherwise all end their leases in the same minute, and renew together
+     * every hour after.
+     */
+    #leaseJitter(): number {
+      const steps = SCHEDULE_LEASE_JITTER_MS / 1_000;
+      return shardIndexFor(`lease:${this.#who().key}`, steps) * 1_000;
     }
 
     /**

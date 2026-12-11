@@ -344,6 +344,20 @@ describe("the lease each schedule holds on the hub", () => {
     expect(events[0]!.lastMissedAt).toBe(after.lastTick! - 60_000);
   }, 120_000);
 
+  it("leases taken in the same minute end spread over a quarter of an hour, the same for each schedule every time", async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `spread-${i}`);
+    for (const id of ids) await create(id, parseDuration("1m"));
+    const first = new Map((await registry()).map((r) => [r.key, r.dueAt]));
+    const due = [...first.values()];
+    expect(Math.max(...due) - Math.min(...due)).toBeGreaterThan(parseDuration("10m"));
+    expect(Math.max(...due) - Math.min(...due)).toBeLessThanOrEqual(parseDuration("15m") + 5_000);
+    // A schedule's place in the spread is its own: renewing again lands it there again.
+    for (const id of ids.slice(0, 5)) await create(id, parseDuration("2m"));
+    for (const row of (await registry()).filter((r) => ids.slice(0, 5).includes(r.key.slice("tick-log::".length)))) {
+      expect(Math.abs(row.dueAt - first.get(row.key)!)).toBeLessThan(5_000);
+    }
+  });
+
   it("a change to a shorter recurrence renews the lease for the new next tick", async () => {
     await create("shorter", parseDuration("1d"));
     const [before] = await registry();
