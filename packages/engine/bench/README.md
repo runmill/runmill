@@ -21,6 +21,7 @@ From this folder:
 ../../../node_modules/.bin/vitest run --config vitest.config.ts queue.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts migrate.measure.ts
 ../../../node_modules/.bin/vitest run --config vitest.config.ts metrics.measure.ts
+../../../node_modules/.bin/vitest run --config vitest.config.ts schedule.measure.ts
 ```
 
 Table sizes default to 1,000, 10,000, 100,000 and 300,000 rows. Set
@@ -69,6 +70,12 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   `BENCH_SIZES`, because it counts runs in the window, not rows in one object.
   Locally every object runs in one process, so the time is the sum of the
   objects' work; deployed, they run side by side.
+- `schedule.measure.ts`: dynamic schedules at a fixed 100,000 schedules over
+  10,000 owners (it ignores `BENCH_SIZES`). Rows per object for one create
+  (a new schedule object, its directory shard, its owner directory and the
+  alert hub), one update of it, one tick, one owner page and one page of
+  everything, first and from the middle. It fails if a tick touches a
+  directory.
 
 `worker.ts` defines the Worker and the queues the cases use: `narrow` with
 one slot, `lanes` with one slot per concurrency key, and `rated` with a budget

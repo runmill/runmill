@@ -1812,26 +1812,137 @@ one `404`.
 
 ## GET /api/schedules
 
-Returns registered schedules with their current Durable Object state.
-Authentication requires admin credentials.
+Lists schedules defined in code and dynamic schedules together, one page at a
+time. Authentication requires admin credentials.
+
+| Query | Description |
+|---|---|
+| `task` | Only this task's schedules. |
+| `externalId` | Only the dynamic schedules with this owner label. Code-defined schedules have no owner, so none are listed. |
+| `limit` | Rows per page, 1 to 500. Default 100. |
+| `cursor` | The `cursor` of the previous page. |
+
+Code-defined schedules come first, in id order, then dynamic schedules in
+task id and schedule id order. Each page reads every code-defined schedule's
+object it lists, and at most sixteen directory objects for the dynamic rows.
+
+```bash
+curl "https://example.com/admin/runmill/api/schedules?externalId=user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200`:
 
 ```json
 {
   "schedules": [
-    { "id": "nightly-report", "taskId": "nightly-report", "cron": "0 3 * * *", "timezone": "UTC", "active": true, "nextTick": 1756263600000 }
-  ]
+    {
+      "kind": "dynamic", "id": "digest-user_42", "key": "send-digest::digest-user_42",
+      "taskId": "send-digest", "externalId": "user_42", "everyMs": 86400000,
+      "active": true, "nextTick": 1756263600000, "nextRunAt": 1756263600000,
+      "createdAt": 1756177200000, "updatedAt": 1756177200000
+    }
+  ],
+  "cursor": "d.WyJzZW5kLWRpZ2VzdCIsImRpZ2VzdC11c2VyXzQyIl0"
 }
 ```
 
+`cursor` is absent on the last page.
+
 | Field | Type | Description |
 |---|---|---|
-| `id` | string | Schedule id. It is the same as the task id |
+| `kind` | `"code"` \| `"dynamic"` | Defined in code with `schedule()`, or created with `schedules.create` |
+| `id` | string | Schedule id. A code-defined schedule's id is its task id |
+| `key` | string | Name of the schedule's object, which `POST /api/schedules/:id/kick` takes: the id for code-defined, `taskId::id` for dynamic |
 | `taskId` | string | Task id |
+| `externalId` | string? | Owner label, dynamic only |
 | `cron` | string? | Cron expression, when cron-based |
 | `everyMs` | number? | Interval in ms, when interval-based |
 | `timezone` | string? | Timezone for cron evaluation |
-| `active` | boolean | Whether the schedule Durable Object is ticking. A schedule that has not been reconciled in this environment reports `active: false` with no `nextTick` |
-| `nextTick` | number? | Epoch ms of the next fire |
+| `active` | boolean | Whether the schedule fires. A code-defined schedule this environment has not reconciled reports `false` with no `nextTick`. A paused dynamic schedule reports `false` |
+| `nextTick` | number? | Epoch ms of the next fire. For dynamic rows it is worked out from the recurrence when the page is read |
+| `nextRunAt` | number? | Same as `nextTick` |
+| `createdAt`, `updatedAt` | number? | Epoch ms, dynamic only |
+
+An out-of-range `limit`, an empty `externalId` or a cursor this route did not
+return answers `400`.
+
+Before dynamic schedules had their own directories, this route returned every
+code-defined schedule in one response with no `kind`, `key` or `cursor`. The
+rows it returned then keep their fields, so a reader of the old shape still
+works until a deployment has more than 100 schedules.
+
+## GET /api/schedules/:task/:id
+
+Returns one dynamic schedule with its payload. Authentication requires admin
+credentials.
+
+```bash
+curl "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY"
+```
+
+Response `200` is `{ "schedule": … }`: a row as `GET /api/schedules` lists it,
+with `nextTick` the time the schedule's alarm is set for, plus:
+
+| Field | Type | Description |
+|---|---|---|
+| `payload` | unknown | Payload each tick enqueues, as JSON |
+| `payloadSuperjson` | string | The same payload in SuperJSON, which keeps dates, maps and sets |
+| `tags` | string[] | Tags on every run the schedule creates |
+| `concurrencyKey` | string? | Concurrency key on every run the schedule creates |
+| `lastRunAt` | number? | Epoch ms of the last tick that fired |
+
+An unknown schedule answers `404`.
+
+## PUT /api/schedules/:task/:id
+
+Creates a dynamic schedule, or replaces the one with that id, as
+[`schedules.create`](/docs/reference/sdk/runmill#schedulescreate) does.
+Authentication requires admin credentials.
+
+```bash
+curl -X PUT "https://example.com/admin/runmill/api/schedules/send-digest/digest-user_42" \
+  -H "Authorization: Bearer $RUNMILL_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "externalId": "user_42", "every": "1d", "payload": { "userId": "user_42" }, "concurrencyKey": "user_42" }'
+```
+
+| Body field | Type | Description |
+|---|---|---|
+| `payload` | unknown | Payload each tick enqueues |
+| `payloadSuperjson` | string? | SuperJSON payload, used in place of `payload` when present |
+| `externalId` | string? | Owner label. Leaving it out clears it |
+| `cron` | string? | Cron expression. Send exactly one of `cron` or `every` |
+| `every` | string? | Interval such as `"15m"`, at least the instance's `schedules.minInterval` |
+| `timezone` | string? | Timezone for cron evaluation |
+| `active` | boolean? | `false` pauses, `true` resumes. Left out, an existing schedule keeps its state and a new one is active |
+| `tags` | string[]? | Tags on every run |
+| `concurrencyKey` | string? | Concurrency key on every run |
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. A field of
+the wrong type, a payload the task's schema rejects (with `issues`), or a
+schedule `schedules.create` refuses answers `400`. An unknown task answers
+`404`.
+
+## POST /api/schedules/:task/:id/pause
+
+## POST /api/schedules/:task/:id/resume
+
+Pauses or resumes one dynamic schedule. Authentication requires admin
+credentials. The routes have no request body. A paused schedule fires nothing
+and reports no missed ticks; resuming schedules the next tick after now.
+
+Response `200` is `{ "schedule": … }` in the shape `GET` returns. An unknown
+schedule answers `404`. A schedule defined in code is paused with its
+`enabled` option, not here.
+
+## DELETE /api/schedules/:task/:id
+
+Deletes one dynamic schedule. Authentication requires admin credentials.
+
+Response `200` is `{ "deleted": true }`. A schedule that did not exist answers
+`404` with `{ "deleted": false }`.
 
 ## POST /api/schedules/:id/kick
 

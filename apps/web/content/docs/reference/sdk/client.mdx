@@ -493,6 +493,33 @@ on the id is accepted: the server holds the result for the first run that gets
 there. It returns `false` when the server responds with `404` because that id
 already produced a result.
 
+## client.schedules
+
+```ts
+schedules.list(listOpts?: {
+  task?: string;
+  externalId?: string;
+  limit?: number;
+  cursor?: string;
+}): Promise<{ schedules: ClientSchedule[]; cursor?: string }>
+
+schedules.get<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
+schedules.create<P>(taskId: string, id: string, opts: ClientScheduleCreateOptions<P>): Promise<ClientScheduleDetail<P>>
+schedules.pause<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
+schedules.resume<P>(taskId: string, id: string): Promise<ClientScheduleDetail<P> | undefined>
+schedules.delete(taskId: string, id: string): Promise<boolean>
+```
+
+The [`/api/schedules` routes](/docs/reference/http-api#get-apischedules) from
+outside the Worker. `list` pages schedules defined in code and dynamic ones
+together; pass the returned `cursor` for the next page. The others act on one
+dynamic schedule, as [`schedules`](/docs/reference/sdk/runmill#dynamic-schedules)
+does inside the Worker. `create` takes the same options as `schedules.create`
+except `every`, which is a duration string such as `"1d"`, and sends the
+payload as SuperJSON so dates and maps survive. `get`, `pause` and `resume`
+return `undefined`, and `delete` returns `false`, on a `404`. Times in
+`ClientSchedule` are epoch ms. Requires the admin API key.
+
 ## RunmillClientError
 
 ```ts

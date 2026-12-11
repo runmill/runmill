@@ -30,7 +30,14 @@ export interface SdkConfig {
    * process.
    */
   appsFetch?: (url: string, init: RequestInit) => Promise<Response>;
+  /** Shortest `every` that `schedules.create` accepts, in milliseconds. */
+  scheduleMinIntervalMs: number;
 }
+
+/** Default floor on a dynamic schedule's interval: one minute. */
+export const DEFAULT_SCHEDULE_MIN_INTERVAL_MS = 60_000;
+/** Lowest floor an instance may configure: one second. */
+export const SCHEDULE_MIN_INTERVAL_FLOOR_MS = 1_000;
 
 let config: SdkConfig = {
   binding: "RUNMILL",
@@ -38,6 +45,7 @@ let config: SdkConfig = {
   basePath: "/admin/runmill",
   queues: [],
   queueConfigs: {},
+  scheduleMinIntervalMs: DEFAULT_SCHEDULE_MIN_INTERVAL_MS,
 };
 
 export function configureSdk(next: Partial<SdkConfig>): void {

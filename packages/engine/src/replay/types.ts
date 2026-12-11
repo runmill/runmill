@@ -194,11 +194,36 @@ export interface EnvironmentInfo {
   isProduction: boolean;
 }
 
+/**
+ * The schedule tick a run was created for. Set on every run a schedule
+ * created, code-defined or dynamic, and kept by a replay of one.
+ */
+export interface ScheduleInfo {
+  /** Schedule id: a dynamic schedule's `id`, or a code-defined schedule's task id. */
+  id: string;
+  /** Owner label of a dynamic schedule, when it has one. */
+  externalId?: string;
+  /** The tick this run is for. */
+  scheduledAt: Date;
+  /** The tick before this one that fired. Undefined on the schedule's first run. */
+  lastScheduledAt?: Date;
+  timezone?: string;
+}
+
 /** A source accepted by `stream()`. Chunks are delivered live and persisted. */
 export type StreamSource =
   | ReadableStream<unknown>
   | AsyncIterable<unknown>
   | Iterable<unknown>;
+
+/** A schedule tick as it travels to a pass: `ScheduleInfo` with epoch ms times. */
+export interface ScheduleTickInfo {
+  id: string;
+  externalId?: string;
+  scheduledAt: number;
+  lastScheduledAt?: number;
+  timezone?: string;
+}
 
 export interface TaskContext<Env = unknown> {
   step: StepApi;
@@ -208,6 +233,12 @@ export interface TaskContext<Env = unknown> {
   run: RunInfo;
   /** Which environment this run executes in. */
   environment: EnvironmentInfo;
+  /**
+   * The schedule tick this run is for. Undefined on a run that no schedule
+   * created, and on any run when the engine dispatching it is older than the
+   * code running it (or the other way round).
+   */
+  schedule?: ScheduleInfo;
   /** Writes to the stored run log, Workers Logs, and `wrangler tail`. */
   logger: LoggerApi;
   /**
@@ -360,6 +391,8 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
     concurrencyKey?: string;
     rootId?: string;
     env: string;
+    /** The schedule tick the run is for, in epoch ms. */
+    schedule?: ScheduleTickInfo;
   };
   /**
    * Persisted SuperJSON metadata at the start of the pass. Reads also include

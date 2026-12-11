@@ -36,7 +36,11 @@ export {
 export {
   schedules,
   type DynamicSchedule,
+  type DynamicScheduleDetail,
   type DynamicScheduleOptions,
+  type ScheduleRef,
+  type SchedulesListOptions,
+  type SchedulesPage,
 } from "./dynamic-schedules";
 export { runs, type RunsListOptions } from "./runs";
 export {
@@ -143,6 +147,7 @@ export {
   type RunInfo,
   type StepContext,
   type EnvironmentInfo,
+  type ScheduleInfo,
   type IndexRow,
   type LogLine,
   type MetricsRange,

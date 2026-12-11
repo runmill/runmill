@@ -10,6 +10,8 @@ export type DORole =
   | "queue"
   | "index"
   | "schedule"
+  | "schedowner"
+  | "schedshard"
   | "token"
   | "tokendir"
   | "tag"
@@ -58,6 +60,32 @@ export const indexDOName = (env: string, bucket: number, shard: number) =>
   `${env}:index:${bucket}:${shard}`;
 export const scheduleDOName = (env: string, scheduleId: string) =>
   `${env}:schedule:${scheduleId}`;
+/**
+ * Dynamic schedule directory shards. A fixed count, deliberately not a
+ * setting: a row lives on the shard its key hashes to, so changing the count
+ * would strand every row whose hash moved, and no reader would find it.
+ *
+ * Sixteen because the shards only take writes when a schedule is created,
+ * changed, paused, resumed or deleted, never on a tick, and sixteen objects
+ * absorb a bulk import of schedules at sixteen times what one object takes.
+ * A listing of everything reads every shard for each page, which is sixteen
+ * subrequests: well inside the fifty a Worker on the free plan may make in one
+ * request, with room left for the rest of the request.
+ */
+export const SCHEDULE_DIR_SHARDS = 16;
+/**
+ * Name the directory of one owner's dynamic schedules: every schedule created
+ * with this `externalId`, across tasks. One object per owner is what makes
+ * "this user's schedules" one read of one object.
+ *
+ * `schedowner` and `schedshard` share no prefix with `schedule` or with each
+ * other, so they need no special ordering in the parse.
+ */
+export const scheduleOwnerDOName = (env: string, externalId: string) =>
+  `${env}:schedowner:${externalId}`;
+/** Name one shard of the environment's directory of every dynamic schedule. */
+export const scheduleShardDOName = (env: string, shard: number) =>
+  `${env}:schedshard:${shard}`;
 /**
  * Name the object that owns one waitpoint token id: the run parked on it, and
  * any completion buffered for it before a run got there.
@@ -179,7 +207,7 @@ export function parseDOName(name: string): ParsedDOName {
   // the only four pairs where one role is a prefix of another, so the rest of
   // the alternation may stay in any order.
   const m =
-    /^(.+?):(run|queuedir|queue|index|schedule|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
+    /^(.+?):(run|queuedir|queue|index|schedule|schedowner|schedshard|tokendir|token|tag|alert|batchdir|batch|bulkdir|bulk|destroyer|apps|pool):(.+)$/.exec(
       name
     );
   if (!m) throw new EngineError(`unrecognized runmill DO name: "${name}"`);

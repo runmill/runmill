@@ -999,6 +999,51 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER`);
     },
   },
+  {
+    to: 29,
+    describe: "dynamic schedule directories and the schedule tick on queue items",
+    up: (sql) => {
+      // 1. The tick a schedule enqueued an item for: the schedule's id and
+      //    owner, the tick time, the tick before it, and the time zone, as
+      //    JSON. Dispatch hands it to the run, which reports it as
+      //    `ctx.schedule`. Null on every item no schedule produced.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN schedule_tick TEXT`);
+      // 2. One row per dynamic schedule, on the `schedowner` object of its
+      //    owner and on the `schedshard` object its key hashes to. The key
+      //    is the listing order, so a page is a range read of the primary
+      //    key after the cursor. `version` orders the writes of one
+      //    schedule: a write older than the row it meets is dropped.
+      //    `anchor` is when the schedule was last configured or resumed,
+      //    which is all a listing needs to work out the next run.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS sched_dir (
+          task_id TEXT NOT NULL,
+          schedule_id TEXT NOT NULL,
+          external_id TEXT,
+          active INTEGER NOT NULL,
+          cron TEXT,
+          every_ms INTEGER,
+          timezone TEXT,
+          anchor INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          version INTEGER NOT NULL,
+          PRIMARY KEY (task_id, schedule_id)
+        )`);
+      // 3. Removals, kept for a while so a write that arrives after the
+      //    removal it predates cannot bring the row back. Pruned oldest
+      //    first, a few at a time, by the writes that follow.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS sched_dir_gone (
+          task_id TEXT NOT NULL,
+          schedule_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          gone_at INTEGER NOT NULL,
+          PRIMARY KEY (task_id, schedule_id)
+        )`);
+      sql.exec(`CREATE INDEX IF NOT EXISTS sched_dir_gone_at ON sched_dir_gone (gone_at)`);
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {

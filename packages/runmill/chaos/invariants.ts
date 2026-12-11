@@ -27,6 +27,7 @@ import superjson from "superjson";
 import {
   isTerminalStatus,
   queueShardDOName,
+  scheduleDOName,
   runDOName,
   type BatchProgress,
   type BulkRecord,
@@ -36,8 +37,8 @@ import {
   type RunSnapshot,
 } from "@runmill/engine";
 import type { TestEngine } from "../src/test";
-import { batches, bulk, queues, runs, waitpoints } from "../src/index";
-import { knownBatches } from "./generator";
+import { batches, bulk, queues, runs, schedules, waitpoints, type DynamicSchedule } from "../src/index";
+import { DYN_SCHEDULE_OWNERS, knownBatches } from "./generator";
 import { summarizeModel, type ChaosModel } from "./model";
 import { cxAlerts } from "./worker";
 
@@ -57,6 +58,14 @@ const ALERT_WAIT_MS = 30_000;
  */
 const DUTY_RETRY_CEILING_MS = 300_000;
 const DUTY_RETRY_SLACK_MS = 15_000;
+
+/**
+ * How long the directory check waits for a dynamic schedule that still owes
+ * its directories a write. The schedule retries on its own alarm, in real
+ * time, and the faults an episode injects push a few of them a second or
+ * fifteen out.
+ */
+const SCHEDULE_DIR_WAIT_MS = 20_000;
 
 export type Severity = "hard" | "soft";
 
@@ -506,6 +515,17 @@ export async function checkInvariants(
     );
   }
 
+  // Dynamic schedules: each schedule object, once it owes its directories
+  // nothing, agrees with both of them. The shard directory lists exactly the
+  // schedules whose object holds one, with the object's owner and state, and
+  // each owner directory lists exactly the schedules labelled with that
+  // owner. A schedule still owing a write after the wait is reported, not
+  // failed: its alarm is what delivers it, and the check cannot tell a retry
+  // armed a minute out from one that is lost.
+  if (model.dynSchedules.size > 0) {
+    await checkDynamicSchedules(checks, engine, model);
+  }
+
   // Soft sweep. Nothing below can fail an episode.
   let indexRows = 0;
   try {
@@ -603,6 +623,128 @@ export async function checkInvariants(
       workloadErrors: model.workloadErrors.length,
     },
   };
+}
+
+interface DynObjectState {
+  active: boolean;
+  id?: string;
+  externalId?: string;
+  everyMs?: number;
+  directoryPending?: boolean;
+}
+
+async function checkDynamicSchedules(
+  checks: Checks,
+  engine: TestEngine,
+  model: ChaosModel
+): Promise<void> {
+  const env = engine.bindings;
+  const ns = engine.namespace;
+  const readObject = (id: string): Promise<DynObjectState> =>
+    (
+      ns.get(ns.idFromName(scheduleDOName(engine.internalEnv, `cx-dyn::${id}`))) as unknown as {
+        scheduleState(): Promise<DynObjectState>;
+      }
+    ).scheduleState();
+
+  const objects = new Map<string, DynObjectState>();
+  const deadline = Date.now() + SCHEDULE_DIR_WAIT_MS;
+  for (;;) {
+    for (const id of model.dynSchedules.keys()) {
+      try {
+        objects.set(id, await readObject(id));
+      } catch (err) {
+        checks.fail("dynamic-schedule-unreadable", `schedule "${id}" threw on read: ${String(err)}`);
+        return;
+      }
+    }
+    const pending = [...objects.values()].some((o) => o.directoryPending);
+    if (!pending || Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 250));
+  }
+
+  const listAll = async (opts: { externalId?: string }): Promise<DynamicSchedule[]> => {
+    const rows: DynamicSchedule[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await schedules.list({ env, task: "cx-dyn", limit: 500, cursor, ...opts });
+      rows.push(...page.schedules);
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+    return rows;
+  };
+  let everything: DynamicSchedule[];
+  const byOwner = new Map<string, DynamicSchedule[]>();
+  try {
+    everything = await listAll({});
+    for (const owner of DYN_SCHEDULE_OWNERS) byOwner.set(owner, await listAll({ externalId: owner }));
+  } catch (err) {
+    checks.fail("dynamic-schedule-list-failed", `schedules.list threw: ${String(err)}`);
+    return;
+  }
+  const listed = new Map(everything.map((row) => [row.id, row]));
+
+  for (const [id, object] of objects) {
+    const record = model.dynSchedules.get(id)!;
+    const present = object.id !== undefined;
+    // The model is the campaign's own account. Where it is certain, the
+    // object has to match it whatever the directories say.
+    if (record.certain) {
+      const wrong =
+        record.present !== present ||
+        (present &&
+          (record.active !== object.active || record.externalId !== object.externalId));
+      if (wrong) {
+        checks.fail(
+          "dynamic-schedule-disagrees-with-model",
+          `schedule "${id}" is ${JSON.stringify(object)} but the campaign left it ${JSON.stringify(record)}`,
+          { id, object, record }
+        );
+      }
+    }
+    if (object.directoryPending) {
+      checks.warn(
+        "dynamic-schedule-directory-pending",
+        `schedule "${id}" still owes its directories a write ${SCHEDULE_DIR_WAIT_MS} ms after the drain`,
+        { id, object }
+      );
+      continue;
+    }
+    const row = listed.get(id);
+    const rowWrong = present
+      ? row === undefined ||
+        row.active !== object.active ||
+        row.externalId !== object.externalId ||
+        row.everyMs !== object.everyMs
+      : row !== undefined;
+    if (rowWrong) {
+      checks.fail(
+        "dynamic-schedule-shard-disagrees",
+        `schedule "${id}" is ${JSON.stringify(object)} but its shard directory lists ${JSON.stringify(row)}`,
+        { id, object, row }
+      );
+    }
+    for (const [owner, rows] of byOwner) {
+      const ownerRow = rows.find((r) => r.id === id);
+      const should = present && object.externalId === owner;
+      if (should !== (ownerRow !== undefined) || (ownerRow && ownerRow.active !== object.active)) {
+        checks.fail(
+          "dynamic-schedule-owner-disagrees",
+          `schedule "${id}" is ${JSON.stringify(object)} but owner "${owner}" lists ${JSON.stringify(ownerRow)}`,
+          { id, owner, object, ownerRow }
+        );
+      }
+    }
+  }
+  for (const row of everything) {
+    if (!objects.has(row.id)) {
+      checks.fail(
+        "dynamic-schedule-unknown-row",
+        `the shard directory lists "${row.id}", which the campaign never created`,
+        { row }
+      );
+    }
+  }
 }
 
 /** Batch invariants, split out because there are several of them per batch. */
