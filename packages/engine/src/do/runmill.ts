@@ -13149,9 +13149,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           case 3:
             if (
-              !this.#drainDestroyTargets("bulk", budget, (key) =>
+              !(await this.#drainDestroyTargets("bulk", budget, (key) =>
                 this.#wipeObject(bulkDOName(env, key as BulkId), "bulks")
-              )
+              ))
             ) {
               return false;
             }
@@ -13179,9 +13179,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           case 6:
             if (
-              !this.#drainDestroyTargets("batch", budget, (key) =>
+              !(await this.#drainDestroyTargets("batch", budget, (key) =>
                 this.#wipeObject(batchDOName(env, key as BatchId), "batches")
-              )
+              ))
             ) {
               return false;
             }
