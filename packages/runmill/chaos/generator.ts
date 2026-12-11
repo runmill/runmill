@@ -638,14 +638,15 @@ const ACTIONS: Action[] = [
     // once the drain is over. Every random draw happens before the call, so
     // the action sequence does not depend on what the engine answered.
     //
-    // Off in the broad campaign, like the watchdog: drawing it shifts every
-    // seed's sequence, and one shifted sequence (seed 3407, with this at 4
-    // and the race at 2) strands a `cx-gate` run after its token completes
-    // at rate 0, on the engine before dynamic schedules too. That finding is
-    // the waitpoint path's, so the schedule campaign in `suspects.chaos.ts`
-    // weights these instead.
+    // On in the broad campaign as well as in the schedule campaign in
+    // `suspects.chaos.ts`. It was off for a while: the sequence it shifts
+    // seed 3407 into (with the race at 2) bulk-replays a `cx-gate` run twice,
+    // so three runs park on one token id, and the token object then kept only
+    // the last run to register, which stranded the original at rate 0. The
+    // token object now resumes every run waiting on the id
+    // (`test/token-waiters.test.ts` in the engine).
     name: "dynamic-schedule",
-    weight: 0,
+    weight: 4,
     async go(ctx) {
       const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
       const roll = ctx.rand();
@@ -703,7 +704,7 @@ const ACTIONS: Action[] = [
     // the model gives up its claim on this schedule until a later call fixes
     // it, and the checker holds the directories to the object instead.
     name: "dynamic-schedule-race",
-    weight: 0,
+    weight: 2,
     async go(ctx) {
       const id = pick(ctx.rand, DYN_SCHEDULE_IDS);
       const other = pick(ctx.rand, ["delete", "pause", "create"] as const);
