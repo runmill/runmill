@@ -54,13 +54,19 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   budget is spent. One enqueue runs before the measured twenty, because a
   shard counts its exact depth when a backlog first appears under it, and the
   measured enqueues are 100 ms apart so the depth count's pacing shows.
-- `queue.measure.ts`, third case: a queue shard with many shallow lanes
+- `queue.measure.ts`, third case: per finish of an executing item, with no
+  admission after it. `alone`: the item's lane holds nothing else. `behind`:
+  its lane holds a waiting item that is not due.
+- `queue.measure.ts`, fourth case: a queue shard with many shallow lanes
   (`BENCH_LANES`, default 20,000), per enqueue of a delayed item, with time
   per enqueue. `full-due`: every lane is at its limit with two due items
   behind it. `delayed`: every lane holds one item that is not due yet.
 - `migrate.measure.ts`: time and rows for upgrading a v25 object that holds K
-  rows in each of `index_run`, `idem` and `queue_item` to storage v26, and the
-  extra rows a new object writes when it bootstraps to v26 rather than v25.
+  rows in each of `index_run`, `idem` and `queue_item` to storage v26; time
+  and rows for upgrading a v28 queue shard holding K items to v29, which
+  builds its lane records (`few`: 101 lanes, `many`: one lane per ten
+  items); and the extra rows a new object writes when it bootstraps to v29
+  rather than v28.
 
 - `metrics.measure.ts`: `metrics.runs` over 24 hours with N runs spread over
   the default layout (100 index objects), rows read summed over every object

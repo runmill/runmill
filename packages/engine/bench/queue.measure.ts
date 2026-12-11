@@ -145,6 +145,41 @@ describe("queue shard cost", () => {
     console.log(out.join("\n"));
   });
 
+  it("per finish", async () => {
+    // Finishing an executing item: the delete and the dispatch after it.
+    // `alone`: its lane holds nothing else, so the lane's record goes.
+    // `behind`: its lane holds a waiting item that is not due, so the record
+    // stays and its executing count drops. Neither admits anything.
+    const out: string[] = [];
+    for (const shape of ["alone", "behind"] as const) {
+      const q = "lanes";
+      const e = `bench-finish-${shape}-${Date.now()}`;
+      const name = queueDOName(e, q);
+      const s = stub(name);
+      await s.enqueue({ env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000 });
+      const now = Date.now();
+      const far = now + 86_400_000;
+      const N = 20;
+      await seed(name, ITEM, N, (i) => [`run_fin${i}`, now, "executing", 1, now, `lane${i}`, far]);
+      if (shape === "behind") {
+        await seed(name, ITEM, N, (i) => [`run_wait${i}`, far + i, "pending", 0, now, `lane${i}`, null]);
+      }
+      await s.enqueue({ env: e, queue: q, taskId: "noop", payload: "null", runId: newRunId(), delay: 86_400_000 });
+      await instrument(name);
+      for (let i = 0; i < N; i++) {
+        await sleep(100);
+        await s.finish(`run_fin${i}`, "completed");
+      }
+      const c = await take(name);
+      const line =
+        `finish ${shape.padEnd(6)}: per finish read=${fmt(c.read / N)} written=${fmt(c.written / N)} ` +
+        `stmts=${fmt(c.stmts / N)}; top: ${topOf(c, N)}`;
+      console.log(line);
+      out.push(line);
+    }
+    console.log(out.join("\n"));
+  });
+
   it("per enqueue against many shallow lanes", async () => {
     // A key per user or tenant: many lanes, each holding an item or two.
     // `full-due`: every lane is at its limit with two due items behind it.

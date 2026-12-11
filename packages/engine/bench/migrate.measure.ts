@@ -84,16 +84,64 @@ describe("storage v26 migration cost", () => {
       out.push(line);
     }
 
+    console.log(out.join("\n"));
+  });
+
+  it("upgrading a v28 queue shard to v29", async () => {
+    // The v29 rung builds a record per lane from the items already queued,
+    // in one pass. Half the items wait and half execute (a tenth of those
+    // waiting have run a pass), with a few parked; `few` spreads them over
+    // 100 keys and the unkeyed lane, `many` gives every ten items a key.
+    const out: string[] = [];
+    for (const K of sizes()) {
+      for (const shape of ["few", "many"] as const) {
+        const line = await runInDurableObject(stub(`bench-migrate29-${shape}-${K}-${Date.now()}`), async (_i, state) => {
+          const sql = state.storage.sql;
+          const meta = bootstrapMeta(sql);
+          ensureFormat(meta, sql, DO_MIGRATIONS, 28);
+          const now = Date.now();
+          for (let done = 0; done < K; done += 10_000) {
+            state.storage.transactionSync(() => {
+              for (let i = done; i < Math.min(K, done + 10_000); i++) {
+                const key = shape === "few" ? (i % 101 === 0 ? null : `lane${i % 100}`) : `lane${Math.floor(i / 10)}`;
+                sql.exec(
+                  `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key)
+                     VALUES (?, 't', 'null', ?, ?, ?, ?, ?)`,
+                  `run_q${i}`,
+                  now - i,
+                  i % 50 === 0 ? "parked" : i % 2 ? "pending" : "executing",
+                  i % 2 === 0 || i % 10 === 1 ? 1 : 0,
+                  now - i,
+                  key
+                );
+              }
+            });
+          }
+          const start = performance.now();
+          const c = counted(sql, () => {
+            ensureFormat(meta, sql, DO_MIGRATIONS, 29);
+          });
+          const ms = performance.now() - start;
+          const lanes = Number(sql.exec(`SELECT COUNT(*) AS n FROM queue_lane`).toArray()[0]!.n);
+          return (
+            `v28 -> v29 ${shape.padEnd(4)} K=${String(K).padStart(7)} queue items, ${lanes} lanes: ` +
+            `${fmt(Math.round(ms))} ms, rows read=${c.read} written=${c.written}`
+          );
+        });
+        console.log(line);
+        out.push(line);
+      }
+    }
     const fresh = async (to: number) =>
       runInDurableObject(stub(`bench-fresh-${to}-${Date.now()}`), async (_i, state) => {
         const sql = state.storage.sql;
         return counted(sql, () => ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, to));
       });
-    const at25 = await fresh(25);
-    const at26 = await fresh(26);
+    const at28 = await fresh(28);
+    const at29 = await fresh(29);
     const line =
-      `fresh object bootstrap: to v25 read=${at25.read} written=${at25.written}; ` +
-      `to v26 read=${at26.read} written=${at26.written}`;
+      `fresh object bootstrap: to v28 read=${at28.read} written=${at28.written}; ` +
+      `to v29 read=${at29.read} written=${at29.written}`;
     console.log(line);
     out.push(line);
     console.log(out.join("\n"));
