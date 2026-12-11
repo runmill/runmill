@@ -2239,8 +2239,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #dutyPass?: Promise<boolean>;
     /** A re-drive arrived while the pass was out: run one more after it. */
     #dutyAgain = false;
-    /** Bumped by `#recordDuties`, so a pass in flight sees a fresh list. */
-    #dutyEpoch = 0;
     /** The token delivery step in progress (see `#stepDelivery`). */
     #deliveryStep?: Promise<DeliveryStep>;
     /**
@@ -4466,9 +4464,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Commit a fresh duty list. Only ever called inside the status flip. */
     #recordDuties(duties: readonly RunDuty[]): void {
       metaSet(this.#sql, "duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
-      // A pass in flight read the list before this one: it stops writing its
-      // progress over it, and the next pass picks this list up.
-      this.#dutyEpoch++;
     }
 
     /**
@@ -4508,8 +4503,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `notify` reaches the parent, which re-drives: had that waited for the
      * parent's pass, neither would ever return.
      *
-     * A duty list recorded while the pass is out is not dropped: the pass
-     * stops writing over it and runs once more over the new list.
+     * A list is recorded once, when the run settles, and a pass works only on
+     * a settled run, so no list can arrive under a pass that has read one. A
+     * pass that started on a run still live (a touch) and found nothing can
+     * meet the settle that records it, though: the settle's drive then asks
+     * for one more pass, and the pass goes again whenever one was asked for.
      *
      * Safe to call on any run: a run that has not settled owes nothing here.
      */
@@ -4527,10 +4525,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await undefined;
         try {
           for (;;) {
-            const epoch = this.#dutyEpoch;
             this.#dutyAgain = false;
-            const owes = await this.#dutyPassOnce(epoch);
-            if (this.#dutyEpoch === epoch && !(owes && this.#dutyAgain)) return owes;
+            const owes = await this.#dutyPassOnce();
+            if (!this.#dutyAgain) return owes;
           }
         } finally {
           this.#dutyPass = undefined;
@@ -4541,7 +4538,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /** One pass over the duty list, see `#driveDuties`. */
-    async #dutyPassOnce(epoch: number): Promise<boolean> {
+    async #dutyPassOnce(): Promise<boolean> {
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
       const record = this.#loadDuties();
@@ -4565,9 +4562,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           console.error(`[runmill] terminal duty "${duty}" for ${run.id} failed`, err);
         }
         if (!done) remaining.push(duty);
-        // A fresh list was recorded while this duty was out: it is the one
-        // that counts now, and the caller runs another pass over it.
-        if (this.#dutyEpoch !== epoch) return true;
         // Persist after each duty rather than after the list, so an object
         // reset mid-drain keeps the progress it made. What is owed is whatever
         // failed so far plus whatever has not been tried yet.
