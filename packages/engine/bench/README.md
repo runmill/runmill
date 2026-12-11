@@ -67,8 +67,10 @@ goes through the unwrapped `exec`, so it never shows up in a measurement.
   rows in each of `index_run`, `idem` and `queue_item` to storage v26; time
   and rows for upgrading a v29 queue shard holding K items to v30, which
   builds its lane records (`few`: about 100 lanes, `many`: one lane per ten
-  items); and the extra rows a new object writes when it bootstraps to v30
-  rather than v29.
+  items); the extra rows a new object writes when it bootstraps to v30
+  rather than v29; and, through the object's own transaction, the rows and
+  bytes of an object's first wake at the current version: a fresh object, and
+  one at v25 with nothing in its tables.
 
 - `lanecheck.measure.ts`: the lane record check on a queue shard with many
   lanes (`BENCH_CHECK_LANES`, default 196,000, with `BENCH_CHECK_PER` items
