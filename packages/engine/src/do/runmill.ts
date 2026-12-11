@@ -2391,6 +2391,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const pending = await this.ctx.storage.getAlarm();
       if (pending === null) return false;
       await this.ctx.storage.deleteAlarm();
+      // Marked, so `advanceClock` can tell a lost alarm, which it leaves lost,
+      // from one an earlier advance deleted and was cut off before it woke.
+      metaSet(this.#sql, "alarm_dropped", "1");
       return true;
     }
 
@@ -2407,9 +2410,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (role === "queue") await this.#dispatch();
       // A schedule runs the wake its alarm was armed for. One whose alarm was
       // lost (`dropAlarm`) stays lost while time moves, as it would for real,
-      // until the hub's watchdog kicks it.
+      // until the hub's watchdog kicks it. An alarm missing for any other
+      // reason is one an advance deleted before it was cut off, and a retry
+      // of that advance runs the wake it never ran.
       else if (role === "schedule") {
-        if (pending !== null) await this.#scheduleWake();
+        if (pending !== null || metaGet(this.#sql, "alarm_dropped") === undefined) {
+          await this.#scheduleWake();
+        }
       }
       // The hub keeps digest windows, outbox retries, and watchdog sweeps on
       // its own clock, so an advance runs all three and rebuilds the alarm.
@@ -9340,6 +9347,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.ctx.storage.deleteAlarm();
         return;
       }
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'alarm_dropped'`);
       await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, at));
     }
 
