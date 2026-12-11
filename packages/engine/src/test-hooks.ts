@@ -303,9 +303,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Methods whose answer says whether the write took effect. A call answered
- * `{ applied: false }` is also counted under `role.method:refused`, so a
- * campaign can require that a stale or repeated write actually reached a
- * directory and was turned away, not just that writes were faulted.
+ * `{ applied: false }` is also counted under `role.method:refused`, and one
+ * refused because the directory held a strictly newer version (`stale`) under
+ * `role.method:stale` too, so a campaign can require that an out-of-order
+ * write actually reached a directory and was turned away, not just a retry of
+ * one that had already landed.
  */
 const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
 
@@ -349,10 +351,10 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
           ? call
           : () =>
               Promise.resolve(call()).then((value) => {
-                if ((value as { applied?: unknown } | undefined)?.applied === false) {
-                  const key = `${role}.${method}:refused`;
-                  state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
-                }
+                const answer = value as { applied?: unknown; stale?: unknown } | undefined;
+                const note = (key: string) => state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
+                if (answer?.applied === false) note(`${role}.${method}:refused`);
+                if (answer?.applied === false && answer.stale === true) note(`${role}.${method}:stale`);
                 return value;
               });
         if (fault === undefined) return invoke();

@@ -210,6 +210,7 @@ import {
   scheduleDirRemove,
   validateRecurrence,
   type ScheduleDirCursor,
+  type ScheduleDirAnswer,
   type ScheduleDirEntry,
   type ScheduleDirRow,
   type ScheduleTick,
@@ -1380,7 +1381,7 @@ interface ScheduleDirStubApi {
     role: "schedowner" | "schedshard";
     key: string;
     entry: ScheduleDirEntry;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<ScheduleDirAnswer>;
   scheduleDirRemove(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -1388,7 +1389,7 @@ interface ScheduleDirStubApi {
     taskId: string;
     id: string;
     version: number;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<ScheduleDirAnswer>;
   scheduleDirList(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -10592,13 +10593,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       role: "schedowner" | "schedshard";
       key: string;
       entry: ScheduleDirEntry;
-    }): Promise<{ applied: boolean }> {
+    }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirPut");
-      let applied = false;
-      this.ctx.storage.transactionSync(() => {
-        applied = scheduleDirPut(this.#sql, args.entry, Date.now());
-      });
-      return { applied };
+      return this.ctx.storage.transactionSync(() => scheduleDirPut(this.#sql, args.entry, Date.now()));
     }
 
     /** Remove one dynamic schedule's row, unless this directory holds a newer one. */
@@ -10609,17 +10606,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       taskId: string;
       id: string;
       version: number;
-    }): Promise<{ applied: boolean }> {
+    }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirRemove");
-      let applied = false;
-      this.ctx.storage.transactionSync(() => {
-        applied = scheduleDirRemove(
-          this.#sql,
-          { taskId: args.taskId, id: args.id, version: args.version },
-          Date.now()
-        );
-      });
-      return { applied };
+      return this.ctx.storage.transactionSync(() =>
+        scheduleDirRemove(this.#sql, { taskId: args.taskId, id: args.id, version: args.version }, Date.now())
+      );
     }
 
     /**

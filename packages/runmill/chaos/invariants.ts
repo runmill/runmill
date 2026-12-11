@@ -22,7 +22,7 @@
  * injected faults some soft loss is the documented behaviour rather than a
  * finding.
  */
-import { runInDurableObject } from "cloudflare:test";
+import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import {
   isTerminalStatus,
@@ -62,8 +62,10 @@ const DUTY_RETRY_SLACK_MS = 15_000;
 /**
  * How long the directory check waits for a dynamic schedule that still owes
  * its directories a write. The schedule retries on its own alarm, in real
- * time, and the faults an episode injects push a few of them a second or
- * fifteen out.
+ * time, and a few faults in a row push that retry minutes out, so the check
+ * fires the alarm of each schedule still owing rather than waiting for it:
+ * the faults are off by then, and the alarm sends everything owed whenever
+ * it runs. A write still owed after that is a schedule that cannot drain.
  */
 const SCHEDULE_DIR_WAIT_MS = 20_000;
 
@@ -713,12 +715,9 @@ async function checkDynamicSchedules(
 ): Promise<void> {
   const env = engine.bindings;
   const ns = engine.namespace;
+  const stubOf = (id: string) => ns.get(ns.idFromName(scheduleDOName(engine.internalEnv, `cx-dyn::${id}`)));
   const readObject = (id: string): Promise<DynObjectState> =>
-    (
-      ns.get(ns.idFromName(scheduleDOName(engine.internalEnv, `cx-dyn::${id}`))) as unknown as {
-        scheduleState(): Promise<DynObjectState>;
-      }
-    ).scheduleState();
+    (stubOf(id) as unknown as { scheduleState(): Promise<DynObjectState> }).scheduleState();
 
   const objects = new Map<string, DynObjectState>();
   const deadline = Date.now() + SCHEDULE_DIR_WAIT_MS;
@@ -731,8 +730,9 @@ async function checkDynamicSchedules(
         return;
       }
     }
-    const pending = [...objects.values()].some((o) => o.directoryPending);
-    if (!pending || Date.now() >= deadline) break;
+    const pending = [...objects].filter(([, o]) => o.directoryPending).map(([id]) => id);
+    if (pending.length === 0 || Date.now() >= deadline) break;
+    for (const id of pending) await runDurableObjectAlarm(stubOf(id)).catch(() => undefined);
     await new Promise((r) => setTimeout(r, 250));
   }
 
@@ -776,9 +776,9 @@ async function checkDynamicSchedules(
       }
     }
     if (object.directoryPending) {
-      checks.warn(
+      checks.fail(
         "dynamic-schedule-directory-pending",
-        `schedule "${id}" still owes its directories a write ${SCHEDULE_DIR_WAIT_MS} ms after the drain`,
+        `schedule "${id}" still owes its directories a write ${SCHEDULE_DIR_WAIT_MS} ms after the drain, with its alarm fired`,
         { id, object }
       );
       continue;

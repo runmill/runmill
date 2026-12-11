@@ -375,15 +375,31 @@ export function validateRecurrence(
 }
 
 /**
- * Write a row unless this directory already holds the same schedule at the
- * same or a newer version, or removed it at one. Returns whether it applied.
- * The caller runs it inside one transaction.
+ * A directory's answer to a write. `stale` marks one refused because the
+ * directory holds a strictly newer version; a write at the version it already
+ * holds (a retry whose answer was lost) is refused without it.
  */
-export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: number): boolean {
+export interface ScheduleDirAnswer {
+  applied: boolean;
+  stale?: true;
+}
+
+/** Refuse a write at `version` when the directory holds `held`, or undefined to let it through. */
+function refusal(held: number | undefined, version: number): ScheduleDirAnswer | undefined {
+  if (held === undefined || held < version) return undefined;
+  return held > version ? { applied: false, stale: true } : { applied: false };
+}
+
+/**
+ * Write a row unless this directory already holds the same schedule at the
+ * same or a newer version, or removed it at one. The caller runs it inside
+ * one transaction.
+ */
+export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: number): ScheduleDirAnswer {
   const gone = versionOf(sql, "sched_dir_gone", entry.taskId, entry.id);
-  if (gone !== undefined && gone >= entry.version) return false;
   const current = versionOf(sql, "sched_dir", entry.taskId, entry.id);
-  if (current !== undefined && current >= entry.version) return false;
+  const refused = refusal(gone, entry.version) ?? refusal(current, entry.version);
+  if (refused) return refused;
   sql.exec(
     `INSERT INTO sched_dir (task_id, schedule_id, external_id, active, cron, every_ms, timezone, anchor, created_at, updated_at, version)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -417,23 +433,24 @@ export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: nu
     );
   }
   pruneGone(sql, now);
-  return true;
+  return { applied: true };
 }
 
 /**
  * Remove a row unless the directory holds it at a newer version than the
- * removal, and remember the removal so an older write cannot undo it. Returns
- * whether it applied. The caller runs it inside one transaction.
+ * removal, and remember the removal so an older write cannot undo it. The
+ * caller runs it inside one transaction.
  */
 export function scheduleDirRemove(
   sql: SqlStorage,
   args: { taskId: string; id: string; version: number },
   now: number
-): boolean {
+): ScheduleDirAnswer {
   const current = versionOf(sql, "sched_dir", args.taskId, args.id);
-  if (current !== undefined && current > args.version) return false;
+  if (current !== undefined && current > args.version) return { applied: false, stale: true };
   const gone = versionOf(sql, "sched_dir_gone", args.taskId, args.id);
-  if (gone !== undefined && gone >= args.version) return false;
+  const refused = refusal(gone, args.version);
+  if (refused) return refused;
   if (current !== undefined) {
     sql.exec(
       `DELETE FROM sched_dir WHERE task_id = ? AND schedule_id = ?`,
@@ -452,7 +469,7 @@ export function scheduleDirRemove(
     now
   );
   pruneGone(sql, now);
-  return true;
+  return { applied: true };
 }
 
 /**

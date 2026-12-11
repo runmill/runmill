@@ -408,11 +408,11 @@ describe("dynamic schedule directories under fault", () => {
       weights,
       drainMs: 30_000,
     }),
-    // A directory must also have turned a write away (`applied: false`):
-    // the retry of one whose answer was lost, or one overtaken by a newer
-    // version. Faults that never produce a stale write leave the version
-    // check unexercised however many writes they break.
-    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove", "schedshard.scheduleDirPut:refused"],
+    // A directory must also have turned away a write strictly older than the
+    // one it holds (`stale`), not only the retry of one whose answer was lost.
+    // Faults that never produce an out-of-order write leave the version check
+    // unexercised however many writes they break.
+    ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut", "schedshard.scheduleDirRemove", "schedshard.scheduleDirPut:stale"],
     ["schedshard.scheduleDirPut", "schedowner.scheduleDirPut"]);
   });
 });

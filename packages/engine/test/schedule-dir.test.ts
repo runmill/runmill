@@ -77,7 +77,7 @@ interface DirStub {
     role: "schedowner" | "schedshard";
     key: string;
     entry: ScheduleDirEntry;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<{ applied: boolean; stale?: true }>;
   scheduleDirRemove(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -85,7 +85,7 @@ interface DirStub {
     taskId: string;
     id: string;
     version: number;
-  }): Promise<{ applied: boolean }>;
+  }): Promise<{ applied: boolean; stale?: true }>;
   scheduleDirList(args: {
     env: string;
     role: "schedowner" | "schedshard";
@@ -335,23 +335,27 @@ describe("the directory's version check", () => {
 
   it("keeps the newest of two puts whatever their order", async () => {
     expect(await put(entry({ version: 2, everyMs: 120_000 }))).toEqual({ applied: true });
-    expect(await put(entry({ version: 1, everyMs: 60_000 }))).toEqual({ applied: false });
+    // An older write is refused as stale, which is what the chaos campaign
+    // counts to know the version check was exercised and not just a retry.
+    expect(await put(entry({ version: 1, everyMs: 60_000 }))).toEqual({ applied: false, stale: true });
     expect((await rows()).map((r) => r.everyMs)).toEqual([120_000]);
-    // A duplicate of the current version changes nothing.
+    // A duplicate of the current version changes nothing, and is not stale.
     expect(await put(entry({ version: 2, everyMs: 999_000 }))).toEqual({ applied: false });
     expect((await rows()).map((r) => r.everyMs)).toEqual([120_000]);
   });
 
   it("does not let an older removal delete a newer row", async () => {
     await put(entry({ version: 5 }));
-    expect(await remove(4)).toEqual({ applied: false });
+    expect(await remove(4)).toEqual({ applied: false, stale: true });
     expect(await rows()).toHaveLength(1);
   });
 
   it("does not let an older put revive a removed row, and lets a newer one", async () => {
     await put(entry({ version: 1 }));
     expect(await remove(3)).toEqual({ applied: true });
-    expect(await put(entry({ version: 2 }))).toEqual({ applied: false });
+    expect(await remove(3)).toEqual({ applied: false });
+    expect(await remove(2)).toEqual({ applied: false, stale: true });
+    expect(await put(entry({ version: 2 }))).toEqual({ applied: false, stale: true });
     expect(await rows()).toEqual([]);
     expect(await put(entry({ version: 4 }))).toEqual({ applied: true });
     expect(await rows()).toHaveLength(1);
