@@ -8714,10 +8714,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * `indexQuery` answers a listing: newest first, capped, one call per shard.
      * That shape cannot page, so a bulk action resolving a filter would either
-     * miss rows past the limit or hold every shard's rows in one reply. Run ids
-     * are UUIDv7 TypeIDs, so ordering by run id is ordering by creation time
-     * and `after` is a stable cursor: the same page read twice returns the same
-     * rows, and a resolve resumed after a reset continues where it stopped.
+     * miss rows past the limit or hold every shard's rows in one reply. Run id
+     * order is not creation order (a child's id is derived from its parent and
+     * the call that started it, a hash, while a minted id is a UUIDv7), but it
+     * is a total order that never changes, so `after` is a stable cursor: the
+     * same page read twice returns the same rows, and a resolve resumed after a
+     * reset continues where it stopped.
      */
     async indexScan(args: {
       env: string;
@@ -12183,9 +12185,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Scan the next slice of index objects into the member snapshot.
      *
      * The walk goes oldest bucket to newest, shard by shard inside each bucket,
-     * and run id order inside each shard, which is creation order because a run
-     * id is a UUIDv7 TypeID. That gives the members a roughly chronological
-     * order and gives the walk a cursor that survives a reset. An arbitrary
+     * and run id order inside each shard. Buckets give the members a roughly
+     * chronological order; run id order inside a shard is not creation order,
+     * because a derived child's id is a hash, but it never changes, which is
+     * what gives the walk a cursor that survives a reset. An arbitrary
      * time range is legal here in a way it is not for `queryRuns`: that
      * function fans out to every target at once and caps the count, while this
      * one reads a bounded number of targets per tick and takes as many ticks as
