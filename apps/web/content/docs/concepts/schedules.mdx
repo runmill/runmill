@@ -38,6 +38,26 @@ Each tick receives `{ scheduledAt }`. The value is a `Date` for the intended
 tick time, which can be earlier than the actual start when the schedule wakes
 late. The same tick, and the one before it, are on [`ctx.schedule`](#the-tick-in-ctxschedule).
 
+## Daylight saving time
+
+A cron schedule with a `timezone` follows that zone's wall clock, so it moves
+with daylight saving time. Around a change:
+
+- An expression that fires more often than hourly, such as `*/15 * * * *`,
+  keeps its spacing in real time. It fires through both occurrences of a
+  repeated hour, and straight across a missing one.
+- An hourly expression such as `0 * * * *` fires every real hour, including
+  both occurrences of a repeated hour.
+- An expression for one time of day fires once on the day of the change. If
+  that time happens twice, it fires the first time. If it does not exist that
+  day, such as `30 2 * * *` in `America/New_York` in March, it fires when the
+  missing hour ends (03:00 local).
+
+The next tick is always after the moment it is worked out from, so a schedule
+created, updated or resumed inside a repeated hour never fires at once for an
+earlier tick, and a listing shows the same next run as the schedule fires.
+A schedule without a `timezone` runs in UTC, which has no daylight saving.
+
 ## Environment gating with `enabled`
 
 Schedules run in every environment by default because the default `enabled`

@@ -93,15 +93,30 @@ const GONE_PRUNE_PER_WRITE = 8;
 /**
  * Next tick strictly after `from`. A cron schedule follows its expression in
  * its time zone; an interval schedule ticks at whole intervals from its anchor.
+ *
+ * Around a daylight-saving change the cron library decides what a local time
+ * that happens twice, or not at all, means (see `test/schedule-dst.test.ts`).
+ * Whatever it decides, the answer here is after `from`: a tick at or before
+ * the time asked about would fire at once for a time before the question, and
+ * report the ticks before it as missed. A library answer that is not is asked
+ * again from a little later, and refused if that does not help either.
  */
 export function nextScheduleTick(
   spec: { cron?: string; everyMs?: number; timezone?: string; anchor: number },
   from: number
 ): number {
   if (spec.cron !== undefined) {
-    const next = new Cron(spec.cron, { timezone: spec.timezone }).nextRun(new Date(from));
-    if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
-    return next.getTime();
+    const cron = new Cron(spec.cron, { timezone: spec.timezone });
+    let probe = from;
+    for (const step of [1_000, 60_000, 3_600_000]) {
+      const next = cron.nextRun(new Date(probe));
+      if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+      if (next.getTime() > from) return next.getTime();
+      probe = Math.max(probe, next.getTime()) + step;
+    }
+    throw new EngineError(
+      `cron "${spec.cron}"${spec.timezone ? ` in ${spec.timezone}` : ""} has no run after ${new Date(from).toISOString()}`
+    );
   }
   const every = spec.everyMs!;
   const elapsed = Math.max(0, from - spec.anchor);
