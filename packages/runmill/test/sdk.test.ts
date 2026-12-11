@@ -156,8 +156,8 @@ describe("payloads config", () => {
     // So does an index layout the default run listing could not read, which
     // would otherwise fail every `runs.list` and `GET /api/runs` at runtime.
     const layoutBefore = sdkConfig().index;
-    expect(() => createRunmill({ tasks: [], index: { shards: 40 } })).toThrow(
-      /lower index\.shards \(at most 39 with buckets of 1 hour\) or raise index\.bucketMs/
+    expect(() => createRunmill({ tasks: [], index: { shards: 20 } })).toThrow(
+      /lower index\.shards \(at most 19 with buckets of 1 hour\) or raise index\.bucketMs/
     );
     expect(sdkConfig().index).toEqual(layoutBefore);
 

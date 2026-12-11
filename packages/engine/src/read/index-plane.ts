@@ -15,8 +15,20 @@ import type { RunStatus } from "../do/model";
 export const DEFAULT_INDEX_SHARDS = 4;
 export const DEFAULT_INDEX_BUCKET_MS = 3_600_000; // 1h buckets
 
-/** Maximum number of index objects queried by one request. */
-export const MAX_QUERY_TARGETS = 1_024;
+/**
+ * Maximum number of index objects queried by one request.
+ *
+ * Every index object read is a Durable Object call, and every Durable Object
+ * call is a subrequest of the Workers invocation making it. The Workers Free
+ * plan allows 1,000 subrequests to Cloudflare's own services per invocation;
+ * the Paid plan allows 10,000 by default, and `limits.subrequests` in the
+ * Wrangler configuration can lower that. 1,000 is the lowest of these that a
+ * listing can depend on, and a listing does not get all of it: each target
+ * goes through `retryDOCall`, whose retries are new subrequests, and the
+ * request that lists runs may make calls of its own. So a listing spends at
+ * most half.
+ */
+export const MAX_QUERY_TARGETS = 500;
 
 /**
  * The widest window a reader asks for by default: a run listing with no
@@ -65,7 +77,8 @@ export function validateIndexConfig(config: IndexConfig = {}): void {
     throw new EngineError(
       `index layout of ${shards} shards and buckets of ${describeMs(bucketMs)} cannot serve the default run ` +
         `listing: its 25 hour window can touch ${targets} index objects, and one query reads at most ` +
-        `${MAX_QUERY_TARGETS}. index.shards × (25 hours ÷ index.bucketMs + 1) must be at most ` +
+        `${MAX_QUERY_TARGETS}, half the 1,000 Durable Object calls a Workers request can count on. ` +
+        `index.shards × (25 hours ÷ index.bucketMs + 1) must be at most ` +
         `${MAX_QUERY_TARGETS}: lower index.shards (at most ${shardCeiling} with buckets of ${describeMs(bucketMs)}) ` +
         `or raise index.bucketMs.`
     );
