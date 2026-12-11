@@ -1,0 +1,338 @@
+/**
+ * Dynamic schedule directories: the storage behind `schedules.list`.
+ *
+ * Every dynamic schedule has a row on two kinds of object. One `schedowner`
+ * object per `externalId` lists that owner's schedules, so "this user's
+ * schedules" is a read of one object. A fixed set of `schedshard` objects,
+ * picked by hashing the schedule's key, lists every schedule, so "everything"
+ * and "one task" are a read of each shard merged by key.
+ *
+ * The schedule object is the only writer of its rows. It sends the whole row
+ * with its own version every time, and keeps sending until the write lands
+ * (see the schedule role in `runmill.ts`), so a row here is never patched, only
+ * replaced by a newer one. Writes can still arrive late or twice: a retry can
+ * overtake the attempt it retried. The version is what puts them back in
+ * order. A write older than the row it meets is dropped, and a removal leaves
+ * a tombstone for a while so that an older write arriving after it cannot
+ * bring the row back.
+ *
+ * A row changes only when the schedule is created, changed, paused, resumed or
+ * deleted. A tick writes nothing here: the next run time a listing shows is
+ * worked out when it is read, from the recurrence and the time the schedule
+ * was last configured or resumed.
+ *
+ * Every statement is a primary key lookup or a range of the primary key with a
+ * limit, so no write and no page costs more than the rows it returns.
+ */
+import { Cron } from "croner";
+import { EngineError } from "../errors";
+
+/** The tick a run was created for, as the schedule enqueued it. Epoch ms. */
+export interface ScheduleTick {
+  /** Schedule id: the dynamic schedule's `id`, or a code-defined schedule's task id. */
+  id: string;
+  /** Owner label of a dynamic schedule, when it has one. */
+  externalId?: string;
+  /** The tick this run is for. */
+  scheduledAt: number;
+  /** The tick before it that fired. Absent on a schedule's first run. */
+  lastScheduledAt?: number;
+  timezone?: string;
+}
+
+/** One directory row as the schedule object sends it. */
+export interface ScheduleDirEntry {
+  taskId: string;
+  id: string;
+  externalId?: string;
+  active: boolean;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  /** When the schedule was last configured or resumed. Interval ticks count from it. */
+  anchor: number;
+  createdAt: number;
+  updatedAt: number;
+  version: number;
+}
+
+/** One dynamic schedule as a listing reports it. */
+export interface ScheduleDirRow {
+  id: string;
+  taskId: string;
+  externalId?: string;
+  active: boolean;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  /** Next tick, worked out when the listing was read. Absent while paused. */
+  nextRunAt?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+/** Position in a listing: the last row a page returned. */
+export interface ScheduleDirCursor {
+  taskId: string;
+  id: string;
+}
+
+/** Rows a directory page returns when the caller names no limit. */
+export const SCHEDULE_LIST_LIMIT_DEFAULT = 100;
+/** Most rows one directory page may return. */
+export const SCHEDULE_LIST_LIMIT_MAX = 500;
+/**
+ * How long a removal's tombstone is kept. A write that predates a removal and
+ * arrives this much later than it would bring the row back; nothing in the
+ * engine holds a directory write for anything like this long.
+ */
+export const SCHEDULE_DIR_GONE_MS = 7 * 86_400_000;
+/** Tombstones past their time pruned by one write. */
+const GONE_PRUNE_PER_WRITE = 8;
+
+/**
+ * Next tick strictly after `from`. A cron schedule follows its expression in
+ * its time zone; an interval schedule ticks at whole intervals from its anchor.
+ */
+export function nextScheduleTick(
+  spec: { cron?: string; everyMs?: number; timezone?: string; anchor: number },
+  from: number
+): number {
+  if (spec.cron !== undefined) {
+    const next = new Cron(spec.cron, { timezone: spec.timezone }).nextRun(new Date(from));
+    if (!next) throw new EngineError(`cron "${spec.cron}" has no future run`);
+    return next.getTime();
+  }
+  const every = spec.everyMs!;
+  const elapsed = Math.max(0, from - spec.anchor);
+  return spec.anchor + (Math.floor(elapsed / every) + 1) * every;
+}
+
+/**
+ * Write a row unless this directory already holds the same schedule at the
+ * same or a newer version, or removed it at one. Returns whether it applied.
+ * The caller runs it inside one transaction.
+ */
+export function scheduleDirPut(sql: SqlStorage, entry: ScheduleDirEntry, now: number): boolean {
+  const gone = versionOf(sql, "sched_dir_gone", entry.taskId, entry.id);
+  if (gone !== undefined && gone >= entry.version) return false;
+  const current = versionOf(sql, "sched_dir", entry.taskId, entry.id);
+  if (current !== undefined && current >= entry.version) return false;
+  sql.exec(
+    `INSERT INTO sched_dir (task_id, schedule_id, external_id, active, cron, every_ms, timezone, anchor, created_at, updated_at, version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(task_id, schedule_id) DO UPDATE SET
+       external_id = excluded.external_id,
+       active = excluded.active,
+       cron = excluded.cron,
+       every_ms = excluded.every_ms,
+       timezone = excluded.timezone,
+       anchor = excluded.anchor,
+       created_at = excluded.created_at,
+       updated_at = excluded.updated_at,
+       version = excluded.version`,
+    entry.taskId,
+    entry.id,
+    entry.externalId ?? null,
+    entry.active ? 1 : 0,
+    entry.cron ?? null,
+    entry.everyMs ?? null,
+    entry.timezone ?? null,
+    entry.anchor,
+    entry.createdAt,
+    entry.updatedAt,
+    entry.version
+  );
+  if (gone !== undefined) {
+    sql.exec(
+      `DELETE FROM sched_dir_gone WHERE task_id = ? AND schedule_id = ?`,
+      entry.taskId,
+      entry.id
+    );
+  }
+  pruneGone(sql, now);
+  return true;
+}
+
+/**
+ * Remove a row unless the directory holds it at a newer version than the
+ * removal, and remember the removal so an older write cannot undo it. Returns
+ * whether it applied. The caller runs it inside one transaction.
+ */
+export function scheduleDirRemove(
+  sql: SqlStorage,
+  args: { taskId: string; id: string; version: number },
+  now: number
+): boolean {
+  const current = versionOf(sql, "sched_dir", args.taskId, args.id);
+  if (current !== undefined && current > args.version) return false;
+  const gone = versionOf(sql, "sched_dir_gone", args.taskId, args.id);
+  if (gone !== undefined && gone >= args.version) return false;
+  if (current !== undefined) {
+    sql.exec(
+      `DELETE FROM sched_dir WHERE task_id = ? AND schedule_id = ?`,
+      args.taskId,
+      args.id
+    );
+  }
+  sql.exec(
+    `INSERT INTO sched_dir_gone (task_id, schedule_id, version, gone_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT(task_id, schedule_id) DO UPDATE SET
+       version = excluded.version,
+       gone_at = excluded.gone_at`,
+    args.taskId,
+    args.id,
+    args.version,
+    now
+  );
+  pruneGone(sql, now);
+  return true;
+}
+
+/**
+ * One page of the directory in key order, after `after`, optionally within
+ * one task. `now` is the time next runs are worked out from.
+ */
+export function scheduleDirPage(
+  sql: SqlStorage,
+  args: { taskId?: string; after?: ScheduleDirCursor; limit: number },
+  now: number
+): ScheduleDirRow[] {
+  return scheduleDirQuery(sql, args)
+    .toArray()
+    .map((raw) => toRow(raw as Record<string, unknown>, now));
+}
+
+/**
+ * The statement behind `scheduleDirPage`, exposed so a test can read its
+ * query plan. Each shape is a range of the primary key with a limit.
+ */
+export function scheduleDirStatement(args: {
+  taskId?: string;
+  after?: ScheduleDirCursor;
+  limit: number;
+}): { sql: string; params: unknown[] } {
+  const limit = clampLimit(args.limit);
+  if (args.taskId !== undefined) {
+    // Within one task the order is the schedule id alone. A cursor from
+    // another task has nothing left in this one when it sorts after it, and
+    // starts this task from the top when it sorts before it.
+    let after = "";
+    let inclusive = true;
+    if (args.after !== undefined) {
+      const c = compareKeys(args.after.taskId, args.taskId);
+      if (c > 0) return { sql: `SELECT * FROM sched_dir WHERE 0 LIMIT 0`, params: [] };
+      if (c === 0) {
+        after = args.after.id;
+        inclusive = false;
+      }
+    }
+    return {
+      sql: `SELECT * FROM sched_dir WHERE task_id = ? AND schedule_id ${inclusive ? ">=" : ">"} ?
+            ORDER BY task_id, schedule_id LIMIT ?`,
+      params: [args.taskId, after, limit],
+    };
+  }
+  if (args.after === undefined) {
+    return {
+      sql: `SELECT * FROM sched_dir ORDER BY task_id, schedule_id LIMIT ?`,
+      params: [limit],
+    };
+  }
+  return {
+    sql: `SELECT * FROM sched_dir WHERE (task_id, schedule_id) > (?, ?)
+          ORDER BY task_id, schedule_id LIMIT ?`,
+    params: [args.after.taskId, args.after.id, limit],
+  };
+}
+
+function scheduleDirQuery(
+  sql: SqlStorage,
+  args: { taskId?: string; after?: ScheduleDirCursor; limit: number }
+) {
+  const stmt = scheduleDirStatement(args);
+  return sql.exec(stmt.sql, ...stmt.params);
+}
+
+export function clampLimit(limit: number | undefined): number {
+  if (limit === undefined) return SCHEDULE_LIST_LIMIT_DEFAULT;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new EngineError(`limit must be a positive integer (got ${limit})`);
+  }
+  // One past the public maximum, so a caller merging pages can ask for one
+  // row more than it returns and learn whether another page follows.
+  return Math.min(limit, SCHEDULE_LIST_LIMIT_MAX + 1);
+}
+
+/**
+ * Order two keys the way SQLite orders TEXT: by UTF-8 bytes, which is code
+ * point order. JavaScript's `<` compares UTF-16 code units and disagrees for
+ * characters past U+FFFF, which would break a merge of pages SQLite sorted.
+ */
+export function compareKeys(a: string, b: string): number {
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    const x = a.codePointAt(i)!;
+    const y = b.codePointAt(j)!;
+    if (x !== y) return x < y ? -1 : 1;
+    i += x > 0xffff ? 2 : 1;
+    j += y > 0xffff ? 2 : 1;
+  }
+  if (i < a.length) return 1;
+  if (j < b.length) return -1;
+  return 0;
+}
+
+/** Listing order: task id, then schedule id. */
+export function compareCursor(a: ScheduleDirCursor, b: ScheduleDirCursor): number {
+  return compareKeys(a.taskId, b.taskId) || compareKeys(a.id, b.id);
+}
+
+function versionOf(
+  sql: SqlStorage,
+  table: "sched_dir" | "sched_dir_gone",
+  taskId: string,
+  id: string
+): number | undefined {
+  const row = sql
+    .exec(`SELECT version FROM ${table} WHERE task_id = ? AND schedule_id = ?`, taskId, id)
+    .toArray()[0] as { version: number } | undefined;
+  return row === undefined ? undefined : Number(row.version);
+}
+
+function pruneGone(sql: SqlStorage, now: number): void {
+  sql.exec(
+    `DELETE FROM sched_dir_gone WHERE rowid IN
+       (SELECT rowid FROM sched_dir_gone WHERE gone_at < ? ORDER BY gone_at LIMIT ?)`,
+    now - SCHEDULE_DIR_GONE_MS,
+    GONE_PRUNE_PER_WRITE
+  );
+}
+
+function toRow(r: Record<string, unknown>, now: number): ScheduleDirRow {
+  const active = Number(r.active) === 1;
+  const cron = r.cron === null ? undefined : String(r.cron);
+  const everyMs = r.every_ms === null ? undefined : Number(r.every_ms);
+  const timezone = r.timezone === null ? undefined : String(r.timezone);
+  let nextRunAt: number | undefined;
+  if (active) {
+    try {
+      nextRunAt = nextScheduleTick({ cron, everyMs, timezone, anchor: Number(r.anchor) }, now);
+    } catch {
+      // A cron with no future run lists without one.
+    }
+  }
+  return {
+    id: String(r.schedule_id),
+    taskId: String(r.task_id),
+    externalId: r.external_id === null ? undefined : String(r.external_id),
+    active,
+    cron,
+    everyMs,
+    timezone,
+    nextRunAt,
+    createdAt: Number(r.created_at),
+    updatedAt: Number(r.updated_at),
+  };
+}
