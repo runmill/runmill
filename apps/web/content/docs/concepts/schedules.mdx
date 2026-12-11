@@ -191,6 +191,14 @@ schedule as it was, so updating a paused schedule does not resume it. Pass
 schedule creates it paused. `create` returns the schedule as `get` would,
 with its payload.
 
+Creating again with the same `cron` or `every` and the same `timezone` keeps
+the schedule's next tick, whatever else the call changes, so an app can call
+`create` on every boot or login without delaying the schedule. Three things
+restart the recurrence from the moment of the call: a different `cron` or
+`every`, a different `timezone`, and a `create` with `active: true` that
+resumes a paused schedule (as `resume` does). An interval then counts from
+that moment, and a cron fires at its next match after it.
+
 Pass exactly one of `cron` or `every`. Both are held to the instance's floor,
 one minute unless `createRunmill({ schedules: { minInterval } })` sets
 another; it cannot be set below one second. `every` must be at least the

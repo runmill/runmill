@@ -8879,6 +8879,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const prev = this.#loadScheduleSpec();
       const now = this.#now();
       const active = args.active ?? prev?.active ?? true;
+      // Creating again with the same recurrence and time zone is how a caller
+      // updates everything else (the payload, the owner, the labels), and an
+      // app may do it on every boot. That must not restart the interval or
+      // move the next tick, or a schedule updated more often than it fires
+      // never fires. A new recurrence or time zone restarts it, and so does a
+      // create that resumes a paused schedule, as a resume does.
+      const sameRecurrence =
+        prev !== undefined &&
+        prev.cron === args.cron &&
+        prev.everyMs === args.everyMs &&
+        prev.timezone === args.timezone;
+      const keepsTick = sameRecurrence && (prev.active === active || !active);
       const spec: ScheduleSpec = {
         taskId: args.taskId,
         queue: args.queue,
@@ -8886,7 +8898,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         everyMs: args.everyMs,
         timezone: args.timezone,
         active,
-        anchor: now,
+        anchor: keepsTick ? prev.anchor : now,
         payloadJson: args.payloadJson,
       };
       if (args.id !== undefined) {
@@ -8899,7 +8911,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // Worked out before anything is stored, so a cron with no future run is
       // refused rather than saved.
-      const next = spec.active ? this.#nextTick(spec, now) : undefined;
+      const heldRaw = keepsTick && prev.active ? metaGet(this.#sql, "next_tick") : undefined;
+      const next = !spec.active
+        ? undefined
+        : heldRaw !== undefined
+          ? Number(heldRaw)
+          : this.#nextTick(spec, now);
       this.ctx.storage.transactionSync(() => {
         if (spec.id !== undefined) {
           spec.version = this.#nextScheduleVersion(now);

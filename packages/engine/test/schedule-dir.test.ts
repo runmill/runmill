@@ -649,3 +649,44 @@ describe("the watchdog and a stale registry row", () => {
     ).toEqual([]);
   });
 });
+
+describe("creating again with the same id", () => {
+  it("keeps the next tick when the recurrence is unchanged, whatever else changes", async () => {
+    const first = await create("same", { externalId: "u1" });
+    const s = scheduleStub("same");
+    // Fifty minutes into a one-hour interval.
+    await s.advanceClock(parseDuration("50m"));
+    const again = await create("same", { externalId: "u1" });
+    expect(again.nextTick).toBe(first.nextTick);
+    const changed = await create("same", {
+      externalId: "u2",
+      tags: ["t"],
+      concurrencyKey: "k",
+      payloadJson: superjson.stringify({ scheduledAt: new Date(1) }),
+    });
+    expect(changed.nextTick).toBe(first.nextTick);
+    // It fires on time, ten minutes later.
+    await s.advanceClock(parseDuration("11m"));
+    expect((await s.scheduleState()).lastTick).toBe(first.nextTick);
+  });
+
+  it("restarts the interval when the recurrence or the time zone changes", async () => {
+    const first = await create("moved");
+    const s = scheduleStub("moved");
+    await s.advanceClock(parseDuration("50m"));
+    const every = await create("moved", { everyMs: parseDuration("2h") });
+    expect(every.nextTick).toBeGreaterThan(first.nextTick! + parseDuration("1h"));
+    const zoned = await create("moved", { everyMs: parseDuration("2h"), timezone: "Europe/London" });
+    expect(zoned.nextTick).toBeGreaterThan(every.nextTick!);
+  });
+
+  it("a create that resumes a paused schedule restarts it from now", async () => {
+    const first = await create("resumed");
+    const s = scheduleStub("resumed");
+    await s.setScheduleActive({ active: false });
+    await s.advanceClock(parseDuration("50m"));
+    const resumed = await create("resumed", { active: true });
+    expect(resumed.nextTick).toBeGreaterThanOrEqual(first.nextTick! + parseDuration("50m"));
+    expect(resumed.nextTick).toBeLessThan(first.nextTick! + parseDuration("51m"));
+  });
+});

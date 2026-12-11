@@ -234,8 +234,10 @@ export const schedules = {
   /**
    * Create a schedule, or update the one with this `id`. Every field is
    * replaced by what this call passes, except `active`: left unset, an
-   * existing schedule keeps its paused or active state. Returns the schedule
-   * as `get` would.
+   * existing schedule keeps its paused or active state. An update with the
+   * same recurrence and time zone keeps the next tick; a new recurrence or
+   * time zone, or a resume through `active: true`, restarts it from now.
+   * Returns the schedule as `get` would.
    */
   async create<P>(
     handle: TaskHandle<P, unknown>,
