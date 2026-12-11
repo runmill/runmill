@@ -291,6 +291,28 @@ describe("what names a trigger", () => {
     expect(d.ran()).toEqual([{ attempt: 1 }]);
   });
 
+  it("two calls with one key in the same turn: the first made the child, on every pass", async () => {
+    // The queue tells the second call the run already exists. What the entry
+    // keeps, and so what every replay tells each call, must be the same.
+    const told: boolean[][] = [];
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const send = () => d.fire(ctx, undefined, { taskId: "leaf", payload: "x", idempotencyKey: "once" });
+      const [a, b] = await Promise.all([send(), send()]);
+      told.push([a.deduplicated, b.deduplicated]);
+      expect(b.runId).toBe(a.runId);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    await d.pass();
+    d.advance(100);
+    expect((await d.pass()).type).toBe("completed");
+    expect(told).toEqual([
+      [false, true],
+      [false, true],
+    ]);
+    expect(d.ran()).toEqual(["x"]);
+  });
+
   it("a payload of a task matches no call of another task", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
       await d.fire(ctx, undefined, { taskId: "leaf", payload: "x" });

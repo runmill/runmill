@@ -1460,7 +1460,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * code that runs after the body returned) still starts its child, the way
    * an unawaited trigger always has, but records nothing: the pass that owns
    * the memo is over. A later pass that makes the call derives the same id.
+   *
+   * Two calls with the same key in one pass are the same child. The second
+   * starts nothing: it gets the first call's run, told that it already
+   * existed, and the entry keeps what the first call was told, on this pass
+   * and on every replay.
    */
+  /** The first call of each key this pass started, by key. */
+  const starting = new Map<string, Promise<TriggeredChild>>();
+
   const recordTrigger: RecordTrigger = (taskId, identity, start) => {
     const scope = `$trigger:${taskId}`;
     const tag = identityTag(identity);
@@ -1468,12 +1476,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     const n = tag.startsWith("k:") ? 0 : countCall(scope, tag);
     const call: SpawnCall = { label: `trigger of "${taskId}"`, waited: false, taskId };
     const take = ({ key, byOrder }: Decision): Promise<TriggeredChild> => {
+      const again = encountered.has(key);
+      const first = starting.get(key);
+      if (first) return first.then((child) => ({ runId: child.runId, deduplicated: true }));
       const existing = entries.get(key);
       if (existing?.status === "completed" && existing.result !== undefined) {
         encountered.add(key);
         if (byOrder) warnChanged(scope, call);
         const { runId, deduplicated } = superjson.parse(existing.result) as TriggeredChild;
-        return Promise.resolve({ runId, deduplicated });
+        return Promise.resolve({ runId, deduplicated: again || deduplicated });
       }
       const childKey = `body/${key.slice(scope.length + 1)}`;
       if (closed || done) return start(childKey);
@@ -1482,7 +1493,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       missed.push({ scope, key, call });
       const createdAt = now();
       const position = seq;
-      return start(childKey).then((child) => {
+      const started = start(childKey).then((child) => {
         if (!closed && !done) {
           persist({
             key,
@@ -1502,6 +1513,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         }
         return child;
       });
+      starting.set(key, started);
+      return started;
     };
     const known = matchKnown(scope, tag, undefined);
     if (known !== undefined) return track(take({ key: known, byOrder: false }));
