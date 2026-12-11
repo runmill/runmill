@@ -9,6 +9,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
   chaosFaults,
   deriveChildRunId,
+  deriveTriggeredRunId,
   hashStepId,
   HEADERS,
   protocolSecret,
@@ -23,7 +24,7 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "@runmill/engine";
-import { appControl, appEcho, appHandler, appParent, receipts } from "./fixtures/worker";
+import { appControl, appEcho, appHandler, appParent, digests, receipts, trigSeen } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -77,6 +78,7 @@ describe("the serve route", () => {
       "app-echo",
       "app-fanout",
       "app-parent",
+      "app-trig-retry",
       "app-wide",
     ]);
     expect(manifest.queues["app-lane"]).toEqual({ concurrency: 3 });
@@ -138,7 +140,7 @@ describe("an app registered with the engine", () => {
       body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
     });
     expect(registered.status).toBe(200);
-    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 5 });
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 6 });
 
     // Other files register apps of their own in this environment.
     const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;
@@ -248,6 +250,61 @@ describe("an app registered with the engine", () => {
     expect(trace.children.filter((c) => c.waited).map((c) => c.runId)).toEqual([
       await deriveChildRunId(runId, `${hashStepId("$spawn")}#0`, 0),
     ]);
+  });
+
+  /**
+   * Run `app-trig-retry`, whose body triggers a Worker child and then fails
+   * until its third attempt, so the trigger line runs on three app passes.
+   */
+  async function trigRetry(tag: string) {
+    const triggered = await api("/api/tasks/app-trig-retry/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { tag } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: RunId };
+    const done = await waitRun(runId, (r) => r.status === "completed", "completed");
+    const out = superjson.parse(done.output!) as { runId: RunId; deduplicated: boolean };
+    await waitRun(out.runId, (r) => r.status === "completed", "child completed");
+    return { runId, done, out };
+  }
+  const appTrigger = `${hashStepId("$trigger:send-digest")}#0`;
+
+  it("starts a plain trigger's child once across the passes of an app run", async () => {
+    const tag = `app-trig-${Date.now()}`;
+    const { runId, done, out } = await trigRetry(tag);
+    expect(done.runAttempts).toBe(2);
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
+    expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
+    expect(digests.filter((d) => d === tag)).toHaveLength(1);
+    const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
+    expect(trace.children.map((c) => [c.runId, c.waited])).toEqual([[out.runId, false]]);
+    expect(done.drift ?? []).toEqual([]);
+  });
+
+  it("retries a trigger whose reply to the app was lost onto the same child", async () => {
+    const tag = `app-trig-lost-${Date.now()}`;
+    appControl.dropTriggerReply = true;
+    const { runId, out } = await trigRetry(tag);
+    expect(appControl.dropTriggerReply).toBe(false);
+    expect(out).toEqual({ runId: await deriveTriggeredRunId(runId, appTrigger), deduplicated: false });
+    // The first attempt threw on the lost reply before it saw a handle.
+    expect(trigSeen[tag]).toEqual([out.runId, out.runId]);
+    expect(digests.filter((d) => d === tag)).toHaveLength(1);
+  });
+
+  it("still records the trigger against an engine that ignores the child key", async () => {
+    // An engine before derived trigger ids drops the key and mints, so the
+    // id is not derived, but the app's memo still holds the run it got back.
+    const tag = `app-trig-old-${Date.now()}`;
+    appControl.oldEngine = true;
+    try {
+      const { runId, out } = await trigRetry(tag);
+      expect(out.runId).not.toBe(await deriveTriggeredRunId(runId, appTrigger));
+      expect(trigSeen[tag]).toEqual([out.runId, out.runId, out.runId]);
+      expect(digests.filter((d) => d === tag)).toHaveLength(1);
+    } finally {
+      appControl.oldEngine = false;
+    }
   });
 
   it("registers a deployment it has not seen when that app triggers a task", async () => {
