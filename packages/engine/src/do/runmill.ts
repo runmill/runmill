@@ -5709,7 +5709,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // Throwing out of here instead is what has to be avoided, because the
           // completion below is applied only after it, and the wake armed
           // above for it is then the only thing that brings the run back.
-          if (queue) {
+          //
+          // A wait that is already complete keeps the slot instead. The pass
+          // it owes is held only in memory until this pass returns, and a
+          // reset in between would leave the run parked on a finished wait
+          // that, without a timeout, nothing comes back for. Kept, the item
+          // stays executing: the owed pass's `acquire` is granted on it at
+          // once, and after a reset the lease watchdog resumes the run.
+          if (queue && !alreadyDone) {
             // From here the slot is the queue's again, and a dispatch the
             // queue sends this run is one this pass will not serve.
             if (this.#localPass) this.#passReleased = true;
