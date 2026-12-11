@@ -376,7 +376,18 @@ export function RunsPage() {
 
   const tasksState = usePoll(() => api.tasks.list(), [], 60_000);
   const queuesState = usePoll(() => api.queues.list(), [], 60_000);
-  const schedulesState = usePoll(() => api.schedules.list(), [], 60_000);
+  // The schedule picker offers the code-defined schedules, which come first in
+  // the listing and are few. Dynamic schedules can number in the tens of
+  // thousands, so they are reached from the schedules page, whose links set
+  // the same `schedule` key this picker does.
+  const schedulesState = usePoll(
+    () =>
+      api.schedules
+        .list({ limit: 500 })
+        .then((page) => page.schedules.filter((s) => s.kind === "code")),
+    [],
+    60_000
+  );
 
   // Pushed into the request: the index buckets by time and filters by task id,
   // a single status, parentage, lane, schedule origin, and batch key, and the
@@ -1401,7 +1412,7 @@ function MoreFilters({
   concurrencyKey: string;
   version: string;
   idempotencyKey: string;
-  schedules: { id: string; taskId?: string }[];
+  schedules: { key: string }[];
   onRunIdChange: (next: string) => void;
   onScheduleChange: (next: string) => void;
   onBatchChange: (next: string) => void;
@@ -1456,10 +1467,16 @@ function MoreFilters({
               Any schedule
             </SelectItem>
             {schedules.map((s) => (
-              <SelectItem key={s.id} value={s.id} className="text-xs">
-                {s.id}
+              <SelectItem key={s.key} value={s.key} className="text-xs">
+                {s.key}
               </SelectItem>
             ))}
+            {/* A dynamic schedule's key arrives from a link, not from this list. */}
+            {schedule !== "" && !schedules.some((s) => s.key === schedule) && (
+              <SelectItem value={schedule} className="font-mono text-xs">
+                {schedule}
+              </SelectItem>
+            )}
           </SelectContent>
         </Select>
         <span className="mt-1 block text-[10px] text-muted-foreground">

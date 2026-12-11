@@ -220,12 +220,32 @@ export const bulkOutcomeFilterParser = parseAsString.withDefault(ANY);
 /* ------------------------------------------------ queues, tasks, schedules */
 
 /**
- * `q`: the one free text box the short list pages carry. Queues, schedules,
- * and tasks are all small enough that a substring match over the fetched list
- * is the whole filter story, so they share the key rather than inventing one
- * each.
+ * `q`: the one free text box the short list pages carry. Queues and tasks
+ * are small enough that a substring match over the fetched list is the whole
+ * filter story, so they share the key rather than inventing one each.
+ * Schedules are not: dynamic ones can number in the tens of thousands, so
+ * that page filters through the route instead.
  */
 export const searchParser = parseAsString.withDefault("");
+
+/* --------------------------------------------------------------- schedules */
+
+/**
+ * `owner`: owner label (`externalId`) the schedules list is filtered by. The
+ * route applies it, and it returns dynamic schedules only, because a schedule
+ * defined in code has no owner. The task filter reuses `task`.
+ */
+export const ownerFilterParser = parseAsString.withDefault("");
+
+/**
+ * `stask` and `sid`: the dynamic schedule whose detail sheet is open, by its
+ * task and id. Two keys rather than the joined `<task>::<id>` key, because
+ * either half may itself contain the separator.
+ */
+export const scheduleSheetParsers = {
+  stask: parseAsString,
+  sid: parseAsString,
+};
 
 /** `trigger`: task id whose trigger sheet is open on the tasks page. */
 export const triggerTaskParser: ParserBuilder<string> = parseAsString;
