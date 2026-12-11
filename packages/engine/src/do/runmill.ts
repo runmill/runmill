@@ -4793,11 +4793,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (remaining.length === 0) {
         metaSet(this.#sql, "duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
         // Nothing is owed, so the retry armed above goes, if it is still the
-        // alarm, and retention takes its place.
-        if ((await this.ctx.storage.getAlarm()) === retryAt) {
-          await this.ctx.storage.deleteAlarm();
-          await this.#armPruneAlarm();
-        }
+        // alarm, and retention takes its place. Retention is armed whether or
+        // not the retry was still there: a pass that outlasts its retry finds
+        // that alarm already fired and spent, and a finished run left with no
+        // alarm is never pruned or archived. An earlier alarm is kept.
+        if ((await this.ctx.storage.getAlarm()) === retryAt) await this.ctx.storage.deleteAlarm();
+        await this.#armPruneAlarm();
         return false;
       }
       const attempts = record.a + 1;

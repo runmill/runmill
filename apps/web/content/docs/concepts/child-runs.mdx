@@ -278,9 +278,13 @@ time, so some bodies that do lose it:
 
 - **Any await outside Runmill turns it off for the rest of the pass.** A
   `fetch`, a timer, or a database read made directly in the body, instead of
-  in a `step.do`, does. So does `wait.createToken`, and `handle.publicToken()`
-  on a handle, because they sign a token on every pass. Calls after them match
-  by key or exact payload only, as in concurrent code.
+  in a `step.do`, does. So does `wait.createToken`, which registers the token
+  on every pass, and in an app `handle.publicToken()`, which mints over HTTP.
+  Calls after them match by key or exact payload only, as in concurrent code.
+  A call there whose payload differs on the next pass starts another child on
+  that pass, and after three such passes the run fails. A payload that
+  carries the `url` from `wait.createToken` is one, because the URL is signed
+  again on every pass. Give such a call an `idempotencyKey`.
 - **A race that settles within the same tick is not seen.** Branches that race
   on promises that are already resolved, such as a warm in-memory cache, look
   like one thing at a time. A body that does its I/O in steps, as task bodies
