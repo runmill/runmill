@@ -12,7 +12,7 @@ import {
   type AlertsConfig,
 } from "../alerts";
 import { parseDuration, type DurationInput } from "../duration";
-import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
+import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeError } from "../errors";
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import { DEFAULT_RETRY, executeReplay, resolveRetry } from "../replay/executor";
 import { admitDue, countWaiting, laneExecuting, laneOf, repairLanes, waitingWake, type Lane } from "./admission";
@@ -202,6 +202,7 @@ import {
   DEFAULT_SPILL_THRESHOLD,
   MAX_INLINE_BYTES,
   resolvedMemoStore,
+  scheduleSpillKey,
   spillBucket,
   spillObjectKey,
   spillPrefix,
@@ -695,6 +696,24 @@ export interface ScheduleSpec {
    * so a directory can drop one that arrives after a newer one.
    */
   version?: number;
+}
+
+/** What `configureSchedule` takes. */
+interface ConfigureScheduleArgs {
+  env: string;
+  key: string;
+  taskId: string;
+  queue: string;
+  cron?: string;
+  everyMs?: number;
+  timezone?: string;
+  active?: boolean;
+  payloadJson?: string;
+  /** Dynamic schedule id. Its presence is what makes a schedule dynamic. */
+  id?: string;
+  externalId?: string;
+  tags?: string[];
+  concurrencyKey?: string;
 }
 
 export interface ScheduleState {
@@ -8846,22 +8865,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * each call, except that leaving `active` unset keeps the schedule as it
      * was, so a paused schedule stays paused.
      */
-    async configureSchedule(args: {
-      env: string;
-      key: string;
-      taskId: string;
-      queue: string;
-      cron?: string;
-      everyMs?: number;
-      timezone?: string;
-      active?: boolean;
-      payloadJson?: string;
-      /** Dynamic schedule id. Its presence is what makes a schedule dynamic. */
-      id?: string;
-      externalId?: string;
-      tags?: string[];
-      concurrencyKey?: string;
-    }): Promise<ScheduleState> {
+    async configureSchedule(args: ConfigureScheduleArgs): Promise<ScheduleState> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "schedule", key: args.key });
       this.#assertRole("schedule", "configureSchedule");
@@ -8875,6 +8879,25 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           throw new EngineError(`schedule "${args.key}": externalId must not be empty`);
         }
       }
+      // The payload is stored before anything else is read, because storing
+      // a large one awaits R2 and other calls run meanwhile: what this call
+      // replaces is read after it, in the same synchronous stretch as the
+      // write.
+      const payloadJson =
+        args.payloadJson === undefined ? undefined : await this.#storeSchedulePayload(args.payloadJson);
+      let committed = false;
+      try {
+        return await this.#configureScheduleStored(args, payloadJson, () => (committed = true));
+      } finally {
+        if (!committed && payloadJson !== args.payloadJson) this.#dropSchedulePayload(payloadJson);
+      }
+    }
+
+    async #configureScheduleStored(
+      args: ConfigureScheduleArgs,
+      payloadJson: string | undefined,
+      onCommit: () => void
+    ): Promise<ScheduleState> {
       this.#adoptLegacyDynamic();
       const prev = this.#loadScheduleSpec();
       const now = this.#now();
@@ -8899,7 +8922,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         timezone: args.timezone,
         active,
         anchor: keepsTick ? prev.anchor : now,
-        payloadJson: args.payloadJson,
+        payloadJson,
       };
       if (args.id !== undefined) {
         spec.id = args.id;
@@ -8926,6 +8949,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
       });
+      onCommit();
+      if (prev?.payloadJson !== payloadJson) this.#dropSchedulePayload(prev?.payloadJson);
       // The alarm goes with the state it serves, before anything is awaited:
       // a reset while the hub call is out leaves a schedule that still fires
       // and still sends what it owes its directories.
@@ -8933,7 +8958,52 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (next === undefined) await this.#dropHubLease();
       else await this.#keepHubLease(spec.taskId, next, { force: prev?.active !== true });
       await this.#settleScheduleDirectory();
-      return this.#scheduleStateNow();
+      return this.#scheduleStateRead();
+    }
+
+    /**
+     * What a dynamic schedule stores for its payload: the payload itself, or,
+     * above the spill threshold, a reference to a copy in R2. Without an R2
+     * binding the limit is the one a trigger payload has.
+     */
+    async #storeSchedulePayload(payloadJson: string): Promise<string> {
+      const bytes = byteLength(payloadJson);
+      if (!spill) {
+        if (bytes > MAX_INLINE_BYTES) {
+          throw new PayloadTooLargeError(
+            `schedule "${this.#who().key}": payload of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte limit ` +
+              `for inline storage. Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
+          );
+        }
+        return payloadJson;
+      }
+      if (bytes <= spill.threshold) return payloadJson;
+      const key = scheduleSpillKey(this.#who().env, this.#who().key);
+      await spillBucket(this.env, spill.binding).put(key, payloadJson);
+      return spillRefString({ key, bytes });
+    }
+
+    /**
+     * Delete a schedule payload's R2 copy once nothing refers to it. A tick
+     * that read the old reference before the change and finds the object gone
+     * sees the change and stands down, so this need not wait for it.
+     */
+    #dropSchedulePayload(stored: string | undefined): void {
+      const ref = stored === undefined ? undefined : spillRef(stored);
+      if (ref === undefined || !spill) return;
+      this.#spilled.delete(ref.key);
+      this.ctx.waitUntil(
+        spillBucket(this.env, spill.binding)
+          .delete(ref.key)
+          .catch((err) => console.error(`[runmill] deleting schedule payload ${ref.key} failed`, err))
+      );
+    }
+
+    /** The schedule's state with its payload read back from R2 if it is there. */
+    async #scheduleStateRead(): Promise<ScheduleState> {
+      const state = this.#scheduleStateNow();
+      if (state.payloadJson === undefined || spillRef(state.payloadJson) === undefined) return state;
+      return { ...state, payloadJson: await this.#resolve(state.payloadJson) };
     }
 
     /**
@@ -8966,7 +9036,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (!prev.active) await this.#dropHubLease();
         else if (nextRaw !== undefined) await this.#keepHubLease(prev.taskId, Number(nextRaw));
         await this.#settleScheduleDirectory();
-        return this.#scheduleStateNow();
+        return this.#scheduleStateRead();
       }
       const now = this.#now();
       const spec: ScheduleSpec = {
@@ -8987,7 +9057,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (next === undefined) await this.#dropHubLease();
       else await this.#keepHubLease(spec.taskId, next, { force: true });
       await this.#settleScheduleDirectory();
-      return this.#scheduleStateNow();
+      return this.#scheduleStateRead();
     }
 
     async scheduleState(): Promise<ScheduleState> {
@@ -8999,7 +9069,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // writes down what it owes them here and leaves the sending to its alarm,
       // so the read stays a read of this object.
       if (this.#adoptLegacyDynamic()) await this.#armScheduleAlarm();
-      return this.#scheduleStateNow();
+      return this.#scheduleStateRead();
     }
 
     #scheduleStateNow(): ScheduleState {
@@ -9048,6 +9118,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick')`
         );
       });
+      this.#dropSchedulePayload(spec?.payloadJson);
       await this.#armScheduleAlarm();
       await this.#dropHubLease();
       await this.#settleScheduleDirectory();
@@ -9074,6 +9145,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#sql.exec(
         `DELETE FROM _rm_meta WHERE key IN ('schedule_spec', 'next_tick', 'last_tick', 'sched_dir_owed', 'hub_lease')`
       );
+      this.#dropSchedulePayload(spec?.payloadJson);
       await this.ctx.storage.deleteAlarm();
       return { owners: [...owners] };
     }
@@ -9097,8 +9169,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("schedule", "kickSchedule");
       const fromHub = args.fromHub === true;
       const late = await this.#scheduleWake({ viaHub: fromHub });
-      const state = this.#scheduleStateNow();
-      if (!fromHub) return state;
+      if (!fromHub) return this.#scheduleStateRead();
+      // The hub has no use for the payload, so it is not sent.
+      const { payloadJson: _payload, ...state } = this.#scheduleStateNow();
       if (!state.active || state.nextTick === undefined) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
         return state;
@@ -9437,11 +9510,26 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             scheduleTick?: ScheduleTick;
           }): Promise<{ runId: RunId }>;
         };
+        // A payload kept in R2 is sent whole, and the queue stores the run's
+        // own copy, so a later change or delete of the schedule never takes
+        // a run's payload with it. A change that lands while it is read may
+        // delete the copy this tick started from; the tick then stands down
+        // and the alarm the change armed fires it with the new spec.
+        let payload: string;
+        try {
+          payload =
+            spec.payloadJson === undefined
+              ? superjson.stringify({ scheduledAt: new Date(tick) })
+              : await this.#resolve(spec.payloadJson);
+        } catch (err) {
+          if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
+          throw err;
+        }
         await queue.enqueue({
           env: who.env,
           queue: shardKey,
           taskId: spec.taskId,
-          payload: spec.payloadJson ?? superjson.stringify({ scheduledAt: new Date(tick) }),
+          payload,
           idempotencyKey,
           tags: spec.tags,
           concurrencyKey: spec.concurrencyKey,

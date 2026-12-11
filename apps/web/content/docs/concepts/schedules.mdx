@@ -218,7 +218,18 @@ with the same message.
 
 The payload is validated against the task's schema once, when the schedule is
 created, the way a trigger validates its payload. Each tick enqueues the
-stored payload as it is, rather than `{ scheduledAt }`.
+stored payload as it is, rather than `{ scheduledAt }`. A task served by an
+[app](/docs/guides/apps) has no schema in the Worker, so its schedules store
+the payload unchecked, and a payload the task cannot use fails each run
+rather than the create.
+
+A schedule's payload has the size limit a trigger payload has. Without
+[`payloads.spillTo`](/docs/guides/large-payloads) it may be at most 1 MiB
+serialized; a larger one throws `PayloadTooLargeError` (an `EngineError`) and
+`PUT /api/schedules/:task/:id` answers 413. With it, a payload above the
+threshold is kept in R2 for as long as the schedule holds it, and each tick's
+run stores its own copy, so changing or deleting the schedule never takes a
+run's payload with it.
 
 `tags` and `concurrencyKey` are applied to every run the schedule creates,
 with the same limits a trigger has. Pass the owner's id as `concurrencyKey`

@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createClient } from "../src/client/index";
 import { configureSdk, sdkConfig } from "../src/config";
 import { createRunmill } from "../src/runmill";
-import { EngineError, scheduleDOName, type ScheduleState } from "@runmill/engine";
+import { EngineError, MAX_INLINE_BYTES, PayloadTooLargeError, scheduleDOName, type ScheduleState } from "@runmill/engine";
 import { runs, schedules, type DynamicSchedule } from "../src/index";
 import {
   appControl,
@@ -727,5 +727,31 @@ describe("HTTP routes and the client", () => {
       expect(res.status, body).toBe(400);
       expect(((await res.json()) as { error: string }).error).toMatch(/JSON object/);
     }
+  });
+
+  it("answers 413 for a payload larger than a trigger may carry, for a schedule and a trigger alike", async () => {
+    // This deployment has no R2 binding for payloads, so the limit is the
+    // inline one.
+    const userId = "x".repeat(MAX_INLINE_BYTES);
+    const id = `big-${crypto.randomUUID().slice(0, 6)}`;
+    const res = await SELF.fetch(`https://app/admin/runmill/api/schedules/sched-echo/${id}`, {
+      method: "PUT",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ every: "1h", payload: { userId } }),
+    });
+    expect(res.status).toBe(413);
+    expect(((await res.json()) as { error: string }).error).toMatch(/exceeds the 1048576 byte limit/);
+    const vars = env as unknown as Record<string, unknown>;
+    expect(await schedules.get(schedEcho, { id, env: vars })).toBeUndefined();
+    await expect(
+      schedules.create(schedEcho, { id, every: "1h", payload: { userId }, env: vars })
+    ).rejects.toBeInstanceOf(PayloadTooLargeError);
+
+    const trigger = await SELF.fetch("https://app/admin/runmill/api/tasks/send-receipt/trigger", {
+      method: "POST",
+      headers: { Authorization: "Bearer rm_test_key" },
+      body: JSON.stringify({ payload: { orderId: "o", to: userId } }),
+    });
+    expect(trigger.status).toBe(413);
   });
 });

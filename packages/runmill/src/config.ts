@@ -32,6 +32,11 @@ export interface SdkConfig {
   appsFetch?: (url: string, init: RequestInit) => Promise<Response>;
   /** Shortest `every` that `schedules.create` accepts, in milliseconds. */
   scheduleMinIntervalMs: number;
+  /**
+   * Whether `createRunmill` was given an R2 binding for large payloads.
+   * Without one a stored payload is capped at `MAX_INLINE_BYTES`.
+   */
+  payloadSpill?: boolean;
 }
 
 /** Default floor on a dynamic schedule's interval: one minute. */

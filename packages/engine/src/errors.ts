@@ -81,3 +81,21 @@ export function isFormatRefusal(err: unknown): boolean {
   if (err instanceof EngineFormatError) return true;
   return err instanceof Error && err.message.includes(FORMAT_REFUSAL_CODE);
 }
+
+/**
+ * A payload larger than this deployment can store: over the inline limit with
+ * no `payloads` R2 binding to move it to. An HTTP route answers 413.
+ */
+export class PayloadTooLargeError extends EngineError {
+  override readonly name = "PayloadTooLargeError";
+}
+
+/**
+ * True for an oversized payload, including one refused on the far side of a
+ * Durable Object RPC hop, where only the message survives. Every refusal of
+ * this kind says "exceeds the <n> byte limit".
+ */
+export function isPayloadTooLarge(err: unknown): boolean {
+  if (err instanceof PayloadTooLargeError) return true;
+  return err instanceof Error && /exceeds the \d+ byte limit/.test(err.message);
+}

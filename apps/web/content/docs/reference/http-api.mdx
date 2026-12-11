@@ -173,6 +173,8 @@ Errors:
 - `403`. The task's `enabled` predicate rejects this environment and `force`
   is false.
 - `404`. The task id is not in the deployment registry.
+- `413`. The payload is over 1 MiB serialized and the deployment has no
+  `payloads.spillTo`.
 
 ## POST /api/tasks/:id/batch-trigger
 
@@ -1922,8 +1924,10 @@ curl -X PUT "https://example.com/admin/runmill/api/schedules/send-digest/digest-
 
 Response `200` is `{ "schedule": … }` in the shape `GET` returns. A field of
 the wrong type, a payload the task's schema rejects (with `issues`), or a
-schedule `schedules.create` refuses answers `400`. An unknown task answers
-`404`.
+schedule `schedules.create` refuses answers `400`. A payload over 1 MiB on a
+deployment without `payloads.spillTo` answers `413`. An unknown task answers
+`404`. A task served by an app has no schema here, so its payload is stored
+without validation.
 
 ## POST /api/schedules/:task/:id/pause
 

@@ -124,6 +124,7 @@ export { resolveEnvInfo, type EnvInfo } from "./env";
 export {
   AbortRunError,
   EngineError,
+  PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,
   queryRuns,

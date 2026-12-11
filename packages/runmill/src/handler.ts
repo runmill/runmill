@@ -12,6 +12,7 @@ import {
   isBatchId,
   isBulkId,
   isFormatRefusal,
+  isPayloadTooLarge,
   isMetricsRange,
   isRunId,
   parseDuration,
@@ -494,6 +495,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
         if (err instanceof EngineQueueUnknownError) return json({ error: err.message }, 400);
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         throw err;
       }
     }
@@ -1554,6 +1556,7 @@ export function createRunmillHandler(opts: HandlerOptions = {}) {
         if (err instanceof PayloadValidationError) {
           return json({ error: err.message, issues: err.issues }, 400);
         }
+        if (isPayloadTooLarge(err)) return json({ error: (err as Error).message }, 413);
         if (err instanceof EngineError) return json({ error: err.message }, 400);
         throw err;
       }

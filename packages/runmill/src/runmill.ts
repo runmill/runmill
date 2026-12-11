@@ -187,6 +187,7 @@ export function createRunmill<Env = unknown>(config: RunmillConfig) {
     queueConfigs: queues,
     index: config.index,
     scheduleMinIntervalMs,
+    payloadSpill: payloads !== undefined,
     appsFetch: config.apps?.fetch,
     alertChannels: Object.entries(config.alerts?.channels ?? {}).map(([name, channel]) => ({
       name,

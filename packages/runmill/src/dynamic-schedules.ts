@@ -10,6 +10,8 @@
 import superjson from "superjson";
 import {
   EngineError,
+  MAX_INLINE_BYTES,
+  PayloadTooLargeError,
   SCHEDULE_DIR_SHARDS,
   SCHEDULE_LIST_LIMIT_MAX,
   compareScheduleCursor,
@@ -266,6 +268,19 @@ export const schedules = {
     const payload = handle.def.schema
       ? await parseTaskPayload(handle.def.schema, opts.payload, handle.id)
       : opts.payload;
+    const payloadJson = superjson.stringify(payload);
+    // The limit a trigger payload has: without an R2 binding for large
+    // payloads, what the schedule object can store inline. With one, the
+    // object keeps a large payload in R2.
+    if (!sdkConfig().payloadSpill) {
+      const bytes = new TextEncoder().encode(payloadJson).byteLength;
+      if (bytes > MAX_INLINE_BYTES) {
+        throw new PayloadTooLargeError(
+          `schedules.create("${handle.id}"): payload of ${bytes} bytes exceeds the ${MAX_INLINE_BYTES} byte ` +
+            `limit for inline storage. Set payloads: { spillTo: "<R2 binding>" } to keep large values in R2`
+        );
+      }
+    }
     const { envName, ns } = resolveTarget(opts.env, "schedules");
     const state = await retryDOCall(() =>
       stubFor(ns, envName, handle.id, id).configureSchedule({
@@ -277,7 +292,7 @@ export const schedules = {
         everyMs,
         timezone: opts.timezone,
         active: opts.active,
-        payloadJson: superjson.stringify(payload),
+        payloadJson,
         id,
         externalId: opts.externalId,
         tags: opts.tags,

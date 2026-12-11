@@ -4,6 +4,8 @@ export {
   EngineFormatError,
   FORMAT_REFUSAL_CODE,
   isFormatRefusal,
+  isPayloadTooLarge,
+  PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,
 } from "./errors";

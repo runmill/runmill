@@ -15,6 +15,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
   chaosFaults,
+  MAX_INLINE_BYTES,
+  queryRuns,
+  runDOName,
+  spillPrefix,
   chaosMethodCounts,
   parseDuration,
   scheduleDOName,
@@ -37,6 +41,8 @@ declare module "cloudflare:test" {
   interface ProvidedEnv {
     RUNMILL: DurableObjectNamespace;
     RUNMILL_ALERT: DurableObjectNamespace;
+    RUNMILL_SPILL: DurableObjectNamespace;
+    R2_PAYLOADS: R2Bucket;
   }
 }
 
@@ -558,6 +564,63 @@ describe("a reset between a change and its alarm", () => {
       (rows) => rows.length === 0,
       "the removals"
     );
+  });
+});
+
+describe("a large payload", () => {
+  interface RunStateStub {
+    getState(): Promise<{ payloadJson: string; status: string }>;
+  }
+  const big = (fill: string, bytes: number) => superjson.stringify({ blob: fill.repeat(bytes) });
+  const scheduleObjects = async () =>
+    (await env.R2_PAYLOADS.list({ prefix: `runmill/spill/${testEnv}/schedules/` })).objects.map((o) => o.key);
+
+  it("keeps a payload above the spill threshold in R2, and each run its own copy", async () => {
+    const spillNs = env.RUNMILL_SPILL;
+    const first = big("a", 2_000);
+    const created = await create("big", { payloadJson: first }, spillNs);
+    expect(created.payloadJson).toBe(first);
+    const [stored] = await scheduleObjects();
+    expect(stored).toBeDefined();
+    expect(await (await env.R2_PAYLOADS.get(stored!))!.text()).toBe(first);
+    expect((await scheduleStub("big", spillNs).scheduleState()).payloadJson).toBe(first);
+
+    await scheduleStub("big", spillNs).advanceClock(parseDuration("61m"));
+    const [run] = await until(
+      () => queryRuns(spillNs, { env: testEnv, taskId: TASK, since: Date.now() - 3_600_000, until: Date.now() + 7_200_000, limit: 5 }),
+      (rows) => rows.length === 1,
+      "the tick's run"
+    );
+    const runStub = spillNs.get(spillNs.idFromName(runDOName(testEnv, run!.runId))) as unknown as RunStateStub;
+    expect((await runStub.getState()).payloadJson).toBe(first);
+    const runCopies = (await env.R2_PAYLOADS.list({ prefix: spillPrefix(testEnv, run!.runId) })).objects;
+    expect(runCopies).toHaveLength(1);
+
+    // A new payload replaces the schedule's object, and the run keeps its own.
+    const second = big("b", 3_000);
+    expect((await create("big", { payloadJson: second }, spillNs)).payloadJson).toBe(second);
+    const after = await until(scheduleObjects, (keys) => keys.length === 1 && keys[0] !== stored, "the old object's delete");
+    expect(await (await env.R2_PAYLOADS.get(after[0]!))!.text()).toBe(second);
+    expect((await runStub.getState()).payloadJson).toBe(first);
+
+    // A small one is kept inline, and the object goes.
+    await create("big", { payloadJson: superjson.stringify({ small: true }) }, spillNs);
+    await until(scheduleObjects, (keys) => keys.length === 0, "the object's delete on a small payload");
+    await create("big", { payloadJson: second }, spillNs);
+    await until(scheduleObjects, (keys) => keys.length === 1, "a large payload stored again");
+    expect(await scheduleStub("big", spillNs).deleteSchedule()).toBe(true);
+    await until(scheduleObjects, (keys) => keys.length === 0, "the object's delete on a delete");
+  });
+
+  it("refuses a payload over the inline limit without an R2 binding, storing nothing", async () => {
+    await expect(create("huge", { payloadJson: big("x", MAX_INLINE_BYTES) })).rejects.toThrow(
+      /payload of \d+ bytes exceeds the 1048576 byte limit/
+    );
+    const state = await scheduleStub("huge").scheduleState();
+    expect([state.active, state.taskId, state.payloadJson]).toEqual([false, undefined, undefined]);
+    // At the limit it is stored.
+    const fits = big("x", MAX_INLINE_BYTES - 32);
+    expect((await create("huge", { payloadJson: fits })).payloadJson).toBe(fits);
   });
 });
 
