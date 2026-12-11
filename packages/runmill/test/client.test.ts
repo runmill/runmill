@@ -134,13 +134,11 @@ describe("runmill/client", () => {
     expect(second.next).toBeUndefined();
     expect([...first.runs, ...second.runs].map((r) => r.runId).sort()).toEqual([...ids].sort());
 
-    // Wider than the index can serve in one listing: the caller's mistake,
-    // with how wide it may be and what raises it.
-    const wide = await client.runs.list({ since: "60d" }).catch((err: unknown) => err);
-    expect(wide).toBeInstanceOf(RunmillClientError);
-    expect((wide as RunmillClientError).status).toBe(400);
-    expect((wide as Error).message).toMatch(/at most \d+ hours/);
-    expect((wide as Error).message).toContain("index.maxQueryTargets");
+    // A window wider than one request's read budget is answered, not
+    // refused: the page says how to read on.
+    const wide = await client.runs.list({ since: "60d", task: "send-receipt", limit: 1 });
+    expect(wide.runs).toHaveLength(1);
+    expect(wide.next).toBeDefined();
   });
 
   it("completes waitpoints; an id already holding a completion reports false, bad keys throw typed errors", async () => {

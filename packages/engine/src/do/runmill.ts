@@ -9410,8 +9410,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       before?: { at: number; runId: string };
       limit: number;
     }): Promise<IndexRow[]> {
+      // A bucket nothing was ever written to answers empty without being
+      // created. A listing reads every bucket its window touches, and the
+      // schema of each empty one would otherwise be written and stored for
+      // good: a fresh object is about 180 rows and 400 KB.
+      if (!this.#ready && !this.#hasStorage()) return [];
       this.#ensure();
-      // Initialize the shard identity on read because an empty shard is valid.
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexQuery");
       const where: string[] = [`updated_at >= ?`, `updated_at <= ?`];
@@ -9503,9 +9507,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       after?: RunId;
       limit: number;
     }): Promise<IndexRow[]> {
+      // A resolve walks buckets that may hold nothing at all, and one that
+      // was never written is not created by being asked (see `indexQuery`).
+      if (!this.#ready && !this.#hasStorage()) return [];
       this.#ensure();
-      // Initialize the shard identity on read, because an empty shard is valid
-      // and a resolve walks buckets that may hold nothing at all.
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexScan");
       // The unary `+` keeps SQLite off `index_run_updated` here. This walk
@@ -9551,8 +9556,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       /** Series bucket width. Bucket indexes are relative to `since`. */
       bucketMs: number;
     }): Promise<IndexMetricsSlice> {
+      // A bucket never written is not created by being asked (see `indexQuery`).
+      if (!this.#ready && !this.#hasStorage()) {
+        return { buckets: [], tasks: [], samples: [], capped: false };
+      }
       this.#ensure();
-      // An empty shard is a valid read, so adopt the identity here too.
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexMetrics");
       // The series and the per-task totals come from one pass over the rows
@@ -14355,6 +14363,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       before?: { at: number; runId: string };
       limit?: number;
     }): Promise<IndexRow[]> {
+      // A tag no run ever carried is not created by being asked about.
+      if (!this.#ready && !this.#hasStorage()) return [];
       this.#ensure();
       this.#adopt({ env: args.env, role: "tag", key: args.key });
       this.#assertRole("tag", "tagQuery");

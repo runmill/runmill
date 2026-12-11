@@ -182,12 +182,17 @@ describe("HTTP handler", () => {
       expect(((await res.json()) as { error: string }).error).toContain("from 1 to 1000");
     }
     expect((await api(`/api/runs?since=1h&after=nope`)).status).toBe(400);
-    // A window wider than one listing can read is the caller's to narrow.
-    const wide = await api(`/api/runs?since=14d`);
-    expect(wide.status).toBe(400);
-    const { error } = (await wide.json()) as { error: string };
-    expect(error).toContain("at most 264 hours");
-    expect(error).toContain("index.maxQueryTargets");
+    // A window wider than one request's read budget (14 days is 1,008 index
+    // objects on this layout, against 800) is answered, not refused: a
+    // filter that matches nothing spends the budget and says where to read on.
+    const wide = await api(`/api/runs?since=14d&task=no-such-task`);
+    expect(wide.status).toBe(200);
+    const widePage = (await wide.json()) as { runs: unknown[]; next?: string };
+    expect(widePage.runs).toEqual([]);
+    expect(widePage.next).toMatch(/^\d+$/);
+    const rest = await api(`/api/runs?since=14d&task=no-such-task&after=${widePage.next}`);
+    expect(rest.status).toBe(200);
+    expect((await rest.json()) as { runs: unknown[]; next?: string }).toEqual({ runs: [] });
 
     const key = `page-${crypto.randomUUID().slice(0, 8)}`;
     const ids: string[] = [];
