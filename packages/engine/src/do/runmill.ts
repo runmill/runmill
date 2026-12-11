@@ -1585,6 +1585,8 @@ const ALERT_SEEN_SWEEP_MS = 60_000;
  * waited on the token. Rows past this age count as absent.
  */
 const TOKEN_BUFFER_TTL_MS = 30 * 86_400_000;
+/** `_rm_meta` key prefix of a run registered on a token object. */
+const TOKEN_WAITER_PREFIX = "token_waiter:";
 /**
  * Members a batch object records on the run that made the call. A batch has no
  * size limit, and one `run_child` row per member would put the growth this
@@ -9922,12 +9924,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     // Waitpoint token methods
+    //
+    // A token id is stable, so more than one run can wait on it: a replay of a
+    // run parked on a token parks on the same id, and so does every run of a
+    // task that names its tokens after an entity. The token object therefore
+    // remembers every run that registered and has not been reached by a
+    // completion since (`_rm_meta` rows `token_waiter:<runId>`), and it holds
+    // at most one completion that no run has taken yet (`token_result`).
 
     /**
-     * Record which run owns a user-keyed waitpoint and hand back a completion
-     * that arrived before this run parked. The registering run applies the
-     * result to its own waitpoint: it is awaiting this call, so completing the
-     * waitpoint from here would re-enter a run that is still suspending.
+     * Record that a run waits on a user-keyed waitpoint and hand back a
+     * completion that arrived before this run parked. The registering run
+     * applies the result to its own waitpoint: it is awaiting this call, so
+     * completing the waitpoint from here would re-enter a run that is still
+     * suspending.
      *
      * The hand-off has to survive a lost reply. A run that names its wait
      * (`waitKey`, the memo key of the entry it parks) takes the buffered
@@ -9937,6 +9947,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the token spent (see `#claimBufferedResult`). Removing the row on the first registration, which is
      * what a run without `waitKey` still gets, lost the completion for good
      * whenever the reply carrying it was dropped.
+     *
+     * A run handed a result is not recorded as a waiter: it has what it
+     * waited for. Any other run is, alongside the runs already recorded, so a
+     * later registration never takes the place of an earlier run that is
+     * still waiting.
      */
     async registerToken(args: {
       env: string;
@@ -9947,51 +9962,64 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
-      // A later run may reuse a stable id, so its registration replaces the old one.
-      metaSet(this.#sql, "token_run", args.runId);
+      this.#adoptLegacyTokenRun();
       const buffered = this.#claimBufferedResult(args.key, args.runId, args.waitKey);
-      return buffered === undefined ? {} : { buffered };
+      if (buffered !== undefined) return { buffered };
+      const seq = Number(metaGet(this.#sql, "token_waiter_seq") ?? 0) + 1;
+      metaSet(this.#sql, "token_waiter_seq", String(seq));
+      metaSet(this.#sql, `${TOKEN_WAITER_PREFIX}${args.runId}`, JSON.stringify({ seq }));
+      return {};
     }
 
     /**
-     * Complete a waitpoint by its stable id. A completion that arrives before
-     * any run waits is buffered and delivered when a run registers on the id.
-     * Returns false when the token already produced a result: a run consumed
-     * it, or a buffered completion is already holding the slot. The first
-     * completion of a token wins and a later one cannot replace it.
+     * Complete a waitpoint by its stable id.
+     *
+     * The completion goes to every registered run that is still waiting on
+     * the id, and each of them resumes with it. A completion that none of
+     * them takes is buffered and handed to the next run that registers: no
+     * run registered yet, or every registered run is past its wait (it took
+     * an earlier completion, finished, or was canceled), which is also what
+     * a later run reusing the id looks like before its registration lands.
+     * Holding it there is what keeps that later run from waiting forever.
+     *
+     * Returns false only while an earlier completion is still held: buffered
+     * and untaken, or taken by a run whose reply may have been lost, which
+     * this call delivers to that run first. The first completion wins, and a
+     * later one cannot replace it. A run that already resumed keeps the
+     * result it resumed with whatever arrives after.
      */
     async completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "completeTokenById");
-      const runId = metaGet(this.#sql, "token_run") as RunId | undefined;
-      if (runId !== undefined) {
-        const run = this.#stubFor(runDOName(args.env, runId)) as RunStubApi;
-        // A buffered completion this run took may never have reached it: the
-        // reply carrying it can be lost. It is still the token's result, so
-        // it goes to the wait it was taken for, and this later one is refused.
-        // A run already past that wait has it, and the hand-off is over.
-        const taken = this.#takenResult(args.key, runId);
-        if (taken !== undefined) {
-          const delivered = await run.completeWaitpoint(args.key, taken.result, {
-            waitKey: taken.waitKey,
-          });
-          this.#dropBufferedResult(args.key);
-          if (delivered) {
-            await this.#unregisterWaitpoint(args.key);
-            return false;
-          }
-        }
-        const completed = await run.completeWaitpoint(args.key, args.resultJson);
-        // Either outcome closes the token: the completion was delivered, or
-        // the run is no longer waiting on it, which is what a canceled run and
-        // an already consumed token both look like. A token nothing can resume
-        // does not belong in a list of what is outstanding. This runs after
-        // the completion, never before it.
-        await this.#unregisterWaitpoint(args.key);
-        return completed;
+      this.#adoptLegacyTokenRun();
+      let heldResultWon = false;
+      // A buffered completion a run took may never have reached it: the
+      // reply carrying it can be lost. It is still that wait's result, so it
+      // goes there first. A run already past that wait has it, and the
+      // hand-off is over either way.
+      const taker = this.#bufferTaker();
+      const taken = taker === undefined ? undefined : this.#takenResult(args.key, taker.runId);
+      if (taker !== undefined && taken !== undefined) {
+        const run = this.#stubFor(runDOName(args.env, taker.runId)) as RunStubApi;
+        heldResultWon = await run.completeWaitpoint(args.key, taken.result, {
+          waitKey: taken.waitKey,
+        });
+        this.#dropBufferedResult(args.key);
+      } else if (this.#bufferedResultLive(args.key)) {
+        return false;
       }
-      if (this.#bufferedResultLive(args.key)) return false;
+      const accepted = await this.#deliverToWaiters(args.env, args.key, args.resultJson);
+      if (accepted) {
+        if (this.#tokenWaiters().length === 0) await this.#unregisterWaitpoint(args.key);
+        return true;
+      }
+      // Nobody resumed with it. Refused when the held result was still owed
+      // to its wait a moment ago; held for the next run to park otherwise.
+      if (heldResultWon) {
+        await this.#unregisterWaitpoint(args.key);
+        return false;
+      }
       const now = this.#now();
       this.#sql.exec(
         `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
@@ -10005,6 +10033,78 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the list should see a token in that state instead of nothing at all.
       await this.#registerWaitpoint({ tokenId: args.key, createdAt: now, state: "buffered" });
       return true;
+    }
+
+    /**
+     * Offer a completion to every registered run, including runs that register
+     * while the offers are out, and forget each run that answers: it either
+     * resumed with this result or is not waiting on the id. True when any run
+     * resumed.
+     *
+     * A call that throws keeps its run registered and the throw goes to the
+     * caller, whose retry offers the completion again. When the first call
+     * landed and only its reply was lost, the retry finds that run past its
+     * wait, and the completion is then held like any other nobody took.
+     */
+    async #deliverToWaiters(env: string, key: string, resultJson: string): Promise<boolean> {
+      const offered = new Set<RunId>();
+      let accepted = false;
+      for (;;) {
+        const waiters = this.#tokenWaiters().filter((w) => !offered.has(w.runId));
+        if (waiters.length === 0) return accepted;
+        const outcomes = await Promise.allSettled(
+          waiters.map((w) => {
+            offered.add(w.runId);
+            const run = this.#stubFor(runDOName(env, w.runId)) as RunStubApi;
+            return run.completeWaitpoint(key, resultJson);
+          })
+        );
+        let failure: unknown;
+        outcomes.forEach((outcome, i) => {
+          const waiter = waiters[i]!;
+          if (outcome.status === "rejected") {
+            failure ??= outcome.reason;
+            return;
+          }
+          if (outcome.value) accepted = true;
+          // A run that registered again while the offer was out keeps its
+          // newer row: that registration may be a wait this offer missed.
+          const metaKey = `${TOKEN_WAITER_PREFIX}${waiter.runId}`;
+          const current = metaGet(this.#sql, metaKey);
+          if (current !== undefined && (JSON.parse(current) as { seq: number }).seq === waiter.seq) {
+            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
+          }
+        });
+        if (failure !== undefined) throw failure;
+      }
+    }
+
+    /** The runs registered on this token and not yet offered a completion. */
+    #tokenWaiters(): { runId: RunId; seq: number }[] {
+      return this.#sql
+        .exec(
+          `SELECT key, value FROM _rm_meta WHERE key >= ? AND key < ? ORDER BY key`,
+          TOKEN_WAITER_PREFIX,
+          `${TOKEN_WAITER_PREFIX}\uffff`
+        )
+        .toArray()
+        .map((row) => {
+          const value = JSON.parse(String(row.value)) as { seq: number };
+          return { runId: String(row.key).slice(TOKEN_WAITER_PREFIX.length) as RunId, seq: value.seq };
+        });
+    }
+
+    /**
+     * Turn the single `token_run` an object written by older code holds into
+     * a waiter row, so a run that registered before the upgrade is still
+     * reached by the completion.
+     */
+    #adoptLegacyTokenRun(): void {
+      const legacy = metaGet(this.#sql, "token_run");
+      if (legacy === undefined) return;
+      const metaKey = `${TOKEN_WAITER_PREFIX}${legacy}`;
+      if (metaGet(this.#sql, metaKey) === undefined) metaSet(this.#sql, metaKey, JSON.stringify({ seq: 0 }));
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_run'`);
     }
 
     /**
