@@ -1212,6 +1212,23 @@ export function RunsPage() {
                     Load more
                   </Button>
                 </>
+              ) : runsState.error !== undefined ? (
+                // The wider read failed and the rows on screen are the last
+                // good answer: say so instead of spinning over a request that
+                // may keep failing. The poll still retries on its own.
+                <>
+                  <span className="text-[11px] text-muted-foreground">
+                    Could not load more runs
+                  </span>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 px-3 text-xs"
+                    onClick={runsState.refresh}
+                  >
+                    Try again
+                  </Button>
+                </>
               ) : (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
