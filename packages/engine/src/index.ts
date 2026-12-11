@@ -284,11 +284,16 @@ export {
   indexTargets,
   validateIndexConfig,
   MAX_QUERY_TARGETS,
+  MAX_LIST_LIMIT,
+  LIST_LOOKAHEAD_MS,
   DEFAULT_INDEX_SHARDS,
   DEFAULT_INDEX_BUCKET_MS,
+  afterCursor,
+  listWindowMs,
   type IndexRow,
   type IndexConfig,
   type IndexTarget,
+  type RunsCursor,
   type RunsQuery,
 } from "./read/index-plane";
 export {

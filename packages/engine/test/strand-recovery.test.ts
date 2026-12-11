@@ -254,7 +254,9 @@ describe("touching a terminal run re-drives what it still owes", () => {
     await run(runId).advanceClock(1);
 
     // Asserted with no polling: if the touch had not driven the list, the item
-    // would still be here and only a later alarm could remove it.
+    // would still be here and only a later alarm could remove it. When a pass
+    // is already out (the read that saw the run settle can start one), the
+    // touch asks it for one more pass and waits for it.
     const after = await queue("strand-touch").stats();
     expect(after.pending + after.executing + after.parked).toBe(0);
   });

@@ -37,6 +37,7 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Retention | 14 days completed, 60 days failed, configurable | Run data deleted, optionally archived first; see [Retention](/docs/guides/retention) |
 | Batch retention | the completed-run period, 14 days by default | A settled or canceled batch object deletes its own storage, taking the member outcomes with it. Its directory row is not deleted, so the batch keeps listing and keeps opening with its final counters |
 | Buffered waitpoint completion | 30 days | A completion posted before anyone waits is discarded after 30 days |
+| Runs a waitpoint completion reaches per invocation | 50 in the completing call, 400 per alarm after that | A completion goes to every run waiting on the id. Past the first 50 the call returns and the token object's alarm reaches the rest, which keeps every invocation well under the 1,000 Durable Object calls a Workers Free invocation may make. A run whose offer fails is offered again on a backoff and dropped after 10 failed offers |
 | Kept child and batch completions per run | 1,000 | A child or batch that finishes before its parent has recorded the wait is kept on the parent until it does. At the cap the oldest kept completion is dropped with a warning |
 | Waitpoint directory rows per environment | newest 2,000 kept | Older rows drop, so `GET /api/waitpoints` lists the newest tokens rather than all of them. Registration is best effort, and completing a token by id never depends on the directory |
 | Alert delivery attempts | 1 inline plus 8 outbox retries | Backoff starts at 30 seconds, doubles, caps at 1 hour, then the delivery is recorded as given up |
@@ -53,7 +54,8 @@ concurrency the caller offers, and one of them is a constant rather than a rate.
 | Span rows per run | newest 20,000 kept, configurable via `trace.keep` | Older rows drop silently and the trace reports `truncated: true` |
 | Trace log lines per request | 500 by default | `GET /api/runs/:id/trace` and `runs.trace` take a `logs` option to ask for fewer or more, bounded by the run's own retained lines |
 | Index plane | 4 shards, 1 hour buckets, configurable via `index` | Raise `index.shards` for very high run volume, up to the ceiling in the next row. Lowering `shards` or changing `bucketMs` on a deployment with runs hides older rows from listings; see [Changing the index layout](/docs/reference/sdk/runmill#changing-the-index-layout) |
-| Index objects per run listing | 500 | A listing reads every index shard in every bucket its window touches, one Durable Object call each, and keeps to half the 1,000 subrequests a request can count on (see [Fan-out on a single request](#fan-out-on-a-single-request)). The default listing covers 25 hours (24 back, 1 ahead), so `index.shards × (25 hours ÷ index.bucketMs + 1)` must be at most 500: 19 shards with 1 hour buckets. `createRunmill` rejects a layout above that, and a listing with a wider explicit window is rejected with the longest window it can read, 124 hours on the default layout. `metrics.runs` and `batches.get` read the same way and share the ceiling. On the Workers Paid plan, where a request gets 10,000 subrequests by default, `index.maxQueryTargets` raises the ceiling, up to 5,000; keep it at or under half the account's subrequest limit |
+| Index objects per run listing | 800 | A listing reads every index shard in every bucket its window touches, one Durable Object call each, and keeps 200 of the 1,000 subrequests a request can count on for retries and the request's own calls (see [Fan-out on a single request](#fan-out-on-a-single-request)). It reads the newest buckets first and stops as soon as they fill the page, so 800 is the most a listing can read, not what it usually reads: a first page of 100 on a busy deployment reads the hour ahead and the current hour, 8 objects on the default layout. The default listing covers 25 hours (24 back, 1 ahead), so `index.shards × (25 hours ÷ index.bucketMs + 1)` must be at most 800: 30 shards with 1 hour buckets. `createRunmill` rejects a layout above that, and a listing with a wider explicit window is rejected with the longest window it can read, 199 hours on the default layout, which is what the dashboard's 7 day preset needs (it offers only the presets the layout can answer). `metrics.runs` and `batches.get` read the same way and share the ceiling. On the Workers Paid plan, where a request gets 10,000 subrequests by default, `index.maxQueryTargets` raises the ceiling, up to 5,000; keep it at or under half the account's subrequest limit |
+| Rows per run listing | 100 by default, 1,000 maximum | `runs.list` throws and `GET /api/runs` answers 400 above 1,000. Read further with `after`, the last row of the page before (`{ updatedAt, runId }`, or the response's `next` over HTTP). A listing holds about 20,000 rows at most while it merges (one bucket of `index.shards × limit` when that is more), whatever its window |
 | Dynamic schedule interval | `every` at least 1 minute by default, configurable via `schedules.minInterval` down to 1 second | `schedules.create` rejects a shorter interval. Cron schedules and schedules defined in code are not held to it |
 | Dynamic schedules | none | There is no cap on how many schedules an environment, task, or owner holds. Each schedule is its own object, and the directories that list them hold one small row per schedule |
 | Schedules per listing | 100 by default, 500 maximum | `schedules.list` and `GET /api/schedules` page with a cursor. A listing by `externalId` reads one owner directory; a listing without one reads all sixteen directory shards |
@@ -189,7 +191,7 @@ operator with the dashboard open while the system is busy.
 | Read | p50 | p95 | p99 | max |
 | --- | --- | --- | --- | --- |
 | `GET /api/runs?since=24h&limit=100` | 1,010 ms | 1,039 ms | 1,165 ms | 5,947 ms |
-| `GET /api/runs?since=24h&limit=5000` | 1,337 ms | 1,627 ms | 1,741 ms | 6,020 ms |
+| `GET /api/runs?since=24h&limit=5000` (now capped at 1,000) | 1,337 ms | 1,627 ms | 1,741 ms | 6,020 ms |
 | `GET /api/runs?task=…&status=…&since=6h` | 344 ms | 371 ms | 971 ms | 1,167 ms |
 | `GET /api/metrics/runs?range=6h` | 300 ms | 317 ms | 978 ms | 1,096 ms |
 | `GET /api/metrics/queues?range=6h` | 1,260 ms | 1,291 ms | 1,317 ms | 1,320 ms |
@@ -212,7 +214,9 @@ reached fewer rows helped so much. Since v26 a shard reads newest first through
 an index on `updated_at` and stops once it has `limit` matching rows, so an
 unfiltered listing reads about `limit` rows per shard, and a filter reads
 further back only as far as it must to find its matches. The fan-out across
-bucket-shard targets is unchanged, and it still sets the floor.
+bucket-shard targets is unchanged, and it still sets the floor for a listing
+whose newest buckets do not fill the page. One whose newest buckets do fill it
+now stops there (the figures above read every bucket in the window).
 
 `GET /api/queues` costs about the same as a wide listing because it fans out to
 every shard of every queue, so poll it on a timer measured in seconds rather
@@ -234,9 +238,10 @@ do not. Three places can feel this:
 
 - **Run queries**: `runs.list` scans index shards across time buckets, so very
   wide time windows at high shard counts consume subrequests. One listing reads
-  at most 500 index objects by default, which leaves the other half for retries
-  and the rest of the request. Narrow the window or paginate, or on the Paid
-  plan raise `index.maxQueryTargets`.
+  at most 800 index objects by default, which leaves 200 for retries and the
+  rest of the request, and it stops early once the newest buckets fill the
+  page. Narrow the window or paginate with `after`, or on the Paid plan raise
+  `index.maxQueryTargets`.
 - **Individual triggers in a loop**: each `trigger` is one subrequest, so a
   request that starts a thousand runs one at a time is at the ceiling. Use
   `batch.trigger` instead, which costs one append RPC per 1,000 members and one

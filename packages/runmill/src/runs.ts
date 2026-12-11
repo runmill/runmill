@@ -4,6 +4,9 @@
  */
 import { type BatchId,
   type RunId,
+  EngineError,
+  LIST_LOOKAHEAD_MS,
+  MAX_LIST_LIMIT,
   parseSince,
   queryRuns,
   queueDOName,
@@ -16,6 +19,7 @@ import { type BatchId,
   tagDOName,
   type SinceInput,
   type IndexRow,
+  type RunsCursor,
   type ReplaySource,
   type RunCancelResult,
   type RunSnapshot,
@@ -72,7 +76,14 @@ export interface RunsListOptions {
    * an app's deployment id. Runs recorded before storage v23 never match.
    */
   codeVersion?: string;
+  /** Rows to return, 100 by default and at most 1,000 (`MAX_LIST_LIMIT`). */
   limit?: number;
+  /**
+   * The last row of the previous page, to read the rows after it. Pass
+   * `{ updatedAt, runId }` of that row. A run whose row moved while you paged
+   * can show up on two pages; keep the first.
+   */
+  after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
 }
@@ -89,6 +100,7 @@ interface TagQueryStub {
     batchKey?: BatchId;
     drifted?: boolean;
     codeVersion?: string;
+    before?: { at: number; runId: string };
     limit?: number;
   }): Promise<IndexRow[]>;
 }
@@ -134,10 +146,19 @@ export const runs = {
   async list(opts: RunsListOptions = {}): Promise<IndexRow[]> {
     const { envName, ns } = resolveTarget(opts.env, "runs");
     const limit = opts.limit ?? 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+      throw new EngineError(
+        `runs.list limit must be a whole number from 1 to ${MAX_LIST_LIMIT} (got ${limit}); ` +
+          `read further with \`after\``
+      );
+    }
+    const after = opts.after;
     if (opts.tag !== undefined) {
       const tag = opts.tag;
       try {
-        return await retryDOCall(() => {
+        // One tag object holds the whole listing, so rows that share a stamp
+        // are ordered by run id alone.
+        const rows = await retryDOCall(() => {
           const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
           return stub.tagQuery({
             env: envName,
@@ -150,9 +171,18 @@ export const runs = {
             batchKey: opts.batchKey,
             drifted: opts.drifted,
             codeVersion: opts.codeVersion,
+            before: after === undefined ? undefined : { at: after.updatedAt, runId: after.runId },
             limit,
           });
         });
+        // A tag object on older code ignores `before`.
+        return after === undefined
+          ? rows
+          : rows.filter(
+              (r) =>
+                r.updatedAt < after.updatedAt ||
+                (r.updatedAt === after.updatedAt && r.runId < after.runId)
+            );
       } catch (err) {
         // An unused tag has no Durable Object state and represents an empty list.
         if (err instanceof Error && err.message.includes("not initialized")) return [];
@@ -161,7 +191,7 @@ export const runs = {
     }
     // The default end sits an hour past now to include runs on a virtual clock.
     const until =
-      opts.until === undefined ? Date.now() + 3_600_000 : parseSince(opts.until);
+      opts.until === undefined ? Date.now() + LIST_LOOKAHEAD_MS : parseSince(opts.until);
     const since = parseSince(opts.since ?? "24h");
     return queryRuns(ns, {
       env: envName,
@@ -176,6 +206,7 @@ export const runs = {
       drifted: opts.drifted,
       codeVersion: opts.codeVersion,
       limit,
+      after,
     }, sdkConfig().index);
   },
 

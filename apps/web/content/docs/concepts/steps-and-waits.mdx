@@ -267,7 +267,13 @@ above is therefore race free: the approver can click before the task runs.
 - A completion goes to every run waiting on the id when it arrives. More than
   one run can wait on an id: a replay of a parked run parks on the same id as
   the original, and so does every run of a task that names its tokens after an
-  entity. Each of them resumes with the same result.
+  entity. Each of them resumes with the same result. The first 50 are reached
+  before `wait.complete` returns; past that the call returns `true` and the
+  token reaches the rest in the background, 400 runs at a time, so a token
+  thousands of runs wait on takes several seconds to resume them all. The
+  completion is recorded before the first run is reached, so a restart in the
+  middle does not lose it, and a run that parks on the id while the rest are
+  being reached resumes with it too.
 - A completion that no waiting run takes is stored for the next run that parks
   on the id. That covers an id nothing has parked on yet, and an id whose runs
   are all past their wait: they resumed with an earlier completion, finished,
@@ -277,13 +283,16 @@ above is therefore race free: the approver can click before the task runs.
 - A stored completion is single use. The run that receives it consumes it, and
   a later run on the same id waits for a new completion.
 - The first completion wins. While a completion is stored and not yet consumed,
-  completing the id again returns `false` and changes nothing, and a run keeps
+  or still being handed to the runs that wait on it, completing the id again
+  with a different result returns `false` and changes nothing, and a run keeps
   the result it resumed with whatever arrives after. A second completion after
   a run consumed the first is stored for the next run on the id, so give each
   wait its own id (for example `expense-${id}-${attempt}`) when a later wait
   must not see it.
-- A stored completion expires after 30 days. Past that it counts as absent, and
-  a run parking on the id waits for a new completion.
+- A stored completion expires after 30 days. Past that it counts as absent, it
+  is deleted, and a run parking on the id waits for a new completion.
+- A run whose wait ends without the token, because it timed out or the run was
+  canceled or finished, is taken off the id, so a completion does not go to it.
 
 ### Listing outstanding tokens
 
