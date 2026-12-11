@@ -709,10 +709,11 @@ interface TokenOptions {
   object is JSON a trigger payload can carry to the task that waits on it.
   Without a task context, `withRunmill`, and `opts.env`, it throws.
 - `wait.complete(tokenId, payload, opts?)` completes a named waitpoint from
-  application code. It resumes every run waiting on the id. A completion that
+  application code. It resumes every run waiting on the id: the first 50 before
+  it returns, and any more in the background, 400 at a time. A completion that
   no waiting run takes, such as one that arrives before any run parks on the
   id, is stored for the next run that does, so it returns `false` only while an
-  earlier completion of the id is still stored. The method needs the environment from
+  earlier completion of the id is still stored or still being delivered. The method needs the environment from
   `withRunmill` or `opts.env`.
 
 ```ts

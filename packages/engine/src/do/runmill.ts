@@ -1147,6 +1147,7 @@ interface TokenStubApi {
     runId: RunId;
     waitKey?: string;
   }): Promise<{ buffered?: string }>;
+  unregisterToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void>;
 }
 
 /**
@@ -1612,6 +1613,65 @@ interface OccurrenceRecord {
 const TOKEN_BUFFER_TTL_MS = 30 * 86_400_000;
 /** `_rm_meta` key prefix of a run registered on a token object. */
 const TOKEN_WAITER_PREFIX = "token_waiter:";
+/** End of the waiter key range. */
+const TOKEN_WAITER_END = `${TOKEN_WAITER_PREFIX}\uffff`;
+/**
+ * Offers a token object makes at once: the first wave goes out inside the
+ * completing call, so a token a few runs wait on resumes them before the call
+ * returns, as it always has, and each later wave is one of the alarm's.
+ *
+ * Fifty keeps the completing call's own subrequests (this wave, the hand-back
+ * of a held result, and the directory write with its retries) far under the
+ * 1,000 a Workers Free invocation may make, and keeps the number of run
+ * objects woken at the same moment, each running a pass of its own, modest.
+ */
+const TOKEN_DELIVERY_BATCH = 50;
+/**
+ * Offers one alarm invocation makes, eight waves of a batch: 400 calls, plus
+ * a directory write, leaves more than half the 1,000-subrequest budget of a
+ * Free invocation unused, so a slow wave or a retried directory call cannot
+ * push it over. 10,000 waiters take 25 alarms.
+ */
+const TOKEN_DELIVERY_ALARM_OFFERS = 400;
+/**
+ * When the alarm takes a delivery over if the completing call never answers:
+ * the object reset under it and the caller gave up. A caller that retries
+ * hands it to the alarm at once.
+ */
+const TOKEN_DELIVERY_BACKSTOP_MS = 5_000;
+/**
+ * Failed offers a waiter gets before it is dropped. The alarm retries on the
+ * run retry ladder, so this is about 20 minutes of a run object that throws.
+ */
+const TOKEN_OFFER_MAX_TRIES = 10;
+/** `_rm_meta` key of the delivery in progress, and of the result it carries. */
+const TOKEN_DELIVERY = "token_delivery";
+const TOKEN_DELIVERY_RESULT = "token_delivery_result";
+/** `_rm_meta` key prefix a run keeps for each token wait it registered. */
+const TOKEN_REG_PREFIX = "token_reg:";
+
+/**
+ * A completion being offered to a token's waiters, kept in `_rm_meta` from
+ * before the first offer until the last, so a reset in between loses nothing.
+ */
+interface TokenDelivery {
+  /** Names this delivery, for the runs it has offered (`#deliveryOffered`). */
+  id: string;
+  /** The last waiter key this sweep offered it to; the next wave starts after it. */
+  cursor: string;
+  /** This sweep had an offer fail, so the next one waits on the retry ladder. */
+  sweepFailed: boolean;
+  /** Sweeps in a row that had a failure. */
+  failStreak: number;
+  /** Some run resumed with it. */
+  accepted: boolean;
+  /** A held result a run had taken was handed to it just before this. */
+  heldWon: boolean;
+  /** The completing call has been answered, so it cannot be refused now. */
+  answered: boolean;
+}
+
+type DeliveryStep = { finished: true; answer: boolean } | { finished: false; retryAt?: number };
 /**
  * Members a batch object records on the run that made the call. A batch has no
  * size limit, and one `run_child` row per member would put the growth this
@@ -2078,6 +2138,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #dutyAgain = false;
     /** Bumped by `#recordDuties`, so a pass in flight sees a fresh list. */
     #dutyEpoch = 0;
+    /** The token delivery step in progress (see `#stepDelivery`). */
+    #deliveryStep?: Promise<DeliveryStep>;
+    /**
+     * The runs the delivery named `id` has offered its completion. A run is
+     * offered a completion once: a row it registers after that is a later
+     * wait, which the next completion is for. Kept in memory, so after a
+     * reset such a row is offered this one again, which is what a caller's
+     * retry did before deliveries were recorded.
+     */
+    #deliveryOffered?: { id: string; runs: Set<string> };
     /** Occurrence keys this hub instance is delivering, see `notifyAlert`. */
     #alertsInFlight = new Map<string, Promise<void>>();
     /**
@@ -2297,6 +2367,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "batch") await this.#batchAlarm();
       else if (role === "bulk") await this.#bulkAlarm();
       else if (role === "destroyer") await this.#destroyAlarm();
+      else if (role === "token") await this.#tokenAlarm();
       else {
         // Terminal duties first. Retention sits days out, so letting the prune
         // arm run first would push the single run alarm past the duty retry and
@@ -4017,6 +4088,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#sql.exec(`DELETE FROM kept_completion`);
         }
       });
+      this.#releaseEndedTokenWaits();
       this.#broadcast({
         type: "status",
         status: fields.status,
@@ -4024,6 +4096,49 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         output: fields.liveOutput ?? fields.output,
         updatedAt: this.#now(),
       });
+    }
+
+    /**
+     * Undo the waiter rows this run left on token objects for waits that
+     * ended without the token: timed out, or still open when the run
+     * settled or was canceled. A row a completion would find is otherwise
+     * only removed by that completion, so a token whose waits keep timing out
+     * collects one row per run for good, and every completion pays an offer
+     * to each of them.
+     *
+     * Best effort and never awaited: a row left behind costs the token one
+     * offer, which this run answers by saying it is not waiting. Runs on
+     * every status write, which is where a pass ends and where a cancel
+     * lands; a run with no registered waits reads one empty key range.
+     */
+    #releaseEndedTokenWaits(): void {
+      const rows = this.#sql
+        .exec(
+          `SELECT key, value FROM _rm_meta WHERE key >= ? AND key < ?`,
+          TOKEN_REG_PREFIX,
+          `${TOKEN_REG_PREFIX}\uffff`
+        )
+        .toArray();
+      if (rows.length === 0) return;
+      const run = this.#loadRun();
+      const settled = run !== undefined && isTerminalStatus(run.status);
+      const entries = new Map(new SqliteMemoStore(this.#sql).all().map((e) => [e.key, e]));
+      const { env } = this.#who();
+      for (const row of rows) {
+        const waitKey = String(row.key).slice(TOKEN_REG_PREFIX.length);
+        const tokenId = String(row.value);
+        const entry = entries.get(waitKey);
+        // A completed wait was completed by the token, which removed the row.
+        if (entry?.status === "pending" && !settled) continue;
+        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, String(row.key));
+        if (entry === undefined || entry.status === "completed" || run === undefined) continue;
+        const token = this.#stubFor(tokenDOName(env, tokenId)) as TokenStubApi;
+        this.ctx.waitUntil(
+          token.unregisterToken({ env, key: tokenId, runId: run.id, waitKey }).catch((err: unknown) => {
+            console.error(`[runmill] token "${tokenId}": removing the ended wait ${waitKey} failed`, err);
+          })
+        );
+      }
     }
 
     /**
@@ -5479,6 +5594,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // running code that returns nothing from registerToken.
           if (registered?.buffered !== undefined) {
             early = { tokenId, result: registered.buffered, waitKey: entry.key };
+          } else {
+            // The token object now holds a row for this wait. Should the wait
+            // end without the token, the row is undone (`#releaseEndedTokenWaits`).
+            metaSet(this.#sql, `${TOKEN_REG_PREFIX}${entry.key}`, tokenId);
           }
           if (metaGet(this.#sql, "token_reg_streak") !== undefined) {
             this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_reg_streak'`);
@@ -10291,7 +10410,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (buffered !== undefined) return { buffered };
       const seq = Number(metaGet(this.#sql, "token_waiter_seq") ?? 0) + 1;
       metaSet(this.#sql, "token_waiter_seq", String(seq));
-      metaSet(this.#sql, `${TOKEN_WAITER_PREFIX}${args.runId}`, JSON.stringify({ seq }));
+      metaSet(
+        this.#sql,
+        `${TOKEN_WAITER_PREFIX}${args.runId}`,
+        JSON.stringify(args.waitKey === undefined ? { seq } : { seq, w: args.waitKey })
+      );
       return {};
     }
 
@@ -10306,17 +10429,37 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a later run reusing the id looks like before its registration lands.
      * Holding it there is what keeps that later run from waiting forever.
      *
+     * The completion is recorded as being delivered before the first offer,
+     * and the offers go out in waves of `TOKEN_DELIVERY_BATCH`. The first wave
+     * is made here; when that reaches every waiter, the call answers as it
+     * always did. Otherwise the call answers true and the object's alarm makes
+     * the rest, in bounded steps, so a token thousands of runs wait on is
+     * neither one invocation of thousands of calls nor lost to a reset in the
+     * middle of them. A delivery the call no longer waits for can only end in
+     * a taker or a hold, never in a refusal.
+     *
      * Returns false only while an earlier completion is still held: buffered
      * and untaken, or taken by a run whose reply may have been lost, which
      * this call delivers to that run first. The first completion wins, and a
-     * later one cannot replace it. A run that already resumed keeps the
-     * result it resumed with whatever arrives after.
+     * later one cannot replace it, including one that arrives while another is
+     * being delivered. A run that already resumed keeps the result it resumed
+     * with whatever arrives after.
      */
     async completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "completeTokenById");
       this.#adoptLegacyTokenRun();
+      if (this.#tokenDelivery() !== undefined) {
+        // A completion is being delivered. The same result is this call's own
+        // caller retrying after a reset or a lost reply: the delivery is its
+        // completion, and the alarm carries it on. Any other result is a
+        // later completion, which the first one beats.
+        if (metaGet(this.#sql, TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
+        this.#patchDelivery({ answered: true });
+        await this.ctx.storage.setAlarm(Date.now());
+        return true;
+      }
       let heldResultWon = false;
       // A buffered completion a run took may never have reached it: the
       // reply carrying it can be lost. It is still that wait's result, so it
@@ -10333,89 +10476,237 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } else if (this.#bufferedResultLive(args.key)) {
         return false;
       }
-      const accepted = await this.#deliverToWaiters(args.env, args.key, args.resultJson);
-      if (accepted) {
-        if (this.#tokenWaiters().length === 0) await this.#unregisterWaitpoint(args.key);
-        return true;
+      // The awaits above let another completion in.
+      if (this.#tokenDelivery() !== undefined) return this.completeTokenById(args);
+      const delivery: TokenDelivery = {
+        id: crypto.randomUUID(),
+        cursor: TOKEN_WAITER_PREFIX,
+        sweepFailed: false,
+        failStreak: 0,
+        accepted: false,
+        heldWon: heldResultWon,
+        answered: false,
+      };
+      metaSet(this.#sql, TOKEN_DELIVERY_RESULT, args.resultJson);
+      metaSet(this.#sql, TOKEN_DELIVERY, JSON.stringify(delivery));
+      // Nothing resumes a delivery its caller abandoned but this alarm.
+      await this.ctx.storage.setAlarm(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
+      const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH);
+      if (step.finished) return step.answer;
+      this.#patchDelivery({ answered: true });
+      await this.ctx.storage.setAlarm(step.retryAt ?? Date.now());
+      return true;
+    }
+
+    /** Undo the waiter row a run left for a wait that ended without this token. */
+    async unregisterToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void> {
+      this.#ensure();
+      // An object no call reached holds no row, and adopting it would create one.
+      if (metaGet(this.#sql, "do_role") === undefined) return;
+      this.#adopt({ env: args.env, role: "token", key: args.key });
+      this.#assertRole("token", "unregisterToken");
+      const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
+      const raw = metaGet(this.#sql, metaKey);
+      // A row for another wait of the same run is a registration this one
+      // does not speak for.
+      if (raw === undefined || (JSON.parse(raw) as { w?: string }).w !== args.waitKey) return;
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
+    }
+
+    /** The token role's alarm: carry a delivery on, or let an expired hold go. */
+    async #tokenAlarm(): Promise<void> {
+      if (this.#tokenDelivery() !== undefined) {
+        const step = await this.#stepDelivery(TOKEN_DELIVERY_ALARM_OFFERS);
+        if (!step.finished) await this.ctx.storage.setAlarm(step.retryAt ?? Date.now());
+        return;
       }
-      // Nobody resumed with it. Refused when the held result was still owed
-      // to its wait a moment ago; held for the next run to park otherwise.
-      if (heldResultWon) {
-        await this.#unregisterWaitpoint(args.key);
-        return false;
+      // A held completion past its 30 days leaves now rather than whenever a
+      // call next reads it.
+      const key = this.#who().key;
+      if (this.#bufferedResultLive(key)) await this.#armHoldExpiry(key);
+    }
+
+    #tokenDelivery(): TokenDelivery | undefined {
+      const raw = metaGet(this.#sql, TOKEN_DELIVERY);
+      return raw === undefined ? undefined : (JSON.parse(raw) as TokenDelivery);
+    }
+
+    #patchDelivery(patch: Partial<TokenDelivery>): TokenDelivery | undefined {
+      const current = this.#tokenDelivery();
+      if (current === undefined) return undefined;
+      const next = { ...current, ...patch };
+      metaSet(this.#sql, TOKEN_DELIVERY, JSON.stringify(next));
+      return next;
+    }
+
+    /**
+     * Make up to `budget` offers of the delivery in progress. Steps never
+     * overlap: the completing call's wave, a retry of that call, and the alarm
+     * can all ask for one, and a step started while another is out begins
+     * once it ends.
+     */
+    #stepDelivery(budget: number): Promise<DeliveryStep> {
+      const prior = this.#deliveryStep;
+      const step = (async () => {
+        if (prior) await prior.catch(() => undefined);
+        return this.#deliveryStepOnce(budget);
+      })();
+      this.#deliveryStep = step;
+      const clear = () => {
+        if (this.#deliveryStep === step) this.#deliveryStep = undefined;
+      };
+      step.then(clear, clear);
+      return step;
+    }
+
+    /**
+     * Offer the completion to the next waiters in key order, a wave at a time,
+     * and forget each run that answers: it either resumed with this result or
+     * is not waiting on the id.
+     *
+     * Each run is offered the completion once. A run that registers while
+     * the delivery is out, and has not been offered it, gets an ordinary
+     * waiter row, and the delivery is not over until no row it owes is left,
+     * so that run takes the completion too: a row ahead of the cursor is
+     * reached by this sweep, and one behind it by the next. A row a run
+     * registers after its offer, whether the offer was still out or not, is a
+     * later wait, and stays for the next completion. An offer that throws
+     * keeps its row, and the sweep after this one, on the run retry ladder,
+     * offers it again; after `TOKEN_OFFER_MAX_TRIES` the row is dropped.
+     *
+     * An offer that landed while its reply was lost to a reset is made again,
+     * and the run, now past its wait, answers that it was not waiting.
+     */
+    async #deliveryStepOnce(budget: number): Promise<DeliveryStep> {
+      const first = this.#tokenDelivery();
+      if (first === undefined) return { finished: true, answer: true };
+      const { env, key } = this.#who();
+      const result = metaGet(this.#sql, TOKEN_DELIVERY_RESULT)!;
+      if (this.#deliveryOffered?.id !== first.id) this.#deliveryOffered = { id: first.id, runs: new Set() };
+      const offeredRuns = this.#deliveryOffered.runs;
+      const runOf = (metaKey: string) => metaKey.slice(TOKEN_WAITER_PREFIX.length);
+      let offered = 0;
+      while (offered < budget) {
+        const delivery = this.#tokenDelivery()!;
+        const rows = this.#sql
+          .exec(
+            `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? ORDER BY key LIMIT ?`,
+            delivery.cursor,
+            TOKEN_WAITER_END,
+            Math.min(TOKEN_DELIVERY_BATCH, budget - offered)
+          )
+          .toArray();
+        if (rows.length === 0) {
+          // The sweep is through. Rows left that this delivery still owes are
+          // offers that failed, or runs that registered behind the cursor.
+          const owed = this.#sql
+            .exec(`SELECT key FROM _rm_meta WHERE key > ? AND key < ?`, TOKEN_WAITER_PREFIX, TOKEN_WAITER_END)
+            .toArray()
+            .some((row) => !offeredRuns.has(runOf(String(row.key))));
+          if (!owed) return this.#finishDelivery(key);
+          if (delivery.sweepFailed) {
+            const failStreak = delivery.failStreak + 1;
+            this.#patchDelivery({ cursor: TOKEN_WAITER_PREFIX, sweepFailed: false, failStreak });
+            return { finished: false, retryAt: Date.now() + runRetryBackoff(failStreak) };
+          }
+          this.#patchDelivery({ cursor: TOKEN_WAITER_PREFIX });
+          continue;
+        }
+        const cursor = String(rows[rows.length - 1]!.key);
+        const waiters = rows
+          .map((row) => ({
+            metaKey: String(row.key),
+            runId: runOf(String(row.key)) as RunId,
+            seq: (JSON.parse(String(row.value)) as { seq: number }).seq,
+          }))
+          .filter((w) => !offeredRuns.has(w.runId));
+        const outcomes = await Promise.allSettled(
+          waiters.map((w) => {
+            const run = this.#stubFor(runDOName(env, w.runId)) as RunStubApi;
+            return run.completeWaitpoint(key, result);
+          })
+        );
+        let accepted = false;
+        let failed = false;
+        outcomes.forEach((outcome, i) => {
+          const waiter = waiters[i]!;
+          const raw = metaGet(this.#sql, waiter.metaKey);
+          const row = raw === undefined ? undefined : (JSON.parse(raw) as { seq: number; w?: string; tries?: number });
+          // A newer registration replaced the row while the offer was out:
+          // a later wait, which keeps its row for the next completion.
+          const same = row !== undefined && row.seq === waiter.seq;
+          if (outcome.status === "fulfilled") {
+            offeredRuns.add(waiter.runId);
+            if (outcome.value) accepted = true;
+            if (same) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
+            return;
+          }
+          failed = true;
+          if (!same) return;
+          const tries = (row.tries ?? 0) + 1;
+          if (tries >= TOKEN_OFFER_MAX_TRIES) {
+            console.error(
+              `[runmill] token "${key}": giving up on run ${waiter.runId} after ${tries} failed offers`,
+              outcome.reason
+            );
+            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
+          } else {
+            metaSet(this.#sql, waiter.metaKey, JSON.stringify({ ...row, tries }));
+          }
+        });
+        const now = this.#tokenDelivery()!;
+        this.#patchDelivery({
+          cursor,
+          accepted: now.accepted || accepted,
+          sweepFailed: now.sweepFailed || failed,
+        });
+        offered += waiters.length;
+      }
+      return { finished: false };
+    }
+
+    /**
+     * Every waiter has been offered the completion: decide what happens to
+     * it. Taken, it is done. Refused, when the call is still waiting for the
+     * answer and a held result it handed over just won. Otherwise held for
+     * the next run to register.
+     */
+    async #finishDelivery(key: string): Promise<DeliveryStep> {
+      const delivery = this.#tokenDelivery()!;
+      const result = metaGet(this.#sql, TOKEN_DELIVERY_RESULT)!;
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN (?, ?)`, TOKEN_DELIVERY, TOKEN_DELIVERY_RESULT);
+      if (delivery.accepted || (delivery.heldWon && !delivery.answered)) {
+        await this.ctx.storage.deleteAlarm();
+        // Runs that parked again while it was out wait for the next
+        // completion, and the token stays listed for them.
+        const waiting = this.#sql
+          .exec(`SELECT key FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_WAITER_PREFIX, TOKEN_WAITER_END)
+          .toArray().length;
+        if (waiting === 0 || !delivery.accepted) await this.#unregisterWaitpoint(key);
+        return { finished: true, answer: delivery.accepted };
       }
       const now = this.#now();
       this.#sql.exec(
         `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
-        args.key,
-        args.resultJson,
+        key,
+        result,
         now,
         now + TOKEN_BUFFER_TTL_MS
       );
+      await this.#armHoldExpiry(key);
       // A completion with nobody waiting stays listed, as `buffered`: the
       // result is now owed to a run rather than by one, and someone reading
       // the list should see a token in that state instead of nothing at all.
-      await this.#registerWaitpoint({ tokenId: args.key, createdAt: now, state: "buffered" });
-      return true;
+      await this.#registerWaitpoint({ tokenId: key, createdAt: now, state: "buffered" });
+      return { finished: true, answer: true };
     }
 
-    /**
-     * Offer a completion to every registered run, including runs that register
-     * while the offers are out, and forget each run that answers: it either
-     * resumed with this result or is not waiting on the id. True when any run
-     * resumed.
-     *
-     * A call that throws keeps its run registered and the throw goes to the
-     * caller, whose retry offers the completion again. When the first call
-     * landed and only its reply was lost, the retry finds that run past its
-     * wait, and the completion is then held like any other nobody took.
-     */
-    async #deliverToWaiters(env: string, key: string, resultJson: string): Promise<boolean> {
-      const offered = new Set<RunId>();
-      let accepted = false;
-      for (;;) {
-        const waiters = this.#tokenWaiters().filter((w) => !offered.has(w.runId));
-        if (waiters.length === 0) return accepted;
-        const outcomes = await Promise.allSettled(
-          waiters.map((w) => {
-            offered.add(w.runId);
-            const run = this.#stubFor(runDOName(env, w.runId)) as RunStubApi;
-            return run.completeWaitpoint(key, resultJson);
-          })
-        );
-        let failure: unknown;
-        outcomes.forEach((outcome, i) => {
-          const waiter = waiters[i]!;
-          if (outcome.status === "rejected") {
-            failure ??= outcome.reason;
-            return;
-          }
-          if (outcome.value) accepted = true;
-          // A run that registered again while the offer was out keeps its
-          // newer row: that registration may be a wait this offer missed.
-          const metaKey = `${TOKEN_WAITER_PREFIX}${waiter.runId}`;
-          const current = metaGet(this.#sql, metaKey);
-          if (current !== undefined && (JSON.parse(current) as { seq: number }).seq === waiter.seq) {
-            this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
-          }
-        });
-        if (failure !== undefined) throw failure;
-      }
-    }
-
-    /** The runs registered on this token and not yet offered a completion. */
-    #tokenWaiters(): { runId: RunId; seq: number }[] {
-      return this.#sql
-        .exec(
-          `SELECT key, value FROM _rm_meta WHERE key >= ? AND key < ? ORDER BY key`,
-          TOKEN_WAITER_PREFIX,
-          `${TOKEN_WAITER_PREFIX}\uffff`
-        )
-        .toArray()
-        .map((row) => {
-          const value = JSON.parse(String(row.value)) as { seq: number };
-          return { runId: String(row.key).slice(TOKEN_WAITER_PREFIX.length) as RunId, seq: value.seq };
-        });
+    /** Wake when the held completion expires, so its row does not outlive it. */
+    async #armHoldExpiry(key: string): Promise<void> {
+      const row = this.#sql.exec(`SELECT expires_at FROM token_result WHERE key = ?`, key).toArray()[0];
+      if (row === undefined) return;
+      // Stored in virtual time, as reads compare it; alarms are real time.
+      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, Number(row.expires_at) - this.#clockOffset));
     }
 
     /**
