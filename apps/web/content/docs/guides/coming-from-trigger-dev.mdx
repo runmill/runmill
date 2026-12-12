@@ -49,12 +49,14 @@ if (!result.ok) throw new Error(result.error.message);
 const output = result.output;
 ```
 
-Trigger.dev says not to call `triggerAndWait` inside `Promise.all`. In Runmill
-a call is identified by its task and payload (or its `idempotencyKey`), not by
-its order, so parallel calls are allowed; see
+Trigger.dev says not to call `triggerAndWait` inside `Promise.all`, and the
+same holds in Runmill: two `triggerAndWait` calls that start their children on
+the same pass fail the run with `parallel steps are not supported`. Start
+children you wait on together with `batch.triggerAndWait`; see
 [What identifies a `triggerAndWait`](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
-When the branches await a `fetch` or another lookup outside a step before
-calling the same task, give each call an `idempotencyKey`; see
+`trigger` calls without waiting are fine in a `Promise.all`: a call is
+identified by its task and payload (or its `idempotencyKey`), not by its
+order. See also
 [Where order matching stops](/docs/concepts/child-runs#where-order-matching-stops).
 
 ## Batches
