@@ -16,7 +16,9 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeErr
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import {
   CHILD_KEY_PREFIX,
+  ReservedIdempotencyKeyError,
   SCHEDULE_KEY_PREFIX,
+  TASK_KEY_PREFIX,
   callerKeyOf,
   childIdemKey,
   reservedKeyPrefix,
@@ -978,9 +980,16 @@ function userIdemKey(key: string | undefined): string | undefined {
  * key is made unique per task, so two tasks sharing a queue can use the same
  * key. An engine key (`child:`, `sched:`) names one run already and is stored
  * as it is.
+ *
+ * A key already in the stored form (`task:`) is refused, whoever sends it.
+ * The engine never sends one, and stored as it is it would be another task's
+ * key: `task:6:simple:x` sent for any task is what `simple` stores for `x`.
+ * The SDK refuses it before the call; this holds for any other caller.
  */
 function storedIdemKey(taskId: string, key: string): string {
-  return reservedKeyPrefix(key) === undefined ? taskIdemKey(taskId, key) : key;
+  const prefix = reservedKeyPrefix(key);
+  if (prefix === TASK_KEY_PREFIX) throw new ReservedIdempotencyKeyError(key, prefix);
+  return prefix === undefined ? taskIdemKey(taskId, key) : key;
 }
 
 /**

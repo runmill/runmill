@@ -127,4 +127,19 @@ describe("idempotency key scope", () => {
     expect(() => assertCallerKey("task:6:simple:x")).toThrow(ReservedIdempotencyKeyError);
     expect(() => assertCallerKey("order:123")).not.toThrow();
   });
+
+  it("refuses a key in the scoped form at the queue, so it cannot take another task's key", async () => {
+    const q = await pausedQueue();
+    // Sent raw by a caller that is not the SDK, it would be stored as it is:
+    // exactly what "simple" stores for its key "order:9".
+    const raw = enqueue(q, "count-only", "task:6:simple:order:9", "run_raw-scoped").then(
+      (r) => r,
+      (err: unknown) => err as Error
+    );
+    expect(String(await raw)).toMatch(/reserves/);
+    expect(await enqueue(q, "simple", "order:9", "run_scoped-own")).toEqual({
+      runId: "run_scoped-own",
+      deduplicated: false,
+    });
+  });
 });
