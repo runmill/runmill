@@ -9,6 +9,7 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
+  chaosFaults,
   chaosMethodCounts,
   parseDuration,
   queryRuns,
@@ -197,6 +198,41 @@ describe("the report of a schedule that keeps failing", () => {
     expect(failing[0]!.scheduleId).toBe(key("hubdown"));
   });
 
+  it("leaves the schedule its retry alarm while the hub call hangs", { timeout: 60_000 }, async () => {
+    await create("hubhangs", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("hubhangs");
+    // Past the grace period with every tick failing and the hub down.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueue", "notifyAlert"],
+      modes: ["before"],
+      maxFaults: 100_000,
+    });
+    for (let i = 0; i < 16; i++) await s.advanceClock(parseDuration("1m"));
+    expect(missed()).toEqual([]);
+    // Now the tick fails again and the report's call hangs for two seconds.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueue", "notifyAlert"],
+      modes: ["timeout"],
+      delayMs: 2_000,
+      maxFaults: 100_000,
+    });
+    const advance = s.advanceClock(parseDuration("1m"));
+    await until(
+      async () => chaosFaults(testEnv).some((f) => f.method === "notifyAlert"),
+      Boolean,
+      "the report's call"
+    );
+    await new Promise((r) => setTimeout(r, 300));
+    // The wake took the alarm when it began; the tick's retry is armed again
+    // before the hub is called.
+    expect(await alarmOf("hubhangs")).not.toBeNull();
+    await advance;
+  });
+
   it("is sent once when the hub takes it and its answer is lost", async () => {
     await create("lostreply", { everyMs: parseDuration("1m") });
     const s = scheduleStub("lostreply");
@@ -314,6 +350,44 @@ describe("a schedule whose payload copy in R2 is gone", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(missed()).toHaveLength(1);
     expect(missed()[0]).toMatchObject({ scheduleId: key("lost-hub"), reason: "payload-missing" });
+  });
+
+  it("is reported once on a schedule slower than hourly whose first report's answer was lost", async () => {
+    await sp("lost-slow").configureSchedule({
+      env: testEnv,
+      key: key("lost-slow"),
+      taskId: TASK,
+      queue: TASK,
+      everyMs: parseDuration("3h"),
+      payloadJson: big("a"),
+      id: "lost-slow",
+    });
+    const [copy] = await copies();
+    await env.R2_PAYLOADS.delete(copy!);
+    await runInDurableObject(sp("lost-slow") as unknown as DurableObjectStub, async (_i, state) =>
+      state.abort("reset")
+    ).catch(() => undefined);
+    const s = sp("lost-slow");
+    // The report lands at the hub, and its answer is lost.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["notifyAlert"], modes: ["after"], maxFaults: 1 });
+    for (let i = 0; ; i++) {
+      try {
+        await s.advanceClock(parseDuration("181m"));
+        break;
+      } catch (err) {
+        if (i >= 5 || !String(err).includes("reset")) throw err;
+      }
+    }
+    await until(async () => missed(), (m) => m.length >= 1, "the first report");
+    setChaosInjector(testEnv, undefined);
+    // The next tick is three hours on; the hub's alarm runs meanwhile.
+    const spillHub = spillNs().get(spillNs().idFromName(alertDOName(testEnv))) as unknown as {
+      advanceClock(ms: number): Promise<void>;
+    };
+    await spillHub.advanceClock(parseDuration("180m"));
+    await s.advanceClock(parseDuration("180m"));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(missed()).toHaveLength(1);
   });
 
   it("a copy whose delete failed is deleted later, from what the schedule owes", async () => {

@@ -48,6 +48,18 @@ dashboard would notice. Internal fixes that change no answer are left out.
   error naming the task and the two usual causes, instead of starting children
   forever. A call that would start a duplicate child fails the run. See
   [Child runs](apps/web/content/docs/concepts/child-runs.mdx).
+- **Completing a waitpoint answers whether the completion was accepted.**
+  `wait.complete`, the client's `waitpoints.complete` and
+  `POST /api/waitpoints/:id/complete` answer `true` (`200`) when a waiting run
+  took the completion or it is stored, and `false` (`404`) only when it was
+  refused: ten completions of the id are stored already, or a different one is
+  being delivered to the runs waiting on it right now. A completion no waiting
+  run takes is stored, up to ten per id, for 30 days. On an id no run has
+  waited on, the first run to park there takes the oldest; on an id runs have
+  waited on, a run takes the oldest that arrived after the run was created.
+  The published version stored one completion and answered `false` (`404`) to
+  a second one, and to a completion of an id whose run had already consumed
+  one; both are now accepted and stored.
 - **Cron expressions with a year field are refused**, and a stored one stops
   cleanly after its last run. Dynamic schedules are held to an interval floor
   (`schedules.minInterval`, one minute by default), and a cron is judged by
@@ -77,10 +89,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - A `trigger` inside a task body is recorded: replay returns the same child,
   and the child's id is derived from the parent. `deduplicated` reports what
   the first call was told on every pass.
-- Token completions reach every run waiting on the token id. A completion no
-  waiting run takes is held, and handed only to a run created before it. On
-  an id that a run has already used, a later completion replaces an untaken
-  held one. Offers are idempotent and retried until the run answers.
+- Token completions reach every run waiting on the token id, not only the
+  last one to register. Offers are idempotent and retried until the run
+  answers.
 - `schedule.missed` alerts carry `reason: "payload-missing"` when a schedule's
   payload copy in R2 is gone, and the alert text says so. Such a schedule
   fires nothing until it is updated with a payload.
@@ -97,18 +108,26 @@ dashboard would notice. Internal fixes that change no answer are left out.
   than the budget still answers `400` (`IndexWindowTooWideError`).
 - A schedule more than 1,000 ticks late fires once, for the latest tick.
   Schedule leases on the hub are spread over a quarter of an hour.
-- `run.failed` is alerted once per run. A schedule's "failing" and
-  "payload missing" reports are marked sent only after the alert hub took
-  them, and are resent on a later tick until it does, without duplicates.
+- `run.failed` is alerted once per run, and a schedule's "failing" and
+  "payload missing" reports once per run of failures or lost payload copy.
+  A schedule's report is marked sent only after the alert hub took it, and
+  is sent again until the hub does: on each retry of a failing tick, and on
+  each tick of a schedule whose payload copy is gone. Each report carries a
+  key the hub drops repeats of, so one sent again because its answer was
+  lost is not delivered twice. The hub records the key only once every
+  channel took the alert, so a hub reset in the middle of sending can still
+  deliver one twice, but never not at all.
 - An alarm that finds storage it cannot open (after a rollback) logs, puts
   itself back a minute out and backs off to once every 15 minutes, instead of
   being dropped after Cloudflare's retries. The count lives in the object's
-  key-value storage, which no engine version uses otherwise.
+  key-value storage, which no engine version uses otherwise. A migration
+  that runs out of CPU ends before it is counted, and retries every minute.
 - A queued run canceled through `runs.cancel` is settled as canceled, so its
   parent and batch hear of it.
 - The dashboard's runs page polls only the first page of the list, not every
-  row it has loaded; rows on screen below the first page are refreshed one by
-  one while unfinished. It reads older runs on demand when a window holds
+  row it has loaded, and reads on past it when more runs changed than it
+  holds; rows on screen below the first page are refreshed one by one while
+  unfinished. The header counts rows loaded. It reads older runs on demand when a window holds
   more than one request's read budget, and says so when that read fails. Its
   schedules page lists, filters, pauses, resumes and deletes dynamic
   schedules.

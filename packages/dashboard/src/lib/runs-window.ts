@@ -9,12 +9,20 @@
  * reading the first page again (`refreshWindow`), not the whole loaded range:
  * a window scrolled 2,000 rows deep costs a poll what a first page costs.
  *
- * The one gap is a burst of more changes than a first page holds: a row that
- * changed then sits between the first page and its old place, which nothing
- * re-reads. So a row on screen below the first page that is not finished is
+ * A burst of more changes than a first page holds pushes changed rows below
+ * the first page, above the rows the window held: the first page then does
+ * not reach the window's newest row, and the rows between were never read.
+ * The poll reads on from the first page, a few pages at most, until it
+ * reaches them; past that it drops the older rows and the tail resumes from
+ * where it stopped, so scrolling reads the gap.
+ *
+ * What a poll cannot see is a loaded row below what it read whose run left
+ * the listing: a run that changed out of a filter (a `running` filter, and
+ * the run finished) is in no read at all, so nothing says its loaded copy is
+ * stale. So a row on screen below what the poll read that is not finished is
  * read by itself (`FetchRun`) and updated where it stands; a finished run
- * does not change. A row off screen is brought up to date when it next moves
- * into the first page.
+ * does not change. A row off screen is corrected when it scrolls into view,
+ * and until then it is counted as loaded.
  *
  * These are plain functions over a `FetchPage` so they can be tested without
  * a browser; `useRunsWindow` drives them.
@@ -113,10 +121,19 @@ export async function loadTail<R extends WindowRow>(
   return { runs, next: page.next, tail, size: (win?.runs.length ?? 0) + limit };
 }
 
+/** Pages a poll reads past the first to reach the rows the window held. */
+const GAP_READS = 2;
+
 /**
  * Keep the window live: read the first page again, and each row in
  * `onScreen` below it that is not finished by itself. Older loaded rows are
  * left as they are.
+ *
+ * When the first page does not reach the window's newest row, more rows
+ * changed than it holds, and they sit between it and the rows the window
+ * held. Up to `GAP_READS` pages of three first pages each are read on from
+ * it to reach them. Still short, the window keeps only what this poll read,
+ * and its tail resumes after that.
  */
 export async function refreshWindow<R extends WindowRow>(
   win: RunsWindow<R>,
@@ -125,21 +142,41 @@ export async function refreshWindow<R extends WindowRow>(
   onScreen: readonly string[],
   firstLimit: number
 ): Promise<RunsWindow<R>> {
-  const top = await fetchPage({ limit: firstLimit });
+  let page = await fetchPage({ limit: firstLimit });
   // The first page is the whole window.
-  if (top.next === undefined) return { runs: top.runs, next: undefined, tail: "end", size: win.size };
-  const topCovered: Covered = { hi: Number.POSITIVE_INFINITY, ...readDownTo(top) };
-  let runs = mergeRead(win.runs, top.runs, topCovered);
+  if (page.next === undefined) return { runs: page.runs, next: undefined, tail: "end", size: win.size };
+  const read = [...page.runs];
+  let limit = firstLimit;
+  let covered: Covered = { hi: Number.POSITIVE_INFINITY, ...readDownTo(page) };
+  const newest = win.runs[0];
+  // Every row at or after the window's newest that has not moved is in the
+  // window; a read that stops above it may have missed rows that moved.
+  const reached = () =>
+    newest === undefined ||
+    covered.lo < newest.updatedAt ||
+    (covered.lo === newest.updatedAt && covered.loInclusive);
+  for (let gapReads = 0; !reached() && page.next !== undefined && gapReads < GAP_READS; gapReads++) {
+    limit = firstLimit * 3;
+    page = await fetchPage({ after: page.next, limit });
+    const seen = new Set(read.map((r) => r.runId));
+    read.push(...page.runs.filter((r) => !seen.has(r.runId)));
+    covered = { hi: Number.POSITIVE_INFINITY, ...readDownTo(page) };
+  }
+  if (!reached()) {
+    const tail: Tail = page.next === undefined ? "end" : page.runs.length >= limit ? "full" : "cut";
+    return { runs: read, next: page.next, tail, size: win.size };
+  }
+  let runs = mergeRead(win.runs, read, covered);
 
-  const fresh = new Set(top.runs.map((r) => r.runId));
+  const fresh = new Set(read.map((r) => r.runId));
   const byId = new Map(runs.map((r) => [r.runId, r]));
   const live = onScreen.filter((id) => {
     const row = byId.get(id);
     return row !== undefined && row.finishedAt === undefined && !fresh.has(id);
   });
   if (live.length > 0) {
-    const read = await Promise.all(live.map(async (id) => [id, await fetchRun(id)] as const));
-    const patched = new Map(read);
+    const patches = await Promise.all(live.map(async (id) => [id, await fetchRun(id)] as const));
+    const patched = new Map(patches);
     runs = runs.flatMap((r) => {
       if (!patched.has(r.runId)) return [r];
       const patch = patched.get(r.runId);

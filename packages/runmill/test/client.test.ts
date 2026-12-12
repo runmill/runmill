@@ -141,7 +141,7 @@ describe("runmill/client", () => {
     expect(wide.next).toBeDefined();
   });
 
-  it("completes waitpoints; an id already holding a completion reports false, bad keys throw typed errors", async () => {
+  it("completes waitpoints; an id keeping ten completions reports false, bad keys throw typed errors", async () => {
     const key = `client-wp-${crypto.randomUUID().slice(0, 8)}`;
     const { runId } = await client.trigger("expense", { key, amount: 7 });
     // Wait until the run parks before completing.
@@ -156,13 +156,14 @@ describe("runmill/client", () => {
     const run = await completed(runId);
     expect(run.output).toBe("approved by client");
 
-    // The run already consumed that id, so a second completion is held for a
+    // The run already consumed that id, so a second completion is kept for a
     // run created before it that has not parked yet.
     expect(await client.waitpoints.complete(key, { approved: false, by: "late" })).toBe(true);
-    // An id no run has parked on yet is accepted and held for a later run, and
-    // a second completion finds that one held and reports false.
-    expect(await client.waitpoints.complete(`client-wp-early-${key}`, {})).toBe(true);
-    expect(await client.waitpoints.complete(`client-wp-early-${key}`, { again: true })).toBe(false);
+    // An id no run has parked on yet keeps up to ten completions for later
+    // runs, and refuses the eleventh.
+    const early = `client-wp-early-${key}`;
+    for (let i = 0; i < 10; i++) expect(await client.waitpoints.complete(early, { i })).toBe(true);
+    expect(await client.waitpoints.complete(early, { i: 10 })).toBe(false);
 
     const bad = createClient({ url: "https://app/admin/runmill", apiKey: "wrong", fetch: (i, n) => SELF.fetch(i, n) });
     await expect(bad.runs.list()).rejects.toThrow(RunmillClientError);

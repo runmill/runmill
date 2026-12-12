@@ -126,8 +126,10 @@ every access until the migration can finish. Before a deploy that crosses v26
 or v30 on an object holding millions of idempotency keys, index rows or queue
 items, raise `limits.cpu_ms` in your Wrangler configuration (up to 300,000 on
 the Workers Paid plan) for that deploy. A timer the object had keeps firing
-while it is stuck, a minute apart at first and backing off to once every 15
-minutes (see below), and does its work once the migration completes.
+once a minute while it is stuck, and does its work once the migration
+completes. A migration that runs out of CPU ends before Runmill can count the
+attempt, so this timer does not back off the way a refused one does (see
+below).
 
 ### Rolling back
 

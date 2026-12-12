@@ -109,12 +109,17 @@ const waiterRows = (key: string) =>
   );
 const delivering = (key: string) =>
   sql(key, (s) => s.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_delivery'`).toArray().length > 0);
-// A new token object creates the table on the first result it holds.
+// Completions the token object keeps for a run that registers later.
 const heldCount = (key: string) =>
+  sql(key, (s) => s.exec(`SELECT key FROM _rm_meta WHERE key >= 'token_kept:' AND key < 'token_kept;'`).toArray().length);
+
+/** Make every owed row's retry due now, as its ladder would in time. */
+const owedDueNow = (key: string) =>
   sql(key, (s) =>
-    s.exec(`SELECT 1 FROM sqlite_master WHERE name = 'token_result'`).toArray().length === 0
-      ? 0
-      : s.exec(`SELECT key FROM token_result`).toArray().length
+    s.exec(
+      `UPDATE _rm_meta SET value = json_set(value, '$.due', 0)
+        WHERE key >= 'token_waiter:' AND key < 'token_waiter;' AND value LIKE '%"owe"%'`
+    )
   );
 
 async function abort(key: string): Promise<void> {
@@ -269,11 +274,13 @@ describe("an offer that keeps failing", () => {
       maxFaults: 12,
     });
     expect(await complete(key, { note: "eventually" })).toBe(true);
-    // Each alarm is a retry, run at once rather than on its ladder.
+    // Each alarm is a retry, the row made due at once rather than on its ladder.
     for (let i = 0; i < 20 && chaosFaults(testEnv).length < 12; i++) {
+      await owedDueNow(key);
       await runDurableObjectAlarm(tokenDO(key));
     }
     expect(chaosFaults(testEnv)).toHaveLength(12);
+    await owedDueNow(key);
     await runDurableObjectAlarm(tokenDO(key));
     const done = await waitFor(() => runStub(a).getState(), settled);
     expect(output(done)).toEqual({ token: key, decision: { note: "eventually" } });
@@ -300,6 +307,41 @@ describe("an owed offer's retry", () => {
     await new Promise((r) => setTimeout(r, 20));
     await complete(key, { note: "two" });
     expect(await due()).toBe(first);
+  });
+
+  it("is not made before its own backoff when the alarm fires early", async () => {
+    const key = "owed-early";
+    const a = "run_owed-early" as RunId;
+    // The run is never reached: every offer to it fails as a reset.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, a)],
+      modes: ["before"],
+      maxFaults: 100,
+    });
+    await tokenObj(key).registerToken({ env: testEnv, key, runId: a, waitKey: "k" });
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const offers = () => chaosFaults(testEnv).length;
+    // The row has climbed its ladder: its next retry is an hour out.
+    await sql(key, (s) =>
+      s.exec(
+        `UPDATE _rm_meta SET value = json_set(value, '$.due', ?)
+          WHERE key >= 'token_waiter:' AND key < 'token_waiter;' AND value LIKE '%"owe"%'`,
+        Date.now() + 3_600_000
+      )
+    );
+    const before = offers();
+    // An alarm that fires now (another completion's backstop, say) is early
+    // for the row.
+    await runInDurableObject(tokenDO(key), (_i, state) => state.storage.setAlarm(Date.now() + 60_000));
+    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
+    expect(offers()).toBe(before);
+    // Once its time has come, it is retried.
+    await owedDueNow(key);
+    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
+    expect(offers()).toBe(before + 1);
   });
 
   it("offers the oldest owed rows first", { timeout: 60_000 }, async () => {

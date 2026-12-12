@@ -579,8 +579,14 @@ export function RunsPage() {
       <PageHeader>
         <PageTitle title="Runs" />
         {fetched !== undefined && rows !== undefined && (
-          <span className="font-mono text-xs tabular-nums text-muted-foreground">
-            {clientFiltered ? `${rows.length} of ${fetched.length}` : `${rows.length}`}
+          // Rows loaded, not runs matching: the poll re-reads the first page
+          // and the rows on screen, so a row further down whose run has since
+          // left the filter is counted until it scrolls into view.
+          <span
+            className="font-mono text-xs tabular-nums text-muted-foreground"
+            title="Rows loaded so far. Rows below the first page are re-read when they are on screen, so one whose run has since left the filter is counted until then."
+          >
+            {clientFiltered ? `${rows.length} of ${fetched.length} loaded` : `${rows.length} loaded`}
           </span>
         )}
         <span className="flex items-center gap-1.5 text-xs text-muted-foreground">

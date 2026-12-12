@@ -686,7 +686,7 @@ export interface QueueDepthSample {
  * a minted token nothing has parked on and a run parked on one, which is the
  * primary view: these are the tokens something outside Runmill still owes a
  * completion. `buffered` is a token whose completion arrived before any run
- * parked on it, held by the token object for the first run that waits.
+ * parked on it, kept by the token object for a run that registers later.
  */
 export type WaitpointState = "outstanding" | "buffered";
 
@@ -1346,7 +1346,7 @@ interface TagStubApi {
 }
 
 interface AlertStubApi {
-  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void>;
+  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string; keepMs?: number }): Promise<void>;
   registerSchedule(args: {
     env: string;
     key: string;
@@ -1891,6 +1891,12 @@ const ALERT_CONTROL_WINDOW_MS = 3_600_000;
  */
 const ALERT_SEEN_MS = 3_600_000;
 /**
+ * The longest a sender may ask the hub to remember an occurrence key
+ * (`notifyAlert`'s `keepMs`): a sender whose retries are further apart than
+ * `ALERT_SEEN_MS` (a schedule's next tick) names how far.
+ */
+const ALERT_SEEN_MAX_MS = 400 * 86_400_000;
+/**
  * Occurrence keys are `_rm_meta` rows: `alert_seen:<occurrence>` holds the
  * record, and `alert_seen_at:<15-digit time>:<occurrence>` orders them by age
  * so the hub's alarm expires them a bounded batch at a time.
@@ -1911,10 +1917,29 @@ interface OccurrenceRecord {
   done: true | string[];
 }
 /**
- * How long a token directory holds a completion that arrived before any run
- * waited on the token. Rows past this age count as absent.
+ * How long a token object keeps a completion no waiting run took. Entries
+ * past this age count as absent.
  */
 const TOKEN_BUFFER_TTL_MS = 30 * 86_400_000;
+/**
+ * `_rm_meta` key prefix of a completion no waiting run took, kept for a run
+ * that registers later. The key ends in the time it is kept from, zero padded,
+ * so key order is arrival order. The value is a one-line JSON head
+ * (`KeptHead`), a newline, and the result as it arrived: a result can be as
+ * large as a SQLite value, so each one has a row of its own rather than a
+ * place in one shared list, and it is stored raw rather than escaped inside
+ * the head.
+ */
+const TOKEN_KEPT_PREFIX = "token_kept:";
+const TOKEN_KEPT_END = `${TOKEN_KEPT_PREFIX}￿`;
+/**
+ * Completions a token object keeps at once, taken or not. One more is
+ * refused (the completing call answers false) until a run takes one or one
+ * expires: refusing keeps `true` meaning "kept" and leaves the caller a
+ * retry, where dropping an older one would lose a completion already
+ * answered true.
+ */
+const TOKEN_KEPT_CAP = 10;
 /** `_rm_meta` key prefix of a run registered on a token object. */
 const TOKEN_WAITER_PREFIX = "token_waiter:";
 /** End of the waiter key range. */
@@ -1925,7 +1950,7 @@ const TOKEN_WAITER_END = `${TOKEN_WAITER_PREFIX}\uffff`;
  * the call returns, and each later wave is one of the alarm's.
  *
  * Fifty keeps the completing call's own subrequests (this wave, the hand-back
- * of a held result, and the directory write with its retries) far under the
+ * of kept results runs took, and the directory write with its retries) far under the
  * 1,000 a Workers Free invocation may make, and keeps the number of run
  * objects woken at the same moment, each running a pass of its own, modest.
  */
@@ -1959,7 +1984,10 @@ const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
 const TOKEN_OWED_PREFIX = "token_owed:";
 const TOKEN_OWED_END = `${TOKEN_OWED_PREFIX}\uffff`;
-/** Retries in a row of owed offers that had a failure, for the retry ladder. */
+/**
+ * Where an engine before this one counted failed retries of owed offers for
+ * the whole object. Each owing row keeps its own count and time now.
+ */
 const TOKEN_OWED_STREAK = "token_owed_streak";
 
 /** A token object's waiter row (see the token methods). */
@@ -1972,6 +2000,10 @@ interface TokenWaiterRow {
   owe?: string;
   /** When `owe` was set, so the oldest debts are retried first. */
   since?: number;
+  /** Retries of `owe` that failed, for the retry ladder. */
+  tries?: number;
+  /** When `owe` is retried next, in the object's clock. Absent on rows written before it: due now. */
+  due?: number;
 }
 
 /**
@@ -1981,14 +2013,27 @@ interface TokenWaiterRow {
 interface TokenDelivery {
   /** Names this delivery to the runs it is offered to, which answer a repeat as before. */
   id: string;
-  /** When the completion arrived, which is when a hold of it dates from. */
+  /** When the completion arrived, which is when keeping it dates from. */
   at: number;
   /** The last waiter key this sweep offered it to; the next wave starts after it. */
   cursor: string;
   /** Some run resumed with it. */
   accepted: boolean;
-  /** A held result a run had taken was handed to it just before this. */
-  heldWon: boolean;
+}
+
+/** The head of a kept completion's row (see `TOKEN_KEPT_PREFIX`). */
+interface KeptHead {
+  /** When it arrived, in the object's clock. A run created after this may not take it on a used id. */
+  at: number;
+  /** The delivery that offered it to the runs waiting then, when there were any. */
+  d?: string;
+  /** The run and wait that took it, which are handed it again until they are past it. */
+  by?: { runId: RunId; waitKey: string };
+}
+
+/** A kept completion's row, without its result. */
+interface KeptEntry extends KeptHead {
+  metaKey: string;
 }
 
 type DeliveryStep = { finished: true; answer: boolean } | { finished: false };
@@ -2956,6 +3001,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * ladder runs, makes that durable, and takes it back once the ladder is
      * through. That costs one alarm write per object per upgrade, and nothing
      * on a wake that has nothing to migrate.
+     *
+     * Such a rung never reaches the count's `put`, so its retries stay at the
+     * delay of the count it started with (a minute, on a first try) instead
+     * of backing off. Counting before the attempt would fix that, at the cost
+     * of a write before every object's upgrade and another to take it back
+     * after; for a failure that raising `limits.cpu_ms` ends, it is left so.
      */
     async #openForAlarm(): Promise<boolean> {
       const stored = this.#ready ? undefined : this.#storedFormat();
@@ -10708,8 +10759,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // which for a schedule is nothing. The schedule keeps its own retry
         // instead, and the tick's idempotency key makes a retry of a tick
         // whose enqueue landed a no-op.
-        await this.#tickFailed(err, tickOpts);
+        const report = this.#tickFailed(err, tickOpts);
+        // Armed before the hub is called, so a hub call that hangs cannot
+        // leave the schedule without its retry.
         await this.#armScheduleAlarm();
+        if (report !== undefined) await report();
         return { error: err };
       }
       await this.#armScheduleAlarm();
@@ -10728,9 +10782,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The report counts as made once the hub has taken it; until then each
      * retry of the tick sends it again. It carries an occurrence key naming
      * this run of failures, so a report the hub took whose answer was lost
-     * is dropped there as a repeat when it is sent again.
+     * is dropped there as a repeat when it is sent again. The failure is
+     * recorded here; the report, when one is due, is returned for the caller
+     * to send once it has armed the retry.
      */
-    async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
+    #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): (() => Promise<void>) | undefined {
       const key = this.#who().key;
       const prev = this.#loadTickFail();
       const now = this.#now();
@@ -10750,7 +10806,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
       this.#setMeta("sched_tick_fail", JSON.stringify(fail));
-      if (!alert) return;
+      if (!alert) return undefined;
       const first = Number(nextRaw);
       let due: DueTicks | undefined;
       try {
@@ -10758,16 +10814,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch {
         // Reported on what is stored.
       }
-      const sent = await this.#alertScheduleMissed(
-        spec,
-        { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
-        `schedule.failing:${key}:${fail.since}`
-      );
-      // The same run of failures, unless a tick went through meanwhile.
-      const stored = this.#loadTickFail();
-      if (sent && stored?.since === fail.since) {
-        this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
-      }
+      return async () => {
+        const sent = await this.#alertScheduleMissed(
+          spec,
+          { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
+          `schedule.failing:${key}:${fail.since}`
+        );
+        // The same run of failures, unless a tick went through meanwhile.
+        const stored = this.#loadTickFail();
+        if (sent && stored?.since === fail.since) {
+          this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
+        }
+      };
     }
 
     /** A tick went through: forget the failures before it. */
@@ -11286,10 +11344,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (tickOpts.viaHub || this.#meta("sched_payload_missing") === key) return;
       // Recorded once the hub has it, so a hub that cannot be reached hears
       // of it on a later tick; the key drops a copy whose answer was lost.
+      // The next attempt is the next tick, so the hub remembers the key past
+      // it, however far off it is.
       const sent = await this.#alertScheduleMissed(
         spec,
         { missedTicks: due.count, lastMissedAt: due.last, reason: "payload-missing" },
-        `schedule.payload-missing:${this.#who().key}:${key}`
+        `schedule.payload-missing:${this.#who().key}:${key}`,
+        due.next - this.#now() + SCHEDULE_GRACE_MS
       );
       if (sent) this.#setMeta("sched_payload_missing", key);
     }
@@ -11389,7 +11450,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #alertScheduleMissed(
       spec: ScheduleSpec,
       missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number; reason?: "payload-missing" },
-      occurrence?: string
+      occurrence?: string,
+      keepMs?: number
     ): Promise<boolean> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return true;
       const who = this.#who();
@@ -11403,7 +11465,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.notifyAlert({ env: who.env, event, ...(occurrence !== undefined ? { occurrence } : {}) });
+          return hub.notifyAlert({
+            env: who.env,
+            event,
+            ...(occurrence !== undefined ? { occurrence } : {}),
+            ...(keepMs !== undefined ? { keepMs } : {}),
+          });
         });
         return true;
       } catch (err) {
@@ -11422,8 +11489,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * `occurrence` names an event its sender may send twice and that carries
      * no key of its own (see `alertOccurrenceKey`); a repeat of it is dropped.
+     * The key is remembered for `ALERT_SEEN_MS`, or for `keepMs` when the
+     * sender's next attempt may come later than that (up to
+     * `ALERT_SEEN_MAX_MS`).
      */
-    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void> {
+    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string; keepMs?: number }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       const occurrence = alertOccurrenceKey(args.event) ?? args.occurrence;
@@ -11434,7 +11504,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (inFlight) return inFlight;
       const seen = this.#occurrenceRecord(occurrence);
       if (seen?.done === true) return;
-      const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen);
+      const keepMs =
+        typeof args.keepMs === "number" && Number.isFinite(args.keepMs)
+          ? Math.min(Math.max(args.keepMs, ALERT_SEEN_MS), ALERT_SEEN_MAX_MS)
+          : ALERT_SEEN_MS;
+      const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen, keepMs);
       this.#alertsInFlight.set(occurrence, delivery);
       try {
         await delivery;
@@ -11463,9 +11537,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       envName: string,
       event: AlertEvent,
       occurrence: string,
-      seen: OccurrenceRecord | undefined
+      seen: OccurrenceRecord | undefined,
+      keepMs: number
     ): Promise<void> {
       const at = seen?.at ?? this.#now();
+      // Keys expire `ALERT_SEEN_MS` after the time in their order key, so one
+      // kept longer is ordered as if first seen that much later.
+      const orderAt = at + keepMs - ALERT_SEEN_MS;
       const done = new Set(seen && seen.done !== true ? seen.done : []);
       let stored = seen !== undefined;
       const record = (value: OccurrenceRecord) => {
@@ -11473,7 +11551,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (stored) return;
         stored = true;
         // The expiry order: the hub's alarm walks this range oldest first.
-        this.#setMeta(`${ALERT_SEEN_AT_PREFIX}${String(at).padStart(15, "0")}:${occurrence}`, "");
+        this.#setMeta(`${ALERT_SEEN_AT_PREFIX}${String(orderAt).padStart(15, "0")}:${occurrence}`, "");
       };
       await this.#routeAlert(envName, event, {
         done,
@@ -12202,8 +12280,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     // run parked on a token parks on the same id, and so does every run of a
     // task that names its tokens after an entity. The token object therefore
     // remembers every run that registered and has not been reached by a
-    // completion since (`_rm_meta` rows `token_waiter:<runId>`), and it holds
-    // at most one completion that no run has taken yet (`token_result`).
+    // completion since (`_rm_meta` rows `token_waiter:<runId>`), and it keeps
+    // the completions no waiting run took, up to `TOKEN_KEPT_CAP`
+    // (`token_kept:<at>` rows), for runs that register later.
     //
     // A waiter row is `{ w, done, owe }`: `w` the memo key of the wait the run
     // registered, `done` a delivery this row is not owed (the run was offered
@@ -12219,18 +12298,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * suspending.
      *
      * The hand-off has to survive a lost reply. A run that names its wait
-     * (`waitKey`, the memo key of the entry it parks) takes the buffered
-     * result without removing it, and the token remembers who took it: the
-     * same run registering the same wait again, from a retried call or a
-     * later pass, is handed the same result again, while anyone else finds
-     * the token spent (see `#claimBufferedResult`).
+     * (`waitKey`, the memo key of the entry it parks) takes a kept
+     * completion without removing it, and the token remembers who took it:
+     * the same run registering the same wait again, from a retried call or a
+     * later pass, is handed the same result again, while no other run can
+     * take it (see `#takeKept`).
      *
-     * Who may take a held completion: on an id no run has registered on
-     * before, the first run to register, since the completion may rightly
-     * come before the run exists. On an id that has been used, only a run
-     * created before the completion arrived (`createdAt`), such as a replay
-     * whose registration had not landed yet; a run created later is an
-     * ordinary waiter and waits for its own completion.
+     * Which kept completion a run takes: the oldest no run has taken that
+     * arrived after the run was created (`createdAt`). A completion that
+     * arrived earlier was sent before this run existed, so it answers some
+     * other wait, such as a duplicate of one a run already consumed. On an id
+     * no run has registered on before, the first run to register takes the
+     * oldest whatever its age, since a completion may rightly come before the
+     * run exists.
      *
      * A run handed a result is not recorded as a waiter: it has what it
      * waited for. Any other run is, alongside the runs already recorded, so a
@@ -12248,14 +12328,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       this.#adoptLegacyTokenRun();
+      this.#adoptLegacyHeldResult(args.key);
       const used = this.#meta(TOKEN_USED) !== undefined;
       if (!used) this.#setMeta(TOKEN_USED, "1");
-      const buffered = this.#claimBufferedResult(
-        args.key,
-        args.runId,
-        args.waitKey,
-        used ? args.createdAt : undefined
-      );
+      const buffered = this.#takeKept(args.runId, args.waitKey, used ? args.createdAt : undefined);
       if (buffered !== undefined) return { buffered };
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
       // The same wait registering again (a retried call, a later pass) keeps
@@ -12271,12 +12347,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Complete a waitpoint by its stable id.
      *
      * The completion goes to every registered run that is still waiting on
-     * the id, and each of them resumes with it, whether or not an earlier
-     * completion is held. A completion none of them takes is held for a run
-     * that registers later (see `registerToken` for which), unless an earlier
-     * completion still stands: then this call answers false and the first
-     * one stands (see `#settleUntaken` for when it does). A held completion a run took, whose reply may have been
-     * lost, is handed to that run first.
+     * the id, and each of them resumes with it, whatever is kept. A
+     * completion none of them takes is kept for a run that registers later
+     * (see `registerToken` for which). A kept completion a run took, whose
+     * reply may have been lost, is handed to that run first.
+     *
+     * The answer says whether the completion was accepted: true when a
+     * waiting run took it or it is kept, false when it was refused, which is
+     * when `TOKEN_KEPT_CAP` completions are kept already, or when a different
+     * completion of the id is being delivered to the runs waiting right now.
      *
      * With runs to offer it to, the completion is recorded as being delivered
      * before the first offer, and the offers go out in waves of
@@ -12300,6 +12379,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "completeTokenById");
       this.#adoptLegacyTokenRun();
+      this.#adoptLegacyHeldResult(args.key);
       const current = this.#tokenDelivery();
       if (current !== undefined) {
         // A completion is being delivered. The same result is this call's own
@@ -12311,26 +12391,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.ctx.storage.setAlarm(Date.now());
         return true;
       }
-      let heldWon = false;
-      // A held completion a run took may never have reached it: the reply
+      // A kept completion a run took may never have reached it: the reply
       // carrying it can be lost. It is still that wait's result, so it goes
       // there first. A run already past that wait, or gone, has no use for
-      // it, and the hold is over.
-      const taker = this.#bufferTaker();
-      const taken = taker === undefined ? undefined : this.#takenResult(args.key, taker.runId);
-      if (taker !== undefined && taken !== undefined) {
-        const run = this.#stubFor(runDOName(args.env, taker.runId)) as TokenOfferStubApi;
-        try {
-          const answer = await run.completeWaitpoint(args.key, taken.result, { waitKey: taken.waitKey });
-          heldWon = answer !== false && answer !== undefined;
-          this.#dropBufferedResult(args.key);
-        } catch (err) {
-          // Any other failure leaves the hold with its taker, which finds it
-          // again when it registers, and this completion goes on to the runs
-          // waiting now.
-          if (isMissingRunError(err)) this.#dropBufferedResult(args.key);
-          else console.error(`[runmill] token "${args.key}": handing the held completion back failed`, err);
-        }
+      // it, and it is no longer kept.
+      if (await this.#handBackTaken()) {
         // The await let another completion in.
         if (this.#tokenDelivery() !== undefined) return this.completeTokenById(args);
       }
@@ -12339,13 +12404,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql
           .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_WAITER_PREFIX, TOKEN_WAITER_END)
           .toArray().length > 0;
-      if (!anyWaiter) return this.#settleUntaken(args.key, args.resultJson, at, heldWon, false);
+      if (!anyWaiter) return this.#keep(args.key, args.resultJson, at, false);
       const delivery: TokenDelivery = {
         id: crypto.randomUUID(),
         at,
         cursor: TOKEN_WAITER_PREFIX,
         accepted: false,
-        heldWon,
       };
       this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
       this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
@@ -12384,14 +12448,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return;
       }
       await this.#retryOwed();
-      this.#bufferedResultLive(this.#who().key);
+      this.#keptEntries();
       await this.#armTokenAlarm();
     }
 
     /**
      * Set the alarm for what the object still has to do when no delivery is
-     * out: the next retry of an owed offer, else the expiry of a held
-     * completion. An alarm already due sooner is kept, so completions that
+     * out: the next retry of an owed offer, else the expiry of the oldest
+     * kept completion. An alarm already due sooner is kept, so completions that
      * keep arriving on a busy id do not put off the retry.
      */
     async #armTokenAlarm(): Promise<void> {
@@ -12400,17 +12464,29 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_OWED_PREFIX, TOKEN_OWED_END)
           .toArray().length > 0;
       if (owed) {
-        const streak = Number(this.#meta(TOKEN_OWED_STREAK) ?? 0);
-        await this.#armAlarmAt(Date.now() + runRetryBackoff(streak));
+        // The first owing row to come due.
+        const due = Number(
+          this.#sql
+            .exec(
+              `SELECT MIN(COALESCE(json_extract(value, '$.due'), 0)) AS due FROM _rm_meta
+                WHERE key > ? AND key < ? AND value LIKE '%"owe"%'`,
+              TOKEN_WAITER_PREFIX,
+              TOKEN_WAITER_END
+            )
+            .toArray()[0]?.due ?? 0
+        );
+        await this.#armAlarmAt(Math.max(Date.now() + 1, due - this.#clockOffset));
         return;
       }
-      const row = this.#read("token_result", `SELECT expires_at FROM token_result`)[0];
-      if (row === undefined) {
+      const oldest = this.#keptEntries()[0];
+      if (oldest === undefined) {
         await this.ctx.storage.deleteAlarm();
         return;
       }
-      // Stored in virtual time, as reads compare it; alarms are real time.
-      await this.ctx.storage.setAlarm(Math.max(Date.now() + 1, Number(row.expires_at) - this.#clockOffset));
+      // Kept in virtual time, as reads compare it; alarms are real time.
+      await this.ctx.storage.setAlarm(
+        Math.max(Date.now() + 1, oldest.at + TOKEN_BUFFER_TTL_MS - this.#clockOffset)
+      );
     }
 
     #tokenDelivery(): TokenDelivery | undefined {
@@ -12529,7 +12605,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (row.w !== waiter.row.w) return mark({ done: delivery.id });
             console.warn(`[runmill] token "${key}": offer to run ${waiter.runId} failed; retrying`, outcome.reason);
             this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
-            return mark({ owe: delivery.id, since: this.#now() });
+            const now = this.#now();
+            return mark({ owe: delivery.id, since: now, tries: 0, due: now + runRetryBackoff(0) });
           }
           const answer = outcome.value;
           if (answer === true || typeof answer === "string") {
@@ -12550,7 +12627,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /**
      * Every waiter has been offered the completion. Taken, it is done;
-     * otherwise it is held or refused (`#settleUntaken`).
+     * otherwise it is kept, or refused at the cap (`#keep`).
      */
     async #finishDelivery(key: string, delivery: TokenDelivery, result: string): Promise<DeliveryStep> {
       const answered = this.#meta(TOKEN_DELIVERY_ANSWERED) !== undefined;
@@ -12561,7 +12638,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         TOKEN_DELIVERY_ANSWERED
       );
       if (!delivery.accepted) {
-        const answer = await this.#settleUntaken(key, result, delivery.at, delivery.heldWon, answered);
+        const answer = await this.#keep(key, result, delivery.at, answered, delivery.id);
         return { finished: true, answer };
       }
       await this.#armTokenAlarm();
@@ -12575,38 +12652,28 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * A completion no waiting run took. Refused when the call is still
-     * waiting for the answer and a held result it handed over just won, or
-     * an earlier completion is still held and stands. Otherwise held, from
-     * `at`, the time it arrived, for a run that registers later.
-     *
-     * On an id that has been used, a held completion no run has taken does
-     * not stand: this one takes its place. Only a run created before a held
-     * completion arrived may take it, so the older one could only go to a run
-     * the newer one may go to as well, and keeping the older one would leave
-     * a run created between the two with nothing to take. On an id no run has
-     * registered on, and for a held completion a run took, the first stands.
-     *
-     * A delivery that outlived its call was already answered true, and
-     * cannot be refused now: with an earlier completion still standing, that
-     * one stands and this one is let go.
+     * Keep a completion no waiting run took, from `at`, the time it arrived,
+     * for a run that registers later. With `TOKEN_KEPT_CAP` kept already it is
+     * refused. A delivery that outlived its call was already answered true
+     * and cannot be refused now: at the cap it is let go, and said so.
      */
-    async #settleUntaken(key: string, result: string, at: number, heldWon: boolean, answered: boolean): Promise<boolean> {
-      const stands =
-        this.#bufferedResultLive(key) && (this.#meta(TOKEN_USED) === undefined || this.#bufferTaker() !== undefined);
-      if ((heldWon && !answered) || stands) {
-        if (heldWon) await this.#unregisterWaitpoint(key);
+    async #keep(key: string, result: string, at: number, answered: boolean, delivery?: string): Promise<boolean> {
+      const kept = this.#keptEntries();
+      if (kept.length >= TOKEN_KEPT_CAP) {
+        if (answered) {
+          console.warn(
+            `[runmill] token "${key}": ${TOKEN_KEPT_CAP} completions are kept already; ` +
+              `a completion answered true while its delivery was out is dropped`
+          );
+        }
         await this.#armTokenAlarm();
         return answered;
       }
-      this.#need("token_result");
-      this.#sql.exec(
-        `INSERT OR REPLACE INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
-        key,
-        result,
-        at,
-        at + TOKEN_BUFFER_TTL_MS
-      );
+      // Key order is arrival order, and two completions in one millisecond
+      // still get one each.
+      const newest = kept[kept.length - 1];
+      const keptAt = newest === undefined ? at : Math.max(at, newest.at + 1);
+      this.#writeKept(`${TOKEN_KEPT_PREFIX}${String(keptAt).padStart(16, "0")}`, { at: keptAt, d: delivery }, result);
       await this.#armTokenAlarm();
       // A completion with nobody waiting stays listed, as `buffered`: the
       // result is now owed to a run rather than by one, and someone reading
@@ -12619,10 +12686,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Offer again what rows still owe: the delivery a failed offer left them
      * (`owe`), aimed at the wait they registered. A run that takes it, is not
      * waiting on that wait, or no longer exists settles the row; any other
-     * failure leaves it for the next retry, on the run retry ladder capped at
-     * five minutes, for as long as the row is there. The rows owed longest
-     * go first, up to `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A held completion that
-     * is the one an owing run now took is no longer anyone else's.
+     * failure leaves it for its next retry, on its own run retry ladder
+     * capped at five minutes (`tries`, `due`), for as long as the row is
+     * there. Only rows whose retry has come are offered, however early the
+     * alarm fired, the rows owed longest first, up to
+     * `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A completion
+     * kept because its delivery was not taken, which an owing run now took,
+     * is no longer anyone else's.
      */
     async #retryOwed(): Promise<void> {
       const results = new Map(
@@ -12632,13 +12702,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .map((row) => [String(row.key).slice(TOKEN_OWED_PREFIX.length), String(row.value)] as const)
       );
       if (results.size === 0) return;
-      const { key } = this.#who();
+      // Only rows whose own retry has come: the alarm also fires for other
+      // work (another completion's backstop), which is early for them.
+      const now = this.#now();
       const owing = this.#sql
         .exec(
           `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%'
+             AND COALESCE(json_extract(value, '$.due'), 0) <= ?
            ORDER BY json_extract(value, '$.since'), key LIMIT ?`,
           TOKEN_WAITER_PREFIX,
           TOKEN_WAITER_END,
+          now,
           TOKEN_DELIVERY_ALARM_OFFERS
         )
         .toArray()
@@ -12653,28 +12727,27 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#offer(w.runId, results.get(w.row.owe!)!, { delivery: w.row.owe, waitKey: w.row.w })
         )
       );
-      let failed = false;
       outcomes.forEach((outcome, i) => {
         const waiter = owing[i]!;
         // A row that changed since names another wait, which owes nothing.
-        if (this.#waiterRow(waiter.metaKey)?.owe !== waiter.row.owe) return;
+        const row = this.#waiterRow(waiter.metaKey);
+        if (row?.owe !== waiter.row.owe) return;
         if (outcome.status === "rejected" && !isMissingRunError(outcome.reason)) {
-          failed = true;
+          const tries = (row!.tries ?? 0) + 1;
+          this.#setMeta(
+            waiter.metaKey,
+            JSON.stringify({ ...row, tries, due: this.#now() + runRetryBackoff(tries) })
+          );
           return;
         }
         if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value !== undefined) {
-          const held = this.#read("token_result", `SELECT result FROM token_result`)[0];
-          if (held !== undefined && this.#bufferTaker() === undefined && String(held.result) === results.get(waiter.row.owe!)) {
-            this.#dropBufferedResult(key);
+          for (const entry of this.#keptEntries()) {
+            if (entry.d === waiter.row.owe && entry.by === undefined) this.#dropKept(entry.metaKey);
           }
         }
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
       });
-      if (failed) {
-        this.#setMeta(TOKEN_OWED_STREAK, String(Number(this.#meta(TOKEN_OWED_STREAK) ?? 0) + 1));
-      } else {
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, TOKEN_OWED_STREAK);
-      }
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, TOKEN_OWED_STREAK);
       // A result no row owes any more (paid, or its row unregistered) goes.
       const still = new Set(
         this.#sql
@@ -12706,77 +12779,117 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Hand the buffered completion to a registering run, or report there is
-     * none for it. An expired row counts as absent and is removed.
-     *
-     * With `waitKey`, the first run to register takes the result and the row
-     * stays, marked with who took it, so the same run and wait can register
-     * again and be handed it again. Nobody else is owed it. Another run
-     * reusing the id is answered with nothing and the row stays for the run
-     * that took it, which may still be waiting for a reply it lost. The same
-     * run on a different wait is past the one it took the result for, so the
-     * row goes. Without `waitKey` (a run on older code) the row leaves with
-     * the registration, as it always did, unless another run took it.
-     *
-     * `createdAfter` is the registering run's creation time on an id that has
-     * been used: an untaken completion that arrived before the run was
-     * created is not for it.
+     * Move the single held completion an object written by older code keeps
+     * (`token_result`, and `token_taken` for who took it) into a kept row, so
+     * a run that registers after the upgrade still finds it.
      */
-    #claimBufferedResult(
-      key: string,
-      runId: RunId,
-      waitKey: string | undefined,
-      createdAt: number | undefined
-    ): string | undefined {
-      const row = this.#read("token_result", `SELECT result, completed_at, expires_at FROM token_result WHERE key = ?`, key)[0] as
-        | Record<string, unknown>
-        | undefined;
-      if (row === undefined || Number(row.expires_at) <= this.#now()) {
-        this.#dropBufferedResult(key);
-        return undefined;
+    #adoptLegacyHeldResult(key: string): void {
+      if (!this.#has("token_result")) return;
+      const row = this.#sql.exec(`SELECT result, completed_at FROM token_result WHERE key = ?`, key).toArray()[0];
+      if (row === undefined) return;
+      const taker = this.#meta("token_taken");
+      const at = Number(row.completed_at);
+      this.#writeKept(
+        `${TOKEN_KEPT_PREFIX}${String(at).padStart(16, "0")}`,
+        { at, by: taker === undefined ? undefined : JSON.parse(taker) },
+        String(row.result)
+      );
+      this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
+    }
+
+    /**
+     * The completions kept now, oldest first, without their results. Expired
+     * ones are removed.
+     */
+    #keptEntries(): KeptEntry[] {
+      const now = this.#now();
+      const live: KeptEntry[] = [];
+      for (const row of this.#sql
+        .exec(
+          `SELECT key, substr(value, 1, instr(value, char(10)) - 1) AS head FROM _rm_meta
+            WHERE key > ? AND key < ? ORDER BY key`,
+          TOKEN_KEPT_PREFIX,
+          TOKEN_KEPT_END
+        )
+        .toArray()) {
+        const entry = { ...(JSON.parse(String(row.head)) as KeptHead), metaKey: String(row.key) };
+        if (entry.at + TOKEN_BUFFER_TTL_MS <= now) this.#dropKept(entry.metaKey);
+        else live.push(entry);
       }
-      const result = String(row.result);
-      const taker = this.#bufferTaker();
-      if (taker !== undefined && taker.runId !== runId) return undefined;
-      if (taker !== undefined && waitKey !== undefined && taker.waitKey !== waitKey) {
-        this.#dropBufferedResult(key);
-        return undefined;
+      return live;
+    }
+
+    #keptResult(metaKey: string): string {
+      const value = this.#meta(metaKey)!;
+      return value.slice(value.indexOf("\n") + 1);
+    }
+
+    #writeKept(metaKey: string, head: KeptHead, result: string): void {
+      this.#setMeta(metaKey, `${JSON.stringify(head)}\n${result}`);
+    }
+
+    #dropKept(metaKey: string): void {
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, metaKey);
+    }
+
+    /**
+     * Hand a registering run a kept completion, or report there is none for
+     * it.
+     *
+     * A run that took one is handed it again for the same wait. Registering
+     * another wait, it is past the one it took it for, which then goes, and
+     * it looks again like any other run. Otherwise the run takes the oldest
+     * kept completion no run has taken that arrived after `createdAfter`
+     * (the run's creation on an id that has been used, none on a new id).
+     *
+     * With `waitKey` the completion stays, marked with who took it, so the
+     * same run and wait can register again and be handed it again. Without
+     * one (a run on older code) it goes with the registration.
+     */
+    #takeKept(runId: RunId, waitKey: string | undefined, createdAfter: number | undefined): string | undefined {
+      let kept = this.#keptEntries();
+      const mine = kept.find((e) => e.by?.runId === runId);
+      if (mine !== undefined) {
+        const result = this.#keptResult(mine.metaKey);
+        if (waitKey === undefined) {
+          this.#dropKept(mine.metaKey);
+          return result;
+        }
+        if (mine.by!.waitKey === waitKey) return result;
+        this.#dropKept(mine.metaKey);
+        kept = kept.filter((e) => e !== mine);
       }
-      if (taker === undefined && createdAt !== undefined && createdAt >= Number(row.completed_at)) return undefined;
-      if (waitKey === undefined) {
-        this.#dropBufferedResult(key);
-        return result;
-      }
-      if (taker === undefined) {
-        this.#setMeta("token_taken", JSON.stringify({ runId, waitKey }));
-      }
+      const pick = kept.find((e) => e.by === undefined && (createdAfter === undefined || e.at > createdAfter));
+      if (pick === undefined) return undefined;
+      const result = this.#keptResult(pick.metaKey);
+      if (waitKey === undefined) this.#dropKept(pick.metaKey);
+      else this.#writeKept(pick.metaKey, { at: pick.at, d: pick.d, by: { runId, waitKey } }, result);
       return result;
     }
 
-    /** Who took the buffered completion, when a run has. */
-    #bufferTaker(): { runId: RunId; waitKey: string } | undefined {
-      const raw = this.#meta("token_taken");
-      return raw === undefined ? undefined : (JSON.parse(raw) as { runId: RunId; waitKey: string });
-    }
-
-    /** The unexpired buffered completion `runId` took, and for which wait. */
-    #takenResult(key: string, runId: RunId): { result: string; waitKey: string } | undefined {
-      const taker = this.#bufferTaker();
-      if (taker?.runId !== runId) return undefined;
-      const row = this.#read("token_result", `SELECT result, expires_at FROM token_result WHERE key = ?`, key)[0] as
-        | Record<string, unknown>
-        | undefined;
-      if (row === undefined || Number(row.expires_at) <= this.#now()) {
-        this.#dropBufferedResult(key);
-        return undefined;
-      }
-      return { result: String(row.result), waitKey: taker.waitKey };
-    }
-
-    /** Remove the buffered completion and the record of who took it. */
-    #dropBufferedResult(key: string): void {
-      if (this.#has("token_result")) this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
+    /**
+     * Offer each kept completion a run took to that run's wait again, and
+     * stop keeping it whatever the answer: the run takes it if the reply that
+     * carried it was lost, and is past that wait otherwise. One whose offer
+     * failed for a reason other than a missing run stays with its taker,
+     * which finds it again when it registers. True when there was any.
+     */
+    async #handBackTaken(): Promise<boolean> {
+      const taken = this.#keptEntries().filter((e) => e.by !== undefined);
+      if (taken.length === 0) return false;
+      const outcomes = await Promise.allSettled(
+        taken.map((e) => this.#offer(e.by!.runId, this.#keptResult(e.metaKey), { waitKey: e.by!.waitKey }))
+      );
+      outcomes.forEach((outcome, i) => {
+        const entry = taken[i]!;
+        if (outcome.status === "rejected" && !isMissingRunError(outcome.reason)) {
+          console.error(`[runmill] token "${this.#who().key}": handing a kept completion back failed`, outcome.reason);
+          return;
+        }
+        this.#dropKept(entry.metaKey);
+      });
+      return true;
     }
 
     // Waitpoint directory methods
@@ -12956,16 +13069,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         console.error(`[runmill] waitpoint directory removal "${tokenId}" failed`, err);
       }
-    }
-
-    /** True when an unexpired completion is buffered. Expired rows are deleted. */
-    #bufferedResultLive(key: string): boolean {
-      const rows = this.#read("token_result", `SELECT expires_at FROM token_result WHERE key = ?`, key);
-      const row = rows[0] as Record<string, unknown> | undefined;
-      if (row === undefined) return false;
-      if (Number(row.expires_at) > this.#now()) return true;
-      this.#dropBufferedResult(key);
-      return false;
     }
 
     // Batch methods

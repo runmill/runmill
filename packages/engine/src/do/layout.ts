@@ -718,8 +718,9 @@ export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: re
   index: { eager: ["index_run"], lazy: [] },
   tag: { eager: ["index_run"], lazy: [] },
   queuedir: { eager: ["queue_dir"], lazy: [] },
-  // A token object keeps its waiters in `_rm_meta`; `token_result` holds a
-  // completion that arrived before any run registered, which is rare.
+  // A token object keeps its waiters and the completions no waiting run took
+  // in `_rm_meta`. `token_result` is where an engine before this one held a
+  // completion; it is read only to move one found there.
   token: { eager: [], lazy: ["token_result"] },
   tokendir: { eager: ["token_directory"], lazy: [] },
   schedule: { eager: [], lazy: [] },

@@ -183,36 +183,73 @@ describe("a completion the registered run no longer needs", () => {
     expect(output(done)).toEqual({ token: key, decision: { note: "for the replay" } });
   });
 
-  it("is replaced by a later one on an id that has been used", async () => {
-    const key = "held-first";
-    const canceled = "run_held-first-canceled" as RunId;
-    await startGate(canceled, key);
-    await runStub(canceled).cancel();
+});
 
-    expect(await complete(key, { note: "first" })).toBe(true);
-    // Any run that could take the first could take the second, and a run
-    // created between them only the second.
-    expect(await complete(key, { note: "second" })).toBe(true);
-    const early = await stub<TokenStub>(tokenDOName(testEnv, key)).registerToken({
-      env: testEnv,
-      key,
-      runId: "run_held-first-next" as RunId,
-      waitKey: "k",
-      createdAt: 0,
-    });
-    expect(early).toEqual({ buffered: superjson.stringify({ note: "second" }) });
+describe("completions kept on an id that has been used", () => {
+  const tokenOf = (key: string) => stub<TokenStub>(tokenDOName(testEnv, key));
+  const register = (key: string, runId: string, createdAt: number) =>
+    tokenOf(key).registerToken({ env: testEnv, key, runId: runId as RunId, waitKey: `$token:${key}#0`, createdAt });
+  const tick = () => new Promise((r) => setTimeout(r, 5));
+  const enc = (note: string) => ({ buffered: superjson.stringify({ note }) });
+
+  /**
+   * Use the id: a run registers and leaves, so the id counts as used and
+   * nobody waits on it. The run object does not exist, so an offer to it
+   * finds no run and its row goes.
+   */
+  async function used(key: string): Promise<void> {
+    expect(await register(key, "run_gone", Date.now())).toEqual({});
+  }
+
+  /** A run is created: its creation time, a moment after everything before. */
+  async function created(): Promise<number> {
+    await tick();
+    const at = Date.now();
+    await tick();
+    return at;
+  }
+
+  it("hands a run its own completion over a duplicate that arrived before the run", async () => {
+    const key = "dup-then-own";
+    await used(key);
+    // A duplicate of a completion the id had before (a webhook retry).
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const b = await created();
+    // B's own completion, before B parks: accepted, not refused.
+    expect(await complete(key, { note: "two" })).toBe(true);
+    expect(await register(key, "run_b", b)).toEqual(enc("two"));
   });
 
-  it("is not replaced on an id no run has waited on", async () => {
-    const key = "held-first-unused";
-    expect(await complete(key, { note: "first" })).toBe(true);
-    expect(await complete(key, { note: "second" })).toBe(false);
-    const first = await stub<TokenStub>(tokenDOName(testEnv, key)).registerToken({
-      env: testEnv,
-      key,
-      runId: "run_held-first-unused" as RunId,
-      waitKey: "k",
-    });
-    expect(first).toEqual({ buffered: superjson.stringify({ note: "first" }) });
+  it("hands a run its own completion over a duplicate that arrived after it", async () => {
+    const key = "own-then-dup";
+    await used(key);
+    const b = await created();
+    expect(await complete(key, { note: "two" })).toBe(true);
+    expect(await complete(key, { note: "one" })).toBe(true);
+    expect(await register(key, "run_b", b)).toEqual(enc("two"));
+    // The duplicate is not handed to a run created after it arrived.
+    const c = await created();
+    expect(await register(key, "run_c", c)).toEqual({});
+  });
+
+  it("hands a repeated completion to the run that was there first", async () => {
+    const key = "own-twice";
+    await used(key);
+    const b = await created();
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const c = await created();
+    // B's completion delivered again, after C was created.
+    expect(await complete(key, { note: "two" })).toBe(true);
+    expect(await register(key, "run_b", b)).toEqual(enc("two"));
+    // C takes the repeat: it arrived after C was created, and nothing tells
+    // it from C's own early completion (see the tokens page).
+    expect(await register(key, "run_c", c)).toEqual(enc("two"));
+  });
+
+  it("refuses a completion beyond the ten it keeps", async () => {
+    const key = "kept-cap";
+    await used(key);
+    for (let i = 0; i < 10; i++) expect(await complete(key, { note: `n${i}` })).toBe(true);
+    expect(await complete(key, { note: "n10" })).toBe(false);
   });
 });

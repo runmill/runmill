@@ -500,7 +500,7 @@ describe("a lazy table", () => {
     expect(tables).toEqual([...expectedNames("run").tables, "logs", "run_metadata"].sort());
   });
 
-  it("holds a token's early completion only once one arrives", async () => {
+  it("keeps a token's early completion without creating a table", async () => {
     const e = leanEnv("token");
     type TokenStub = {
       registerToken(a: unknown): Promise<{ buffered?: string }>;
@@ -510,10 +510,10 @@ describe("a lazy table", () => {
     await stubOf<TokenStub>(waited).registerToken({ env: e, key: "waited", runId: "run_tok1" });
     expect((await namesIn(waited)).tables).toEqual(["_rm_meta"]);
 
-    // A completion with nobody registered is held, in the table made for it.
+    // A completion with nobody registered is kept in a row of `_rm_meta`.
     const early = tokenDOName(e, "early");
     await stubOf<TokenStub>(early).completeTokenById({ env: e, key: "early", resultJson: superjson.stringify(1) });
-    expect((await namesIn(early)).tables).toEqual(["_rm_meta", "token_result"]);
+    expect((await namesIn(early)).tables).toEqual(["_rm_meta"]);
     const handed = await stubOf<TokenStub>(early).registerToken({ env: e, key: "early", runId: "run_tok2" });
     expect(handed.buffered).toBe(superjson.stringify(1));
   });

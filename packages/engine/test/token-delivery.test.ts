@@ -303,19 +303,24 @@ describe("a wait that ends without the token", () => {
   });
 });
 
-describe("a held completion", () => {
+describe("a kept completion", () => {
   it("leaves from the alarm once it expires", async () => {
     const key = "held-expiry";
     expect(await complete(key, { note: "nobody" })).toBe(true);
     const held = () =>
       runInDurableObject(tokenDO(key), async (_i, state) =>
-        state.storage.sql.exec(`SELECT key FROM token_result`).toArray().length
+        state.storage.sql
+          .exec(`SELECT key FROM _rm_meta WHERE key >= 'token_kept:' AND key < 'token_kept;'`)
+          .toArray().length
       );
     expect(await held()).toBe(1);
     // Its alarm is set for the expiry, 30 days out. Age the row past it.
     expect(
       await runInDurableObject(tokenDO(key), async (_i, state) => {
-        state.storage.sql.exec(`UPDATE token_result SET expires_at = ?`, Date.now() - 1);
+        state.storage.sql.exec(
+          `UPDATE _rm_meta SET value = '{"at":1}' || substr(value, instr(value, char(10)))
+            WHERE key >= 'token_kept:' AND key < 'token_kept;'`
+        );
         return state.storage.getAlarm();
       })
     ).toBeGreaterThan(Date.now() + 29 * 86_400_000);
