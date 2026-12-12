@@ -1645,14 +1645,16 @@ const LOST_DISPATCH_DIVISOR = 12;
  * the moment it is delivered, before its handler runs) is an upper bound on the
  * mixing, and the tests only report it: there the queue's next start can be
  * charged with another slot's chain, which no per-chain count can see, and ten
- * slots of mixed bodies, or a hundred triggers in a loop, reach sixteen and
- * have index writes and finishes refused and retried. No `start` is refused
- * under any of them. A head deeper than eight (a Worker reached through other
+ * slots of mixed bodies, or a hundred triggers in a loop, can reach sixteen
+ * and have index writes and finishes refused and retried, and now and then a
+ * `start`, which the lost-dispatch check then rescues. No `start` is refused
+ * under the first two. A head deeper than eight (a Worker reached through other
  * Workers before it triggers) is not covered: its first starts are refused and
  * rescued, and the alarm then drains the queue.
  *
- * A larger bound buys fewer alarm runs under backlog, one per eight runs a
- * slot drains, at the price of that margin.
+ * A larger bound buys fewer alarm runs under backlog at the price of that
+ * margin. The count rises by two for each run a slot drains (the start, then
+ * the run's finish), so at eight the alarm runs once per four runs.
  */
 const DISPATCH_CHAIN_MAX = 8;
 
@@ -2412,6 +2414,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #unreadable = new Map<string, { streak: number; retryAt: number }>();
     /** Real time of this shard's next lane record check; see `#checkLanes`. */
     #laneCheckAt?: number;
+    /**
+     * Set while a dispatch pass too deep to start runs has left admissible
+     * items to the alarm, until a pass that can start them takes its turn at
+     * admission. A pass that was out on a sweep's read meanwhile sets the
+     * alarm last, from a list made before those items were free to go, and
+     * this is how it knows to keep the alarm at now. In memory: it only
+     * matters between passes of one instance, and a reset ends them both
+     * with the deep pass's alarm in place.
+     */
+    #handedOff = false;
     /**
      * Real time before which this index or tag object skips its retention
      * cleanup, and this queue shard its expired-key purge. Held in memory: an
@@ -9106,6 +9118,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Admission writes nothing until an item is taken, so a pass too deep
       // to start the runs leaves them all waiting for the alarm.
       const due = deep ? [] : admissible;
+      // Nothing is awaited between here and the items below being taken, so
+      // a pass that can start runs leaves none handed off, and a deep one
+      // with any to start hands them off. A paused queue has none to start.
+      this.#handedOff = deep && admissible.length > 0;
       const kicked = chain + 1;
       // Only fresh admissions spend tokens. Waking a parked run, admitting an
       // item whose run has run a pass before, and re-kicking a stale lease
@@ -9268,8 +9284,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
           ? this.#laneCheckAt + this.#clockOffset
           : undefined;
-      // Items this pass was too deep to start are due now.
-      const handoff = deep && admissible.length > 0 ? now : undefined;
+      // Items a pass was too deep to start are due now: this pass's own, or
+      // those of a deep pass that came and went while this one was out on a
+      // sweep's read, whose alarm the write below replaces.
+      const handoff = this.#handedOff ? now : undefined;
       const wake = [
         handoff,
         nextScore,

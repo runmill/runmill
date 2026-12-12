@@ -239,6 +239,44 @@ describe("a rescue read that fails for some other reason", () => {
   });
 });
 
+describe("a finish too deep to start the next run, landing while the queue reads another", () => {
+  it("still starts the next run at once", { timeout: 60_000 }, async () => {
+    // The queue's alarm reads a run it has no word from, and the read is out
+    // for 600 ms. A finish eight calls deep lands meanwhile: it frees the
+    // slot, may not start the waiting run itself, and sets the alarm for
+    // now. The alarm's own pass then finishes and sets the alarm last, from
+    // a list it made while the slot was taken. Without the handoff carried
+    // over, the waiting run sat behind a free slot until the lane check,
+    // minutes later.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      modes: ["delay"],
+      delayMs: 600,
+      methods: ["checkDispatch"],
+    });
+    const q = queue("solo") as QueueStub & {
+      finish(runId: RunId, status: "completed", chain: number): Promise<void>;
+    };
+    const holdsBefore = counters["hold-slot.runs"] ?? 0;
+    const held = await q.enqueue({ env: testEnv, queue: "solo", taskId: "hold-slot", payload: payload(null) });
+    await waitFor(async () => counters["hold-slot.runs"] ?? 0, (n) => n > holdsBefore);
+    const next = await q.enqueue({ env: testEnv, queue: "solo", taskId: "simple", payload: payload({ n: 4 }) });
+    const reads = () => chaosMethodCounts(testEnv)["run.checkDispatch"] ?? 0;
+    await waitFor(async () => reads(), (n) => n > 0, RESCUE_MS * 3);
+    // The read is out. The held run's finish arrives as the end of a chain
+    // eight calls deep.
+    await q.finish(held.runId, "completed", 8);
+    const state = await waitFor(
+      () => runStub(next.runId).getState().catch(() => undefined),
+      (s) => s?.status === "completed",
+      5_000
+    );
+    expect(superjson.parse(state!.output!)).toBe(8);
+    slotHold.release?.();
+  });
+});
+
 describe("a run that cannot be read at all", () => {
   it("is asked again on a backoff, not on every alarm", { timeout: 60_000 }, async () => {
     // Every read of this run fails, so its dispatch stays unacknowledged and
