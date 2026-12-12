@@ -79,6 +79,8 @@ async function held(stub: DurableObjectStub): Promise<boolean> {
   return runInDurableObject(stub, async (_i, state) => {
     const sql = state.storage.sql as any;
     const exec = sql.__orig ?? sql.exec;
+    // A new token object creates the table on the first result it holds.
+    if (exec.call(sql, `SELECT 1 FROM sqlite_master WHERE name = 'token_result'`).toArray().length === 0) return false;
     return exec.call(sql, `SELECT key FROM token_result`).toArray().length > 0;
   });
 }

@@ -146,7 +146,8 @@ const holdsState = (name: string) =>
       state.storage.sql
         .exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
         .toArray().length > 0 &&
-      state.storage.sql.exec(`SELECT 1 FROM _rm_meta WHERE key = 'do_role'`).toArray().length > 0
+      // The object's record: `object` since format 32, `do_role` before.
+      state.storage.sql.exec(`SELECT 1 FROM _rm_meta WHERE key IN ('object', 'do_role')`).toArray().length > 0
   );
 
 describe("destroyEnvironment", () => {

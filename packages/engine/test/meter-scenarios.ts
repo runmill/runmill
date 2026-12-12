@@ -21,6 +21,7 @@ import {
   queueDOName,
   runDOName,
   scheduleDOName,
+  setLegacyLayout,
   shardOf,
   tokenDOName,
   type RunId,
@@ -58,7 +59,15 @@ export interface Measurement {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let envSeq = 0;
-const freshEnv = (tag: string) => `wc${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
+/**
+ * A scenario's environment. It prices what a new object costs, so its
+ * objects are lean in either test project (see `setup-full-layout.ts`).
+ */
+const freshEnv = (tag: string) => {
+  const e = `wc${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
+  setLegacyLayout(e, false);
+  return e;
+};
 
 /** Wait until `done` holds over the environment's events and it has been quiet for `quietMs`. */
 async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300) {
@@ -245,7 +254,9 @@ async function scheduleTicks(): Promise<Measurement[]> {
     meter.reset();
     // A whole tick: a run whose identity and retention are both in this window.
     const whole = (rows: MeterRow[]) => {
-      const born = new Set(rows.filter((r) => r.role === "run" && r.metaKey === "do_role").map((r) => r.obj));
+      const born = new Set(
+        rows.filter((r) => r.role === "run" && (r.metaKey === "object" || r.metaKey === "do_role")).map((r) => r.obj)
+      );
       return rows.some((r) => r.metaKey === "prune_at" && born.has(r.obj));
     };
     await settle(e, whole, `schedule ${temp} tick`, 300);
@@ -301,11 +312,12 @@ export async function pruneScenario(): Promise<Measurement[]> {
  *   everything after that commit in the same call is "duties". A pass that
  *   resumes a parked run is "resume" until its body sets a mark.
  */
+/** `_rm_meta` keys that hold an object's identity: one row from format 32, three before. */
+export const IDENTITY_KEYS = new Set(["object", "do_env", "do_role", "do_key"]);
+
 export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
   if (r.schema) return "schema";
-  if (r.table === "_rm_meta" && (r.metaKey === "do_env" || r.metaKey === "do_role" || r.metaKey === "do_key")) {
-    return "identity";
-  }
+  if (r.table === "_rm_meta" && r.metaKey !== undefined && IDENTITY_KEYS.has(r.metaKey)) return "identity";
   if (r.kind === "deleteAll" || r.entry === "deleteIndexRun" || r.entry === "deleteTagRun") return "retention";
   switch (r.role) {
     case "queue": {

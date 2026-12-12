@@ -96,7 +96,13 @@ const waiterRows = (key: string) =>
   );
 const delivering = (key: string) =>
   sql(key, (s) => s.exec(`SELECT 1 FROM _rm_meta WHERE key = 'token_delivery'`).toArray().length > 0);
-const heldCount = (key: string) => sql(key, (s) => s.exec(`SELECT key FROM token_result`).toArray().length);
+// A new token object creates the table on the first result it holds.
+const heldCount = (key: string) =>
+  sql(key, (s) =>
+    s.exec(`SELECT 1 FROM sqlite_master WHERE name = 'token_result'`).toArray().length === 0
+      ? 0
+      : s.exec(`SELECT key FROM token_result`).toArray().length
+  );
 
 async function abort(key: string): Promise<void> {
   await runInDurableObject(tokenDO(key), async (_i, state) => {

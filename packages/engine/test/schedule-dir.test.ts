@@ -515,14 +515,16 @@ describe("list queries", () => {
         )
     );
     for (const plan of plans) {
-      // A seek or an ordered walk of the primary key index, never a sort.
-      expect(plan).toMatch(/sqlite_autoindex_sched_dir_1/);
+      // A seek or an ordered walk of the primary key, never a sort. An object
+      // the ladder built keys the table by an index beside its rowid; a lean
+      // one is keyed by the primary key itself (WITHOUT ROWID).
+      expect(plan).toMatch(/sqlite_autoindex_sched_dir_1|USING PRIMARY KEY|^SCAN sched_dir$/);
       expect(plan).not.toMatch(/TEMP B-TREE/);
     }
     // The cursor and the task are seeks, not a walk from the top.
-    expect(plans[1]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(\(task_id,schedule_id\)>\(\?,\?\)\)/);
-    expect(plans[2]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(task_id=\? AND schedule_id>\?\)/);
-    expect(plans[3]).toMatch(/SEARCH sched_dir USING INDEX sqlite_autoindex_sched_dir_1 \(task_id=\? AND schedule_id>\?\)/);
+    expect(plans[1]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(\(task_id,schedule_id\)>\(\?,\?\)\)/);
+    expect(plans[2]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(task_id=\? AND schedule_id>\?\)/);
+    expect(plans[3]).toMatch(/SEARCH sched_dir USING (?:INDEX sqlite_autoindex_sched_dir_1|PRIMARY KEY) \(task_id=\? AND schedule_id>\?\)/);
   });
 });
 

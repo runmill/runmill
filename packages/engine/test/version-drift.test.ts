@@ -21,6 +21,7 @@ import {
   queryRuns,
   queueDOName,
   runDOName,
+  setLegacyLayout,
   setTestEnvOverride,
   tokenDOName,
   type AlertEvent,
@@ -489,6 +490,8 @@ describe("concurrent waits in an app pass", () => {
 describe("upgrading a run stored at v22", () => {
   it("migrates a parked run, says its early passes are unknown, and carries on", async () => {
     const envName = `upgrade${++seq}`;
+    // An object the ladder built: v22 predates lean objects.
+    setLegacyLayout(envName, true);
     const vars: Record<string, unknown> = {};
     setTestEnvOverride(envName, vars);
     const run = freshRun(env.RUNMILL, envName);

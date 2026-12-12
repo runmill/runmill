@@ -1,0 +1,735 @@
+import type { DORole } from "./naming";
+import { LANE_TRIGGERS } from "./schema";
+
+/**
+ * Storage layouts.
+ *
+ * An object created by the migration ladder (formats 1 to 31) holds every
+ * table of every role: about 180 rows of schema before it stores anything,
+ * which on a run object was most of what a whole run wrote. From format 32 a
+ * new object is created in its *lean* layout instead: only the tables its
+ * role uses, each written directly in its current shape, keyed `WITHOUT
+ * ROWID` where nothing reads rowid order, and without `AUTOINCREMENT` where
+ * nothing needs an id never handed out twice. Tables a role rarely needs are
+ * created the first time something writes to them (`lazy`).
+ *
+ * Objects the ladder created keep their *full* layout forever: nothing is
+ * rebuilt. Rung 32 records `full` on them, and a lean object records `lean`
+ * when it is created, in the `_rm_meta` row `object` (see `StoredObject`), so
+ * the engine never infers a layout from the tables it finds.
+ *
+ * Writing a rung after 32: it runs on both kinds of object. A full object has
+ * every table; a lean one has only its role's eager tables and the lazy ones
+ * it has used. So a rung that touches a table goes through `ifTable`, and the
+ * table's entry in `LEAN_TABLES` is changed to the shape the rung produces,
+ * because new objects (and lazy tables created later) are built from it.
+ * `test/layout.test.ts` holds both to that: every lean table must match the
+ * ladder's shape column for column, and each frozen lean layout of an earlier
+ * format, migrated to the current one, must equal a lean object created now.
+ */
+
+/** The first format whose new objects are lean. */
+export const LEAN_FORMAT = 32;
+
+export { OBJECT_META_KEY, readStoredObject, writeStoredObject } from "./stored-object";
+export type { StorageLayout, StoredObject } from "./stored-object";
+
+interface TableDef {
+  /** `CREATE TABLE IF NOT EXISTS`, in the shape the ladder's rungs leave it in. */
+  table: string;
+  indexes?: readonly string[];
+  triggers?: readonly string[];
+}
+
+/**
+ * Every table in its current shape. Columns are in the order the ladder
+ * leaves them (its `ALTER`s append), so `SELECT *` reads alike on both
+ * layouts. A table whose primary key is text or several columns is `WITHOUT
+ * ROWID`, so a row is one b-tree entry instead of a row plus a primary key
+ * entry, except where code reads rowid order:
+ *
+ * - `queue_item`: admission breaks score ties by rowid, which is arrival
+ *   order (`ADMISSION_ORDER` in `admission.ts`).
+ * - `kept_completion`: applied oldest first by `kept_at, rowid`.
+ * - `pool_instance`: listed, and placement ties broken, in connection order.
+ *
+ * `AUTOINCREMENT` is gone wherever ids may be reused, which is everywhere
+ * the only deletes are trims of the oldest rows (`logs`, `run_span`,
+ * `alert_activity`) or none (`run_drift`): the next id is the highest one
+ * left plus one, and the highest is never what a trim removes. It stays on
+ * `alert_outbox`, whose rows are deleted by id after an await: two drains can
+ * hold the same row, and an id handed out again in between would let the
+ * slower one delete or reschedule a newer delivery.
+ *
+ * Secondary indexes are the ladder's, all of them: each serves a query of
+ * the role that owns its table (see the rung that created it).
+ */
+export const LEAN_TABLES = {
+  _rm_meta: {
+    table: `CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID`,
+  },
+
+  // Run objects.
+  run: {
+    table: `CREATE TABLE IF NOT EXISTS run (
+      id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      output TEXT,
+      error TEXT,
+      run_attempts INTEGER NOT NULL DEFAULT 0,
+      run_format INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      tags TEXT,
+      dequeued_at INTEGER,
+      started_at INTEGER,
+      finished_at INTEGER
+    ) WITHOUT ROWID`,
+  },
+  memo: {
+    table: `CREATE TABLE IF NOT EXISTS memo (
+      key TEXT PRIMARY KEY,
+      id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      attempts INTEGER NOT NULL,
+      result TEXT,
+      error TEXT,
+      resume_at INTEGER,
+      token_id TEXT,
+      aborted INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      body_attempt INTEGER
+    ) WITHOUT ROWID`,
+  },
+  run_attempt: {
+    table: `CREATE TABLE IF NOT EXISTS run_attempt (
+      attempt INTEGER PRIMARY KEY,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      error TEXT
+    )`,
+  },
+  run_span: {
+    table: `CREATE TABLE IF NOT EXISTS run_span (
+      seq INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL,
+      memo_key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      execution INTEGER NOT NULL,
+      attempt INTEGER NOT NULL,
+      pass INTEGER NOT NULL,
+      started_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      status TEXT NOT NULL,
+      error TEXT,
+      child_run_id TEXT,
+      resume_at INTEGER,
+      token_id TEXT
+    )`,
+    // The upsert of a span names this as its conflict target.
+    indexes: [`CREATE UNIQUE INDEX IF NOT EXISTS run_span_memo ON run_span (memo_key, execution)`],
+  },
+  run_version: {
+    table: `CREATE TABLE IF NOT EXISTS run_version (
+      pass INTEGER PRIMARY KEY,
+      version TEXT,
+      tag TEXT,
+      source TEXT,
+      app TEXT,
+      at INTEGER NOT NULL
+    )`,
+  },
+  logs: {
+    table: `CREATE TABLE IF NOT EXISTS logs (
+      seq INTEGER PRIMARY KEY,
+      pass INTEGER NOT NULL,
+      level TEXT NOT NULL,
+      message TEXT NOT NULL,
+      data TEXT,
+      at INTEGER NOT NULL
+    )`,
+  },
+  run_metadata: {
+    table: `CREATE TABLE IF NOT EXISTS run_metadata (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    ) WITHOUT ROWID`,
+  },
+  stream_chunk: {
+    table: `CREATE TABLE IF NOT EXISTS stream_chunk (
+      stream TEXT NOT NULL,
+      idx INTEGER NOT NULL,
+      data TEXT NOT NULL,
+      at INTEGER NOT NULL,
+      PRIMARY KEY (stream, idx)
+    ) WITHOUT ROWID`,
+  },
+  run_child: {
+    table: `CREATE TABLE IF NOT EXISTS run_child (
+      run_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      waited INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID`,
+  },
+  run_session: {
+    table: `CREATE TABLE IF NOT EXISTS run_session (
+      pass INTEGER PRIMARY KEY,
+      attempt INTEGER NOT NULL,
+      ticket TEXT NOT NULL,
+      app TEXT NOT NULL,
+      app_url TEXT NOT NULL,
+      deployment_id TEXT,
+      region TEXT,
+      state TEXT NOT NULL,
+      dispatched_at INTEGER NOT NULL,
+      attached_at INTEGER,
+      last_seen_at INTEGER NOT NULL,
+      ended_at INTEGER,
+      error TEXT,
+      instance TEXT
+    )`,
+  },
+  run_drift: {
+    table: `CREATE TABLE IF NOT EXISTS run_drift (
+      seq INTEGER PRIMARY KEY,
+      kind TEXT NOT NULL,
+      step_ids TEXT NOT NULL,
+      count INTEGER NOT NULL,
+      pass INTEGER NOT NULL,
+      last_pass INTEGER NOT NULL,
+      version TEXT,
+      previous_version TEXT,
+      at INTEGER NOT NULL
+    )`,
+  },
+  kept_completion: {
+    table: `CREATE TABLE IF NOT EXISTS kept_completion (
+      token_id TEXT PRIMARY KEY,
+      result TEXT NOT NULL,
+      kept_at INTEGER NOT NULL
+    )`,
+  },
+
+  // Queue shards.
+  queue_item: {
+    table: `CREATE TABLE IF NOT EXISTS queue_item (
+      run_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      payload TEXT,
+      score INTEGER NOT NULL,
+      state TEXT NOT NULL,
+      started INTEGER NOT NULL DEFAULT 0,
+      parent TEXT,
+      leased_at INTEGER,
+      enqueued_at INTEGER NOT NULL,
+      tags TEXT,
+      replay_of TEXT,
+      concurrency_key TEXT,
+      parent_run_id TEXT,
+      root_run_id TEXT,
+      batch_id TEXT,
+      batch_settle INTEGER,
+      resume_at INTEGER,
+      dispatch_ack INTEGER NOT NULL DEFAULT 0,
+      pending_version INTEGER,
+      code_version TEXT,
+      code_tag TEXT,
+      drifted INTEGER,
+      parked_at INTEGER,
+      token_at INTEGER,
+      metered INTEGER,
+      dispatch_lease INTEGER,
+      schedule_tick TEXT
+    )`,
+    indexes: [
+      // The parked sweep (`#sweepParked`) and the per-state counts.
+      `CREATE INDEX IF NOT EXISTS queue_item_parked ON queue_item (state, resume_at)`,
+      // The lost-dispatch sweep and the lease watchdog.
+      `CREATE INDEX IF NOT EXISTS queue_item_unacked ON queue_item (state, dispatch_ack, leased_at)`,
+      // The pending-version check; partial, so an ordinary item writes nothing to it.
+      `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
+         WHERE pending_version = 1`,
+      // Whether a task put back in line still has a metered run; partial likewise.
+      `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
+         WHERE metered = 1`,
+      // Admission: a lane's head, the resumable head, and the next due item.
+      `CREATE INDEX IF NOT EXISTS queue_item_lane
+         ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+         WHERE state = 'pending'`,
+      `CREATE INDEX IF NOT EXISTS queue_item_resumable
+         ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+         WHERE state = 'pending' AND started = 1 AND metered IS NULL`,
+      `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score)
+         WHERE state = 'pending'`,
+      // The lane record check counts a lane's executing items.
+      `CREATE INDEX IF NOT EXISTS queue_item_executing ON queue_item (concurrency_key)
+         WHERE state = 'executing'`,
+    ],
+    triggers: LANE_TRIGGERS,
+  },
+  queue_lane: {
+    table: `CREATE TABLE IF NOT EXISTS queue_lane (
+      lane TEXT NOT NULL PRIMARY KEY,
+      executing INTEGER NOT NULL,
+      head INTEGER,
+      rhead INTEGER
+    ) WITHOUT ROWID`,
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS queue_lane_due ON queue_lane (executing, head) WHERE head IS NOT NULL`,
+      `CREATE INDEX IF NOT EXISTS queue_lane_resumable ON queue_lane (executing, rhead) WHERE rhead IS NOT NULL`,
+    ],
+  },
+  idem: {
+    table: `CREATE TABLE IF NOT EXISTS idem (
+      key TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      expires_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+    indexes: [
+      // The key a run was admitted under, by run id, at dispatch and release.
+      `CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)`,
+      // The bounded purge of expired keys.
+      `CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`,
+    ],
+  },
+  queue_depth: {
+    table: `CREATE TABLE IF NOT EXISTS queue_depth (
+      at INTEGER PRIMARY KEY,
+      pending INTEGER NOT NULL,
+      executing INTEGER NOT NULL
+    )`,
+  },
+
+  // Index shards and tag objects.
+  index_run: {
+    table: `CREATE TABLE IF NOT EXISTS index_run (
+      run_id TEXT PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      queue TEXT,
+      error_name TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      started_at INTEGER,
+      finished_at INTEGER,
+      parent_run_id TEXT,
+      concurrency_key TEXT,
+      schedule_key TEXT,
+      tags TEXT,
+      attempts INTEGER,
+      batch_key TEXT,
+      drifted INTEGER,
+      code_version TEXT,
+      code_tag TEXT
+    ) WITHOUT ROWID`,
+    indexes: [
+      // Listings and the metrics sample, newest first in an `updated_at` window.
+      `CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`,
+      // The retention cleanup; only finished rows, so live upserts skip it.
+      `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
+         WHERE status IN ('completed', 'canceled', 'failed')`,
+      // The runs of one schedule; only rows a schedule started.
+      `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
+         WHERE schedule_key IS NOT NULL`,
+    ],
+  },
+
+  queue_dir: {
+    table: `CREATE TABLE IF NOT EXISTS queue_dir (
+      shard_key TEXT PRIMARY KEY,
+      added_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+
+  // Waitpoint tokens and their directory.
+  token_result: {
+    table: `CREATE TABLE IF NOT EXISTS token_result (
+      key TEXT PRIMARY KEY,
+      result TEXT NOT NULL,
+      completed_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+  token_directory: {
+    table: `CREATE TABLE IF NOT EXISTS token_directory (
+      token_id TEXT PRIMARY KEY,
+      run_id TEXT,
+      task_id TEXT,
+      state TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      timeout_at INTEGER,
+      updated_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS token_directory_created ON token_directory (created_at)`],
+  },
+
+  // The alert hub.
+  alert_group: {
+    table: `CREATE TABLE IF NOT EXISTS alert_group (
+      key TEXT PRIMARY KEY,
+      rule_idx INTEGER NOT NULL,
+      window_start INTEGER NOT NULL,
+      suppressed INTEGER NOT NULL,
+      last_event TEXT NOT NULL,
+      digest_at INTEGER NOT NULL,
+      acked INTEGER DEFAULT 0,
+      snoozed_until INTEGER
+    ) WITHOUT ROWID`,
+  },
+  alert_activity: {
+    table: `CREATE TABLE IF NOT EXISTS alert_activity (
+      seq INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      kind TEXT NOT NULL,
+      event_type TEXT NOT NULL,
+      channel TEXT NOT NULL,
+      status TEXT NOT NULL,
+      detail TEXT
+    )`,
+  },
+  alert_outbox: {
+    table: `CREATE TABLE IF NOT EXISTS alert_outbox (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      due_at INTEGER NOT NULL,
+      attempts INTEGER NOT NULL,
+      channel TEXT NOT NULL,
+      delivery TEXT NOT NULL
+    )`,
+  },
+  schedule_registry: {
+    table: `CREATE TABLE IF NOT EXISTS schedule_registry (
+      key TEXT PRIMARY KEY,
+      task_id TEXT,
+      next_tick INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      due_at INTEGER,
+      version INTEGER
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`],
+  },
+
+  // Dynamic schedule directories.
+  sched_dir: {
+    table: `CREATE TABLE IF NOT EXISTS sched_dir (
+      task_id TEXT NOT NULL,
+      schedule_id TEXT NOT NULL,
+      external_id TEXT,
+      active INTEGER NOT NULL,
+      cron TEXT,
+      every_ms INTEGER,
+      timezone TEXT,
+      anchor INTEGER NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      version INTEGER NOT NULL,
+      PRIMARY KEY (task_id, schedule_id)
+    ) WITHOUT ROWID`,
+  },
+  sched_dir_gone: {
+    table: `CREATE TABLE IF NOT EXISTS sched_dir_gone (
+      task_id TEXT NOT NULL,
+      schedule_id TEXT NOT NULL,
+      version INTEGER NOT NULL,
+      gone_at INTEGER NOT NULL,
+      PRIMARY KEY (task_id, schedule_id)
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS sched_dir_gone_at ON sched_dir_gone (gone_at)`],
+  },
+
+  // Batches and their directory.
+  batch_meta: {
+    table: `CREATE TABLE IF NOT EXISTS batch_meta (
+      batch_id TEXT PRIMARY KEY,
+      parent_run_id TEXT,
+      parent_env TEXT,
+      parent_token TEXT,
+      root_run_id TEXT,
+      sealed INTEGER NOT NULL DEFAULT 0,
+      total INTEGER,
+      appended INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL DEFAULT 0,
+      settled INTEGER NOT NULL DEFAULT 0,
+      succeeded INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      canceled INTEGER NOT NULL DEFAULT 0,
+      canceling INTEGER NOT NULL DEFAULT 0,
+      notified INTEGER NOT NULL DEFAULT 0,
+      notify_attempts INTEGER NOT NULL DEFAULT 0,
+      cancel_sweeps INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      settled_at INTEGER,
+      reconcile_attempts INTEGER NOT NULL DEFAULT 0,
+      reconcile_cursor INTEGER NOT NULL DEFAULT 0
+    ) WITHOUT ROWID`,
+  },
+  batch_member: {
+    table: `CREATE TABLE IF NOT EXISTS batch_member (
+      ordinal INTEGER PRIMARY KEY,
+      task_id TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      options TEXT,
+      state TEXT NOT NULL,
+      run_id TEXT,
+      ok INTEGER,
+      output TEXT,
+      error TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      create_attempts INTEGER NOT NULL DEFAULT 0
+    )`,
+    indexes: [
+      `CREATE INDEX IF NOT EXISTS batch_member_state ON batch_member (state, ordinal)`,
+      `CREATE INDEX IF NOT EXISTS batch_member_run ON batch_member (run_id)`,
+    ],
+  },
+  batch_directory: {
+    table: `CREATE TABLE IF NOT EXISTS batch_directory (
+      batch_id TEXT PRIMARY KEY,
+      parent_run_id TEXT,
+      status TEXT NOT NULL,
+      total INTEGER NOT NULL DEFAULT 0,
+      created INTEGER NOT NULL DEFAULT 0,
+      settled INTEGER NOT NULL DEFAULT 0,
+      succeeded INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      canceled INTEGER NOT NULL DEFAULT 0,
+      tasks TEXT,
+      more_tasks INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      settled_at INTEGER
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS batch_directory_created ON batch_directory (created_at)`],
+  },
+
+  // Bulk actions and their directory.
+  bulk_meta: {
+    table: `CREATE TABLE IF NOT EXISTS bulk_meta (
+      bulk_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT,
+      source TEXT NOT NULL,
+      filter TEXT,
+      status TEXT NOT NULL,
+      matched INTEGER NOT NULL DEFAULT 0,
+      done INTEGER NOT NULL DEFAULT 0,
+      skipped INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      resolve_since INTEGER,
+      resolve_until INTEGER,
+      resolve_bucket INTEGER,
+      resolve_shard INTEGER,
+      resolve_cursor TEXT,
+      aborting INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      finished_at INTEGER
+    ) WITHOUT ROWID`,
+  },
+  bulk_member: {
+    table: `CREATE TABLE IF NOT EXISTS bulk_member (
+      ordinal INTEGER PRIMARY KEY,
+      run_id TEXT NOT NULL,
+      task_id TEXT,
+      state TEXT NOT NULL,
+      outcome TEXT,
+      reason TEXT,
+      error TEXT,
+      created_run_id TEXT,
+      updated_at INTEGER NOT NULL,
+      detail TEXT
+    )`,
+    indexes: [
+      `CREATE UNIQUE INDEX IF NOT EXISTS bulk_member_run ON bulk_member (run_id)`,
+      `CREATE INDEX IF NOT EXISTS bulk_member_state ON bulk_member (state, ordinal)`,
+    ],
+  },
+  bulk_directory: {
+    table: `CREATE TABLE IF NOT EXISTS bulk_directory (
+      bulk_id TEXT PRIMARY KEY,
+      kind TEXT NOT NULL,
+      name TEXT,
+      status TEXT NOT NULL,
+      matched INTEGER NOT NULL DEFAULT 0,
+      done INTEGER NOT NULL DEFAULT 0,
+      skipped INTEGER NOT NULL DEFAULT 0,
+      failed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS bulk_directory_created ON bulk_directory (created_at)`],
+  },
+
+  // The environment destroyer.
+  destroy_meta: {
+    table: `CREATE TABLE IF NOT EXISTS destroy_meta (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      destroy_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      phase TEXT NOT NULL,
+      since_ms INTEGER NOT NULL,
+      until_ms INTEGER NOT NULL,
+      first_bucket INTEGER NOT NULL,
+      last_bucket INTEGER NOT NULL,
+      cursor_bucket INTEGER NOT NULL,
+      cursor_shard INTEGER NOT NULL,
+      cursor_run TEXT,
+      matched INTEGER NOT NULL DEFAULT 0,
+      runs INTEGER NOT NULL DEFAULT 0,
+      queues INTEGER NOT NULL DEFAULT 0,
+      schedules INTEGER NOT NULL DEFAULT 0,
+      tags INTEGER NOT NULL DEFAULT 0,
+      tokens INTEGER NOT NULL DEFAULT 0,
+      index_buckets INTEGER NOT NULL DEFAULT 0,
+      batches INTEGER NOT NULL DEFAULT 0,
+      bulks INTEGER NOT NULL DEFAULT 0,
+      ticks INTEGER NOT NULL DEFAULT 0,
+      error TEXT,
+      started_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      finished_at INTEGER
+    )`,
+  },
+  destroy_target: {
+    table: `CREATE TABLE IF NOT EXISTS destroy_target (
+      kind TEXT NOT NULL,
+      key TEXT NOT NULL,
+      done INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (kind, key)
+    ) WITHOUT ROWID`,
+    indexes: [`CREATE INDEX IF NOT EXISTS destroy_target_todo ON destroy_target (kind, done)`],
+  },
+
+  // App-hosted and connected runners.
+  app_registry: {
+    table: `CREATE TABLE IF NOT EXISTS app_registry (
+      name TEXT PRIMARY KEY,
+      url TEXT NOT NULL,
+      deployment_id TEXT,
+      branch TEXT,
+      sdk TEXT,
+      manifest TEXT NOT NULL,
+      bypass TEXT,
+      registered_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+  // The pool lists its instances in the order they connected, and placement
+  // breaks ties between equally loaded runners by that order, so the
+  // instance table keeps its rowid.
+  pool_instance: {
+    table: `CREATE TABLE IF NOT EXISTS pool_instance (
+      instance TEXT PRIMARY KEY,
+      app TEXT NOT NULL,
+      capacity INTEGER NOT NULL,
+      tasks TEXT NOT NULL,
+      sdk TEXT,
+      connected_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL
+    )`,
+  },
+  pool_assignment: {
+    table: `CREATE TABLE IF NOT EXISTS pool_assignment (
+      run_id TEXT PRIMARY KEY,
+      instance TEXT NOT NULL,
+      pass INTEGER NOT NULL,
+      assigned_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+  pool_waiting: {
+    table: `CREATE TABLE IF NOT EXISTS pool_waiting (
+      run_id TEXT PRIMARY KEY,
+      pass INTEGER NOT NULL,
+      ticket TEXT NOT NULL,
+      task_id TEXT NOT NULL,
+      queued_at INTEGER NOT NULL
+    ) WITHOUT ROWID`,
+  },
+} as const satisfies Record<string, TableDef>;
+
+export type LeanTable = keyof typeof LEAN_TABLES;
+
+/**
+ * The tables of each role. `eager` ones are created with the object; `lazy`
+ * ones by the first write that needs them (and a read before that answers
+ * as an empty table would). `_rm_meta` is every role's and always eager.
+ */
+export const ROLE_TABLES: Record<DORole, { eager: readonly LeanTable[]; lazy: readonly LeanTable[] }> = {
+  // Every run writes these. The rest are features a run may not use: logs,
+  // metadata, streams, children, app sessions, drift findings, and
+  // completions that arrive before their wait.
+  run: {
+    eager: ["run", "memo", "run_attempt", "run_span", "run_version"],
+    lazy: ["logs", "run_metadata", "stream_chunk", "run_child", "run_session", "run_drift", "kept_completion"],
+  },
+  queue: { eager: ["queue_lane", "queue_item", "idem", "queue_depth"], lazy: [] },
+  index: { eager: ["index_run"], lazy: [] },
+  tag: { eager: ["index_run"], lazy: [] },
+  queuedir: { eager: ["queue_dir"], lazy: [] },
+  // A token object keeps its waiters in `_rm_meta`; `token_result` holds a
+  // completion that arrived before any run registered, which is rare.
+  token: { eager: [], lazy: ["token_result"] },
+  tokendir: { eager: ["token_directory"], lazy: [] },
+  schedule: { eager: [], lazy: [] },
+  schedowner: { eager: ["sched_dir", "sched_dir_gone"], lazy: [] },
+  schedshard: { eager: ["sched_dir", "sched_dir_gone"], lazy: [] },
+  alert: { eager: ["alert_group", "alert_activity", "alert_outbox", "schedule_registry"], lazy: [] },
+  batch: { eager: ["batch_meta", "batch_member"], lazy: [] },
+  batchdir: { eager: ["batch_directory"], lazy: [] },
+  bulk: { eager: ["bulk_meta", "bulk_member"], lazy: [] },
+  bulkdir: { eager: ["bulk_directory"], lazy: [] },
+  destroyer: { eager: ["destroy_meta", "destroy_target"], lazy: [] },
+  apps: { eager: ["app_registry"], lazy: [] },
+  pool: { eager: ["pool_instance", "pool_assignment", "pool_waiting"], lazy: [] },
+};
+
+/** Create one table in its current shape, with its indexes and triggers. */
+export function createLeanTable(sql: SqlStorage, table: LeanTable): void {
+  const def: TableDef = LEAN_TABLES[table];
+  sql.exec(def.table);
+  for (const statement of def.indexes ?? []) sql.exec(statement);
+  for (const statement of def.triggers ?? []) sql.exec(statement);
+}
+
+/**
+ * Create a new object's lean layout for `role`: `_rm_meta` and the role's
+ * eager tables. The caller writes the format version and the object row.
+ */
+export function createLeanLayout(sql: SqlStorage, role: DORole): void {
+  createLeanTable(sql, "_rm_meta");
+  // Tables first, then the triggers that write from one to another.
+  const tables = ROLE_TABLES[role].eager;
+  for (const t of tables) sql.exec((LEAN_TABLES[t] as TableDef).table);
+  for (const t of tables) for (const s of (LEAN_TABLES[t] as TableDef).indexes ?? []) sql.exec(s);
+  for (const t of tables) for (const s of (LEAN_TABLES[t] as TableDef).triggers ?? []) sql.exec(s);
+}
+
+/** The user tables this object has, read from the schema. */
+export function presentTables(sql: SqlStorage): Set<string> {
+  return new Set(
+    sql
+      .exec(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+      .toArray()
+      .map((r) => String(r.name))
+      .filter((n) => !n.startsWith("_cf_") && n !== "sqlite_sequence")
+  );
+}
+
+/**
+ * For a rung after `LEAN_FORMAT`: run `apply` when this object has `table`.
+ * A full object has every table; a lean one only its role's, and a lazy
+ * table only once it was first written. A lazy table created after the rung
+ * is built from `LEAN_TABLES`, which must already carry what the rung does.
+ */
+export function ifTable(sql: SqlStorage, table: LeanTable, apply: () => void): void {
+  const found = sql
+    .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?`, table)
+    .toArray().length;
+  if (found > 0) apply();
+}

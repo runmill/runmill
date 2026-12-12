@@ -104,12 +104,15 @@ async function start(
   return runId;
 }
 
+// A new run object creates the table on the first completion it keeps.
 const keptRows = (runId: RunId, ns: DurableObjectNamespace = env.RUNMILL) =>
   runInDurableObject(runStub(runId, ns) as unknown as DurableObjectStub, async (_i, state) =>
-    state.storage.sql
-      .exec(`SELECT token_id, result FROM kept_completion ORDER BY token_id`)
-      .toArray()
-      .map((r) => ({ tokenId: String(r.token_id), result: String(r.result) }))
+    state.storage.sql.exec(`SELECT 1 FROM sqlite_master WHERE name = 'kept_completion'`).toArray().length === 0
+      ? []
+      : state.storage.sql
+          .exec(`SELECT token_id, result FROM kept_completion ORDER BY token_id`)
+          .toArray()
+          .map((r) => ({ tokenId: String(r.token_id), result: String(r.result) }))
   );
 
 describe("a child that settles before its parent registered the wait", () => {
@@ -305,10 +308,17 @@ describe("kept completions at the cap", () => {
     const runId = await start("gate", { token });
     await waitFor(() => runStub(runId).getState(), (s) => s.status === "waiting");
     // A thousand orphans, the oldest first, as a long life would leave them.
+    // The first is kept by the engine, which creates the table a new run
+    // object holds them in; the rest are planted behind it.
+    expect(
+      await runStub(runId).completeWaitpoint("$child:orphan-0000", superjson.stringify({ ok: true, output: 0 }), {
+        keepIfEarly: true,
+      })
+    ).toBe(true);
     await runInDurableObject(runStub(runId) as unknown as DurableObjectStub, async (_i, state) => {
       const sql = state.storage.sql;
       const base = Date.now() - 1_000_000;
-      for (let i = 0; i < 1_000; i++) {
+      for (let i = 1; i < 1_000; i++) {
         sql.exec(
           `INSERT INTO kept_completion (token_id, result, kept_at) VALUES (?, ?, ?)`,
           `$child:orphan-${String(i).padStart(4, "0")}`,

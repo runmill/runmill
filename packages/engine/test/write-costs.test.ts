@@ -10,6 +10,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+  IDENTITY_KEYS,
   dropIndexes,
   formatMeasurement,
   formatSummary,
@@ -45,8 +46,9 @@ describe("write costs", () => {
       const obj = warm.rows.find((r) => r.role === role)!.obj;
       const coldObj = cold.rows.find((r) => r.role === role)!.obj;
       const ladder = total(cold.rows, (r) => r.obj === coldObj && r.schema).written;
-      const measured = total(warm.rows, (r) => r.obj === obj && !r.schema && r.kind !== "setAlarm" && r.metaKey !== "do_env" && r.metaKey !== "do_role" && r.metaKey !== "do_key").written;
-      const identity = total(warm.rows, (r) => r.obj === obj && !!r.metaKey && ["do_env", "do_role", "do_key"].includes(r.metaKey)).written;
+      const isIdentity = (r: (typeof warm.rows)[number]) => !!r.metaKey && IDENTITY_KEYS.has(r.metaKey);
+      const measured = total(warm.rows, (r) => r.obj === obj && !r.schema && r.kind !== "setAlarm" && !isIdentity(r)).written;
+      const identity = total(warm.rows, (r) => r.obj === obj && !r.schema && isIdentity(r)).written;
       const full = await schemaOf(obj);
       const lean = onlyTables(full, tables.get(role)!);
       // A run object is new in every run; a queue or index shard is replayed

@@ -299,8 +299,10 @@ describe("queue shards", () => {
   it("expired keys are purged, keys of queued runs and live keys stay, and deduplication is unchanged", async () => {
     const envName = `bounds-purge-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
-    // Schema without a dispatch, so the shard's first cleanup sees the fill.
-    await stub.stats();
+    // Storage without a dispatch, so the shard's first cleanup sees the fill.
+    // A read creates nothing; a pause made ahead of any work does.
+    await stub.pauseQueue();
+    await stub.resumeQueue();
     const now = Date.now();
     await fill(stub, IDEM, 450, (i) => [`expired-${i}`, `run_e${i}`, now - 1_000 - i]);
     await fill(stub, IDEM, 10, (i) => [`live-${i}`, `run_l${i}`, now + 86_400_000]);
@@ -336,7 +338,8 @@ describe("queue shards", () => {
   it("expired keys behind more than a batch of queued runs' keys are still purged", async () => {
     const envName = `bounds-held-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
-    await stub.stats();
+    await stub.pauseQueue();
+    await stub.resumeQueue();
     const now = Date.now();
     // More keys held by queued runs than one batch reads, all of them older
     // than the keys that can go.
@@ -351,7 +354,8 @@ describe("queue shards", () => {
   it("a run of full purge batches reads the held keys ahead of it once, not once per batch", async () => {
     const envName = `bounds-held-sweep-${++seq}`;
     const stub = stubOf(env.RUNMILL, queueDOName(envName, "solo"));
-    await stub.stats();
+    await stub.pauseQueue();
+    await stub.resumeQueue();
     const now = Date.now();
     // A deep backlog whose keys expired first, then five batches of keys
     // that can go.

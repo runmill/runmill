@@ -2,6 +2,8 @@ import type { Migration, FormatMeta } from "../storage/format";
 import type { MemoEntry, MemoStore } from "../replay/types";
 import type { SerializedError } from "../serialize";
 import { LANE_CHECK_MS } from "./admission";
+import { OBJECT_META_KEY, writeStoredObject } from "./stored-object";
+import type { DORole } from "./naming";
 
 /**
  * Durable Object storage migrations. The engine creates `_rm_meta` separately
@@ -1140,6 +1142,37 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE schedule_registry ADD COLUMN version INTEGER`);
     },
   },
+  {
+    to: 32,
+    describe: "the storage layout, recorded with the object's identity",
+    up: (sql) => {
+      // Every object that climbs to this rung was built by the ladder, so it
+      // holds every table of every role: the full layout. Objects created
+      // from here on are lean (see `layout.ts`) and start at this format or
+      // a later one, so this rung never runs on one. From the next rung on,
+      // a rung runs on both kinds of object: see `ifTable` in `layout.ts`.
+      //
+      // The identity moves from its three rows into the one row that
+      // records the layout, so every object reads both from one place. An
+      // object nothing has named yet (a cancel planted before its run's first
+      // start) records the layout alone.
+      const get = (key: string) => {
+        const row = sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0];
+        return row === undefined ? undefined : String(row.value);
+      };
+      // A record already there wins: the rung is then climbing a second time
+      // (a format stamp put back by hand), and the record says the rest.
+      if (get(OBJECT_META_KEY) === undefined) {
+        writeStoredObject(sql, {
+          layout: "full",
+          role: get("do_role") as DORole | undefined,
+          env: get("do_env"),
+          key: get("do_key"),
+        });
+      }
+      sql.exec(`DELETE FROM _rm_meta WHERE key IN ('do_env', 'do_role', 'do_key')`);
+    },
+  },
 ];
 
 /** The lane record key of a concurrency key column or value. See v30. */
@@ -1234,6 +1267,11 @@ export const LANE_TRIGGERS = [
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {
   sql.exec(`CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  return formatMeta(sql);
+}
+
+/** The format version of an object whose `_rm_meta` exists. */
+export function formatMeta(sql: SqlStorage): FormatMeta {
   return {
     getFormatVersion() {
       const v = metaGet(sql, "format_version");

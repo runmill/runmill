@@ -60,6 +60,8 @@ export {
   coupledWriteInjector,
   setFormatRefusal,
   formatRefusalEnv,
+  setLegacyLayout,
+  legacyLayoutFor,
   setChaosInjector,
   chaosFaults,
   chaosCallCount,

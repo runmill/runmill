@@ -362,9 +362,16 @@ export function metered<T extends new (ctx: DurableObjectState, env: any) => obj
 function identityOf(sql: SqlStorage): { env?: string; role?: string; key?: string } {
   try {
     const rows = sql
-      .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('do_env', 'do_role', 'do_key')`)
+      .exec(`SELECT key, value FROM _rm_meta WHERE key IN ('object', 'do_env', 'do_role', 'do_key')`)
       .toArray();
     const get = (k: string) => rows.find((r) => r.key === k)?.value as string | undefined;
+    // From format 32 the identity is one JSON row; before, three rows.
+    const object = get("object");
+    if (object !== undefined) {
+      const o = JSON.parse(object) as { env?: string; role?: string; key?: string };
+      if (o.env !== undefined) return { env: o.env, role: o.role, key: o.key };
+      return {};
+    }
     return { env: get("do_env"), role: get("do_role"), key: get("do_key") };
   } catch {
     return {};
@@ -398,9 +405,13 @@ function instrument(ctx: DurableObjectState): void {
       if (meter.paused) return exec(query, ...bindings);
       const c = classifySql(query);
       if (c.kind === "DDL" && meter.ddlRewrite) query = meter.ddlRewrite(query);
-      // The ladder starts with the run table's CREATE (rung 1) and ends with
-      // the version write; everything between is schema creation.
-      if (c.kind === "DDL" && c.ddl === "table" && c.table === "run") meter.schemaOpen.add(obj);
+      // Creating an object starts with `_rm_meta` (a lean layout, and the
+      // ladder's bootstrap) and ends with the version write; everything
+      // between is schema creation. A lazy table created later is DDL, which
+      // counts as schema on its own.
+      if (c.kind === "DDL" && c.ddl === "table" && (c.table === "_rm_meta" || c.table === "run")) {
+        meter.schemaOpen.add(obj);
+      }
       // `metaSet` and `DELETE ... WHERE key = ?` bind the key first; a key
       // written as a literal is read from the text.
       const metaKey =

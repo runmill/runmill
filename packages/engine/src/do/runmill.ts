@@ -97,6 +97,7 @@ import {
   chaosWrap,
   coupledWriteInjector,
   formatRefusalEnv,
+  legacyLayoutFor,
   noteAlarmDropped,
   stepFailureInjector,
   testEnvName,
@@ -178,6 +179,7 @@ import {
   appsDOName,
   poolDOName,
   queueDirDOName,
+  type DORole,
   type ParsedDOName,
 } from "./naming";
 import {
@@ -224,7 +226,17 @@ import {
   type ScheduleDirRow,
   type ScheduleTick,
 } from "./schedule-dir";
-import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, metaGet, metaSet } from "./schema";
+import { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta, formatMeta, metaGet, metaSet } from "./schema";
+import {
+  ROLE_TABLES,
+  createLeanLayout,
+  createLeanTable,
+  presentTables,
+  readStoredObject,
+  writeStoredObject,
+  type LeanTable,
+  type StoredObject,
+} from "./layout";
 import {
   byteLength,
   DEFAULT_SPILL_THRESHOLD,
@@ -2257,7 +2269,22 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
   return class Runmill extends DurableObject<Env> {
     #sql: SqlStorage;
+    /** True once `#ensure` has opened this object's storage, or found none. */
     #ready = false;
+    /**
+     * True once this object has storage: a format version and the `object`
+     * row. Storage is created only where the object's role is known (see
+     * `#create`), so an object that is only read, or only asked about,
+     * stays empty.
+     */
+    #stored = false;
+    /** The `object` row: layout and identity, while `#stored`. */
+    #object?: StoredObject;
+    /**
+     * The tables a lean object has, read from its schema once per wake the
+     * first time a lazy table is asked about (see `#has`).
+     */
+    #tables?: Set<string>;
     #clockOffset = 0;
     /**
      * True while an environment destroy tick is running.
@@ -2387,18 +2414,24 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #who(): ParsedDOName {
       if (this.#name) return this.#name;
       this.#ensure();
-      const role = metaGet(this.#sql, "do_role");
-      if (!role) {
+      const o = this.#object;
+      if (o?.env === undefined || o.role === undefined || o.key === undefined) {
         throw new EngineError(
           "engine object is not initialized. The first call must be start() or enqueue(), which supplies the object's name"
         );
       }
-      this.#name = {
-        env: metaGet(this.#sql, "do_env")!,
-        role: role as ParsedDOName["role"],
-        key: metaGet(this.#sql, "do_key")!,
-      };
+      this.#name = { env: o.env, role: o.role, key: o.key };
       return this.#name;
+    }
+
+    /**
+     * Whether something has named this object. An object can have storage
+     * without a name: a cancel that arrived before its run's first start, or
+     * a pause of a queue nothing has enqueued on yet.
+     */
+    #named(): boolean {
+      this.#ensure();
+      return this.#object?.env !== undefined;
     }
 
     /**
@@ -2424,8 +2457,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #adopt(name: ParsedDOName): void {
       this.#ensure();
-      const existing = metaGet(this.#sql, "do_role");
-      if (existing) {
+      if (!this.#stored) {
+        this.#create(name.role, name);
+        return;
+      }
+      const o = this.#object!;
+      if (o.env !== undefined) {
         const current = this.#who();
         if (current.role !== name.role || current.env !== name.env || current.key !== name.key) {
           throw new EngineError(
@@ -2435,25 +2472,138 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         return;
       }
-      metaSet(this.#sql, "do_env", name.env);
-      metaSet(this.#sql, "do_role", name.role);
-      metaSet(this.#sql, "do_key", name.key);
+      // Storage made for this role before anything named it. A lean one has
+      // only that role's tables, so it cannot become another role's object.
+      if (o.role !== undefined && o.role !== name.role) {
+        throw new EngineError(
+          `engine object identity mismatch: holds ${o.role} storage, addressed as ` +
+            `${name.env}:${name.role}:${name.key}`
+        );
+      }
+      const named: StoredObject = { layout: o.layout, role: name.role, env: name.env, key: name.key };
+      writeStoredObject(this.#sql, named);
+      this.#object = named;
       this.#name = name;
+    }
+
+    /**
+     * Create this object's storage, for `role`. The one place storage comes
+     * into being, so the layout always knows the role: the role's lean
+     * tables, its format version and its `object` row, in one transaction.
+     * A test can ask for the full layout instead (`setLegacyLayout`), which
+     * runs the whole ladder the way an engine before format 32 created every
+     * object, followed by the rungs since.
+     */
+    #create(role: DORole, name?: ParsedDOName): void {
+      const legacy = legacyLayoutFor(name?.env);
+      const o: StoredObject = { layout: legacy ? "full" : "lean", role, env: name?.env, key: name?.key };
+      this.#tx(() => {
+        if (legacy) {
+          ensureFormat(bootstrapMeta(this.#sql), this.#sql, DO_MIGRATIONS);
+        } else {
+          createLeanLayout(this.#sql, role);
+          metaSet(this.#sql, "format_version", String(ENGINE_FORMAT_VERSION));
+        }
+        writeStoredObject(this.#sql, o);
+      });
+      this.#stored = true;
+      this.#object = o;
+      this.#tables = undefined;
+      if (name) this.#name = name;
     }
 
     #ensure(): void {
       if (!this.#ready) {
-        ensureFormat(
-          bootstrapMeta(this.#sql),
-          this.#sql,
-          DO_MIGRATIONS,
-          undefined,
-          (apply) => this.ctx.storage.transactionSync(apply)
-        );
-        this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
+        if (this.#storedFormat() !== undefined) {
+          ensureFormat(formatMeta(this.#sql), this.#sql, DO_MIGRATIONS, undefined, (apply) =>
+            this.#tx(apply)
+          );
+          this.#object = readStoredObject(this.#sql);
+          if (this.#object === undefined) {
+            throw new EngineError("engine object storage has a format version but no object record");
+          }
+          this.#stored = true;
+          this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
+        }
         this.#ready = true;
       }
       this.#maybeRefuseFormat();
+    }
+
+    /**
+     * The stored format version, read without creating anything: undefined
+     * on an object that has no storage. (A `_rm_meta` with no version is
+     * what an engine before format 32 left when its first ladder rolled
+     * back, which held nothing either.)
+     */
+    #storedFormat(): string | undefined {
+      const meta = this.#sql
+        .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
+        .toArray().length;
+      return meta > 0 ? metaGet(this.#sql, "format_version") : undefined;
+    }
+
+    /** A `_rm_meta` value; undefined on an object without storage. */
+    #meta(key: string): string | undefined {
+      if (!this.#ready) this.#ensure();
+      return this.#stored ? metaGet(this.#sql, key) : undefined;
+    }
+
+    /** Write a `_rm_meta` value. Only an object with storage can. */
+    #setMeta(key: string, value: string): void {
+      if (!this.#ready) this.#ensure();
+      if (!this.#stored) {
+        throw new EngineError(`engine object wrote "${key}" before its storage was created for a role`);
+      }
+      metaSet(this.#sql, key, value);
+    }
+
+    /**
+     * Whether this object has `table`. A full object has every table and a
+     * lean one its role's eager tables; a lazy table exists once something
+     * wrote to it. Answered from memory after one schema read per wake.
+     */
+    #has(table: LeanTable): boolean {
+      if (!this.#ready) this.#ensure();
+      if (!this.#stored) return false;
+      if (this.#object!.layout === "full") return true;
+      const tables = ROLE_TABLES[this.#object!.role!];
+      if (tables.eager.includes(table)) return true;
+      if (!tables.lazy.includes(table)) return false;
+      this.#tables ??= presentTables(this.#sql);
+      return this.#tables.has(table);
+    }
+
+    /** Create a lazy table before the first write to it. */
+    #need(table: LeanTable): void {
+      if (this.#has(table)) return;
+      const role = this.#object!.role!;
+      if (!ROLE_TABLES[role].lazy.includes(table)) {
+        throw new EngineError(`a ${role} object has no table "${table}"`);
+      }
+      createLeanTable(this.#sql, table);
+      this.#tables!.add(table);
+    }
+
+    /**
+     * The rows `query` reads from `table`, or none when this object does not
+     * have the table: a lazy table nothing has written to reads as empty.
+     */
+    #read(table: LeanTable, query: string, ...bindings: SqlStorageValue[]): Array<Record<string, SqlStorageValue>> {
+      return this.#has(table) ? this.#sql.exec(query, ...bindings).toArray() : [];
+    }
+
+    /**
+     * `transactionSync`, forgetting the lean table list when it rolls back:
+     * a lazy table created inside it is gone again.
+     */
+    #tx<T>(apply: () => T): T {
+      try {
+        return this.ctx.storage.transactionSync(apply);
+      } catch (err) {
+        this.#tables = undefined;
+        throw err;
+      }
     }
 
     /**
@@ -2466,7 +2616,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #maybeRefuseFormat(): void {
       const forced = formatRefusalEnv();
       if (forced === undefined) return;
-      if ((this.#name?.env ?? metaGet(this.#sql, "do_env")) !== forced) return;
+      if ((this.#name?.env ?? this.#object?.env) !== forced) return;
       throw new EngineFormatError(
         `[${FORMAT_REFUSAL_CODE}] storage format is v${ENGINE_FORMAT_VERSION + 1}, but this ` +
           `engine only understands v${ENGINE_FORMAT_VERSION}. Refusing to touch it. Upgrade ` +
@@ -2572,7 +2722,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!(await this.#openForAlarm())) return;
       // A run canceled before it was ever dispatched has no identity. Its only
       // alarm is the retention sweep of the cancellation record.
-      if (metaGet(this.#sql, "do_role") === undefined) {
+      if (!this.#named()) {
         await this.#pruneCancelRecord();
         return;
       }
@@ -2616,7 +2766,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * on a wake that has nothing to migrate.
      */
     async #openForAlarm(): Promise<boolean> {
-      const stored = this.#ready ? undefined : metaGet(this.#sql, "format_version");
+      const stored = this.#ready ? undefined : this.#storedFormat();
       const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
       if (migrating) {
         await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
@@ -2681,9 +2831,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Advance this object's virtual clock for tests and local development.
      */
     async advanceClock(ms: number): Promise<void> {
-      this.#ensure();
+      // An object with no storage has no clock to move, and is not one.
+      if (!this.#hasStorage()) this.#who();
       this.#clockOffset += ms;
-      metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+      this.#setMeta("clock_offset", String(this.#clockOffset));
       const pending = await this.ctx.storage.getAlarm();
       // An alarm set again since a drop (a kick re-arms) is no longer lost.
       if (pending !== null) noteAlarmDropped(this.ctx.id.toString(), false);
@@ -2728,7 +2879,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A DO that was never contacted has no identity, no state, and nothing
       // to advance. Return without throwing because the harness visits every
       // object name it may have created.
-      if (metaGet(this.#sql, "do_role") === undefined) return;
+      if (!this.#named()) return;
       const delta = offsetMs - this.#clockOffset;
       if (delta > 0) return this.advanceClock(delta);
       const role = this.#who().role;
@@ -2819,7 +2970,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (
           !isTerminalStatus(existing.status) &&
           existing.status !== "pending-version" &&
-          metaGet(this.#sql, "pass_count") === undefined
+          this.#meta("pass_count") === undefined
         ) {
           served = await this.#replayPass({ lease: startOpts.lease });
         }
@@ -2827,32 +2978,32 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       if (startOpts.clockOffset !== undefined && startOpts.clockOffset > this.#clockOffset) {
         this.#clockOffset = startOpts.clockOffset;
-        metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+        this.#setMeta("clock_offset", String(this.#clockOffset));
       }
       const now = this.#now();
       // The stored value is the dispatching queue's KEY, so a sharded queue
       // keeps its `#i` suffix here and `acquire`/`release`/`finish` reach the
       // same shard. Everything user-facing reports the base queue name.
-      if (startOpts.queue) metaSet(this.#sql, "queue_name", startOpts.queue);
-      if (startOpts.parent) metaSet(this.#sql, "parent", JSON.stringify(startOpts.parent));
-      if (startOpts.idempotencyKey) metaSet(this.#sql, "idem_key", startOpts.idempotencyKey);
-      if (startOpts.replayOf) metaSet(this.#sql, "replay_of", startOpts.replayOf);
-      if (startOpts.concurrencyKey) metaSet(this.#sql, "concurrency_key", startOpts.concurrencyKey);
-      if (startOpts.scheduleKey) metaSet(this.#sql, "schedule_key", startOpts.scheduleKey);
+      if (startOpts.queue) this.#setMeta("queue_name", startOpts.queue);
+      if (startOpts.parent) this.#setMeta("parent", JSON.stringify(startOpts.parent));
+      if (startOpts.idempotencyKey) this.#setMeta("idem_key", startOpts.idempotencyKey);
+      if (startOpts.replayOf) this.#setMeta("replay_of", startOpts.replayOf);
+      if (startOpts.concurrencyKey) this.#setMeta("concurrency_key", startOpts.concurrencyKey);
+      if (startOpts.scheduleKey) this.#setMeta("schedule_key", startOpts.scheduleKey);
       if (startOpts.scheduleTick) {
-        metaSet(this.#sql, "schedule_tick", JSON.stringify(startOpts.scheduleTick));
+        this.#setMeta("schedule_tick", JSON.stringify(startOpts.scheduleTick));
       }
       // An awaited child reports its parent inside `parent`; a fire-and-forget
       // child reports it on its own. Either way the run stores one link.
       const parentRunId = startOpts.parentRunId ?? startOpts.parent?.runId;
-      if (parentRunId) metaSet(this.#sql, "parent_run_id", parentRunId);
-      if (startOpts.rootRunId) metaSet(this.#sql, "root_run_id", startOpts.rootRunId);
-      if (startOpts.batchId) metaSet(this.#sql, "batch_id", startOpts.batchId);
-      if (startOpts.batchSettle) metaSet(this.#sql, "batch_settle", "1");
+      if (parentRunId) this.#setMeta("parent_run_id", parentRunId);
+      if (startOpts.rootRunId) this.#setMeta("root_run_id", startOpts.rootRunId);
+      if (startOpts.batchId) this.#setMeta("batch_id", startOpts.batchId);
+      if (startOpts.batchSettle) this.#setMeta("batch_settle", "1");
       // A cancel that arrived before dispatch left a record instead of a run.
       // The first start attempt turns it into a canceled run and executes
       // nothing.
-      const canceled = metaGet(this.#sql, "cancel_requested") !== undefined;
+      const canceled = this.#meta("cancel_requested") !== undefined;
       // A queue dispatch supplies both stamps. A direct start has no queue
       // stage at all, so it leaves `dequeued_at` null rather than inventing it.
       const createdAt = startOpts.createdAt ?? now;
@@ -2861,7 +3012,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A run that is born canceled is born terminal, so its duty list is
       // committed with the row that makes it terminal, exactly as `#update`
       // commits one with a status flip.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `INSERT INTO run (id, task_id, status, payload, error, run_attempts, run_format, created_at, updated_at, tags, dequeued_at)
            VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
@@ -2886,7 +3037,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A repeat of this start that arrived while the index write was out
       // has run the first pass already (see above), and a second one here
       // would only replay it.
-      if (metaGet(this.#sql, "pass_count") !== undefined) return this.getState();
+      if (this.#meta("pass_count") !== undefined) return this.getState();
       return this.#startReply(await this.#replayPass({ lease: startOpts.lease }), startOpts.lease);
     }
 
@@ -2918,15 +3069,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async cancel(): Promise<RunCancelResult> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("run", "cancel");
+      if (this.#named()) this.#assertRole("run", "cancel");
       const run = this.#loadRun();
       if (!run) {
-        if (metaGet(this.#sql, "cancel_requested") !== undefined) {
+        if (this.#meta("cancel_requested") !== undefined) {
           // The record is already there, so this call changed nothing. The
           // cancel still stands: whoever planted it gets the credit.
           return { canceled: false, pending: true };
         }
-        metaSet(this.#sql, "cancel_requested", String(Date.now()));
+        // Only a run is ever canceled, so the record is kept in a run's
+        // storage, which the first start then names.
+        if (!this.#hasStorage()) this.#create("run");
+        this.#setMeta("cancel_requested", String(Date.now()));
         await this.#armCancelRecordPrune();
         return { canceled: true, pending: true };
       }
@@ -2965,7 +3119,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         payload: run.payload,
         tags: run.tags,
         queue: this.#baseQueue(),
-        scheduleTick: parseScheduleTick(metaGet(this.#sql, "schedule_tick")),
+        scheduleTick: parseScheduleTick(this.#meta("schedule_tick")),
       };
     }
 
@@ -3020,16 +3174,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#raisePassLease(args.lease);
         return true;
       }
-      const noted = metaGet(this.#sql, "dispatch_lease");
+      const noted = this.#meta("dispatch_lease");
       return noted !== undefined && Number(noted) >= args.lease;
     }
 
     /** Record that a pass opened for the dispatch leased at `lease`. */
     #noteDispatch(lease: number | undefined): void {
       if (lease === undefined) return;
-      const noted = metaGet(this.#sql, "dispatch_lease");
+      const noted = this.#meta("dispatch_lease");
       if (noted !== undefined && Number(noted) >= lease) return;
-      metaSet(this.#sql, "dispatch_lease", String(lease));
+      this.#setMeta("dispatch_lease", String(lease));
     }
 
     /**
@@ -3044,7 +3198,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * hibernates, and the outcome is settled by whichever instance wakes.
      */
     #passLease(pass: number): number | undefined {
-      const held = metaGet(this.#sql, "pass_lease");
+      const held = this.#meta("pass_lease");
       if (held === undefined) return undefined;
       const [at, lease] = held.split(":");
       return Number(at) === pass && lease ? Number(lease) : undefined;
@@ -3060,11 +3214,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * with nothing running it until the lease timed out.
      */
     #raisePassLease(lease: number): void {
-      const held = metaGet(this.#sql, "pass_lease");
+      const held = this.#meta("pass_lease");
       if (held === undefined) return;
       const [at, current] = held.split(":");
       if (current && Number(current) >= lease) return;
-      metaSet(this.#sql, "pass_lease", `${at}:${lease}`);
+      this.#setMeta("pass_lease", `${at}:${lease}`);
     }
 
     async completeWaitpoint(
@@ -3078,7 +3232,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A delivery this run already took is answered as taken, and never
       // applied to a later wait on the same id.
       if (delivery !== undefined) {
-        const took = metaGet(this.#sql, `${TOKEN_TOOK_PREFIX}${delivery}`);
+        const took = this.#meta(`${TOKEN_TOOK_PREFIX}${delivery}`);
         if (took !== undefined) return took;
       }
       // A canceled run keeps its pending waitpoint rows. Completing one must
@@ -3103,7 +3257,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A copy kept before the entry existed is spent by this one.
       this.#dropKeptCompletion(tokenId);
       const answer = delivery !== undefined && key !== undefined ? key : true;
-      if (answer !== true) metaSet(this.#sql, `${TOKEN_TOOK_PREFIX}${delivery}`, answer);
+      if (answer !== true) this.#setMeta(`${TOKEN_TOOK_PREFIX}${delivery}`, answer);
       // A pass resident on this wait takes the completion where it stands.
       if (key !== undefined && this.#resolveWaiters(key, { state: "completed", result: resultJson })) {
         return answer;
@@ -3151,6 +3305,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!run || isTerminalStatus(run.status)) return false;
       if (store.all().some((e) => e.kind === "token" && e.tokenId === tokenId)) return false;
       if (this.#keptCompletion(tokenId) !== undefined) return true;
+      this.#need("kept_completion");
       const kept = Number(
         this.#sql.exec(`SELECT COUNT(*) AS n FROM kept_completion`).toArray()[0]?.n ?? 0
       );
@@ -3161,7 +3316,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // still be a child the run will park on, whose notify is already
         // spent, so from now on a child wait with nothing kept asks the child
         // (see `#pullChildCompletion`).
-        metaSet(this.#sql, "kept_evicted", "1");
+        this.#setMeta("kept_evicted", "1");
         const evicted = this.#sql
           .exec(
             `DELETE FROM kept_completion WHERE token_id IN
@@ -3186,14 +3341,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** A completion this run kept for `tokenId`, shaped as an early one. */
     #keptCompletion(tokenId: string): { tokenId: string; result: string; kept: true } | undefined {
-      const row = this.#sql
-        .exec(`SELECT result FROM kept_completion WHERE token_id = ?`, tokenId)
-        .toArray()[0] as { result: string } | undefined;
+      const row = this.#read("kept_completion", `SELECT result FROM kept_completion WHERE token_id = ?`, tokenId)[0] as
+        | { result: string }
+        | undefined;
       return row === undefined ? undefined : { tokenId, result: String(row.result), kept: true };
     }
 
     #dropKeptCompletion(tokenId: string): void {
-      this.#sql.exec(`DELETE FROM kept_completion WHERE token_id = ?`, tokenId);
+      if (this.#has("kept_completion")) this.#sql.exec(`DELETE FROM kept_completion WHERE token_id = ?`, tokenId);
     }
 
     /**
@@ -3232,7 +3387,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const metadata: Record<string, string> = {};
-      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
         const r = raw as Record<string, unknown>;
         metadata[String(r.key)] = String(r.value);
       }
@@ -3255,14 +3410,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         metadata,
         tags: run.tags,
         streams: this.#streamsAll(),
-        replayOf: metaGet(this.#sql, "replay_of") as RunId | undefined,
-        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
-        idempotencyKey: metaGet(this.#sql, "idem_key"),
+        replayOf: this.#meta("replay_of") as RunId | undefined,
+        concurrencyKey: this.#meta("concurrency_key"),
+        idempotencyKey: this.#meta("idem_key"),
         queueName: this.#baseQueue(),
         retry: task === undefined ? undefined : resolveRetry(DEFAULT_RETRY, task.retry),
         parentRunId: this.#parentRunId(),
         rootRunId: this.#rootRunId(run.id),
-        batchId: metaGet(this.#sql, "batch_id") as BatchId | undefined,
+        batchId: this.#meta("batch_id") as BatchId | undefined,
         createdAt: run.createdAt,
         dequeuedAt: run.dequeuedAt,
         startedAt: run.startedAt,
@@ -3353,9 +3508,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     #streamsAll(): Record<string, string[]> {
       const streams: Record<string, string[]> = {};
-      for (const raw of this.#sql
-        .exec(`SELECT stream, data FROM stream_chunk ORDER BY stream, idx`)
-        .toArray()) {
+      for (const raw of this.#read("stream_chunk", `SELECT stream, data FROM stream_chunk ORDER BY stream, idx`)) {
         const r = raw as Record<string, unknown>;
         (streams[String(r.stream)] ??= []).push(String(r.data));
       }
@@ -3365,9 +3518,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async logs(opts: { limit?: number } = {}): Promise<LogLine[]> {
       this.#assertRole("run", "logs");
       this.#ensure();
-      return this.#sql
-        .exec(`SELECT * FROM logs ORDER BY seq DESC LIMIT ?`, opts.limit ?? 200)
-        .toArray()
+      return this.#read("logs", `SELECT * FROM logs ORDER BY seq DESC LIMIT ?`, opts.limit ?? 200)
         .reverse()
         .map((raw) => {
           const r = raw as Record<string, unknown>;
@@ -3407,7 +3558,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         server.serializeAttachment({ role: "runner" });
         return new Response(null, { status: 101, webSocket: client });
       }
-      const role = metaGet(this.#sql, "do_role");
+      const role = this.#named() ? this.#who().role : undefined;
       // An executor socket: a connected runner taking one pass of this run.
       // The ticket is the pass's own secret, so nothing else authenticates it.
       const ticket = url.searchParams.get("ticket");
@@ -3443,7 +3594,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         server.send(
           JSON.stringify({
             type: "snapshot",
-            seq: Number(metaGet(this.#sql, "event_seq") ?? 0),
+            seq: Number(this.#meta("event_seq") ?? 0),
             runs: this.#tagRows({ limit: 100 }),
           })
         );
@@ -3458,7 +3609,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       server.send(
         JSON.stringify({
           type: "snapshot",
-          seq: Number(metaGet(this.#sql, "event_seq") ?? 0),
+          seq: Number(this.#meta("event_seq") ?? 0),
           run: await this.getState(),
         })
       );
@@ -3534,8 +3685,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #broadcast(event: Record<string, unknown>): void {
-      const seq = Number(metaGet(this.#sql, "event_seq") ?? 0) + 1;
-      metaSet(this.#sql, "event_seq", String(seq));
+      const seq = Number(this.#meta("event_seq") ?? 0) + 1;
+      this.#setMeta("event_seq", String(seq));
       const message = JSON.stringify({ seq, ...event });
       for (const ws of this.ctx.getWebSockets()) {
         // Executor sockets carry frames the other way and want none of this.
@@ -3554,7 +3705,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the shard suffix, so the name rebuilds exactly.
      */
     #queueStub(): QueueStubApi | undefined {
-      const queueKey = metaGet(this.#sql, "queue_name");
+      const queueKey = this.#meta("queue_name");
       if (!queueKey) return undefined;
       return this.#stubFor(queueDOName(this.#who().env, queueKey)) as QueueStubApi;
     }
@@ -3565,9 +3716,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * before storage v11 has only the parent reference.
      */
     #parentRunId(): RunId | undefined {
-      const own = metaGet(this.#sql, "parent_run_id");
+      const own = this.#meta("parent_run_id");
       if (own !== undefined) return own as RunId;
-      const raw = metaGet(this.#sql, "parent");
+      const raw = this.#meta("parent");
       return raw === undefined ? undefined : (JSON.parse(raw) as ParentRef).runId;
     }
 
@@ -3578,14 +3729,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * fire-and-forget child of such a run) reports none rather than guessing.
      */
     #rootRunId(runId: RunId): RunId | undefined {
-      const stored = metaGet(this.#sql, "root_run_id");
+      const stored = this.#meta("root_run_id");
       if (stored !== undefined) return stored as RunId;
       return this.#parentRunId() === undefined ? runId : undefined;
     }
 
     /** Queue name without its shard suffix, for anything a user reads. */
     #baseQueue(): string | undefined {
-      const queueKey = metaGet(this.#sql, "queue_name");
+      const queueKey = this.#meta("queue_name");
       return queueKey === undefined ? undefined : baseQueueName(queueKey);
     }
 
@@ -3596,6 +3747,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #logSink(pass: number, level: string, message: string, dataJson?: string): void {
       const at = this.#now();
+      this.#need("logs");
       this.#sql.exec(
         `INSERT INTO logs (pass, level, message, data, at) VALUES (?, ?, ?, ?, ?)`,
         pass,
@@ -3617,6 +3769,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #streamSink(stream: string, index: number, data: string): void {
       if (index < streamCap) {
+        this.#need("stream_chunk");
         this.#sql.exec(
           `INSERT INTO stream_chunk (stream, idx, data, at) VALUES (?, ?, ?, ?)
            ON CONFLICT(stream, idx) DO UPDATE SET data = excluded.data, at = excluded.at`,
@@ -3631,11 +3784,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Remove stored chunks left after a shorter replayed stream. */
     #streamEnd(stream: string, count: number): void {
-      this.#sql.exec(`DELETE FROM stream_chunk WHERE stream = ? AND idx >= ?`, stream, count);
+      if (this.#has("stream_chunk")) {
+        this.#sql.exec(`DELETE FROM stream_chunk WHERE stream = ? AND idx >= ?`, stream, count);
+      }
       this.#broadcast({ type: "stream-end", stream, count });
     }
 
     #metadataSink(op: "set" | "append", key: string, valueJson: string): void {
+      this.#need("run_metadata");
       let stored = valueJson;
       if (op === "append") {
         const existingRow = this.#sql
@@ -3680,11 +3836,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       output?: unknown;
       error?: { name: string; message: string };
     }): Promise<boolean> {
-      const batchId = metaGet(this.#sql, "batch_id") as BatchId | undefined;
-      if (batchId !== undefined && metaGet(this.#sql, "batch_settle") === "1") {
+      const batchId = this.#meta("batch_id") as BatchId | undefined;
+      if (batchId !== undefined && this.#meta("batch_settle") === "1") {
         return this.#notifyBatch(batchId, result);
       }
-      const raw = metaGet(this.#sql, "parent");
+      const raw = this.#meta("parent");
       if (raw === undefined) return true;
       const parent = JSON.parse(raw) as ParentRef;
       try {
@@ -3827,7 +3983,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** The result this run's notify sends its parent, once it has settled. */
     async settledOutcome(): Promise<string | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#assertRole("run", "settledOutcome");
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return undefined;
@@ -4006,7 +4162,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // index row: the status is the same, and moving `updated_at` would only
       // carry the row to a newer bucket.
       if (run.status !== "pending-version") {
-        if (metaGet(this.#sql, "pv_since") === undefined) metaSet(this.#sql, "pv_since", String(this.#now()));
+        if (this.#meta("pv_since") === undefined) this.#setMeta("pv_since", String(this.#now()));
         this.#update({ status: "pending-version" });
         await this.#indexWrite();
       }
@@ -4049,13 +4205,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         console.error(`[runmill] slot release for pending-version ${run.id} failed`, err);
       }
       if (confirmed) {
-        if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+        if (this.#meta("pv_unconfirmed") !== undefined) {
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
         }
         this.#clearResumeRetry();
         return;
       }
-      metaSet(this.#sql, "pv_unconfirmed", "1");
+      this.#setMeta("pv_unconfirmed", "1");
       await this.#armResumeRetry();
     }
 
@@ -4100,7 +4256,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return false;
       }
       if (found === "missing") {
-        if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) await this.#releasePendingVersion(current);
+        if (this.#meta("pv_unconfirmed") !== undefined) await this.#releasePendingVersion(current);
         return false;
       }
       if (!this.#queueStub()) {
@@ -4122,7 +4278,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#clearResumeRetry();
       // The item is back in line, so whatever the queue thought of the mark
       // no longer matters.
-      if (metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+      if (this.#meta("pv_unconfirmed") !== undefined) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'pv_unconfirmed'`);
       }
       // A queue that holds no item for the run cannot dispatch it, and an
@@ -4137,7 +4293,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * long pass reads as a run that is still stuck.
      */
     async #leavePendingVersion(run: RunRow): Promise<void> {
-      if (metaGet(this.#sql, "pv_since") !== undefined || metaGet(this.#sql, "pv_unconfirmed") !== undefined) {
+      if (this.#meta("pv_since") !== undefined || this.#meta("pv_unconfirmed") !== undefined) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_since', 'pv_unconfirmed')`);
       }
       if (run.status !== "pending-version") return;
@@ -4148,7 +4304,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** The snapshot's view of the parking. Only a `pending-version` run has one. */
     #pendingVersionInfo(run: RunRow): RunPendingVersionInfo | undefined {
       if (run.status !== "pending-version") return undefined;
-      const since = metaGet(this.#sql, "pv_since");
+      const since = this.#meta("pv_since");
       return since === undefined ? undefined : { since: Number(since) };
     }
 
@@ -4166,18 +4322,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * answer locally and already owns an alarm, so the retry lives here.
      */
     async #armResumeRetry(): Promise<void> {
-      const attempts = Number(metaGet(this.#sql, "resume_retry") ?? 0) + 1;
-      metaSet(this.#sql, "resume_retry", String(attempts));
+      const attempts = Number(this.#meta("resume_retry") ?? 0) + 1;
+      this.#setMeta("resume_retry", String(attempts));
       await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
     }
 
     /** Reset the resume backoff once a wake gets an answer from the queue. */
     #clearResumeRetry(): void {
-      if (metaGet(this.#sql, "resume_retry") === undefined) return;
+      if (this.#meta("resume_retry") === undefined) return;
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'resume_retry'`);
     }
 
     #loadRun(): RunRow | undefined {
+      if (!this.#has("run")) return undefined;
       const rows = this.#sql.exec(`SELECT * FROM run LIMIT 1`).toArray();
       if (!rows.length) return undefined;
       const r = rows[0] as Record<string, unknown>;
@@ -4309,18 +4466,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // recounts, finds no excess, and returns before the flag is ever written,
       // so a throw in between would leave a trace that really was trimmed
       // reporting `truncated: false` for the rest of the run's life.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `DELETE FROM run_span WHERE seq IN (SELECT seq FROM run_span ORDER BY seq LIMIT ?)`,
           excess
         );
-        metaSet(this.#sql, "spans_truncated", "1");
+        this.#setMeta("spans_truncated", "1");
       });
     }
 
     /** True once the span cap dropped rows from this run. */
     #spansTruncated(): boolean {
-      return metaGet(this.#sql, "spans_truncated") === "1";
+      return this.#meta("spans_truncated") === "1";
     }
 
     #spanRows(): SpanRow[] {
@@ -4351,6 +4508,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Record a run this run started. `waited` marks a `triggerAndWait` child. */
     #recordChild(child: { runId: RunId; taskId: string; createdAt: number; waited: boolean }): void {
+      this.#need("run_child");
       this.#sql.exec(
         `INSERT INTO run_child (run_id, task_id, created_at, waited) VALUES (?, ?, ?, ?)
          ON CONFLICT(run_id) DO UPDATE SET waited = MAX(waited, excluded.waited)`,
@@ -4362,10 +4520,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #childRows(): RunChildRef[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_child ORDER BY created_at, run_id`)
-        .toArray()
-        .map((raw) => {
+      return this.#read("run_child", `SELECT * FROM run_child ORDER BY created_at, run_id`).map((raw) => {
           const r = raw as Record<string, unknown>;
           return {
             runId: String(r.run_id) as RunId,
@@ -4409,7 +4564,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // index row, the queue release, the parent notify, the alert, retention)
       // is driven off that list, so a status that committed without it would
       // leave a terminal run owing work nothing knows about.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `UPDATE run SET status = ?, output = ?, error = ?,
              run_attempts = COALESCE(?, run_attempts), updated_at = ?`,
@@ -4427,7 +4582,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (fields.duties !== undefined) this.#recordDuties(fields.duties);
           // A settled run parks on nothing again, so nothing it kept can
           // still be applied.
-          this.#sql.exec(`DELETE FROM kept_completion`);
+          if (this.#has("kept_completion")) this.#sql.exec(`DELETE FROM kept_completion`);
         }
       });
       this.#releaseEndedTokenWaits();
@@ -4525,8 +4680,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // live for good, because live rows never expire. The bucket follows
       // from the same stamp, so a row still sits in the bucket of its own
       // `updatedAt`, which the listing relies on (see `queryRuns`).
-      const updatedAt = Math.max(this.#now(), Number(metaGet(this.#sql, "index_stamp") ?? 0));
-      metaSet(this.#sql, "index_stamp", String(updatedAt));
+      const updatedAt = Math.max(this.#now(), Number(this.#meta("index_stamp") ?? 0));
+      this.#setMeta("index_stamp", String(updatedAt));
       const env = this.#who().env;
       const bucket = Math.floor(updatedAt / bucketMs);
       const shard = shardOf(run.id, shards);
@@ -4547,15 +4702,15 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Carried on the row so the runs list can filter by parentage, lane,
         // and schedule origin without opening one run object per row.
         parentRunId: this.#parentRunId(),
-        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
-        scheduleKey: metaGet(this.#sql, "schedule_key"),
+        concurrencyKey: this.#meta("concurrency_key"),
+        scheduleKey: this.#meta("schedule_key"),
         // Carried on the row so the runs list can show tag chips and the
         // attempt count without opening one run object per row.
         tags: run.tags.length ? run.tags : undefined,
         attempts: this.#attemptCount(),
         // Carried on the row so the runs list can filter by batch and the
         // batch listing can group without opening one run object per row.
-        batchKey: metaGet(this.#sql, "batch_id") as BatchId | undefined,
+        batchKey: this.#meta("batch_id") as BatchId | undefined,
         // Carried on the row so the runs list can mark and filter drifted
         // runs, and filter by the code a run last ran on, without opening one
         // run object per row.
@@ -4563,11 +4718,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         codeVersion: latestVersion?.id,
         codeTag: latestVersion?.tag,
       };
-      const prev = metaGet(this.#sql, "index_at");
+      const prev = this.#meta("index_at");
       if (prev !== name) {
         if (prev !== undefined) this.#indexOldEdit((old) => [...old, prev]);
         this.#indexOldEdit((old) => old.filter((n) => n !== name));
-        metaSet(this.#sql, "index_at", name);
+        this.#setMeta("index_at", name);
       }
       let landed = true;
       try {
@@ -4583,19 +4738,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The run may have moved on while the write was out. A run that was
       // deleted meanwhile has no current bucket at all.
       const gone = this.#indexGone();
-      const current = gone ? undefined : metaGet(this.#sql, "index_at");
+      const current = gone ? undefined : this.#meta("index_at");
       try {
         if (current === name) {
           if (landed) {
             // This is the current row, so every bucket the run left can go,
             // and a write returning to one of them later removes its own row.
-            metaSet(this.#sql, "index_landed", name);
+            this.#setMeta("index_landed", name);
             for (const old of this.#indexOld()) {
               await retryDOCall(() => (this.#stubFor(old) as IndexStubApi).deleteIndexRun(run.id));
               this.#indexOldEdit((list) => list.filter((n) => n !== old));
             }
           }
-        } else if (current === undefined || metaGet(this.#sql, "index_landed") === current) {
+        } else if (current === undefined || this.#meta("index_landed") === current) {
           // A newer write landed in a newer bucket (or the run is gone), so
           // the row this one put here is abandoned. Whatever it carried is
           // older than that write's.
@@ -4638,14 +4793,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Buckets the run's index row has left and not yet been deleted from. */
     #indexOld(): string[] {
-      const raw = metaGet(this.#sql, "index_old");
+      const raw = this.#meta("index_old");
       return raw === undefined ? [] : (JSON.parse(raw) as string[]);
     }
 
     #indexOldEdit(edit: (old: string[]) => string[]): void {
       const next = [...new Set(edit(this.#indexOld()))];
       if (next.length === 0) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'index_old'`);
-      else metaSet(this.#sql, "index_old", JSON.stringify(next));
+      else this.#setMeta("index_old", JSON.stringify(next));
     }
 
     /**
@@ -4656,7 +4811,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #indexGone(): boolean {
       if (this.#wiping) return true;
       try {
-        return metaGet(this.#sql, "do_role") === undefined;
+        return !this.#named();
       } catch {
         return true;
       }
@@ -4679,7 +4834,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Commit a fresh duty list. Only ever called inside the status flip. */
     #recordDuties(duties: readonly RunDuty[]): void {
-      metaSet(this.#sql, "duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
+      this.#setMeta("duties", JSON.stringify({ p: [...duties], a: 0 } satisfies DutyRecord));
     }
 
     /**
@@ -4690,10 +4845,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a terminal run, so nothing it owed is dropped by the upgrade.
      */
     #loadDuties(): DutyRecord {
-      const raw = metaGet(this.#sql, "duties");
+      const raw = this.#meta("duties");
       if (raw !== undefined) return JSON.parse(raw) as DutyRecord;
       const seeded: DutyRecord = { p: [...DUTIES_LEGACY], a: 0 };
-      metaSet(this.#sql, "duties", JSON.stringify(seeded));
+      this.#setMeta("duties", JSON.stringify(seeded));
       return seeded;
     }
 
@@ -4781,8 +4936,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // Persist after each duty rather than after the list, so an object
         // reset mid-drain keeps the progress it made. What is owed is whatever
         // failed so far plus whatever has not been tried yet.
-        metaSet(
-          this.#sql,
+        this.#setMeta(
           "duties",
           JSON.stringify({
             p: [...remaining, ...record.p.slice(i + 1)],
@@ -4791,7 +4945,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       if (remaining.length === 0) {
-        metaSet(this.#sql, "duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
+        this.#setMeta("duties", JSON.stringify({ p: [], a: 0 } satisfies DutyRecord));
         // Nothing is owed, so the retry armed above goes, if it is still the
         // alarm, and retention takes its place. Retention is armed whether or
         // not the retry was still there: a pass that outlasts its retry finds
@@ -4802,7 +4956,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return false;
       }
       const attempts = record.a + 1;
-      metaSet(this.#sql, "duties", JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord));
+      this.#setMeta("duties", JSON.stringify({ p: remaining, a: attempts } satisfies DutyRecord));
       await this.#armAlarmAt(Date.now() + runRetryBackoff(attempts));
       return true;
     }
@@ -4871,7 +5025,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #reDriveDuties(): Promise<void> {
       // The common case is a terminal run with nothing outstanding, which costs
       // one key read. A run that never settled costs the same.
-      const raw = metaGet(this.#sql, "duties");
+      const raw = this.#meta("duties");
       if (raw !== undefined && (JSON.parse(raw) as DutyRecord).p.length === 0) return;
       await this.#driveDuties("redrive");
     }
@@ -4881,7 +5035,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * wall time so advancing a test clock cannot delete a run mid-assertion.
      */
     async #armPruneAlarm(status?: "completed" | "failed" | "canceled"): Promise<void> {
-      let at = Number(metaGet(this.#sql, "prune_at") ?? NaN);
+      let at = Number(this.#meta("prune_at") ?? NaN);
       if (Number.isNaN(at)) {
         if (status === undefined) {
           const run = this.#loadRun();
@@ -4890,7 +5044,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // Canceled runs expire on the completed-run period.
         at = Date.now() + (status === "failed" ? retention.failedMs : retention.completedMs);
-        metaSet(this.#sql, "prune_at", String(at));
+        this.#setMeta("prune_at", String(at));
       }
       // Keeps an earlier alarm rather than only filling an empty one: a
       // terminal run with duties left arms a retry that is due long before
@@ -4913,7 +5067,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #armCancelRecordPrune(): Promise<void> {
       const at = Date.now() + cancelRecordTtlMs;
-      metaSet(this.#sql, "prune_at", String(at));
+      this.#setMeta("prune_at", String(at));
       await this.#armAlarmAt(at);
     }
 
@@ -4923,7 +5077,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * without archiving or index cleanup.
      */
     async #pruneCancelRecord(): Promise<void> {
-      const raw = metaGet(this.#sql, "prune_at");
+      const raw = this.#meta("prune_at");
       if (raw === undefined) return;
       const at = Number(raw);
       if (Date.now() < at) {
@@ -4939,7 +5093,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * uninitialized run.
      */
     async #maybePrune(): Promise<boolean> {
-      const raw = metaGet(this.#sql, "prune_at");
+      const raw = this.#meta("prune_at");
       if (raw === undefined) return false;
       const run = this.#loadRun();
       if (!run || !isTerminalStatus(run.status)) return false;
@@ -5010,7 +5164,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // Delete index rows first because `deleteAll` removes the run identity.
         // That is the current bucket and any older one not yet cleared.
-        const prev = metaGet(this.#sql, "index_at");
+        const prev = this.#meta("index_at");
         for (const at of [...(prev === undefined ? [] : [prev]), ...this.#indexOld()]) {
           try {
             await retryDOCall(() => (this.#stubFor(at) as IndexStubApi).deleteIndexRun(run.id));
@@ -5039,6 +5193,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.ctx.storage.deleteAlarm(); // deleteAll leaves alarms in place
       await this.ctx.storage.deleteAll();
       this.#ready = false;
+      this.#stored = false;
+      this.#object = undefined;
+      this.#tables = undefined;
       this.#name = undefined;
       this.#clockOffset = 0;
       this.#spilled.clear();
@@ -5055,10 +5212,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async destroy(): Promise<RunDestroyResult> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) {
+      if (!this.#named()) {
         // A run canceled before dispatch holds only a cancellation record, and
         // a name that was never used holds nothing at all.
-        const held = metaGet(this.#sql, "cancel_requested") !== undefined;
+        const held = this.#meta("cancel_requested") !== undefined;
         await this.#clearStorage();
         return { destroyed: held, tags: [], tokenIds: [] };
       }
@@ -5090,7 +5247,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async destroySelf(): Promise<{ destroyed: boolean }> {
       this.#ensure();
       // A name that was never used has no identity and nothing to report.
-      const destroyed = metaGet(this.#sql, "do_role") !== undefined;
+      const destroyed = this.#named();
       await this.#clearStorage();
       return { destroyed };
     }
@@ -5284,16 +5441,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       run: RunRow,
       lease: number | undefined
     ): { pass: number; attempt: number; initialMetadata: Record<string, string> } {
-      const pass = Number(metaGet(this.#sql, "pass_count") ?? 0) + 1;
-      metaSet(this.#sql, "pass_count", String(pass));
-      metaSet(this.#sql, "pass_lease", `${pass}:${lease ?? ""}`);
+      const pass = Number(this.#meta("pass_count") ?? 0) + 1;
+      this.#setMeta("pass_count", String(pass));
+      this.#setMeta("pass_lease", `${pass}:${lease ?? ""}`);
       this.#sql.exec(`UPDATE run SET started_at = ? WHERE started_at IS NULL`, this.#now());
       // The attempt spans every pass it takes, so a run that parks and wakes
       // stays inside the record opened here until the body settles or retries.
       const attempt = run.runAttempts + 1;
       this.#openAttempt(attempt);
       const initialMetadata: Record<string, string> = {};
-      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
         const r = raw as Record<string, unknown>;
         initialMetadata[String(r.key)] = String(r.value);
       }
@@ -5434,10 +5591,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #recordDrift(run: RunRow, pass: number, drift: ReplayDrift[]): void {
       const fresh: Array<{ finding: ReplayDrift; version?: CodeVersion; previous?: CodeVersion }> = [];
       for (const finding of drift) {
-        const held = this.#sql
-          .exec(`SELECT seq, step_ids FROM run_drift WHERE kind = ?`, finding.kind)
-          .toArray()
-          .map((raw) => {
+        const held = this.#read("run_drift", `SELECT seq, step_ids FROM run_drift WHERE kind = ?`, finding.kind).map((raw) => {
             const r = raw as { seq: number; step_ids: string };
             return { seq: Number(r.seq), stepIds: new Set(parseStepIds(r.step_ids)) };
           });
@@ -5459,8 +5613,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }
           continue;
         }
-        const total = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM run_drift`).toArray()[0]?.n ?? 0);
+        const total = Number(this.#read("run_drift", `SELECT COUNT(*) AS n FROM run_drift`)[0]?.n ?? 0);
         if (total >= MAX_DRIFT_RECORDS) continue;
+        this.#need("run_drift");
         const { version, previous } = this.#driftVersions(pass);
         this.#sql.exec(
           `INSERT INTO run_drift (kind, step_ids, count, pass, last_pass, version, previous_version, at)
@@ -5482,10 +5637,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #driftRecords(): RunDriftRecord[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_drift ORDER BY seq ASC`)
-        .toArray()
-        .map((raw) => {
+      return this.#read("run_drift", `SELECT * FROM run_drift ORDER BY seq ASC`).map((raw) => {
           const r = raw as Record<string, unknown>;
           const stepIds = parseStepIds(r.step_ids);
           const record: RunDriftRecord = {
@@ -5505,7 +5657,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #hasDrift(): boolean {
-      return this.#sql.exec(`SELECT 1 FROM run_drift LIMIT 1`).toArray().length > 0;
+      return this.#read("run_drift", `SELECT 1 FROM run_drift LIMIT 1`).length > 0;
     }
 
     /**
@@ -5550,8 +5702,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         queue: this.#baseQueue() ?? run.taskId,
         createdAt: run.createdAt,
         tags: run.tags,
-        idempotencyKey: metaGet(this.#sql, "idem_key"),
-        concurrencyKey: metaGet(this.#sql, "concurrency_key"),
+        idempotencyKey: this.#meta("idem_key"),
+        concurrencyKey: this.#meta("concurrency_key"),
         rootId: this.#rootRunId(run.id),
         env: testEnvName(who.env) ?? who.env,
         schedule: this.#runScheduleTick(),
@@ -5564,9 +5716,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * which dispatch stamped from the tick's deduplication key.
      */
     #runScheduleTick(): ScheduleTick | undefined {
-      const tick = parseScheduleTick(metaGet(this.#sql, "schedule_tick"));
+      const tick = parseScheduleTick(this.#meta("schedule_tick"));
       if (tick === undefined || tick.key !== undefined) return tick;
-      const key = metaGet(this.#sql, "schedule_key");
+      const key = this.#meta("schedule_key");
       return key === undefined ? tick : { ...tick, key };
     }
 
@@ -5797,10 +5949,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // start over the moment a pass gets somewhere.
           if (outcome.reason === "detach") {
             const memoCount = Number(this.#sql.exec(`SELECT COUNT(*) AS n FROM memo`).toArray()[0]?.n ?? 0);
-            const last = metaGet(this.#sql, "detach_memo");
-            const streak = last === String(memoCount) ? Number(metaGet(this.#sql, "detach_streak") ?? 0) + 1 : 0;
-            metaSet(this.#sql, "detach_memo", String(memoCount));
-            metaSet(this.#sql, "detach_streak", String(streak));
+            const last = this.#meta("detach_memo");
+            const streak = last === String(memoCount) ? Number(this.#meta("detach_streak") ?? 0) + 1 : 0;
+            this.#setMeta("detach_memo", String(memoCount));
+            this.#setMeta("detach_streak", String(streak));
             if (streak > 0) {
               resumeAt = this.#now() + runRetryBackoff(streak);
               if (streak === 3) {
@@ -5836,8 +5988,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               // not hammered. The pass that comes back finds the wait still
               // pending and its timeout not yet due, and parks again.
               if (registered.unreachable) {
-                const streak = Number(metaGet(this.#sql, "token_reg_streak") ?? 0) + 1;
-                metaSet(this.#sql, "token_reg_streak", String(streak));
+                const streak = Number(this.#meta("token_reg_streak") ?? 0) + 1;
+                this.#setMeta("token_reg_streak", String(streak));
                 const retryAt = this.#now() + runRetryBackoff(streak);
                 if (resumeAt === undefined || retryAt < resumeAt) resumeAt = retryAt;
               }
@@ -5968,9 +6120,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           } else {
             // The token object now holds a row for this wait. Should the wait
             // end without the token, the row is undone (`#releaseEndedTokenWaits`).
-            metaSet(this.#sql, `${TOKEN_REG_PREFIX}${entry.key}`, tokenId);
+            this.#setMeta(`${TOKEN_REG_PREFIX}${entry.key}`, tokenId);
           }
-          if (metaGet(this.#sql, "token_reg_streak") !== undefined) {
+          if (this.#meta("token_reg_streak") !== undefined) {
             this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_reg_streak'`);
           }
         } catch (err) {
@@ -5999,7 +6151,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const kept = this.#keptCompletion(tokenId);
         if (kept !== undefined) return { early: kept };
       }
-      if (tokenId.startsWith("$child:") && metaGet(this.#sql, "kept_evicted") !== undefined) {
+      if (tokenId.startsWith("$child:") && this.#meta("kept_evicted") !== undefined) {
         return { early: await this.#pullChildCompletion(tokenId) };
       }
       if (tokenId.startsWith("$batch:")) return { early: await this.#pullBatchCompletion(tokenId) };
@@ -6120,17 +6272,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #sessionRow(pass?: number): SessionRow | undefined {
       const rows =
         pass === undefined
-          ? this.#sql.exec(`SELECT * FROM run_session ORDER BY pass DESC LIMIT 1`).toArray()
-          : this.#sql.exec(`SELECT * FROM run_session WHERE pass = ?`, pass).toArray();
+          ? this.#read("run_session", `SELECT * FROM run_session ORDER BY pass DESC LIMIT 1`)
+          : this.#read("run_session", `SELECT * FROM run_session WHERE pass = ?`, pass);
       const r = rows[0] as Record<string, unknown> | undefined;
       return r === undefined ? undefined : sessionFromRow(r);
     }
 
     #sessionRows(): SessionRow[] {
-      return this.#sql
-        .exec(`SELECT * FROM run_session ORDER BY pass`)
-        .toArray()
-        .map((r) => sessionFromRow(r as Record<string, unknown>));
+      return this.#read("run_session", `SELECT * FROM run_session ORDER BY pass`).map((r) => sessionFromRow(r as Record<string, unknown>));
     }
 
     /** The public view of the latest session, for snapshots. */
@@ -6150,7 +6299,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const before = this.#sessionRow(pass);
       // Only a live session moves to a terminal state, so a late abort cannot
       // overwrite the loss the watchdog already recorded.
-      this.#sql.exec(
+      if (before) this.#sql.exec(
         `UPDATE run_session SET state = ?, ended_at = COALESCE(?, ended_at), error = COALESCE(?, error)
            WHERE pass = ? AND state IN ('dispatching', 'queued', 'attached')`,
         patch.state,
@@ -6228,6 +6377,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { pass, attempt } = this.#openPass(run, lease);
       const ticket = newTicket();
       const now = this.#now();
+      this.#need("run_session");
       this.#sql.exec(
         `INSERT INTO run_session (pass, attempt, ticket, app, app_url, state, dispatched_at, last_seen_at)
            VALUES (?, ?, ?, ?, ?, 'dispatching', ?, ?)`,
@@ -6264,7 +6414,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #buildBegin(run: RunRow, session: SessionRow): Promise<PassBegin> {
       const who = this.#who();
       const initialMetadata: Record<string, string> = {};
-      for (const raw of this.#sql.exec(`SELECT key, value FROM run_metadata`).toArray()) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
         const r = raw as Record<string, unknown>;
         initialMetadata[String(r.key)] = String(r.value);
       }
@@ -6396,8 +6546,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       console.warn(`[runmill] run ${this.#who().key}: app pass ${pass} ${state}: ${error}`);
       const run = this.#loadRun();
       if (!run || isTerminalStatus(run.status)) return;
-      const failures = Number(metaGet(this.#sql, "session_failures") ?? 0) + 1;
-      metaSet(this.#sql, "session_failures", String(failures));
+      const failures = Number(this.#meta("session_failures") ?? 0) + 1;
+      this.#setMeta("session_failures", String(failures));
       await this.#armAlarmAt(Date.now() + runRetryBackoff(failures));
     }
 
@@ -6952,8 +7102,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // confirms it with `settleApp`, and every registration until then is
       // handed it again.
       const owedKey = `app_owed:${manifest.app}`;
-      if (changed) metaSet(this.#sql, owedKey, crypto.randomUUID());
-      const owed = metaGet(this.#sql, owedKey);
+      if (changed) this.#setMeta(owedKey, crypto.randomUUID());
+      const owed = this.#meta(owedKey);
       return owed === undefined ? { changed } : { changed, owed };
     }
 
@@ -6966,7 +7116,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "settleApp");
       const key = `app_owed:${args.app}`;
-      if (metaGet(this.#sql, key) === args.owed) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, key);
+      if (this.#meta(key) === args.owed) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, key);
     }
 
     async listApps(args: { env: string }): Promise<AppRecord[]> {
@@ -7042,7 +7192,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             registeredAt: Number(r.registered_at),
             updatedAt: Number(r.updated_at),
             hasBypass: r.bypass !== null && r.bypass !== undefined,
-            ...(metaGet(this.#sql, `app_owed:${manifest.app}`) !== undefined ? { settling: true } : {}),
+            ...(this.#meta(`app_owed:${manifest.app}`) !== undefined ? { settling: true } : {}),
           };
         });
     }
@@ -7058,7 +7208,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (configured) return configured;
       // A queue an app declared has its limits pushed here at registration,
       // because this Worker's config never saw them.
-      const stored = metaGet(this.#sql, "queue_config");
+      const stored = this.#meta("queue_config");
       return stored === undefined ? undefined : (JSON.parse(stored) as QueueConfig);
     }
 
@@ -7071,7 +7221,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
       this.#assertRole("queue", "configureQueue");
-      metaSet(this.#sql, "queue_config", JSON.stringify(args.config));
+      this.#setMeta("queue_config", JSON.stringify(args.config));
     }
 
     /** Refresh an executing item's lease while an app pass is still reporting. */
@@ -7115,7 +7265,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #paused(): boolean {
-      return metaGet(this.#sql, "paused") !== undefined;
+      return this.#meta("paused") !== undefined;
     }
 
     /**
@@ -7123,7 +7273,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * left the window no longer hold a token.
      */
     #rateWindow(now: number, per: number): number[] {
-      const raw = metaGet(this.#sql, "rate_admits");
+      const raw = this.#meta("rate_admits");
       if (raw === undefined) return [];
       return (JSON.parse(raw) as number[]).filter((at) => at > now - per);
     }
@@ -7135,7 +7285,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #rateSpend(now: number, count: number, rate: { max: number; per: number }): void {
       const window = this.#rateWindow(now, rate.per);
       for (let i = 0; i < count; i++) window.push(now);
-      metaSet(this.#sql, "rate_admits", JSON.stringify(window.slice(-rate.max)));
+      this.#setMeta("rate_admits", JSON.stringify(window.slice(-rate.max)));
     }
 
     /**
@@ -7144,13 +7294,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * too old to restrict anything, is simply not there to take out.
      */
     #rateRefund(at: number): void {
-      const raw = metaGet(this.#sql, "rate_admits");
+      const raw = this.#meta("rate_admits");
       if (raw === undefined) return;
       const window = JSON.parse(raw) as number[];
       const i = window.lastIndexOf(at);
       if (i === -1) return;
       window.splice(i, 1);
-      metaSet(this.#sql, "rate_admits", JSON.stringify(window));
+      this.#setMeta("rate_admits", JSON.stringify(window));
     }
 
     async enqueue(item: {
@@ -7449,7 +7599,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // failed enqueue retryable; reordering the two statements would not,
       // because then a throw between them would create a run that the key was
       // supposed to deduplicate.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         const keys = [item.idempotencyKey, derivedKey]
           .filter((key): key is string => key !== undefined)
           .map((key) => storedIdemKey(item.taskId, key))
@@ -7693,7 +7843,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!this.#hasStorage()) return 0;
       this.#ensure();
       // A queue that never received work holds nothing to wake.
-      if (metaGet(this.#sql, "do_role") === undefined) return 0;
+      if (!this.#named()) return 0;
       this.#assertRole("queue", "wakePendingVersion");
       const woken = this.#requeuePendingVersion(args.taskIds);
       if (woken > 0) await this.#dispatch();
@@ -7734,11 +7884,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * queue shard into existence.
      */
     #hasStorage(): boolean {
-      return (
-        this.#sql
-          .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`)
-          .toArray().length > 0
-      );
+      this.#ensure();
+      return this.#stored;
     }
 
     /**
@@ -7783,10 +7930,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #noteRequeued(taskIds: string[], now: number): void {
       if (taskIds.length === 0) return;
-      const rung = Number(metaGet(this.#sql, "pv_check_rung") ?? 0);
+      const rung = Number(this.#meta("pv_check_rung") ?? 0);
       const held = this.#requeuedTasks(now);
       for (const taskId of taskIds) held[taskId] = [now, rung];
-      metaSet(this.#sql, "pv_requeued", JSON.stringify(held));
+      this.#setMeta("pv_requeued", JSON.stringify(held));
     }
 
     /**
@@ -7798,7 +7945,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * recognized as one this shard sent back, not as a task newly missing.
      */
     #requeuedTasks(now: number): Record<string, [number, number]> {
-      const raw = metaGet(this.#sql, "pv_requeued");
+      const raw = this.#meta("pv_requeued");
       if (raw === undefined) return {};
       const out: Record<string, [number, number]> = {};
       for (const [taskId, [at, rung]] of Object.entries(JSON.parse(raw) as Record<string, [number, number]>)) {
@@ -7825,7 +7972,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the only one.
      */
     #settlePendingVersionLadder(): void {
-      if (metaGet(this.#sql, "pv_check_at") === undefined) return;
+      if (this.#meta("pv_check_at") === undefined) return;
       const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
       if (any.length > 0) return;
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
@@ -7856,16 +8003,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #markPendingVersion(taskId: string, runId: RunId, now: number): void {
       const recent = this.#requeuedTasks(now)[taskId];
       if (recent !== undefined) {
-        if (metaGet(this.#sql, "pv_check_at") === undefined) {
-          metaSet(this.#sql, "pv_check_rung", String(recent[1]));
-          metaSet(this.#sql, "pv_check_at", String(now + pvCheckDelay(recent[1])));
+        if (this.#meta("pv_check_at") === undefined) {
+          this.#setMeta("pv_check_rung", String(recent[1]));
+          this.#setMeta("pv_check_at", String(now + pvCheckDelay(recent[1])));
         }
         return;
       }
       const at = now + pvCheckDelay(0);
-      const armed = metaGet(this.#sql, "pv_check_at");
-      metaSet(this.#sql, "pv_check_rung", "0");
-      if (armed === undefined || Number(armed) > at) metaSet(this.#sql, "pv_check_at", String(at));
+      const armed = this.#meta("pv_check_at");
+      this.#setMeta("pv_check_rung", "0");
+      if (armed === undefined || Number(armed) > at) this.#setMeta("pv_check_at", String(at));
       const queue = baseQueueName(this.#who().key);
       console.warn(
         `[runmill] queue ${this.#who().key}: runs of task "${taskId}" are parked as pending-version ` +
@@ -7910,18 +8057,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (!this.#pendingVersionStartChecked) {
         this.#pendingVersionStartChecked = true;
         const any = this.#sql.exec(`SELECT 1 FROM queue_item WHERE pending_version = 1 LIMIT 1`).toArray();
-        if (any.length > 0) metaSet(this.#sql, "pv_check_at", String(now));
+        if (any.length > 0) this.#setMeta("pv_check_at", String(now));
       }
-      const due = metaGet(this.#sql, "pv_check_at");
+      const due = this.#meta("pv_check_at");
       if (due === undefined || Number(due) > now) return;
       const waiting = this.#pendingVersionTasks();
       if (waiting.length === 0) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('pv_check_at', 'pv_check_rung')`);
         return;
       }
-      const rung = Number(metaGet(this.#sql, "pv_check_rung") ?? 0) + 1;
-      metaSet(this.#sql, "pv_check_rung", String(rung));
-      metaSet(this.#sql, "pv_check_at", String(now + pvCheckDelay(rung)));
+      const rung = Number(this.#meta("pv_check_rung") ?? 0) + 1;
+      this.#setMeta("pv_check_rung", String(rung));
+      this.#setMeta("pv_check_at", String(now + pvCheckDelay(rung)));
       const back = waiting.filter((taskId) => registry[taskId] !== undefined);
       const rest = waiting.filter((taskId) => registry[taskId] === undefined);
       if (rest.length > 0) {
@@ -8011,7 +8158,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async cancelPending(runId: RunId): Promise<boolean> {
       this.#ensure();
       // A queue that never received work holds nothing to cancel.
-      if (metaGet(this.#sql, "do_role") === undefined) return false;
+      if (!this.#named()) return false;
       this.#assertRole("queue", "cancelPending");
       const row = this.#loadItem(runId);
       if (!row || row.state === "executing") return false;
@@ -8033,17 +8180,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async pauseQueue(): Promise<QueueStats> {
       this.#ensure();
       // A queue that never received work can still be paused ahead of time.
-      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("queue", "pauseQueue");
-      metaSet(this.#sql, "paused", "1");
+      if (this.#named()) this.#assertRole("queue", "pauseQueue");
+      // A queue can be paused before anything was enqueued on it; the pause
+      // is kept in a queue's storage, which the first enqueue then names.
+      if (!this.#hasStorage()) this.#create("queue");
+      this.#setMeta("paused", "1");
       return this.stats();
     }
 
     /** Admit work again, starting with everything already due. */
     async resumeQueue(): Promise<QueueStats> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") !== undefined) this.#assertRole("queue", "resumeQueue");
-      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'paused'`);
-      if (metaGet(this.#sql, "do_role") !== undefined) await this.#dispatch();
+      if (this.#named()) this.#assertRole("queue", "resumeQueue");
+      if (this.#hasStorage()) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'paused'`);
+      if (this.#named()) await this.#dispatch();
       return this.stats();
     }
 
@@ -8060,7 +8210,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async queueAdmitted(args: { env: string; queue: string; runIds: RunId[] }): Promise<RunId[]> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#assertRole("queue", "queueAdmitted");
       const found: RunId[] = [];
       for (const runId of args.runIds) {
@@ -8082,7 +8232,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async stats(): Promise<QueueStats> {
       this.#ensure();
       // The test harness may inspect queue names that were never contacted.
-      if (metaGet(this.#sql, "do_role") === undefined) {
+      if (!this.#named()) {
         return {
           pending: 0,
           executing: 0,
@@ -8137,7 +8287,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * first dispatch after the upgrade.
      */
     async #joinQueueDir(): Promise<void> {
-      if (metaGet(this.#sql, "queue_dir") !== undefined) return;
+      if (this.#meta("queue_dir") !== undefined) return;
       if (this.#queueDirRetryAt !== undefined && this.#queueDirRetryAt > this.#now()) return;
       const { env, key } = this.#who();
       try {
@@ -8150,7 +8300,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return;
       }
       this.#queueDirRetryAt = undefined;
-      metaSet(this.#sql, "queue_dir", "1");
+      this.#setMeta("queue_dir", "1");
     }
 
     /**
@@ -8176,14 +8326,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async queuePreflight(args: { env: string; queue: string; taskIds?: string[] }): Promise<PreflightGroup[]> {
       if (!this.#hasStorage()) return [];
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#assertRole("queue", "queuePreflight");
       // A shard that held only untimed waits when the engine was upgraded
       // gets no dispatch, so it never joined the directory, and once its
       // queue leaves the configuration nothing else would reach it. Joining
       // here enrols it on the first check after the upgrade, while its queue
       // is still configured and therefore still read.
-      if (metaGet(this.#sql, "queue_dir") === undefined) {
+      if (this.#meta("queue_dir") === undefined) {
         const holds = this.#sql.exec(`SELECT 1 FROM queue_item LIMIT 1`).toArray().length > 0;
         if (holds) await this.#joinQueueDir();
       }
@@ -8257,7 +8407,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async queueDirList(args: { env: string }): Promise<string[]> {
       if (!this.#hasStorage()) return [];
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#adopt({ env: args.env, role: "queuedir", key: "hub" });
       this.#assertRole("queuedir", "queueDirList");
       return this.#sql
@@ -8854,7 +9004,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A shard holding `pending-version` items checks for their tasks on its
       // own ladder, and a shard the queue directory has not listed yet tries
       // to join again. Both are on this queue's clock.
-      const pvCheck = metaGet(this.#sql, "pv_check_at");
+      const pvCheck = this.#meta("pv_check_at");
       // Something is due and nothing went: a full lane, a spent rate budget,
       // or a lane record that is wrong. Only the lane check can tell the last
       // from the others, and on a shard with nothing else going on it would
@@ -8932,12 +9082,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #checkLanes(): Promise<void> {
       const real = Date.now();
-      this.#laneCheckAt ??= Number(metaGet(this.#sql, "lane_check_at") ?? 0);
+      this.#laneCheckAt ??= Number(this.#meta("lane_check_at") ?? 0);
       if (real < this.#laneCheckAt) return;
       this.#laneCheckAt = real + LANE_CHECK_MS;
-      metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
+      this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       await this.ctx.storage.sync();
-      const after = metaGet(this.#sql, "lane_check_cursor");
+      const after = this.#meta("lane_check_cursor");
       let result: ReturnType<typeof checkLaneRange>;
       try {
         result = checkLaneRange(this.#sql, after, LANE_CHECK_ROWS);
@@ -8947,12 +9097,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const { next, rowsRead, fixed } = result;
       if (next === undefined) this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'lane_check_cursor'`);
-      else metaSet(this.#sql, "lane_check_cursor", next);
+      else this.#setMeta("lane_check_cursor", next);
       this.#laneCheckAt =
         next === undefined
           ? Date.now() + LANE_CHECK_MS
           : Date.now() + Math.max(LANE_CHECK_STEP_MS, rowsRead * LANE_CHECK_MS_PER_ROW);
-      metaSet(this.#sql, "lane_check_at", String(this.#laneCheckAt));
+      this.#setMeta("lane_check_at", String(this.#laneCheckAt));
       if (fixed.length === 0) return;
       const detail =
         `${fixed.length} lane record(s) disagreed with the queue and were corrected: ` +
@@ -9156,7 +9306,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async depthSeries(args: { since?: number; limit?: number } = {}): Promise<QueueDepthSample[]> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#assertRole("queue", "depthSeries");
       const limit = Math.min(args.limit ?? QUEUE_DEPTH_SAMPLES, QUEUE_DEPTH_SAMPLES);
       const rows = this.#sql
@@ -9207,7 +9357,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const base = baseQueueName(this.#who().key);
       const rules = this.#depthRules(base);
       if (rules.length === 0) return;
-      const raw = metaGet(this.#sql, "depth_alerted");
+      const raw = this.#meta("depth_alerted");
       const latched = new Set<number>(raw === undefined ? [] : (JSON.parse(raw) as number[]));
       const crossed: number[] = [];
       let changed = false;
@@ -9221,7 +9371,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           changed = true;
         }
       }
-      if (changed) metaSet(this.#sql, "depth_alerted", JSON.stringify([...latched]));
+      if (changed) this.#setMeta("depth_alerted", JSON.stringify([...latched]));
       if (crossed.length === 0) return;
       const env = this.#who().env;
       for (const threshold of crossed) {
@@ -9368,7 +9518,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async deleteIndexRun(runId: RunId): Promise<void> {
-      this.#ensure();
+      // A shard that never stored a row has none to delete, and stays empty.
+      if (!this.#hasStorage()) return;
       this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
     }
 
@@ -9482,7 +9633,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // created. A listing reads every bucket its window touches, and the
       // schema of each empty one would otherwise be written and stored for
       // good: a fresh object is about 180 rows and 400 KB.
-      if (!this.#ready && !this.#hasStorage()) return [];
+      if (!this.#hasStorage()) return [];
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexQuery");
@@ -9577,7 +9728,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }): Promise<IndexRow[]> {
       // A resolve walks buckets that may hold nothing at all, and one that
       // was never written is not created by being asked (see `indexQuery`).
-      if (!this.#ready && !this.#hasStorage()) return [];
+      if (!this.#hasStorage()) return [];
       this.#ensure();
       this.#adopt({ env: args.env, role: "index", key: args.key });
       this.#assertRole("index", "indexScan");
@@ -9625,7 +9776,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       bucketMs: number;
     }): Promise<IndexMetricsSlice> {
       // A bucket never written is not created by being asked (see `indexQuery`).
-      if (!this.#ready && !this.#hasStorage()) {
+      if (!this.#hasStorage()) {
         return { buckets: [], tasks: [], samples: [], capped: false };
       }
       this.#ensure();
@@ -9763,7 +9914,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }): Promise<ScheduleState> {
       if (this.#neverStored()) return { active: false };
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      if (!this.#named()) return { active: false };
       this.#assertRole("schedule", "updateSchedule");
       const { changes } = args;
       const payloadJson =
@@ -9868,7 +10019,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // Worked out before anything is stored, so a cron with no future run is
       // refused rather than saved.
-      const heldRaw = keepsTick && prev.active ? metaGet(this.#sql, "next_tick") : undefined;
+      const heldRaw = keepsTick && prev.active ? this.#meta("next_tick") : undefined;
       const next = !spec.active
         ? undefined
         : heldRaw !== undefined
@@ -9880,8 +10031,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             spec.version = this.#nextScheduleVersion(now);
             this.#oweDirectoryState(spec, prev);
           }
-          metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
-          if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+          this.#setMeta("schedule_spec", JSON.stringify(spec));
+          if (next !== undefined) this.#setMeta("next_tick", String(next));
           else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
           this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_clear_at'`);
           // A tick that was failing is one this change replaced, unless it kept it.
@@ -10015,7 +10166,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async setScheduleActive(args: { active: boolean }): Promise<ScheduleState> {
       if (this.#neverStored()) return { active: false };
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      if (!this.#named()) return { active: false };
       this.#assertRole("schedule", "setScheduleActive");
       this.#adoptLegacyDynamic();
       const prev = this.#loadScheduleSpec();
@@ -10030,7 +10181,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // state still owes is settled here: the alarm, the hub's lease and the
         // directories. A reset after that change committed and before it
         // finished leaves them owed, and the caller's retry lands here.
-        const nextRaw = metaGet(this.#sql, "next_tick");
+        const nextRaw = this.#meta("next_tick");
         await this.#settleSchedule(
           !prev.active
             ? "drop"
@@ -10051,8 +10202,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.#commitSchedule(() => {
         spec.version = this.#nextScheduleVersion(now);
         this.#oweDirectoryState(spec, prev);
-        metaSet(this.#sql, "schedule_spec", JSON.stringify(spec));
-        if (next !== undefined) metaSet(this.#sql, "next_tick", String(next));
+        this.#setMeta("schedule_spec", JSON.stringify(spec));
+        if (next !== undefined) this.#setMeta("next_tick", String(next));
         else this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'next_tick'`);
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_tick_fail'`);
         return next === undefined ? "drop" : { taskId: spec.taskId, next, force: true };
@@ -10065,7 +10216,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // and reading it must not store any.
       if (this.#neverStored()) return { active: false };
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      if (!this.#named()) return { active: false };
       this.#assertRole("schedule", "scheduleState");
       // A read is a wake too. A schedule stored before the directories existed
       // writes down what it owes them here and leaves the sending to its alarm,
@@ -10078,8 +10229,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const spec = this.#loadScheduleSpec();
       const pending = Object.keys(this.#loadDirOwed()?.ops ?? {}).some((target) => !target.startsWith("spill:"));
       if (!spec) return pending ? { active: false, directoryPending: true } : { active: false };
-      const nextRaw = metaGet(this.#sql, "next_tick");
-      const lastRaw = metaGet(this.#sql, "last_tick");
+      const nextRaw = this.#meta("next_tick");
+      const lastRaw = this.#meta("last_tick");
       return {
         active: spec.active,
         taskId: spec.taskId,
@@ -10126,7 +10277,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // What is left is the version a later create must stay above, for as
           // long as a directory may hold this removal's tombstone. After that
           // any version will do, and the object clears its storage.
-          metaSet(this.#sql, "sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
+          this.#setMeta("sched_clear_at", String(Math.max(now, version) + SCHEDULE_DIR_GONE_MS));
           return "drop";
         },
       );
@@ -10142,7 +10293,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async forgetSchedule(): Promise<{ owners: string[] }> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { owners: [] };
+      if (!this.#named()) return { owners: [] };
       this.#assertRole("schedule", "forgetSchedule");
       const spec = this.#loadScheduleSpec();
       const owners = new Set<string>();
@@ -10187,7 +10338,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       // The watchdog may hold a registry row for a schedule this deployment no
       // longer configures. Report it as inactive instead of throwing.
-      if (metaGet(this.#sql, "do_role") === undefined) return { active: false };
+      if (!this.#named()) return { active: false };
       this.#assertRole("schedule", "kickSchedule");
       const fromHub = args.fromHub === true;
       const { late, error } = await this.#scheduleWake({ viaHub: fromHub });
@@ -10205,7 +10356,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return state;
       }
       const leaseUntil = this.#leaseUntil(state.nextTick);
-      metaSet(this.#sql, "hub_lease", String(leaseUntil));
+      this.#setMeta("hub_lease", String(leaseUntil));
       return { ...state, leaseUntil, ...(late !== undefined ? { late } : {}) };
     }
 
@@ -10260,12 +10411,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         err
       );
       const spec = this.#loadScheduleSpec();
-      const nextRaw = metaGet(this.#sql, "next_tick");
+      const nextRaw = this.#meta("next_tick");
       const alert =
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
       if (alert) fail.alerted = true;
-      metaSet(this.#sql, "sched_tick_fail", JSON.stringify(fail));
+      this.#setMeta("sched_tick_fail", JSON.stringify(fail));
       if (!alert) return;
       const first = Number(nextRaw);
       let due: DueTicks | undefined;
@@ -10290,7 +10441,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #loadTickFail(): ScheduleTickFail | undefined {
-      const raw = metaGet(this.#sql, "sched_tick_fail");
+      const raw = this.#meta("sched_tick_fail");
       return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleTickFail);
     }
 
@@ -10302,7 +10453,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #clearIfLongGone(): Promise<boolean> {
       if (this.#loadScheduleSpec() !== undefined || this.#loadDirOwed() !== undefined) return false;
-      const clearRaw = metaGet(this.#sql, "sched_clear_at");
+      const clearRaw = this.#meta("sched_clear_at");
       if (clearRaw === undefined || Number(clearRaw) > this.#now()) return false;
       await this.#clearStorage();
       return true;
@@ -10314,13 +10465,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * leaves no storage behind.
      */
     #neverStored(): boolean {
-      if (this.#ready) return false;
-      try {
-        metaGet(this.#sql, "do_role");
-        return false;
-      } catch {
-        return true;
-      }
+      return !this.#hasStorage();
     }
 
     /**
@@ -10331,7 +10476,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #armScheduleAlarm(): Promise<void> {
       let at: number | undefined;
       const spec = this.#loadScheduleSpec();
-      const nextRaw = metaGet(this.#sql, "next_tick");
+      const nextRaw = this.#meta("next_tick");
       if (spec?.active && nextRaw !== undefined) {
         // A tick that failed is due already; its retry is what comes next.
         at = this.#loadTickFail()?.at ?? Number(nextRaw) - this.#clockOffset;
@@ -10341,7 +10486,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const retry = owed.at ?? Date.now();
         at = at === undefined ? retry : Math.min(at, retry);
       }
-      const clearRaw = spec === undefined ? metaGet(this.#sql, "sched_clear_at") : undefined;
+      const clearRaw = spec === undefined ? this.#meta("sched_clear_at") : undefined;
       if (at === undefined && clearRaw !== undefined) at = Number(clearRaw) - this.#clockOffset;
       if (at === undefined) {
         await this.ctx.storage.deleteAlarm();
@@ -10363,7 +10508,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       opts: { committed?: () => void; tick?: boolean } = {}
     ): Promise<void> {
       let plan: ScheduleHubPlan = undefined;
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         plan = write();
       });
       opts.committed?.();
@@ -10389,9 +10534,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** The next version of this schedule's directory rows. Never goes back. */
     #nextScheduleVersion(now: number): number {
-      const prev = Number(metaGet(this.#sql, "sched_version") ?? "0");
+      const prev = Number(this.#meta("sched_version") ?? "0");
       const version = Math.max(now, prev + 1);
-      metaSet(this.#sql, "sched_version", String(version));
+      this.#setMeta("sched_version", String(version));
       return version;
     }
 
@@ -10422,7 +10567,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #loadDirOwed(): ScheduleDirOwed | undefined {
-      const raw = metaGet(this.#sql, "sched_dir_owed");
+      const raw = this.#meta("sched_dir_owed");
       return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleDirOwed);
     }
 
@@ -10430,7 +10575,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (Object.keys(owed.ops).length === 0) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'sched_dir_owed'`);
       } else {
-        metaSet(this.#sql, "sched_dir_owed", JSON.stringify(owed));
+        this.#setMeta("sched_dir_owed", JSON.stringify(owed));
       }
     }
 
@@ -10550,10 +10695,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         createdAt: spec.anchor,
         updatedAt: spec.anchor,
       };
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         adopted.version = this.#nextScheduleVersion(now);
         this.#oweDirectoryState(adopted, undefined);
-        metaSet(this.#sql, "schedule_spec", JSON.stringify(adopted));
+        this.#setMeta("schedule_spec", JSON.stringify(adopted));
       });
       return true;
     }
@@ -10592,7 +10737,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * never blocks the schedule, and it is tried again on the next tick.
      */
     async #keepHubLease(taskId: string, next: number, opts: { force?: boolean } = {}): Promise<void> {
-      const held = metaGet(this.#sql, "hub_lease");
+      const held = this.#meta("hub_lease");
       if (!opts.force && held !== undefined && next <= Number(held)) return;
       const who = this.#who();
       const until = this.#leaseUntil(next);
@@ -10610,7 +10755,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       // A pause or delete that landed while the call was out dropped the
       // lease; it must not come back.
-      if (this.#loadScheduleSpec()?.active) metaSet(this.#sql, "hub_lease", String(until));
+      if (this.#loadScheduleSpec()?.active) this.#setMeta("hub_lease", String(until));
     }
 
     /** Stop the hub watching this schedule, which is paused or gone. */
@@ -10629,7 +10774,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #loadScheduleSpec(): ScheduleSpec | undefined {
-      const raw = metaGet(this.#sql, "schedule_spec");
+      const raw = this.#meta("schedule_spec");
       return raw === undefined ? undefined : (JSON.parse(raw) as ScheduleSpec);
     }
 
@@ -10661,12 +10806,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * them.
      */
     async #scheduleTick(tickOpts: { viaHub?: boolean } = {}): Promise<ScheduleKick["late"]> {
-      const specRaw = metaGet(this.#sql, "schedule_spec");
+      const specRaw = this.#meta("schedule_spec");
       const spec = this.#loadScheduleSpec();
       if (!spec?.active) return undefined;
       const now = this.#now();
       const nextOf = (from: number) => this.#nextTickOrEnd(spec, from);
-      const storedRaw = metaGet(this.#sql, "next_tick");
+      const storedRaw = this.#meta("next_tick");
       const stored = storedRaw !== undefined ? Number(storedRaw) : nextOf(now);
       // However far behind, one run fires, for the latest due tick, and the
       // rest expire: a schedule woken days late does not fire once per
@@ -10689,7 +10834,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           spec.queue,
           shardIndexFor(spec.concurrencyKey ?? idempotencyKey, shardsOf(spec.queue))
         );
-        const lastRaw = metaGet(this.#sql, "last_tick");
+        const lastRaw = this.#meta("last_tick");
         const scheduleTick: ScheduleTick = {
           id: spec.id ?? who.key,
           key: who.key,
@@ -10722,11 +10867,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               ? superjson.stringify({ scheduledAt: new Date(tick) })
               : await this.#schedulePayload(spec.payloadJson);
         } catch (err) {
-          if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
+          if (this.#meta("schedule_spec") !== specRaw) return undefined;
           throw err;
         }
         if (payload === undefined) {
-          if (metaGet(this.#sql, "schedule_spec") !== specRaw) return undefined;
+          if (this.#meta("schedule_spec") !== specRaw) return undefined;
           fired = undefined;
           await this.#payloadGone(spec, due, tickOpts);
         } else {
@@ -10760,10 +10905,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // the last one of the schedule it fired for, unless that schedule was
       // deleted, so a schedule created again under the same id starts with
       // no last tick.
-      if (metaGet(this.#sql, "schedule_spec") !== specRaw) {
+      if (this.#meta("schedule_spec") !== specRaw) {
         const current = this.#loadScheduleSpec();
         if (fired !== undefined && current !== undefined && current.createdAt === spec.createdAt) {
-          metaSet(this.#sql, "last_tick", String(fired.last));
+          this.#setMeta("last_tick", String(fired.last));
         }
         return undefined;
       }
@@ -10774,8 +10919,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub is awaiting a tick it kicked, so it is told nothing: it reads
       // the lease from the kick's answer.
       await this.#commitSchedule(() => {
-        if (fired !== undefined) metaSet(this.#sql, "last_tick", String(fired.last));
-        metaSet(this.#sql, "next_tick", String(next));
+        if (fired !== undefined) this.#setMeta("last_tick", String(fired.last));
+        this.#setMeta("next_tick", String(next));
         return tickOpts.viaHub ? undefined : { taskId: spec.taskId, next };
       }, { tick: true });
       if (!tickOpts.viaHub) return undefined;
@@ -10799,8 +10944,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         `[runmill] schedule ${this.#who().key}: its payload copy "${key}" is gone from R2, so ${due.count} ` +
           `tick(s) fired nothing. Update the schedule with a payload to repair it.`
       );
-      if (tickOpts.viaHub || metaGet(this.#sql, "sched_payload_missing") === key) return;
-      metaSet(this.#sql, "sched_payload_missing", key);
+      if (tickOpts.viaHub || this.#meta("sched_payload_missing") === key) return;
+      this.#setMeta("sched_payload_missing", key);
       await this.#alertScheduleMissed(spec, { missedTicks: due.count, lastMissedAt: due.last });
     }
 
@@ -10823,8 +10968,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ended.version = this.#nextScheduleVersion(now);
           this.#oweDirectoryState(ended, spec);
         }
-        metaSet(this.#sql, "schedule_spec", JSON.stringify(ended));
-        if (lastTick !== undefined) metaSet(this.#sql, "last_tick", String(lastTick));
+        this.#setMeta("schedule_spec", JSON.stringify(ended));
+        if (lastTick !== undefined) this.#setMeta("last_tick", String(lastTick));
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key IN ('next_tick', 'sched_tick_fail')`);
         // A kick from the hub learns it from the answer, and drops the row.
         return tickOpts.viaHub ? undefined : "drop";
@@ -10841,7 +10986,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       entry: ScheduleDirEntry;
     }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirPut");
-      return this.ctx.storage.transactionSync(() => scheduleDirPut(this.#sql, args.entry, Date.now()));
+      return this.#tx(() => scheduleDirPut(this.#sql, args.entry, Date.now()));
     }
 
     /** Remove one dynamic schedule's row, unless this directory holds a newer one. */
@@ -10854,7 +10999,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       version: number;
     }): Promise<ScheduleDirAnswer> {
       this.#adoptScheduleDir(args, "scheduleDirRemove");
-      return this.ctx.storage.transactionSync(() =>
+      return this.#tx(() =>
         scheduleDirRemove(this.#sql, { taskId: args.taskId, id: args.id, version: args.version }, Date.now())
       );
     }
@@ -10872,17 +11017,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       after?: ScheduleDirCursor;
       limit?: number;
     }): Promise<ScheduleDirRow[]> {
-      // A directory that was never written has no tables at all. Asking for
-      // its role is one row read where it exists and a "no such table" where
-      // it does not, which is cheaper than looking the table up in
-      // `sqlite_master` on every page: a listing of everything asks sixteen.
-      let role: string | undefined;
-      try {
-        role = metaGet(this.#sql, "do_role");
-      } catch {
-        return [];
-      }
-      if (role === undefined) return [];
+      // A directory that was never written has no storage at all, and
+      // answers without creating any.
+      if (!this.#named()) return [];
       this.#adoptScheduleDir(args, "scheduleDirList");
       return scheduleDirPage(this.#sql, {
         taskId: args.taskId,
@@ -10977,11 +11114,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const done = new Set(seen && seen.done !== true ? seen.done : []);
       let stored = seen !== undefined;
       const record = (value: OccurrenceRecord) => {
-        metaSet(this.#sql, `${ALERT_SEEN_PREFIX}${occurrence}`, JSON.stringify(value));
+        this.#setMeta(`${ALERT_SEEN_PREFIX}${occurrence}`, JSON.stringify(value));
         if (stored) return;
         stored = true;
         // The expiry order: the hub's alarm walks this range oldest first.
-        metaSet(this.#sql, `${ALERT_SEEN_AT_PREFIX}${String(at).padStart(15, "0")}:${occurrence}`, "");
+        this.#setMeta(`${ALERT_SEEN_AT_PREFIX}${String(at).padStart(15, "0")}:${occurrence}`, "");
       };
       await this.#routeAlert(envName, event, {
         done,
@@ -10996,7 +11133,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** The stored record of an occurrence key, or undefined for a new one. */
     #occurrenceRecord(occurrence: string): OccurrenceRecord | undefined {
-      const raw = metaGet(this.#sql, `${ALERT_SEEN_PREFIX}${occurrence}`);
+      const raw = this.#meta(`${ALERT_SEEN_PREFIX}${occurrence}`);
       if (raw === undefined) return undefined;
       // A bare number is a key an earlier engine stored before delivering.
       if (/^\d+$/.test(raw)) return { at: Number(raw), done: true };
@@ -11262,7 +11399,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // one transaction: the delete is what makes this row unreachable, so
           // a throw in between would drop the `sent` or `gave-up` line from the
           // activity feed with no later tick able to notice it is missing.
-          this.ctx.storage.transactionSync(() => {
+          this.#tx(() => {
             this.#sql.exec(`DELETE FROM alert_outbox WHERE seq = ?`, seq);
             this.#logAttempt(channel, delivery, error === undefined ? "sent" : "gave-up", error);
           });
@@ -11326,10 +11463,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // Whether any row exists, which is one row read however many there are.
       const registered = this.#sql.exec(`SELECT 1 FROM schedule_registry LIMIT 1`).toArray().length > 0;
       if (!registered) return undefined;
-      const stored = metaGet(this.#sql, "sweep_at");
+      const stored = this.#meta("sweep_at");
       if (stored !== undefined) return Number(stored);
       const at = this.#now() + SCHEDULE_SWEEP_MS;
-      metaSet(this.#sql, "sweep_at", String(at));
+      this.#setMeta("sweep_at", String(at));
       return at;
     }
 
@@ -11341,7 +11478,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #sweepSchedules(): Promise<void> {
       const now = this.#now();
-      const stored = metaGet(this.#sql, "sweep_at");
+      const stored = this.#meta("sweep_at");
       if (stored !== undefined && now < Number(stored)) return;
       const envName = this.#who().env;
       // The overdue rows, oldest deadline first, through the deadline index,
@@ -11366,7 +11503,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // kick that hangs, or a hub reset mid-sweep, leaves it behind the rows
       // that have not been tried rather than first in line again. A kick
       // that answers sets the real one.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         for (const row of overdue) {
           this.#sql.exec(
             `UPDATE schedule_registry SET due_at = ?, updated_at = ? WHERE key = ?`,
@@ -11377,8 +11514,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         // A full batch leaves more behind: the next sweep is the next alarm,
         // which starts with a subrequest budget of its own.
-        metaSet(
-          this.#sql,
+        this.#setMeta(
           "sweep_at",
           String(overdue.length === SCHEDULE_SWEEP_BATCH ? now : now + SCHEDULE_SWEEP_MS)
         );
@@ -11520,7 +11656,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A hub that never saw an alert or a schedule holds no registry.
       if (this.#neverStored()) return { keys: [] };
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { keys: [] };
+      if (!this.#named()) return { keys: [] };
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       const limit = Math.min(Math.max(1, Math.floor(args.limit ?? HUB_SCHEDULE_PAGE)), HUB_SCHEDULE_PAGE);
       const keys = this.#sql
@@ -11735,8 +11871,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "registerToken");
       this.#adoptLegacyTokenRun();
-      const used = metaGet(this.#sql, TOKEN_USED) !== undefined;
-      if (!used) metaSet(this.#sql, TOKEN_USED, "1");
+      const used = this.#meta(TOKEN_USED) !== undefined;
+      if (!used) this.#setMeta(TOKEN_USED, "1");
       const buffered = this.#claimBufferedResult(
         args.key,
         args.runId,
@@ -11749,7 +11885,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // what its row already says; a new wait of the run starts clean.
       const prior = this.#waiterRow(metaKey);
       if (prior === undefined || prior.w !== args.waitKey) {
-        metaSet(this.#sql, metaKey, JSON.stringify(args.waitKey === undefined ? {} : { w: args.waitKey }));
+        this.#setMeta(metaKey, JSON.stringify(args.waitKey === undefined ? {} : { w: args.waitKey }));
       }
       return {};
     }
@@ -11793,8 +11929,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // caller retrying after a reset or a lost reply: the delivery is its
         // completion, and the alarm carries it on. Any other result is a
         // later completion, which the first one beats.
-        if (metaGet(this.#sql, TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
-        metaSet(this.#sql, TOKEN_DELIVERY_ANSWERED, "1");
+        if (this.#meta(TOKEN_DELIVERY_RESULT) !== args.resultJson) return false;
+        this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
         await this.ctx.storage.setAlarm(Date.now());
         return true;
       }
@@ -11834,13 +11970,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         accepted: false,
         heldWon,
       };
-      metaSet(this.#sql, TOKEN_DELIVERY_RESULT, args.resultJson);
-      metaSet(this.#sql, TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
+      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
       // Nothing resumes a delivery its caller abandoned but this alarm.
       await this.ctx.storage.setAlarm(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
       const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH);
       if (step.finished) return step.answer;
-      if (this.#tokenDelivery() !== undefined) metaSet(this.#sql, TOKEN_DELIVERY_ANSWERED, "1");
+      if (this.#tokenDelivery() !== undefined) this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
       await this.ctx.storage.setAlarm(Date.now());
       return true;
     }
@@ -11849,7 +11985,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async unregisterToken(args: { env: string; key: string; runId: RunId; waitKey: string }): Promise<void> {
       this.#ensure();
       // An object no call reached holds no row, and adopting it would create one.
-      if (metaGet(this.#sql, "do_role") === undefined) return;
+      if (!this.#named()) return;
       this.#adopt({ env: args.env, role: "token", key: args.key });
       this.#assertRole("token", "unregisterToken");
       const metaKey = `${TOKEN_WAITER_PREFIX}${args.runId}`;
@@ -11885,11 +12021,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_OWED_PREFIX, TOKEN_OWED_END)
           .toArray().length > 0;
       if (owed) {
-        const streak = Number(metaGet(this.#sql, TOKEN_OWED_STREAK) ?? 0);
+        const streak = Number(this.#meta(TOKEN_OWED_STREAK) ?? 0);
         await this.ctx.storage.setAlarm(Date.now() + runRetryBackoff(streak));
         return;
       }
-      const row = this.#sql.exec(`SELECT expires_at FROM token_result`).toArray()[0];
+      const row = this.#read("token_result", `SELECT expires_at FROM token_result`)[0];
       if (row === undefined) {
         await this.ctx.storage.deleteAlarm();
         return;
@@ -11899,12 +12035,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     #tokenDelivery(): TokenDelivery | undefined {
-      const raw = metaGet(this.#sql, TOKEN_DELIVERY);
+      const raw = this.#meta(TOKEN_DELIVERY);
       return raw === undefined ? undefined : (JSON.parse(raw) as TokenDelivery);
     }
 
     #waiterRow(metaKey: string): TokenWaiterRow | undefined {
-      const raw = metaGet(this.#sql, metaKey);
+      const raw = this.#meta(metaKey);
       return raw === undefined ? undefined : (JSON.parse(raw) as TokenWaiterRow);
     }
 
@@ -11954,7 +12090,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (stored === undefined) return { finished: true, answer: true };
       const delivery = { ...stored };
       const { key } = this.#who();
-      const result = metaGet(this.#sql, TOKEN_DELIVERY_RESULT)!;
+      const result = this.#meta(TOKEN_DELIVERY_RESULT)!;
       const owes = (row: TokenWaiterRow) => row.done !== delivery.id && row.owe === undefined;
       let offered = 0;
       // The last page was short, so the sweep is through without reading on.
@@ -11993,7 +12129,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           }))
           .filter((w) => owes(w.row));
         if (waiters.length > 0 && JSON.stringify(delivery) !== JSON.stringify(stored)) {
-          metaSet(this.#sql, TOKEN_DELIVERY, JSON.stringify(delivery));
+          this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
         }
         delivery.cursor = String(rows[rows.length - 1]!.key);
         if (waiters.length === 0) continue;
@@ -12002,18 +12138,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         outcomes.forEach((outcome, i) => {
           const waiter = waiters[i]!;
-          const raw = metaGet(this.#sql, waiter.metaKey);
+          const raw = this.#meta(waiter.metaKey);
           if (raw === undefined) return;
           const row = JSON.parse(raw) as TokenWaiterRow;
           const drop = () => this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
-          const mark = (patch: TokenWaiterRow) => metaSet(this.#sql, waiter.metaKey, JSON.stringify({ ...row, ...patch }));
+          const mark = (patch: TokenWaiterRow) => this.#setMeta(waiter.metaKey, JSON.stringify({ ...row, ...patch }));
           if (outcome.status === "rejected") {
             if (isMissingRunError(outcome.reason)) return drop();
             // A run that has registered another wait since is past the one
             // this offer was for.
             if (row.w !== waiter.row.w) return mark({ done: delivery.id });
             console.warn(`[runmill] token "${key}": offer to run ${waiter.runId} failed; retrying`, outcome.reason);
-            metaSet(this.#sql, `${TOKEN_OWED_PREFIX}${delivery.id}`, result);
+            this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
             return mark({ owe: delivery.id });
           }
           const answer = outcome.value;
@@ -12029,7 +12165,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         });
         offered += waiters.length;
       }
-      metaSet(this.#sql, TOKEN_DELIVERY, JSON.stringify(delivery));
+      this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
       return { finished: false };
     }
 
@@ -12038,7 +12174,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * otherwise it is held or refused (`#settleUntaken`).
      */
     async #finishDelivery(key: string, delivery: TokenDelivery, result: string): Promise<DeliveryStep> {
-      const answered = metaGet(this.#sql, TOKEN_DELIVERY_ANSWERED) !== undefined;
+      const answered = this.#meta(TOKEN_DELIVERY_ANSWERED) !== undefined;
       this.#sql.exec(
         `DELETE FROM _rm_meta WHERE key IN (?, ?, ?)`,
         TOKEN_DELIVERY,
@@ -12075,6 +12211,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#armTokenAlarm();
         return answered;
       }
+      this.#need("token_result");
       this.#sql.exec(
         `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
         key,
@@ -12136,7 +12273,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           return;
         }
         if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value !== undefined) {
-          const held = this.#sql.exec(`SELECT result FROM token_result`).toArray()[0];
+          const held = this.#read("token_result", `SELECT result FROM token_result`)[0];
           if (held !== undefined && this.#bufferTaker() === undefined && String(held.result) === results.get(waiter.row.owe!)) {
             this.#dropBufferedResult(key);
           }
@@ -12144,7 +12281,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
       });
       if (failed) {
-        metaSet(this.#sql, TOKEN_OWED_STREAK, String(Number(metaGet(this.#sql, TOKEN_OWED_STREAK) ?? 0) + 1));
+        this.#setMeta(TOKEN_OWED_STREAK, String(Number(this.#meta(TOKEN_OWED_STREAK) ?? 0) + 1));
       } else {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, TOKEN_OWED_STREAK);
       }
@@ -12170,11 +12307,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * reached by the completion, and count the id as used.
      */
     #adoptLegacyTokenRun(): void {
-      const legacy = metaGet(this.#sql, "token_run");
+      const legacy = this.#meta("token_run");
       if (legacy === undefined) return;
       const metaKey = `${TOKEN_WAITER_PREFIX}${legacy}`;
-      if (metaGet(this.#sql, metaKey) === undefined) metaSet(this.#sql, metaKey, "{}");
-      metaSet(this.#sql, TOKEN_USED, "1");
+      if (this.#meta(metaKey) === undefined) this.#setMeta(metaKey, "{}");
+      this.#setMeta(TOKEN_USED, "1");
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_run'`);
     }
 
@@ -12201,9 +12338,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       waitKey: string | undefined,
       createdAt: number | undefined
     ): string | undefined {
-      const row = this.#sql
-        .exec(`SELECT result, completed_at, expires_at FROM token_result WHERE key = ?`, key)
-        .toArray()[0] as Record<string, unknown> | undefined;
+      const row = this.#read("token_result", `SELECT result, completed_at, expires_at FROM token_result WHERE key = ?`, key)[0] as
+        | Record<string, unknown>
+        | undefined;
       if (row === undefined || Number(row.expires_at) <= this.#now()) {
         this.#dropBufferedResult(key);
         return undefined;
@@ -12221,14 +12358,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return result;
       }
       if (taker === undefined) {
-        metaSet(this.#sql, "token_taken", JSON.stringify({ runId, waitKey }));
+        this.#setMeta("token_taken", JSON.stringify({ runId, waitKey }));
       }
       return result;
     }
 
     /** Who took the buffered completion, when a run has. */
     #bufferTaker(): { runId: RunId; waitKey: string } | undefined {
-      const raw = metaGet(this.#sql, "token_taken");
+      const raw = this.#meta("token_taken");
       return raw === undefined ? undefined : (JSON.parse(raw) as { runId: RunId; waitKey: string });
     }
 
@@ -12236,9 +12373,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #takenResult(key: string, runId: RunId): { result: string; waitKey: string } | undefined {
       const taker = this.#bufferTaker();
       if (taker?.runId !== runId) return undefined;
-      const row = this.#sql
-        .exec(`SELECT result, expires_at FROM token_result WHERE key = ?`, key)
-        .toArray()[0] as Record<string, unknown> | undefined;
+      const row = this.#read("token_result", `SELECT result, expires_at FROM token_result WHERE key = ?`, key)[0] as
+        | Record<string, unknown>
+        | undefined;
       if (row === undefined || Number(row.expires_at) <= this.#now()) {
         this.#dropBufferedResult(key);
         return undefined;
@@ -12248,7 +12385,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Remove the buffered completion and the record of who took it. */
     #dropBufferedResult(key: string): void {
-      this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
+      if (this.#has("token_result")) this.#sql.exec(`DELETE FROM token_result WHERE key = ?`, key);
       this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'token_taken'`);
     }
 
@@ -12308,7 +12445,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       // A directory no call has ever reached holds nothing to remove, and
       // adopting it here would create an object to delete a row from.
-      if (metaGet(this.#sql, "do_role") === undefined) return;
+      if (!this.#named()) return;
       this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
       this.#assertRole("tokendir", "unregisterWaitpoint");
       this.#sql.exec(`DELETE FROM token_directory WHERE token_id = ?`, args.tokenId);
@@ -12317,7 +12454,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Open waitpoint tokens, newest first. */
     async listWaitpoints(args: { env: string; limit?: number }): Promise<WaitpointRow[]> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
       this.#assertRole("tokendir", "listWaitpoints");
       this.#sweepWaitpoints();
@@ -12333,7 +12470,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** One token's row, or undefined when the directory does not list it. */
     async getWaitpoint(args: { env: string; tokenId: string }): Promise<WaitpointRow | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "tokendir", key: "hub" });
       this.#assertRole("tokendir", "getWaitpoint");
       this.#sweepWaitpoints();
@@ -12433,9 +12570,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** True when an unexpired completion is buffered. Expired rows are deleted. */
     #bufferedResultLive(key: string): boolean {
-      const rows = this.#sql
-        .exec(`SELECT expires_at FROM token_result WHERE key = ?`, key)
-        .toArray();
+      const rows = this.#read("token_result", `SELECT expires_at FROM token_result WHERE key = ?`, key);
       const row = rows[0] as Record<string, unknown> | undefined;
       if (row === undefined) return false;
       if (Number(row.expires_at) > this.#now()) return true;
@@ -12549,7 +12684,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#assertRole("batch", "sealBatch");
       if (args.clockOffset !== undefined && args.clockOffset > this.#clockOffset) {
         this.#clockOffset = args.clockOffset;
-        metaSet(this.#sql, "clock_offset", String(this.#clockOffset));
+        this.#setMeta("clock_offset", String(this.#clockOffset));
       }
       const now = this.#now();
       this.#ensureBatchRow(args.batchId, now);
@@ -12618,7 +12753,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       // A name nothing has appended to holds no batch. Adopting it here would
       // create an object just to report that it is empty.
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "batchProgress");
       if (this.#batchRow() === undefined) return undefined;
@@ -12654,7 +12789,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async batchWakeTaken(args: { env: string; batchId: BatchId }): Promise<void> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return;
+      if (!this.#named()) return;
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "batchWakeTaken");
       const meta = this.#batchRow();
@@ -12682,7 +12817,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async kickBatch(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "kickBatch");
       if (this.#batchRow() === undefined) return undefined;
@@ -12705,7 +12840,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       limit?: number;
     }): Promise<BatchOutcomePageRaw> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { outcomes: [] };
+      if (!this.#named()) return { outcomes: [] };
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "batchOutcomes");
       const limit = batchOutcomeLimit(args.limit);
@@ -12778,7 +12913,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async cancelBatch(args: { env: string; batchId: BatchId }): Promise<void> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return;
+      if (!this.#named()) return;
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "cancelBatch");
       const meta = this.#batchRow();
@@ -12869,12 +13004,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // extra calls to ask children that only just started how they are doing.
       // On a tick that is not due this costs one key read.
       const armNext = (attempts: number): void =>
-        metaSet(
-          this.#sql,
+        this.#setMeta(
           "batch_reconcile_at",
           String(Date.now() + batchReconcileBackoff(batchReconcileMs, attempts))
         );
-      const deadline = metaGet(this.#sql, "batch_reconcile_at");
+      const deadline = this.#meta("batch_reconcile_at");
       if (deadline === undefined) {
         // First tick with every member placed. Nothing can be late yet, so this
         // one only starts the clock.
@@ -13092,7 +13226,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * aggregate.
      */
     #markBatchGroupCreated(ordinals: readonly number[], now: number): void {
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         for (const ordinal of ordinals) {
           // A child fast enough to settle before this line keeps its outcome:
           // only a member still waiting to be created moves on.
@@ -13144,7 +13278,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<void> {
       const message = err instanceof Error ? err.message : String(err);
       const spent = new Map<number, number>();
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         for (const member of group) {
           this.#sql.exec(
             `UPDATE batch_member SET create_attempts = create_attempts + 1, updated_at = ?
@@ -13307,7 +13441,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // skip the block, and never write `batch_prune_at`. `#batchPruneAt`
         // would then return undefined forever, which arms no alarm and prunes
         // no storage: the object would leak its members for good.
-        this.ctx.storage.transactionSync(() => {
+        this.#tx(() => {
           this.#sql.exec(`UPDATE batch_meta SET settled_at = ?, updated_at = ?`, now, now);
           if (meta.parentToken === undefined || meta.parentRunId === undefined) {
             // A fire-and-forget batch has nobody to wake, so settled and
@@ -13443,7 +13577,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // The reconcile keeps its own deadline so the throttle and the alarm
         // cannot drift apart: waking earlier than the deadline would just cost
         // a tick that reads one key and goes back to sleep.
-        const deadline = metaGet(this.#sql, "batch_reconcile_at");
+        const deadline = this.#meta("batch_reconcile_at");
         at =
           deadline === undefined
             ? Date.now() + batchReconcileBackoff(batchReconcileMs, meta.reconcileAttempts)
@@ -13461,13 +13595,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a canceled run it takes the completed-run TTL.
      */
     #armBatchPrune(): void {
-      if (metaGet(this.#sql, "batch_prune_at") !== undefined) return;
-      metaSet(this.#sql, "batch_prune_at", String(Date.now() + retention.completedMs));
+      if (this.#meta("batch_prune_at") !== undefined) return;
+      this.#setMeta("batch_prune_at", String(Date.now() + retention.completedMs));
     }
 
     /** When this batch's storage is due to go, if the batch has settled. */
     #batchPruneAt(): number | undefined {
-      const raw = metaGet(this.#sql, "batch_prune_at");
+      const raw = this.#meta("batch_prune_at");
       if (raw === undefined) return undefined;
       const at = Number(raw);
       return Number.isFinite(at) ? at : undefined;
@@ -13664,7 +13798,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): void {
       const now = this.#now();
       const column = outcome.ok ? "succeeded" : outcome.canceled ? "canceled" : "failed";
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `UPDATE batch_member SET state = ?, ok = ?, output = ?, error = ?, updated_at = ?
              WHERE ordinal = ? AND state NOT IN ('settled', 'failed-create')`,
@@ -13817,7 +13951,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Batches in this environment, newest first. */
     async listBatches(args: { env: string; limit?: number }): Promise<BatchDirectoryRow[]> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#adopt({ env: args.env, role: "batchdir", key: "hub" });
       this.#assertRole("batchdir", "listBatches");
       return this.#sql
@@ -13839,7 +13973,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       batchId: BatchId;
     }): Promise<BatchDirectoryRow | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "batchdir", key: "hub" });
       this.#assertRole("batchdir", "getBatchRow");
       const raw = this.#sql
@@ -13940,7 +14074,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // committed would therefore sit in `acting` with no members forever,
       // matching nothing, arming no alarm, and never touching a single run the
       // operator selected. Rolling both back leaves the creation retryable.
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `INSERT INTO bulk_meta
              (bulk_id, kind, name, source, filter, status,
@@ -13980,7 +14114,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       // A name nothing created holds no action. Adopting it here would build an
       // object just to report that it is empty.
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
       this.#assertRole("bulk", "bulkRecord");
       if (this.#bulkRow() === undefined) return undefined;
@@ -14006,7 +14140,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async kickBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
       this.#assertRole("bulk", "kickBulk");
       if (this.#bulkRow() === undefined) return undefined;
@@ -14027,7 +14161,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       limit?: number;
     }): Promise<BulkMemberPage> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return { members: [] };
+      if (!this.#named()) return { members: [] };
       this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
       this.#assertRole("bulk", "bulkMembers");
       const limit = bulkMemberLimit(args.limit);
@@ -14052,7 +14186,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async confirmBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
       this.#assertRole("bulk", "confirmBulk");
       const meta = this.#bulkRow();
@@ -14095,7 +14229,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async abortBulk(args: { env: string; bulkId: BulkId }): Promise<BulkRecord | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "bulk", key: args.bulkId });
       this.#assertRole("bulk", "abortBulk");
       const meta = this.#bulkRow();
@@ -14355,7 +14489,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // members swept with no counter to show for them, or an action recorded
         // aborted with pending members still inside it, and nothing retries far
         // enough back to notice.
-        this.ctx.storage.transactionSync(() => {
+        this.#tx(() => {
           const pending = this.#pendingBulkMembers();
           if (pending > 0) {
             this.#sql.exec(
@@ -14458,7 +14592,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
     ): void {
       const now = this.#now();
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         this.#sql.exec(
           `UPDATE bulk_member SET state = ?, outcome = ?, task_id = COALESCE(?, task_id),
              reason = ?, detail = ?, error = ?, created_run_id = ?, updated_at = ?
@@ -14694,7 +14828,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** Actions in this environment, newest first. */
     async listBulk(args: { env: string; limit?: number }): Promise<BulkDirectoryRow[]> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return [];
+      if (!this.#named()) return [];
       this.#adopt({ env: args.env, role: "bulkdir", key: "hub" });
       this.#assertRole("bulkdir", "listBulk");
       return this.#sql
@@ -14757,7 +14891,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Remove a deleted run from stored tag results and live views. */
     async deleteTagRun(runId: RunId): Promise<void> {
-      this.#ensure();
+      // A tag no run ever carried holds nothing to remove, and is not created
+      // by being asked to.
+      if (!this.#hasStorage()) return;
       this.#sql.exec(`DELETE FROM index_run WHERE run_id = ?`, runId);
       this.#broadcast({ type: "remove", runId });
     }
@@ -14779,7 +14915,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       limit?: number;
     }): Promise<IndexRow[]> {
       // A tag no run ever carried is not created by being asked about.
-      if (!this.#ready && !this.#hasStorage()) return [];
+      if (!this.#hasStorage()) return [];
       this.#ensure();
       this.#adopt({ env: args.env, role: "tag", key: args.key });
       this.#assertRole("tag", "tagQuery");
@@ -14861,7 +14997,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const lastBucket = Math.floor(args.until / bucketMs);
       const destroyId = `destroy_${newRunId().slice("run_".length)}`;
       const now = Date.now();
-      this.ctx.storage.transactionSync(() => {
+      this.#tx(() => {
         // A finished walk's record is replaced rather than appended to. The
         // object is the walk, so it holds one, and the receipt of the previous
         // one has served its purpose once a new one starts.
@@ -14903,7 +15039,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       // An environment nobody ever asked to destroy has no object at all, and
       // asking about it must not create one.
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
       this.#assertRole("destroyer", "destroyProgress");
       return this.#destroyView();
@@ -14916,7 +15052,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async kickDestroy(args: { env: string }): Promise<DestroyProgress | undefined> {
       this.#ensure();
-      if (metaGet(this.#sql, "do_role") === undefined) return undefined;
+      if (!this.#named()) return undefined;
       this.#adopt({ env: args.env, role: "destroyer", key: "hub" });
       this.#assertRole("destroyer", "kickDestroy");
       await this.#destroyAlarm();
@@ -14955,14 +15091,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         const now = Date.now();
-        const attempts = Number(metaGet(this.#sql, "destroy_fail_attempts") ?? "0") + 1;
+        const attempts = Number(this.#meta("destroy_fail_attempts") ?? "0") + 1;
         // A reset, or anything else the engine already treats as transient, is
         // not a reason to stop. The walk resumes from its cursor by
         // construction, so the only thing a failed tick costs is the work it
         // had not committed. Giving up on the first one would end a walk that
         // was going to finish, which is what a deployed run of this hit.
         if (isRetryableDOError(err) && attempts < DESTROY_FAIL_ATTEMPTS) {
-          metaSet(this.#sql, "destroy_fail_attempts", String(attempts));
+          this.#setMeta("destroy_fail_attempts", String(attempts));
           this.#sql.exec(
             `UPDATE destroy_meta SET error = ?, updated_at = ?`,
             `retrying after ${attempts}: ${message.slice(0, 400)}`,
@@ -14992,7 +15128,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       const now = Date.now();
       // The tick got through, so whatever went wrong before it is behind us.
-      if (metaGet(this.#sql, "destroy_fail_attempts") !== undefined) {
+      if (this.#meta("destroy_fail_attempts") !== undefined) {
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = 'destroy_fail_attempts'`);
         this.#sql.exec(`UPDATE destroy_meta SET error = NULL`);
       }
@@ -15213,7 +15349,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // The hub's registry, a page per call. The position is written down
       // after every page, as "1" once the last is in.
       for (;;) {
-        const listed = metaGet(this.#sql, "destroy_schedules_listed");
+        const listed = this.#meta("destroy_schedules_listed");
         if (listed === "1") break;
         if (!destroyBudgetLeft(budget)) return false;
         budget.calls -= 1;
@@ -15228,7 +15364,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           if (!isUninitializedError(err)) throw err;
         }
         for (const key of page.keys) this.#addDestroyTarget("schedule", key);
-        metaSet(this.#sql, "destroy_schedules_listed", page.next === undefined ? "1" : `after:${page.next}`);
+        this.#setMeta("destroy_schedules_listed", page.next === undefined ? "1" : `after:${page.next}`);
       }
       if (!(await this.#listScheduleShards(budget))) return false;
       return this.#drainDestroyTargets("schedule", budget, async (key) => {
@@ -15249,7 +15385,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #listScheduleShards(budget: DestroyBudget): Promise<boolean> {
       const env = this.#who().env;
       for (;;) {
-        const raw = metaGet(this.#sql, "destroy_schedshard_at");
+        const raw = this.#meta("destroy_schedshard_at");
         if (raw === "done") return true;
         if (raw === undefined) {
           for (let i = 0; i < SCHEDULE_DIR_SHARDS; i++) this.#addDestroyTarget("schedshard", String(i));
@@ -15259,7 +15395,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           after?: ScheduleDirCursor;
         };
         if (at.s >= SCHEDULE_DIR_SHARDS) {
-          metaSet(this.#sql, "destroy_schedshard_at", "done");
+          this.#setMeta("destroy_schedshard_at", "done");
           return true;
         }
         if (!destroyBudgetLeft(budget)) return false;
@@ -15278,12 +15414,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           rows.length < SCHEDULE_LIST_LIMIT_MAX || last === undefined
             ? { s: at.s + 1 }
             : { s: at.s, after: { taskId: last.taskId, id: last.id } };
-        this.ctx.storage.transactionSync(() => {
+        this.#tx(() => {
           for (const row of rows) {
             this.#addDestroyTarget("schedule", `${row.taskId}::${row.id}`);
             if (row.externalId !== undefined) this.#addDestroyTarget("schedowner", row.externalId);
           }
-          metaSet(this.#sql, "destroy_schedshard_at", JSON.stringify(next));
+          this.#setMeta("destroy_schedshard_at", JSON.stringify(next));
         });
       }
     }
@@ -15300,7 +15436,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const env = this.#who().env;
       for (;;) {
         if (!destroyBudgetLeft(budget)) return false;
-        const at = Number(metaGet(this.#sql, "destroy_objects_at") ?? "0");
+        const at = Number(this.#meta("destroy_objects_at") ?? "0");
         switch (at) {
           case 0:
             budget.calls -= 1;
@@ -15402,7 +15538,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           default:
             return true;
         }
-        metaSet(this.#sql, "destroy_objects_at", String(at + 1));
+        this.#setMeta("destroy_objects_at", String(at + 1));
       }
     }
 

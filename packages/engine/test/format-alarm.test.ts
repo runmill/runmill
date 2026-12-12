@@ -12,7 +12,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ENGINE_FORMAT_VERSION, queueDOName, type QueueStats, type RunId } from "../src/index";
+import { ENGINE_FORMAT_VERSION, queueDOName, setLegacyLayout, type QueueStats, type RunId } from "../src/index";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -145,15 +145,14 @@ describe("an alarm on storage this engine cannot open", () => {
   it("keeps re-arming while a rung throws partway, and migrates once it can", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
+      // An object the ladder built, which holds the table rung 31 changes.
+      setLegacyLayout(testEnv, true);
       await delayedItem();
       // Claim v30 while v31's columns are already there: rung 31 adds them again
       // without a guard and throws on every wake, as a rung that fails would.
       await rewrite((sql) => {
         pastDelay(sql);
-        sql.exec(
-          `UPDATE _rm_meta SET value = ? WHERE key = 'format_version'`,
-          String(ENGINE_FORMAT_VERSION - 1)
-        );
+        sql.exec(`UPDATE _rm_meta SET value = '30' WHERE key = 'format_version'`);
       });
       for (let i = 0; i < 3; i++) {
         expect(await fire()).toBe(true);

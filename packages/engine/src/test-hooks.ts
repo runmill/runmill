@@ -441,3 +441,31 @@ export function noteAlarmDropped(id: string, dropped: boolean): void {
 export function alarmDropped(id: string): boolean {
   return droppedAlarms.has(id);
 }
+
+// Storage layout of new objects.
+//
+// A new object is created lean (see `do/layout.ts`). Objects created before
+// format 32 hold the full layout the migration ladder built, and they stay
+// that way, so the engine has to work on both. Tests reach the full layout
+// through this seam: an environment named here (or every environment, with
+// `"*"`) creates its new objects by running the ladder, exactly as an engine
+// before format 32 did, and then the rungs since. The engine suite runs once
+// with every object full this way. Production never sets it, so the check
+// is one map lookup per object created.
+
+let legacyLayout: Map<string, boolean> | undefined;
+
+/**
+ * Create new objects of `env` in the full layout (`true`) or the lean one
+ * (`false`). `"*"` sets the default for every environment not named; an
+ * environment named here wins over it. `undefined` forgets the setting.
+ */
+export function setLegacyLayout(env: string, full: boolean | undefined): void {
+  if (full === undefined) legacyLayout?.delete(env);
+  else (legacyLayout ??= new Map()).set(env, full);
+}
+
+export function legacyLayoutFor(env: string | undefined): boolean {
+  if (legacyLayout === undefined) return false;
+  return (env === undefined ? undefined : legacyLayout.get(env)) ?? legacyLayout.get("*") ?? false;
+}
