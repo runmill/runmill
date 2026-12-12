@@ -1521,7 +1521,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return new EngineError(
       `${call.label} matched no ${single ? "child" : "batch"} an earlier pass started: its ${payload} ` +
         `${single ? "differs" : "differ"} from every one recorded, while ${what} that an earlier pass ` +
-        `started in a run body doing one thing at a time has not been claimed on this pass. This pass ` +
+        `started with no other call running beside it has not been claimed on this pass. This pass ` +
         `awaited work outside a step (a fetch, a timer, a Durable Object or database call) before the ` +
         `call, so the engine cannot keep that ${single ? "child" : "batch"} by the call's order, and ` +
         `the run was stopped instead of starting a second one. The ${payload} changed between passes ` +
