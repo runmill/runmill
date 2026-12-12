@@ -8597,6 +8597,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       return Math.max(LOST_DISPATCH_MIN_MS, Math.floor(leaseTimeoutMs / LOST_DISPATCH_DIVISOR));
     }
 
+    /** Whether `runId` is executing on dispatch `lease`, not yet acknowledged. */
+    #owesDispatch(runId: RunId, lease: number): boolean {
+      return (
+        this.#sql
+          .exec(
+            `SELECT 1 FROM queue_item WHERE run_id = ? AND state = 'executing' AND dispatch_ack = 0
+               AND COALESCE(dispatch_lease, leased_at) = ?`,
+            runId,
+            lease
+          )
+          .toArray().length > 0
+      );
+    }
+
     /**
      * Recover dispatches that never reached their run object.
      *
@@ -8679,6 +8693,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           continue;
         }
         const landed = await this.#readDispatch(runId, lease);
+        // The read awaited, and the item may have moved on meanwhile: parked
+        // by its pass, settled, or dispatched again. The answer is about the
+        // dispatch asked after, so it is acted on only while the item still
+        // holds that dispatch unacknowledged. A pass that parked in the gap
+        // answers "no pass" for a dispatch that needs none, and resuming it
+        // would run the run outside admission.
+        if (!this.#owesDispatch(runId, lease)) {
+          this.#unreadable.delete(key);
+          progressed = true;
+          continue;
+        }
         if (landed === undefined) {
           const streak = (backoff?.streak ?? 0) + 1;
           const retryAt = now + Math.min(leaseTimeoutMs, this.#lostDispatchMs(leaseTimeoutMs) * 2 ** (streak - 1));
