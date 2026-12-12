@@ -1,6 +1,7 @@
 /** Test worker that exports a task registry and engine class for Miniflare. */
 import { defineRunmill } from "../../src/do/index";
 import superjson from "superjson";
+import { metered, meterMark } from "../meter";
 import {
   AbortRunError,
   FRAME_CONTENT_TYPE,
@@ -1188,6 +1189,105 @@ export const TestRunmillAlert = defineRunmill(registry, {
     ],
   },
 });
+
+/**
+ * Tasks for the write meter (`write-costs.test.ts`). Each marks the part of
+ * its body that runs next with `meterMark`, so the writes a pass makes can be
+ * told apart step by step: `step i` covers the step's start, `step i done`
+ * (set inside the step's function) its finish, `finish` what follows the body.
+ */
+const meterTasks: TaskRegistry = {
+  "meter-trivial": {
+    id: "meter-trivial",
+    run: async () => {
+      meterMark("finish");
+      return 1;
+    },
+  },
+  "meter-steps": {
+    id: "meter-steps",
+    run: async (payload: { n: number }, { step }: TaskContext) => {
+      let sum = 0;
+      for (let i = 1; i <= payload.n; i++) {
+        meterMark(`step ${i}`);
+        sum += await step.do(`s${i}`, () => {
+          meterMark(`step ${i} done`);
+          return i;
+        });
+      }
+      meterMark("finish");
+      return sum;
+    },
+  },
+  "meter-sleep": {
+    id: "meter-sleep",
+    run: async (payload: { ms: number }, { step, wait }: TaskContext) => {
+      meterMark("step 1");
+      await step.do("before", () => {
+        meterMark("step 1 done");
+        return 1;
+      });
+      meterMark("park");
+      await wait.for(payload.ms);
+      meterMark("after wait");
+      await step.do("after", () => 2);
+      meterMark("finish");
+      return "slept";
+    },
+  },
+  "meter-token": {
+    id: "meter-token",
+    run: async (payload: { token: string }, { wait }: TaskContext) => {
+      meterMark("park");
+      const value = await wait.forToken<{ ok: boolean }>({ id: payload.token });
+      meterMark("finish");
+      return value;
+    },
+  },
+  "meter-parent": {
+    id: "meter-parent",
+    run: async (_p: null, ctx: TaskContext) => {
+      meterMark("park");
+      const child = await ctx.triggerAndWait("meter-trivial", null);
+      meterMark("finish");
+      return child.ok;
+    },
+  },
+  "meter-labels": {
+    id: "meter-labels",
+    run: async (_p: null, { step, metadata, logger }: TaskContext) => {
+      meterMark("metadata");
+      metadata.set("progress", 0.5);
+      metadata.set("stage", "one");
+      meterMark("log");
+      logger.info("working", { n: 1 });
+      meterMark("step 1");
+      await step.do("s1", () => {
+        meterMark("step 1 done");
+        return 1;
+      });
+      meterMark("finish");
+      return "labeled";
+    },
+  },
+};
+
+const meterRegistry: TaskRegistry = { ...registry, ...meterTasks };
+
+/**
+ * The write meter's engine: production defaults (no shortened lease or
+ * retention), counted by `metered`. Its own namespace, so nothing else in the
+ * suite writes through it.
+ */
+export const TestRunmillMeter = metered(defineRunmill(meterRegistry, { binding: "RUNMILL_METER" }));
+
+/** The same with one-second retention and an archive, to count the prune. */
+export const TestRunmillMeterPrune = metered(
+  defineRunmill(meterRegistry, {
+    binding: "RUNMILL_METER_PRUNE",
+    retention: { completedRuns: "1s", failedRuns: "1s", archiveTo: "R2_ARCHIVE" },
+  })
+);
 
 export default {
   fetch: () => new Response("runmill test worker"),

@@ -1,0 +1,599 @@
+/**
+ * Scenarios for the write meter, and the tables it reports.
+ *
+ * Each scenario runs in an environment of its own, so its objects are its
+ * own. "Cold" counts the first run in a fresh environment: every object it
+ * touches is created, schema and all. "Warm" counts a second run of the same
+ * kind after a first one has made the queue shard, the index shard and the
+ * other shared objects; the run object itself is always new. The difference is
+ * the one-time cost of the shared objects.
+ *
+ * A scenario ends when the run's last duty (arming retention) has been
+ * written and the environment has been quiet for a moment. Nothing reads a
+ * run object while it is measured, because a read can itself write (a read
+ * re-drives a settled run's duties).
+ */
+import { env, runDurableObjectAlarm } from "cloudflare:test";
+import superjson from "superjson";
+import {
+  DEFAULT_INDEX_SHARDS,
+  newRunId,
+  queueDOName,
+  runDOName,
+  scheduleDOName,
+  shardOf,
+  tokenDOName,
+  type RunId,
+} from "../src/index";
+import { meter, type MeterRow } from "./meter";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL_METER: DurableObjectNamespace;
+    RUNMILL_METER_PRUNE: DurableObjectNamespace;
+  }
+}
+
+type Ns = DurableObjectNamespace;
+
+interface Probe {
+  size: number;
+  alarm: number | null;
+  role?: string;
+  key?: string;
+  env?: string;
+  tables: Record<string, number>;
+}
+
+export interface Measurement {
+  scenario: string;
+  /** `cold`: first run in a fresh environment. `warm`: a second run after one. */
+  temp: "cold" | "warm";
+  rows: MeterRow[];
+  /** For a warm measurement, the cold round before it in the same environment. */
+  before?: MeterRow[];
+  /** Size and contents of each object the scenario touched, after it. */
+  probes: Map<string, Probe>;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let envSeq = 0;
+const freshEnv = (tag: string) => `wc${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
+
+/** Wait until `done` holds over the environment's events and it has been quiet for `quietMs`. */
+async function settle(e: string, done: (rows: MeterRow[]) => boolean, what: string, quietMs = 300) {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const rows = meter.rows(e);
+    if (done(rows) && Date.now() - meter.lastAt(e) >= quietMs) return;
+    if (Date.now() > deadline) throw new Error(`meter: ${what} did not settle`);
+    await sleep(25);
+  }
+}
+
+/** Runs whose retention alarm is armed, which is the last duty of a settled run. */
+const retained = (rows: MeterRow[]) =>
+  new Set(rows.filter((r) => r.role === "run" && r.metaKey === "prune_at").map((r) => r.obj)).size;
+
+function stub<T>(ns: Ns, name: string): T {
+  return ns.get(ns.idFromName(name)) as unknown as T;
+}
+
+interface QueueStub {
+  enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
+}
+
+/** Trigger the way the Worker's `tasks.trigger` does: mint the id, enqueue on the task's queue. */
+async function trigger(ns: Ns, e: string, taskId: string, payload: unknown, extra: Record<string, unknown> = {}) {
+  const runId = (extra.runId as RunId | undefined) ?? newRunId();
+  await stub<QueueStub>(ns, queueDOName(e, taskId)).enqueue({
+    env: e,
+    queue: taskId,
+    taskId,
+    payload: superjson.stringify(payload),
+    ...extra,
+    runId,
+  });
+  return runId;
+}
+
+/** A run id that lands on index shard `shard`, so a warm run reuses the shard the cold run made. */
+function runIdOnShard(shard: number): RunId {
+  for (;;) {
+    const id = newRunId();
+    if (shardOf(id, DEFAULT_INDEX_SHARDS) === shard) return id;
+  }
+}
+
+async function probeAll(ns: Ns, rows: MeterRow[]): Promise<Map<string, Probe>> {
+  const probes = new Map<string, Probe>();
+  for (const obj of new Set(rows.map((r) => r.obj))) {
+    const s = ns.get(ns.idFromString(obj)) as unknown as { __meterProbe(): Promise<Probe> };
+    probes.set(obj, await s.__meterProbe());
+  }
+  return probes;
+}
+
+/**
+ * Run `body` twice in one environment, counting each time: cold, then warm.
+ * `body` gets the run index (0 for cold, 1 for warm) and returns when its
+ * run has settled.
+ */
+async function coldWarm(
+  scenario: string,
+  body: (e: string, ns: Ns, round: number) => Promise<void>,
+  ns: Ns = env.RUNMILL_METER
+): Promise<Measurement[]> {
+  const e = freshEnv(scenario);
+  const out: Measurement[] = [];
+  for (const [round, temp] of (["cold", "warm"] as const).entries()) {
+    if (round === 1) await warmIndexShards(e, ns);
+    meter.reset();
+    await body(e, ns, round);
+    await fireQueueAlarms(e, ns);
+    const rows = meter.rows(e);
+    out.push({ scenario, temp, rows, before: out[0]?.rows, probes: await probeAll(ns, rows) });
+  }
+  return out;
+}
+
+/**
+ * Make every index shard of the current bucket exist, with a trivial run on
+ * each, uncounted. A warm run whose id the test cannot choose (a child, a
+ * scheduled run) then finds its shard warm too.
+ */
+async function warmIndexShards(e: string, ns: Ns): Promise<void> {
+  meter.reset();
+  for (let shard = 0; shard < DEFAULT_INDEX_SHARDS; shard++) {
+    await trigger(ns, e, "meter-trivial", null, { runId: runIdOnShard(shard) });
+  }
+  await settle(e, (rows) => retained(rows) >= DEFAULT_INDEX_SHARDS, "index warm-up");
+}
+
+/**
+ * A dispatch arms the queue shard's alarm a few seconds out (the lost-dispatch
+ * check), and nothing disarms it when the run finishes first, so on a quiet
+ * queue it fires once per run. Fire it now rather than wait, and count it.
+ */
+async function fireQueueAlarms(e: string, ns: Ns): Promise<void> {
+  const queues = new Set(meter.rows(e).filter((r) => r.role === "queue").map((r) => r.obj));
+  for (const obj of queues) {
+    const s = ns.get(ns.idFromString(obj));
+    const probe = await (s as unknown as { __meterProbe(): Promise<Probe> }).__meterProbe();
+    if (probe.alarm === null || probe.alarm - Date.now() > 120_000) continue;
+    await runDurableObjectAlarm(s);
+  }
+  await settle(e, () => true, "queue alarm");
+}
+
+/** The shard the cold run's index row went to, for the warm run to reuse. */
+const coldShard = new Map<string, number>();
+const runIdFor = (e: string, round: number): RunId => {
+  if (round === 0) {
+    const id = newRunId();
+    coldShard.set(e, shardOf(id, DEFAULT_INDEX_SHARDS));
+    return id;
+  }
+  return runIdOnShard(coldShard.get(e)!);
+};
+
+/** Trigger one run of `taskId` and wait until it has settled and armed retention. */
+const simpleRun = (taskId: string, payload: unknown, extra: Record<string, unknown> = {}) =>
+  async (e: string, ns: Ns, round: number) => {
+    await trigger(ns, e, taskId, payload, { ...extra, runId: runIdFor(e, round) });
+    await settle(e, (rows) => retained(rows) >= 1, `${taskId} run`);
+  };
+
+export const scenarios: Record<string, () => Promise<Measurement[]>> = {
+  "trivial run": () => coldWarm("trivial run", simpleRun("meter-trivial", null)),
+  "5 steps": () => coldWarm("5 steps", simpleRun("meter-steps", { n: 5 })),
+  "10 steps": () => coldWarm("10 steps", simpleRun("meter-steps", { n: 10 })),
+  // One step, a one-second sleep on the run's own alarm, one more step.
+  "wait.for sleep": () => coldWarm("wait.for sleep", simpleRun("meter-sleep", { ms: 1000 })),
+  // Park on a token, then complete it the way the Worker's `wait.completeToken` does.
+  "token wait": () =>
+    coldWarm("token wait", async (e, ns, round) => {
+      const token = `tok-${round}`;
+      const runId = runIdFor(e, round);
+      await trigger(ns, e, "meter-token", { token }, { runId });
+      await settle(e, (rows) => rows.some((r) => r.role === "run" && r.mark === "park" && r.entry !== "completeTokenById"), "token park");
+      await stub<{ completeTokenById(a: Record<string, unknown>): Promise<boolean> }>(
+        ns,
+        tokenDOName(e, token)
+      ).completeTokenById({ env: e, key: token, resultJson: superjson.stringify({ ok: true }) });
+      await settle(e, (rows) => retained(rows) >= 1, "token run");
+    }),
+  // A parent that awaits one trivial child; parent and child are both role `run`.
+  triggerAndWait: () =>
+    coldWarm("triggerAndWait", async (e, ns, round) => {
+      await trigger(ns, e, "meter-parent", null, { runId: runIdFor(e, round) });
+      await settle(e, (rows) => retained(rows) >= 2, "parent and child");
+    }),
+  // Two tags on the trigger, metadata set twice and one log line in the body.
+  "tags + metadata": () => coldWarm("tags + metadata", simpleRun("meter-labels", null, { tags: ["team-a", "urgent"] })),
+  // A dynamic schedule ticking every two seconds: cold is its first tick, warm its second.
+  "schedule tick": () => scheduleTicks(),
+};
+
+/**
+ * A dynamic schedule's ticks, counted one at a time. The configure call is
+ * counted with the cold tick (the schedule object is created there).
+ */
+async function scheduleTicks(): Promise<Measurement[]> {
+  const ns = env.RUNMILL_METER;
+  const e = freshEnv("sched");
+  const s = stub<{
+    configureSchedule(a: Record<string, unknown>): Promise<unknown>;
+    deleteSchedule(): Promise<boolean>;
+  }>(ns, scheduleDOName(e, "meter-trivial::nightly"));
+  const out: Measurement[] = [];
+  meter.reset();
+  await s.configureSchedule({
+    env: e,
+    key: "meter-trivial::nightly",
+    taskId: "meter-trivial",
+    queue: "meter-trivial",
+    everyMs: 2_000,
+    payloadJson: superjson.stringify(null),
+    id: "nightly",
+    externalId: "owner-1",
+  });
+  await settle(e, () => true, "schedule configure");
+  const configured = meter.rows(e);
+  for (const temp of ["cold", "warm"] as const) {
+    if (temp === "warm") await warmIndexShards(e, ns);
+    meter.reset();
+    // A whole tick: a run whose identity and retention are both in this window.
+    const whole = (rows: MeterRow[]) => {
+      const born = new Set(rows.filter((r) => r.role === "run" && r.metaKey === "do_role").map((r) => r.obj));
+      return rows.some((r) => r.metaKey === "prune_at" && born.has(r.obj));
+    };
+    await settle(e, whole, `schedule ${temp} tick`, 300);
+    await fireQueueAlarms(e, ns);
+    const rows = meter.rows(e);
+    out.push({ scenario: "schedule tick", temp, rows, probes: await probeAll(ns, [...configured, ...rows]) });
+  }
+  await s.deleteSchedule();
+  // Configure costs are reported as their own measurement.
+  out.unshift({ scenario: "schedule configure", temp: "cold", rows: configured, probes: new Map() });
+  return out;
+}
+
+/**
+ * A 5-step run on one-second retention with an archive bucket: the run, then
+ * its prune, counted apart. Cold prunes the only run on its index shard;
+ * warm prunes a second run on the same shard.
+ */
+export async function pruneScenario(): Promise<Measurement[]> {
+  const ns = env.RUNMILL_METER_PRUNE;
+  const e = freshEnv("prune");
+  const out: Measurement[] = [];
+  for (const [round, temp] of (["cold", "warm"] as const).entries()) {
+    meter.reset();
+    const runId = runIdFor(e, round);
+    const obj = ns.idFromName(runDOName(e, runId)).toString();
+    await trigger(ns, e, "meter-steps", { n: 5 }, { runId });
+    await settle(e, (rows) => retained(rows) >= 1, "prune run");
+    await fireQueueAlarms(e, ns);
+    const runRows = meter.rows(e);
+    out.push({ scenario: "5 steps, 1s retention", temp, rows: runRows, probes: await probeAll(ns, runRows) });
+    meter.reset();
+    await settle(e, (rows) => rows.some((r) => r.obj === obj && r.kind === "deleteAll"), "prune");
+    const pruneRows = meter.rows(e);
+    out.push({ scenario: "prune of that run", temp, rows: pruneRows, probes: await probeAll(ns, pruneRows) });
+  }
+  return out;
+}
+
+// Phases
+
+/**
+ * The phase a write belongs to. Schema and identity come first because they
+ * are one-time per object. The rest follows the entry point, the label from
+ * its arguments, and for the run object the mark its task body set:
+ *
+ * - queue: `enqueue`/`enqueueMany` writes of the item, its idempotency key and
+ *   the queue-directory join are "enqueue"; everything after them in that call
+ *   (the lease, the depth sample, the alarm, lane checks) is "dispatch".
+ * - run: writes before the body's first mark in `start` are "start"; a mark
+ *   `step i` is the step's start, `step i done` its finish, `park` the park,
+ *   `finish` the end of the body up to the duty list being committed, and
+ *   everything after that commit in the same call is "duties". A pass that
+ *   resumes a parked run is "resume" until its body sets a mark.
+ */
+export function phaseOf(r: MeterRow, dutyEntered: Set<number>): string {
+  if (r.schema) return "schema";
+  if (r.table === "_rm_meta" && (r.metaKey === "do_env" || r.metaKey === "do_role" || r.metaKey === "do_key")) {
+    return "identity";
+  }
+  if (r.kind === "deleteAll" || r.entry === "deleteIndexRun" || r.entry === "deleteTagRun") return "retention";
+  switch (r.role) {
+    case "queue": {
+      if (r.entry === "enqueue" || r.entry === "enqueueMany") {
+        if (r.table === "idem" || (r.kind === "INSERT" && r.table === "queue_item") || r.metaKey === "queue_dir") {
+          return "enqueue";
+        }
+        return "dispatch";
+      }
+      if (r.entry === "release") return "park";
+      if (r.entry === "acquire" || r.entry === "renew") return "resume";
+      if (r.entry === "finish") return "duties";
+      if (r.entry === "alarm") return "queue alarm";
+      return r.entry;
+    }
+    case "queuedir":
+      return "enqueue";
+    case "index":
+    case "tag":
+      return r.label === "running" || r.label === "waiting" || r.label === "pending" ? "start" : "duties";
+    case "run": {
+      if (dutyEntered.has(r.entryId)) return "duties";
+      if (r.table === "_rm_meta" && r.metaKey === "duties" && r.kind === "INSERT") {
+        // The commit of the list ends "finish"; later writes in this call are duties.
+        dutyEntered.add(r.entryId);
+        return "finish";
+      }
+      const m = r.mark;
+      if (m === undefined) {
+        if (r.entry === "start") return "start";
+        if (r.entry === "alarm" && r.kind === "setAlarm") return "duties";
+        return "resume";
+      }
+      const step = /^step (\d+)( done)?$/.exec(m);
+      if (step) return `step ${step[2] ? "finish" : "start"}`;
+      if (m === "park") return "park";
+      if (m === "finish") return "finish";
+      if (m === "after wait") return "resume";
+      return m;
+    }
+    default:
+      return r.entry;
+  }
+}
+
+/** Phases of every row, in event order (the duty split depends on order). */
+export function phases(rows: MeterRow[]): string[] {
+  const entered = new Set<number>();
+  return [...rows].sort((a, b) => a.seq - b.seq).map((r) => phaseOf(r, entered));
+}
+
+// Reports
+
+export interface Totals {
+  written: number;
+  read: number;
+  setAlarm: number;
+}
+
+export function total(rows: MeterRow[], keep: (r: MeterRow) => boolean = () => true): Totals {
+  let written = 0;
+  let read = 0;
+  let setAlarm = 0;
+  for (const r of rows) {
+    if (!keep(r)) continue;
+    written += r.written;
+    read += r.read;
+    if (r.kind === "setAlarm") setAlarm++;
+  }
+  return { written, read, setAlarm };
+}
+
+/** Rows written grouped by `key`, largest first, zero groups left out. */
+export function groupWritten(rows: MeterRow[], key: (r: MeterRow, i: number) => string): Array<[string, number]> {
+  const sums = new Map<string, number>();
+  rows.forEach((r, i) => sums.set(key(r, i), (sums.get(key(r, i)) ?? 0) + r.written));
+  return [...sums].filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
+}
+
+/** Table label for a row: `_rm_meta` broken out by key, alarms by op. */
+export function tableOf(r: MeterRow): string {
+  if (r.table === "_rm_meta" && r.metaKey && !r.schema) return `_rm_meta[${r.metaKey}]`;
+  if (r.kind === "DDL") return `DDL:${r.ddl?.split(" ")[0] ?? "?"}`;
+  return r.table;
+}
+
+/** Role label: a run that is a child of another run in the scenario reads `run (child)`. */
+export function roleLabels(m: Measurement): Map<string, string> {
+  const labels = new Map<string, string>();
+  const parents = new Set(m.rows.filter((r) => r.role === "run" && r.table === "run_child" && r.kind === "INSERT" && r.written > 0).map((r) => r.obj));
+  const known = new Map(m.rows.map((r) => [r.obj, r.role]));
+  for (const [obj, p] of m.probes) {
+    let label = p.role ?? known.get(obj) ?? "?";
+    if (label === "run" && m.scenario === "triggerAndWait") label = parents.has(obj) ? "run (parent)" : "run (child)";
+    labels.set(obj, label);
+  }
+  for (const r of m.rows) if (!labels.has(r.obj)) labels.set(r.obj, r.role);
+  return labels;
+}
+
+function pad(s: string | number, n: number, right = false): string {
+  const t = String(s);
+  return right ? t.padStart(n) : t.padEnd(n);
+}
+
+/** The full breakdown of one measurement, as text. */
+export function formatMeasurement(m: Measurement): string {
+  const ph = phases(m.rows);
+  const sorted = [...m.rows].sort((a, b) => a.seq - b.seq);
+  const roles = roleLabels(m);
+  const t = total(m.rows);
+  const out: string[] = [];
+  out.push(`### ${m.scenario} (${m.temp}): ${t.written} rows written (${t.setAlarm} setAlarm), ${t.read} rows read`);
+  // By role, then phase.
+  const byRole = new Map<string, MeterRow[]>();
+  sorted.forEach((r) => {
+    const k = roles.get(r.obj) ?? r.role;
+    byRole.set(k, [...(byRole.get(k) ?? []), r]);
+  });
+  out.push(`role           written  setAlarm  db bytes  phases`);
+  for (const [role, rs] of [...byRole].sort((a, b) => total(b[1]).written - total(a[1]).written)) {
+    const tt = total(rs);
+    const objs = new Set(rs.map((r) => r.obj));
+    const size = [...objs].reduce((n, o) => n + (m.probes.get(o)?.size ?? 0), 0);
+    const byPhase = groupWritten(rs, (r) => ph[sorted.indexOf(r)]!)
+      .map(([p, n]) => `${p} ${n}`)
+      .join(", ");
+    out.push(`${pad(role, 14)} ${pad(tt.written, 7, true)}  ${pad(tt.setAlarm, 8, true)}  ${pad(size, 8, true)}  ${byPhase}`);
+  }
+  // By phase, then table.
+  out.push(`phase / table (rows written)`);
+  const byPhase = new Map<string, MeterRow[]>();
+  sorted.forEach((r, i) => byPhase.set(ph[i]!, [...(byPhase.get(ph[i]!) ?? []), r]));
+  for (const [p, rs] of byPhase) {
+    const tt = total(rs);
+    if (tt.written === 0) continue;
+    const tables = groupWritten(rs, (r) => `${roles.get(r.obj) ?? r.role}:${tableOf(r)}`)
+      .map(([k, n]) => `${k} ${n}`)
+      .join(", ");
+    out.push(`  ${pad(p, 12)} ${pad(tt.written, 4, true)}  ${tables}`);
+  }
+  const wiped = sorted.filter((r) => r.kind === "deleteAll");
+  for (const r of wiped) {
+    out.push(`  deleteAll on ${roles.get(r.obj) ?? r.role}: dropped ${r.dropped} rows (table rows plus index entries, an upper bound), not seen by any cursor`);
+  }
+  const now = Date.now();
+  const alarms = [...m.probes].filter(([, p]) => p.alarm !== null);
+  if (alarms.length) {
+    out.push(
+      `  alarms left: ` +
+        alarms.map(([o, p]) => `${roles.get(o)} in ${fmtMs(p.alarm! - now)}`).join(", ")
+    );
+  }
+  return out.join("\n");
+}
+
+function fmtMs(ms: number): string {
+  if (Math.abs(ms) < 120_000) return `${Math.round(ms / 1000)}s`;
+  if (Math.abs(ms) < 7_200_000) return `${Math.round(ms / 60_000)}m`;
+  if (Math.abs(ms) < 172_800_000) return `${Math.round(ms / 3_600_000)}h`;
+  return `${Math.round(ms / 86_400_000)}d`;
+}
+
+/** One line per measurement: totals by role. */
+export function formatSummary(ms: Measurement[]): string {
+  const roleOrder = ["run", "run (parent)", "run (child)", "queue", "index", "tag", "token", "tokendir", "queuedir", "schedule"];
+  const out = [
+    `scenario                      temp  total  setAlarm  schema+identity  ` + roleOrder.map((r) => pad(r, 12, true)).join(" ") + "  other",
+  ];
+  for (const m of ms) {
+    const roles = roleLabels(m);
+    const t = total(m.rows);
+    const ph = phases(m.rows);
+    const sorted = [...m.rows].sort((a, b) => a.seq - b.seq);
+    const once = total(sorted.filter((_, i) => ph[i] === "schema" || ph[i] === "identity")).written;
+    const byRole = new Map<string, number>();
+    for (const r of m.rows) {
+      const k = roles.get(r.obj) ?? r.role;
+      byRole.set(k, (byRole.get(k) ?? 0) + r.written);
+    }
+    const other = [...byRole].filter(([k]) => !roleOrder.includes(k)).map(([k, n]) => `${k} ${n}`).join(", ");
+    out.push(
+      `${pad(m.scenario, 29)} ${pad(m.temp, 4)} ${pad(t.written, 6, true)}  ${pad(t.setAlarm, 8, true)}  ${pad(once, 15, true)}  ` +
+        roleOrder.map((r) => pad(byRole.get(r) ?? "", 12, true)).join(" ") +
+        `  ${other}`
+    );
+  }
+  return out.join("\n");
+}
+
+// Schema layouts, priced by replay
+
+export interface SchemaEntry {
+  type: string;
+  name: string;
+  tbl: string;
+  sql: string;
+}
+
+/** The schema an object holds, as CREATE statements in creation order. */
+export async function schemaOf(obj: string, ns: Ns = env.RUNMILL_METER): Promise<SchemaEntry[]> {
+  const s = ns.get(ns.idFromString(obj)) as unknown as { __meterSchema(): Promise<SchemaEntry[]> };
+  return (await s.__meterSchema()).filter((e) => !e.name.startsWith("_cf_") && e.name !== "sqlite_sequence");
+}
+
+/** Tables each role reads or writes outside schema creation, over all measurements. */
+export function tablesByRole(ms: Measurement[]): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  for (const m of ms) {
+    for (const r of m.rows) {
+      if (r.schema || r.kind === "DDL" || r.table.startsWith("(") || r.table === "sqlite_master") continue;
+      let set = out.get(r.role);
+      if (!set) out.set(r.role, (set = new Set(["_rm_meta"])));
+      set.add(r.table);
+      // The lane triggers write `queue_lane` inside queue_item statements.
+      if (r.table === "queue_item") set.add("queue_lane");
+    }
+  }
+  return out;
+}
+
+/** Keep only the tables in `tables`, with their indexes and triggers. */
+export const onlyTables = (schema: SchemaEntry[], tables: Set<string>) => schema.filter((e) => tables.has(e.tbl));
+
+/**
+ * Tables keyed by text or by several columns become WITHOUT ROWID, so a row
+ * is one b-tree entry instead of a row plus its primary-key index entry; and
+ * AUTOINCREMENT goes, which writes `sqlite_sequence` on every insert. Left
+ * alone: `kept_completion`, whose reads order by rowid.
+ */
+export function withoutRowid(schema: SchemaEntry[]): SchemaEntry[] {
+  return schema.map((e) => {
+    if (e.type !== "table") return e;
+    let sql = e.sql.replace(/\s+AUTOINCREMENT/gi, "");
+    const keyed = /\b\w+ TEXT (NOT NULL )?PRIMARY KEY/i.test(sql) || /PRIMARY KEY \(/i.test(sql);
+    if (keyed && e.name !== "kept_completion" && !/WITHOUT ROWID/i.test(sql)) sql = sql.replace(/\)\s*$/, ") WITHOUT ROWID");
+    return { ...e, sql };
+  });
+}
+
+/** Drop the named indexes (all non-unique ones with `"*"`). */
+export function dropIndexes(schema: SchemaEntry[], names: string[] | "*"): SchemaEntry[] {
+  return schema.filter(
+    (e) => e.type !== "index" || (names === "*" ? /CREATE UNIQUE/i.test(e.sql) : !names.includes(e.name))
+  );
+}
+
+/** Secondary indexes in a schema (the ones written in a CREATE INDEX). */
+export const indexNames = (schema: SchemaEntry[]) => schema.filter((e) => e.type === "index").map((e) => e.name);
+
+export interface ReplayResult {
+  ddl: number;
+  dml: number;
+  size: number;
+  errors: string[];
+  /** Rows written by table (`_rm_meta` by key), for the replayed writes. */
+  byTable: Array<[string, number]>;
+}
+
+const writesOf = (rows: MeterRow[], obj: string) =>
+  [...rows]
+    .sort((a, b) => a.seq - b.seq)
+    .filter((r) => r.obj === obj && !r.schema && (r.kind === "INSERT" || r.kind === "UPDATE" || r.kind === "DELETE"));
+const dmlOf = (rows: MeterRow[], obj: string) => writesOf(rows, obj).map((r) => ({ sql: r.sql, bindings: r.bindings ?? [] }));
+
+let replaySeq = 0;
+
+/**
+ * Create `schema` on a fresh object, replay `before`'s writes to `obj`
+ * uncounted, then `rows`' writes to `obj` counted: what those writes would
+ * have cost under that schema.
+ */
+export async function replay(
+  schema: SchemaEntry[],
+  obj: string,
+  rows: MeterRow[],
+  before: MeterRow[] = []
+): Promise<ReplayResult> {
+  const ns = env.RUNMILL_METER;
+  const s = ns.get(ns.idFromName(`meter-replay-${++replaySeq}`)) as unknown as {
+    __meterReplay(a: unknown): Promise<{ ddl: number[]; dml: number[]; errors: string[]; size: number }>;
+  };
+  const r = await s.__meterReplay({ schema: schema.map((e) => e.sql), prefill: dmlOf(before, obj), dml: dmlOf(rows, obj) });
+  const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+  const counted = writesOf(rows, obj);
+  const byTable = groupWritten(
+    counted.map((row, i) => ({ ...row, written: r.dml[i] ?? 0 })),
+    (row) => tableOf(row)
+  );
+  return { ddl: sum(r.ddl), dml: sum(r.dml), size: r.size, errors: r.errors, byTable };
+}
