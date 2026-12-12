@@ -4,11 +4,14 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE } from "../errors";
  * Current Durable Object storage format. Increase it whenever the schema
  * changes. Each object applies pending migrations on its next wake.
  */
-export const ENGINE_FORMAT_VERSION = 22;
+export const ENGINE_FORMAT_VERSION = 32;
 
 /**
- * Run behavior version stored when a run is created. A run keeps that behavior
- * until it finishes, and the engine dispatches according to this value.
+ * Run behavior version stored when a run is created. Only one value has ever
+ * existed and nothing dispatches on it yet: it is room for a future engine to
+ * tell runs apart, not a pin. A run's task code is never pinned either; every
+ * pass runs the code that is deployed when it starts, which the run records
+ * per pass (see `run_version`).
  */
 export const RUN_FORMAT = 1;
 
@@ -62,13 +65,33 @@ export const MIGRATIONS: Migration[] = [
   },
   { to: 21, describe: "app-hosted passes: run sessions and the app registry", up: () => {} },
   { to: 22, describe: "connected runners: the pool and the instance on a session", up: () => {} },
+  { to: 23, describe: "code versions per pass and replay drift findings", up: () => {} },
+  {
+    to: 24,
+    describe: "the code version tag, pending-version recovery, the queue directory and memo body attempts",
+    up: () => {},
+  },
+  { to: 25, describe: "rate tokens of runs put back in line for a returning task", up: () => {} },
+  {
+    to: 26,
+    describe: "indexes for bounded index cleanup, idempotency lookups and expiry, and lane admission",
+    up: () => {},
+  },
+  { to: 27, describe: "child and batch completions kept for a wait not registered yet", up: () => {} },
+  { to: 28, describe: "the dispatch lease a queue item is executing under", up: () => {} },
+  { to: 29, describe: "dynamic schedule directories and the schedule tick on queue items", up: () => {} },
+  { to: 30, describe: "a record per queue lane, kept by triggers, for admission", up: () => {} },
+  { to: 31, describe: "an indexed deadline on the alert hub's schedule registry", up: () => {} },
+  { to: 32, describe: "new objects are lean; an object the ladder built keeps its layout and its rows", up: () => {} },
 ];
 
 /**
  * Migrate a Durable Object's storage to `target` on its first access per wake.
  * Reject storage written by a newer engine version without changing it.
  *
- * Each rung runs with its version bump inside one transaction. A migration is
+ * On stored data, each rung runs with its version bump inside one
+ * transaction. (A fresh object, with no version yet, runs the whole ladder in
+ * one transaction and writes its version once.) A migration is
  * not reentrant: `ALTER TABLE ... ADD COLUMN` fails on a column that already
  * exists. So if a rung's statements landed and the version bump then threw, the
  * next wake would replay that rung and die on a duplicate column, and it would
@@ -84,7 +107,8 @@ export function ensureFormat<DB>(
   target: number = ENGINE_FORMAT_VERSION,
   transaction: FormatTransaction = runDirectly
 ): number {
-  const current = meta.getFormatVersion() ?? 0;
+  const stored = meta.getFormatVersion();
+  const current = stored ?? 0;
   if (current > target) {
     throw new EngineFormatError(
       `[${FORMAT_REFUSAL_CODE}] storage format is v${current}, but this engine only ` +
@@ -92,7 +116,34 @@ export function ensureFormat<DB>(
         `redeploy the newer version.`
     );
   }
-  let version = current;
+  // A fresh object has nothing a rung could leave half done, so its whole
+  // ladder is one transaction with one version write, rather than a write
+  // per rung on every object ever created. A fault rolls all of it back and
+  // the next wake starts the fresh object over.
+  if (stored === null) {
+    transaction(() => {
+      const reached = climb(0, db, migrations, target, (up) => up());
+      meta.setFormatVersion(reached);
+    });
+    return target;
+  }
+  return climb(current, db, migrations, target, (up, to) =>
+    transaction(() => {
+      up();
+      meta.setFormatVersion(to);
+    })
+  );
+}
+
+/** Apply the rungs from `from` to `target` in order, each through `step`. */
+function climb<DB>(
+  from: number,
+  db: DB,
+  migrations: Migration<DB>[],
+  target: number,
+  step: (up: () => void, to: number) => void
+): number {
+  let version = from;
   for (const m of migrations) {
     if (m.to <= version) continue;
     if (m.to > target) break;
@@ -101,12 +152,8 @@ export function ensureFormat<DB>(
         `migration sequence is broken: at v${version}, next migration produces v${m.to}`
       );
     }
-    const to = m.to;
-    transaction(() => {
-      m.up(db);
-      meta.setFormatVersion(to);
-    });
-    version = to;
+    step(() => m.up(db), m.to);
+    version = m.to;
   }
   if (version !== target) {
     throw new EngineError(`migration sequence is incomplete: reached v${version}, need v${target}`);

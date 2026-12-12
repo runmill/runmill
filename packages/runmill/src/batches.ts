@@ -28,8 +28,10 @@ import {
   batchDOName,
   decodeBatchOutcome,
   newBatchId,
-  queryRuns,
+  queryRunsPage,
   retryDOCall,
+  EngineError,
+  MAX_LIST_LIMIT,
   BATCH_APPEND_CHUNK,
   BATCH_TASK_SAMPLE,
   isFormatRefusal,
@@ -46,6 +48,7 @@ import {
   type SinceInput,
   type IndexRow,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 
 // Response shapes live in the engine so the Worker SDK and the browser client
@@ -76,7 +79,11 @@ export interface BatchesListOptions {
 }
 
 export interface BatchGetOptions {
-  /** Member runs to return with the headline. Defaults to 100. */
+  /**
+   * Member runs to return with the headline, newest activity first. Defaults
+   * to 100, at most 1,000 (`MAX_LIST_LIMIT`), like a run listing. Page every
+   * member with `runs.list({ batchKey })`.
+   */
   runs?: number;
   /**
    * How far back to look for member runs when the batch has neither an object
@@ -248,6 +255,13 @@ export const batches = {
    */
   async get(batchId: BatchId, opts: BatchGetOptions = {}): Promise<BatchDetail | undefined> {
     const { envName, ns } = resolveTarget(opts.env, "batches.get");
+    const limit = opts.runs ?? 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+      throw new EngineError(
+        `batches.get runs must be a whole number from 1 to ${MAX_LIST_LIMIT} (got ${limit}); ` +
+          `page every member with runs.list({ batchKey })`
+      );
+    }
     // A batch object that cannot answer falls through to the directory row,
     // which is the whole point of the row outliving the object. A version
     // refusal is not that case: the object is there and readable by a newer
@@ -277,13 +291,15 @@ export const batches = {
     const until = headline
       ? (headline.settledAt ?? Math.max(headline.updatedAt, now)) + MEMBER_WINDOW_SLACK_MS
       : now + MEMBER_WINDOW_SLACK_MS;
-    const runs = await queryRuns(ns, {
+    // One page under the read budget: a batch whose members span more than
+    // that returns the newest it reached.
+    const { runs } = await queryRunsPage(ns, {
       env: envName,
       since,
       until,
       batchKey: batchId,
-      limit: opts.runs ?? 100,
-    });
+      limit,
+    }, sdkConfig().index);
 
     if (progress) return { batch: batchDirectoryRow(progress), runs, progress, source: "object" };
     if (stored) return { batch: stored, runs, source: "directory" };

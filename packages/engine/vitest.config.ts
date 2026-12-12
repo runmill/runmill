@@ -8,6 +8,24 @@ export default defineWorkersConfig({
     // assertion: a full sequential workerd run slows tests well past the 5s
     // default on a loaded machine. Real hangs still fail, just later.
     testTimeout: 60_000,
+    // The suite runs twice. "lean" is how new objects are created (see
+    // `src/do/layout.ts`). "full" creates every object the way an engine
+    // before storage format 32 did, by running the whole migration ladder,
+    // so everything also holds on the objects that already exist, which
+    // keep that layout and only climb the rungs since. The two run one
+    // after the other: side by side they double the load on one workerd
+    // and the slowest tests time out.
+    projects: [
+      { extends: true, test: { name: "lean", sequence: { groupOrder: 0 } } },
+      {
+        extends: true,
+        test: {
+          name: "full",
+          setupFiles: ["./test/setup-full-layout.ts"],
+          sequence: { groupOrder: 1 },
+        },
+      },
+    ],
     poolOptions: {
       workers: {
         main: "./test/fixtures/worker.ts",
@@ -29,12 +47,19 @@ export default defineWorkersConfig({
             RUNMILL_BATCH_PRUNE: { className: "TestRunmillBatchPrune", useSQLite: true },
             RUNMILL_BULK: { className: "TestRunmillBulk", useSQLite: true },
             RUNMILL_CANCEL: { className: "TestRunmillCancel", useSQLite: true },
+            RUNMILL_CANCEL_EXPIRY: { className: "TestRunmillCancelExpiry", useSQLite: true },
             RUNMILL_LOST: { className: "TestRunmillLostDispatch", useSQLite: true },
             RUNMILL_DESTROY: { className: "TestRunmillDestroy", useSQLite: true },
             RUNMILL_ALERT: { className: "TestRunmillAlert", useSQLite: true },
             RUNMILL_APPS: { className: "TestRunmillApps", useSQLite: true },
+            RUNMILL_APPS_LOST: { className: "TestRunmillAppsLost", useSQLite: true },
+            RUNMILL_PENDING: { className: "TestRunmillPending", useSQLite: true },
             RUNMILL_SPILL: { className: "TestRunmillSpill", useSQLite: true },
             RUNMILL_SPILL_PRUNE: { className: "TestRunmillSpillPrune", useSQLite: true },
+            RUNMILL_VERSION_BINDING: { className: "TestRunmillVersionBinding", useSQLite: true },
+            RUNMILL_METER: { className: "TestRunmillMeter", useSQLite: true },
+            RUNMILL_METER_PRUNE: { className: "TestRunmillMeterPrune", useSQLite: true },
+            RUNMILL_CHAIN: { className: "TestRunmillChain", useSQLite: true },
           },
           r2Buckets: ["R2_ARCHIVE", "R2_PAYLOADS"],
         },

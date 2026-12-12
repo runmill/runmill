@@ -154,6 +154,10 @@ export interface BulkFilter {
   concurrencyKey?: string;
   scheduleKey?: string;
   batchKey?: BatchId;
+  /** Only runs a pass recorded replay drift on. */
+  drifted?: boolean;
+  /** Only runs whose most recent pass ran on this code version. */
+  codeVersion?: string;
 }
 
 /** One bulk action as its object reports it. */

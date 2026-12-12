@@ -19,6 +19,7 @@ import type {
   TaskContext,
 } from "../replay/types";
 import { encodeFrame, type PassBegin, type PassFrame, type WaitPollResult } from "../protocol";
+import { appCodeVersion } from "../version";
 
 export interface PassHost {
   spawnChildren?: ReplayOptions["spawnChildren"];
@@ -203,6 +204,9 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         now,
         retry: opts.retry,
         runAttempts: begin.runAttempts,
+        // The app's deployment is the code this pass runs, read the way the
+        // engine reads it from the hello frame: an empty id is none.
+        codeVersion: appCodeVersion("app", opts.hello?.deploymentId)?.id,
         runInfo: begin.runInfo,
         initialMetadata: begin.initialMetadata,
         env: opts.env,

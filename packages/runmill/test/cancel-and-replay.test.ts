@@ -86,7 +86,12 @@ describe("cancel and replay", () => {
       lanes: 0,
       paused: false,
     });
-    expect(await runs.get(run.runId, { env: vars })).toBeUndefined();
+    // The run is settled as canceled, as any canceled run is, so a parent or
+    // batch waiting on it hears of it.
+    expect(await runs.get(run.runId, { env: vars })).toMatchObject({
+      status: "canceled",
+      error: { name: "RunCanceled" },
+    });
   });
 
   it("replays a finished run as a new run that records its source", async () => {

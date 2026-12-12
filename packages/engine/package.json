@@ -13,8 +13,8 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "croner": "^10.0.1",
-    "superjson": "^2.2.2"
+    "croner": "11.0.1",
+    "superjson": "2.2.6"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.8.19",

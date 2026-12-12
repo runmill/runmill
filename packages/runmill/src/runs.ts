@@ -4,8 +4,12 @@
  */
 import { type BatchId,
   type RunId,
+  EngineError,
+  engineLinkOf,
+  LIST_LOOKAHEAD_MS,
+  MAX_LIST_LIMIT,
   parseSince,
-  queryRuns,
+  queryRunsPage,
   queueDOName,
   queueShardDOName,
   queueShardKey,
@@ -16,13 +20,18 @@ import { type BatchId,
   tagDOName,
   type SinceInput,
   type IndexRow,
+  type RunsCursor,
+  type RunsPage,
   type ReplaySource,
   type RunCancelResult,
   type RunSnapshot,
   type RunStatus,
   type RunTrace,
+  type ScheduleTick,
 } from "@runmill/engine";
 import superjson from "superjson";
+import { sdkConfig } from "./config";
+import { currentTaskContext } from "./context";
 import { resolveTarget } from "./env";
 import { queueNameOf, queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -35,7 +44,9 @@ export interface RunsListOptions {
   /**
    * How far back to list: a duration window ending now (`"24h"`), or an
    * absolute start as a `Date` or datetime string. Defaults to `"24h"` and
-   * does not apply to tag queries.
+   * does not apply to tag queries. Any window is accepted, up to 366 days
+   * back from its end; one call reads at most the read budget of index
+   * objects and returns `next` for the rest.
    */
   since?: SinceInput;
   /**
@@ -52,14 +63,44 @@ export interface RunsListOptions {
   rootOnly?: boolean;
   /** Exact fairness lane the run dispatched through. */
   concurrencyKey?: string;
-  /** Exact id of the schedule that produced the run. */
+  /**
+   * Runs one dynamic schedule produced, named by its task and its `id`. The
+   * same filter as `scheduleKey` set to the schedule's `key`. Not with
+   * `scheduleKey`.
+   */
+  schedule?: { task: string | { readonly id: string }; id: string };
+  /**
+   * Exact key of the schedule that produced the run: a code-defined
+   * schedule's id, or a dynamic schedule's `key` (`<task id>::<id>`, which
+   * `ctx.schedule.key` and a schedule row also carry). A dynamic schedule's
+   * bare `id` matches nothing; pass `schedule: { task, id }` for that.
+   */
   scheduleKey?: string;
   /**
    * Exact batch the run was started as part of. Runs recorded before storage
    * v14 carry no batch on their index row and never match.
    */
   batchKey?: BatchId;
+  /**
+   * Keep only runs a replay pass recorded drift on: the task's code changed
+   * shape while the run was in flight. Runs recorded before storage v23 never
+   * match.
+   */
+  drifted?: boolean;
+  /**
+   * Exact code version of the run's most recent pass: a Worker version id, or
+   * an app's deployment id. Runs recorded before storage v23 never match.
+   */
+  codeVersion?: string;
+  /** Rows to return, 100 by default and at most 1,000 (`MAX_LIST_LIMIT`). */
   limit?: number;
+  /**
+   * Where the previous page ended: pass its `next` to read the rows after
+   * it. A cursor `{ updatedAt, runId }` naming a row also works. A run
+   * updated while you paged moves above the cursor: it is skipped, or, if an
+   * earlier page held it, shows up twice; keep the first.
+   */
+  after?: RunsCursor;
   /** Worker bindings to use when called outside `withRunmill`. */
   env?: unknown;
 }
@@ -74,6 +115,9 @@ interface TagQueryStub {
     concurrencyKey?: string;
     scheduleKey?: string;
     batchKey?: BatchId;
+    drifted?: boolean;
+    codeVersion?: string;
+    before?: { at: number; runId: string };
     limit?: number;
   }): Promise<IndexRow[]>;
 }
@@ -99,6 +143,8 @@ interface QueueEnqueueStub {
     runId?: RunId;
     tags?: string[];
     replayOf?: RunId;
+    scheduleTick?: ScheduleTick;
+    chain?: number;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -114,14 +160,68 @@ export interface ReplayOptions {
   payload?: unknown;
 }
 
+/**
+ * The schedule key a runs listing filters on, from `scheduleKey` or
+ * `schedule: { task, id }`. A filter that cannot match any run by
+ * construction is refused rather than answered with an empty list: both
+ * forms at once, an empty part, or a schedule of another task than `task`
+ * (a schedule's runs are its own task's runs: a code-defined schedule's key
+ * is its task id, a dynamic one's `<task id>::<id>`).
+ */
+export function scheduleFilterKey(opts: {
+  task?: string;
+  scheduleKey?: string;
+  schedule?: { task: string | { readonly id: string }; id: string };
+}): string | undefined {
+  const { schedule } = opts;
+  if (schedule !== undefined && opts.scheduleKey !== undefined) {
+    throw new EngineError("pass either scheduleKey or schedule: { task, id }, not both");
+  }
+  let key = opts.scheduleKey;
+  if (schedule !== undefined) {
+    const task = typeof schedule.task === "string" ? schedule.task : schedule.task?.id;
+    if (typeof task !== "string" || task === "" || typeof schedule.id !== "string" || schedule.id === "") {
+      throw new EngineError("schedule filter needs a task and an id: schedule: { task, id }");
+    }
+    key = `${task}::${schedule.id}`;
+  }
+  if (key === undefined) return undefined;
+  if (key === "") throw new EngineError("scheduleKey must not be empty");
+  if (opts.task !== undefined && key !== opts.task && !key.startsWith(`${opts.task}::`)) {
+    throw new EngineError(
+      `schedule "${key}" cannot have produced a run of task "${opts.task}": a code-defined ` +
+        `schedule's key is its task id, and a dynamic schedule's is "<task id>::<id>". For a ` +
+        `dynamic schedule pass schedule: { task, id }`
+    );
+  }
+  return key;
+}
+
 export const runs = {
-  async list(opts: RunsListOptions = {}): Promise<IndexRow[]> {
+  /**
+   * One page of runs, newest update first, with `next` to pass as `after`
+   * for the rest. `next` is set when the page is full, or when the request
+   * spent its read budget (`index.maxQueryTargets`) before reaching the start
+   * of the window, in which case the page can be short, even empty, and the
+   * listing is not over. Its absence means the end.
+   */
+  async list(opts: RunsListOptions = {}): Promise<RunsPage> {
+    const scheduleKey = scheduleFilterKey(opts);
     const { envName, ns } = resolveTarget(opts.env, "runs");
     const limit = opts.limit ?? 100;
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_LIST_LIMIT) {
+      throw new EngineError(
+        `runs.list limit must be a whole number from 1 to ${MAX_LIST_LIMIT} (got ${limit}); ` +
+          `read further with \`after\``
+      );
+    }
+    const after = opts.after;
     if (opts.tag !== undefined) {
       const tag = opts.tag;
       try {
-        return await retryDOCall(() => {
+        // One tag object holds the whole listing, so rows that share a stamp
+        // are ordered by run id alone.
+        const rows = await retryDOCall(() => {
           const stub = ns.get(ns.idFromName(tagDOName(envName, tag))) as unknown as TagQueryStub;
           return stub.tagQuery({
             env: envName,
@@ -130,22 +230,39 @@ export const runs = {
             taskId: opts.task,
             rootOnly: opts.rootOnly,
             concurrencyKey: opts.concurrencyKey,
-            scheduleKey: opts.scheduleKey,
+            scheduleKey,
             batchKey: opts.batchKey,
+            drifted: opts.drifted,
+            codeVersion: opts.codeVersion,
+            // A cursor without a run id takes nothing at its stamp.
+            before: after === undefined ? undefined : { at: after.updatedAt, runId: after.runId ?? "" },
             limit,
           });
         });
+        // A tag object on older code ignores `before`.
+        const page =
+          after === undefined
+            ? rows
+            : rows.filter(
+                (r) =>
+                  r.updatedAt < after.updatedAt ||
+                  (r.updatedAt === after.updatedAt && after.runId !== undefined && r.runId < after.runId)
+              );
+        const last = page[page.length - 1];
+        return page.length >= limit && last !== undefined
+          ? { runs: page, next: { updatedAt: last.updatedAt, runId: last.runId } }
+          : { runs: page };
       } catch (err) {
         // An unused tag has no Durable Object state and represents an empty list.
-        if (err instanceof Error && err.message.includes("not initialized")) return [];
+        if (err instanceof Error && err.message.includes("not initialized")) return { runs: [] };
         throw err;
       }
     }
     // The default end sits an hour past now to include runs on a virtual clock.
     const until =
-      opts.until === undefined ? Date.now() + 3_600_000 : parseSince(opts.until);
+      opts.until === undefined ? Date.now() + LIST_LOOKAHEAD_MS : parseSince(opts.until);
     const since = parseSince(opts.since ?? "24h");
-    return queryRuns(ns, {
+    return queryRunsPage(ns, {
       env: envName,
       since,
       until,
@@ -153,10 +270,13 @@ export const runs = {
       taskId: opts.task,
       rootOnly: opts.rootOnly,
       concurrencyKey: opts.concurrencyKey,
-      scheduleKey: opts.scheduleKey,
+      scheduleKey,
       batchKey: opts.batchKey,
+      drifted: opts.drifted,
+      codeVersion: opts.codeVersion,
       limit,
-    });
+      after,
+    }, sdkConfig().index);
   },
 
   /** Return run status, steps, metadata, and tags, or `undefined` if unknown. */
@@ -203,8 +323,9 @@ export const runs = {
    * The run object is marked first, which makes a dispatch that races this
    * call find a canceled run and refuse to execute it. A run that was still
    * queued has no object state, so the object keeps a cancellation record the
-   * first dispatch honours, `pending` reports that, and the queue item is
-   * swept afterwards so nothing is left to dispatch at all.
+   * first dispatch honours, `pending` reports that, and the queue holding
+   * the item then settles the run as canceled (so a parent or batch waiting
+   * on it hears of it) and takes the item out of line.
    *
    * The cancel itself is what decides whether the run had started. Asking the
    * run first, as this used to, answered a moment earlier than the cancel
@@ -275,6 +396,12 @@ export const runs = {
     // A replay carries no concurrency or idempotency key, so its new run id
     // picks the shard.
     const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, queueShardsOf(queue)));
+    // A replay from a task body carries its run's call chain, as a trigger
+    // does (see `EngineLink`), and one more for the read of the source run
+    // the body made on the way.
+    const caller = currentTaskContext();
+    const link = caller ? engineLinkOf(caller) : undefined;
+    const chain = link ? link.chain() + 1 : undefined;
     const enqueued = await retryDOCall(() => {
       const stub = ns.get(
         ns.idFromName(queueDOName(envName, shardKey))
@@ -287,6 +414,9 @@ export const runs = {
         runId: replayRunId,
         tags: source.tags,
         replayOf: runId,
+        // A replay of a scheduled run reports the tick the source ran for.
+        scheduleTick: source.scheduleTick,
+        chain,
       });
     });
     return { runId: enqueued.runId };

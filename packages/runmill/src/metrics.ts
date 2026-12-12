@@ -19,6 +19,7 @@ import {
   type QueuesMetrics,
   type RunsMetrics,
 } from "@runmill/engine";
+import { sdkConfig } from "./config";
 import { resolveTarget } from "./env";
 import { queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -49,7 +50,7 @@ export const metrics = {
    */
   async runs(opts: MetricsOptions = {}): Promise<RunsMetrics> {
     const { envName, ns } = resolveTarget(opts.env, "metrics.runs");
-    return queryRunsMetrics(ns, { env: envName, range: opts.range });
+    return queryRunsMetrics(ns, { env: envName, range: opts.range }, sdkConfig().index);
   },
 
   /** Depth series per queue, with each queue's shards summed by sample bucket. */

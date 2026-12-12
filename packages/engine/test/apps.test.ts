@@ -7,11 +7,16 @@
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   appsDOName,
+  chaosFaults,
+  deriveChildRunId,
+  hashStepId,
+  spawnMemoKey,
   queueDOName,
   runDOName,
+  setChaosInjector,
   tokenDOName,
   type AppManifest,
   type AppRecord,
@@ -20,7 +25,7 @@ import {
   type RunSnapshot,
   type RunTrace,
 } from "../src/index";
-import { appControl, appCounters, appHold, appRegistry } from "./fixtures/worker";
+import { appControl, appCounters, appHold, appRegistry, counters } from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -60,6 +65,9 @@ beforeEach(() => {
   appControl.ns = env.RUNMILL_APPS;
   appHold.release = undefined;
   appHold.reached = undefined;
+});
+afterEach(() => {
+  setChaosInjector(testEnv, undefined);
 });
 
 const stub = <T>(name: string) => env.RUNMILL_APPS.get(env.RUNMILL_APPS.idFromName(name)) as unknown as T;
@@ -226,6 +234,76 @@ describe("a pass that runs in an app", () => {
     expect(trace.children.every((c) => c.waited)).toBe(true);
   });
 
+  // The spawn lands and its reply is held, so the first child finishes and
+  // reports before the app pass has written the entry for it. The run keeps
+  // that completion and applies it where the app pass meets the wait: in a
+  // resident wait, and in the park when the wait does not stay resident.
+  for (const resident of [true, false]) {
+    it(`wakes on a child that settled before the app registered the wait (${resident ? "resident" : "parked"})`, async () => {
+      appControl.residentMs = resident ? 5_000 : 0;
+      await registerApp();
+      setChaosInjector(testEnv, {
+        seed: 7,
+        rate: 1,
+        methods: ["enqueueMany"],
+        modes: ["delay-after"],
+        delayMs: 2_000,
+        maxFaults: 1,
+      });
+      const runId = await trigger("app-parent", { n: 4 });
+      const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+      expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+      expect(superjson.parse(done.output!)).toEqual({
+        local: { ok: true, output: 8 },
+        remote: { ok: true, output: { doubled: 8 } },
+      });
+      // The child whose spawn reply was held finished before its entry existed.
+      const early = [];
+      for (const entry of done.steps.filter((e) => e.id.startsWith("$token:$child:"))) {
+        const child = await run(entry.tokenId!.slice("$child:".length) as RunId).getState();
+        if (child.taskId === "simple") early.push(child.finishedAt! < entry.createdAt);
+      }
+      expect(early).toEqual([true]);
+    });
+  }
+
+  // The spawn lands and its reply is lost, so the app's `$spawn` step fails
+  // with the child already enqueued and is retried on a later pass. That pass
+  // derives the same child id the first one did, so the retry finds the child
+  // rather than starting a second one.
+  it("retries a spawn whose reply was lost onto the same child", async () => {
+    await registerApp();
+    setChaosInjector(testEnv, {
+      seed: 8,
+      rate: 1,
+      roles: ["queue"],
+      methods: ["enqueueMany"],
+      modes: ["after"],
+      maxFaults: 1,
+    });
+    const tag = `${testEnv}-app-lost`;
+    const runId = await trigger("app-spawn-counted", { tag });
+    await waitFor(
+      runId,
+      (s) => s.steps.some((e) => e.id === "$spawn" && e.attempts >= 1 && e.status === "pending"),
+      "a failed spawn attempt"
+    );
+    expect(chaosFaults(testEnv).map((f) => f.method)).toEqual(["enqueueMany"]);
+    await run(runId).advanceClock(6_000);
+    const done = await waitFor(runId, (s) => s.status === "completed", "completed", 30_000);
+    expect(superjson.parse(done.output!)).toBe(tag);
+    expect(counters[`count-only.${tag}`]).toBe(1);
+    const trace = await run(runId).getTrace();
+    expect(trace.children.map((c) => c.runId)).toEqual([
+      await deriveChildRunId(
+        runId,
+        "count-only",
+        spawnMemoKey({ taskId: "count-only" }, { payload: superjson.stringify({ tag }) }),
+        0
+      ),
+    ]);
+  });
+
   it("runs a batch from an app pass", async () => {
     await registerApp();
     const runId = await trigger("app-batch", { ns: [1, 2, 3] });
@@ -328,8 +406,10 @@ describe("a pass that stays resident in a wait", () => {
     const after = await run(runId).getState();
     expect(after.status).toBe("canceled");
     expect(after.session?.state).toBe("ended");
-    // A late completion changes nothing.
-    expect(await completeToken("code-never", { code: "late" })).toBe(false);
+    // A late completion does not resume it. Nothing waiting takes it, so it
+    // is held for the next run to park on the id, and this run stays canceled.
+    expect(await completeToken("code-never", { code: "late" })).toBe(true);
+    expect((await run(runId).getState()).status).toBe("canceled");
   });
 });
 

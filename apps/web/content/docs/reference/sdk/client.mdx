@@ -56,7 +56,7 @@ as SuperJSON in `payloadSuperjson`.
 
 | Name | Type | Default | Description |
 | --- | --- | --- | --- |
-| `idempotencyKey` | `string` | none | Task and environment-scoped deduplication key. A match returns the original run with `deduplicated: true`. |
+| `idempotencyKey` | `string` | none | Deduplication key. A match returns the original run with `deduplicated: true`. Scoped to this task and environment, on the queue shard the trigger reaches (see [Idempotency](/docs/concepts/tasks#idempotency)). |
 | `delay` | `string` | none | Delay before dispatch, e.g. `"5m"`. |
 | `tags` | `string[]` | none | Labels used for subscriptions and filters. Maximum 10. |
 | `concurrencyKey` | `string` | none | Fairness lane on the queue. Each distinct key gets the queue's full concurrency limit; runs without a key share one default lane. Maximum 128 characters. |
@@ -111,12 +111,27 @@ trace?.spans.filter((span) => span.kind === "step");
 ## client.runs.list
 
 ```ts
-runs.list(listOpts?: ClientRunsListOptions): Promise<IndexRow[]>
+runs.list(listOpts?: ClientRunsListOptions): Promise<{ runs: IndexRow[]; next?: string }>
 ```
 
-Returns `IndexRow` objects ordered by newest activity. Each row contains
+Returns one page of `IndexRow` objects ordered by newest activity, and `next`,
+to pass back as `after` for the rest, as `GET /api/runs` does (see
+[Paging](/docs/reference/http-api#paging-and-what-one-request-costs)).
+
+```ts
+let after: string | undefined;
+do {
+  const page = await client.runs.list({ task: "send-receipt", since: "7d", limit: 1000, after });
+  for (const row of page.runs) handle(row);
+  after = page.next;
+} while (after !== undefined);
+```
+
+Each row contains
 `runId`, `taskId`, `status`, `queue?`, `errorName?`, `createdAt`, `updatedAt`,
-and `batchKey?` for a run a batch trigger started.
+`batchKey?` for a run a batch trigger started, `drifted?` for a run that
+recorded replay drift, `codeVersion?`, the code version id of its latest
+pass, and `codeTag?`, that version's tag when the deploy set one.
 
 ### ClientRunsListOptions
 
@@ -128,7 +143,12 @@ and `batchKey?` for a run a batch trigger started.
 | `until` | `string \| Date` | server default, an hour past now | Where the window ends: a duration back from now, or an absolute end. Ignored for tag queries. |
 | `tag` | `string` | none | List one tag's runs. |
 | `batch` | `BatchId` | none | List the runs one batch trigger started. A malformed id throws with status `400`. |
-| `limit` | `number` | server default `100` | Max rows. |
+| `drifted` | `boolean` | none | Keep only runs that recorded [replay drift](/docs/concepts/steps-and-waits#replay-drift). |
+| `codeVersion` | `string` | none | Exact code version id of the run's latest pass: a Worker version id or an app deployment id. A tag does not match. |
+| `schedule` | `{ task: string; id: string }` | none | Runs one dynamic schedule produced. Sent as `scheduleTask` and `scheduleId`. |
+| `scheduleKey` | `string` | none | Runs one schedule produced, by a listed schedule's `key` (a code-defined schedule's id). Sent as `schedule`. A filter that cannot match throws with status `400`. |
+| `limit` | `number` | server default `100` | Max rows, at most 1,000; more throws with status `400`. |
+| `after` | `string` | none | The previous page's `next`, to read the rows after it. |
 
 ## client.runs.cancel
 
@@ -473,8 +493,8 @@ as a view of what is outstanding rather than a ledger. `WaitpointRow` and
 waitpoints.get(tokenId: string): Promise<{ waitpoint: WaitpointRow; buffered: boolean } | undefined>
 ```
 
-One token's directory row plus whether a completion is being held for the first
-run that parks on the id. Returns `undefined` on a `404`, which is what a
+One token's directory row plus whether a completion is being held for a run
+that has not parked on the id yet. Returns `undefined` on a `404`, which is what a
 completed, timed out, or never registered token looks like. Requires the admin
 API key.
 
@@ -485,9 +505,45 @@ waitpoints.complete(tokenId: string, payload: unknown): Promise<boolean>
 ```
 
 Completes a waitpoint by its stable id over HTTP. Completing before a run parks
-on the id is accepted: the server holds the result for the first run that gets
-there. It returns `false` when the server responds with `404` because that id
-already produced a result.
+on the id is accepted: the server stores the result for the first run that gets
+there, or, on an id runs have waited on before, for a run created before the
+completion arrived. It returns `true` when the completion was accepted and
+`false` when the server refused it with `404`: ten completions of the id are
+stored already, or a different one is being handed to the runs waiting on it.
+
+## client.schedules
+
+```ts
+schedules.list(listOpts?: {
+  task?: string;
+  externalId?: string;
+  kind?: "code" | "dynamic";
+  limit?: number;
+  cursor?: string;
+}): Promise<{ schedules: ClientSchedule[]; cursor?: string }>
+
+schedules.get(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.create(taskId, { id, ...opts }): Promise<ClientScheduleDetail<P>>
+schedules.update(taskId, { id, ...changes }): Promise<ClientScheduleDetail<P>>
+schedules.pause(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.resume(taskId, { id }): Promise<ClientScheduleDetail<P> | undefined>
+schedules.delete(taskId, { id }): Promise<boolean>
+```
+
+The [`/api/schedules` routes](/docs/reference/http-api#get-apischedules) from
+outside the Worker. `list` pages schedules defined in code and dynamic ones
+together; pass the returned `cursor` for the next page. The others act on one
+dynamic schedule, as [`schedules`](/docs/reference/sdk/runmill#dynamic-schedules)
+does inside the Worker, and take the same shape: the task, then `{ id }` and
+the options. On a client created with your task module's type, `taskId` is
+one of its task ids and `P` is that task's payload; on an untyped client
+`taskId` is any string and `P` is `unknown`. `create` and `update` take the
+same options as `schedules.create` and `schedules.update` except `every`,
+which is a duration string such as `"1d"`, and send the payload as SuperJSON
+so dates and maps survive. `get`, `pause` and `resume` return `undefined`,
+and `delete` returns `false`, on a `404`; `update` throws a
+`RunmillClientError` with status 404. Times in
+`ClientSchedule` are epoch ms. Requires the admin API key.
 
 ## RunmillClientError
 
@@ -628,13 +684,22 @@ interface PublicRun<O = unknown> {
   /** Decoded output (completed only). */
   output?: O;
   error?: SerializedError; // { name, message, stack? }
-  metadata: Record<string, unknown>; // SuperJSON-decoded
+  metadata: Record<string, unknown>; // SuperJSON-decoded, keys in sorted order
   tags: string[];
   steps: MemoEntry[];
   /** Source run, set when a replay started this run. */
   replayOf?: string;
+  /** Code each pass ran on. Absent when no pass reported a version. */
+  version?: RunCodeVersions;
+  /** Replay drift findings, oldest first. Absent when no pass drifted. */
+  drift?: RunDriftRecord[];
+  /** Present while the run is `pending-version`: `{ since }`, when it parked. */
+  pendingVersion?: RunPendingVersionInfo;
 }
 ```
+
+`version`, `drift` and `pendingVersion` have the shapes documented under
+[`RunSnapshot`](/docs/reference/sdk/runmill#runsnapshot).
 
 `PublicRun` contains decoded output and metadata. The lower-level
 `RunSnapshot` stores those values as SuperJSON strings.

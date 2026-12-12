@@ -223,7 +223,7 @@ Read run data from Worker code with `runs`:
 ```ts
 import { runs } from "runmill";
 
-const recent = await runs.list({ status: "failed", since: "24h" });
+const { runs: recent, next } = await runs.list({ status: "failed", since: "24h" });
 const detail = await runs.get(runId); // status, steps, metadata, tags, streams
 ```
 
@@ -235,6 +235,10 @@ A run is `running`, `waiting`, `completed`, `failed`, `canceled`, or
 `pending-version`. The last three terminal states end the run: `completed` and
 `canceled` expire on the completed-run retention period, and `failed` expires on
 the failed-run period.
+`pending-version` is not terminal: the run is parked because no deployed code
+serves its task, and it resumes when a deploy or an app registration brings the
+task back. See
+[How pending-version runs recover](/docs/guides/deploy#how-pending-version-runs-recover).
 
 ### Cancel and replay
 
@@ -245,10 +249,11 @@ const { canceled } = await runs.cancel(runId); // false when the run settled alr
 const replay = await runs.replay(runId);       // undefined when the run is unknown
 ```
 
-`runs.cancel` removes a queued run from its queue and marks a running or
-waiting run `canceled` with the error `RunCanceled`. The run releases its queue
-slot, broadcasts the status change on its live tail, and reports
-`{ ok: false }` to a parent waiting on it. A step already executing finishes,
+`runs.cancel` marks a run `canceled` with the error `RunCanceled`, whether it
+was still queued, running, or waiting. A queued run leaves its queue without
+running; a running or waiting run releases its queue slot. Either way the run
+broadcasts the status change on its live tail and reports `{ ok: false }` to a
+parent waiting on it. A step already executing finishes,
 and its result is discarded.
 
 `runs.replay` starts a new run of the same task with the same payload and tags,

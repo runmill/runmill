@@ -2,8 +2,11 @@ export {
   AbortRunError,
   EngineError,
   EngineFormatError,
+  IndexWindowTooWideError,
   FORMAT_REFUSAL_CODE,
   isFormatRefusal,
+  isPayloadTooLarge,
+  PayloadTooLargeError,
   StepError,
   WaitpointTimeoutError,
 } from "./errors";
@@ -19,12 +22,14 @@ export {
   type AlertRule,
   type AlertsConfig,
 } from "./alerts";
-export { parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
+export { formatDuration, parseDuration, parseSince, type DurationInput, type SinceInput } from "./duration";
 export {
   newRunId,
   newWaitpointId,
   newBatchId,
   deriveBatchId,
+  deriveChildRunId,
+  deriveTriggeredRunId,
   newBulkId,
   newSpillSuffix,
   isRunId,
@@ -36,7 +41,16 @@ export {
   type RunId,
   type WaitpointId,
 } from "./id";
-export { hashStepId, shardIndexFor } from "./hash";
+export { digest128, hashStepId, shardIndexFor } from "./hash";
+export {
+  CHILD_KEY_PREFIX,
+  SCHEDULE_KEY_PREFIX,
+  ENGINE_KEY_PREFIXES,
+  ReservedIdempotencyKeyError,
+  assertCallerKey,
+  childIdemKey,
+  reservedKeyPrefix,
+} from "./keys";
 export { serializeError, deserializeError, type SerializedError } from "./serialize";
 export { retryDOCall, isRetryableDOError } from "./retry-call";
 export {
@@ -46,6 +60,8 @@ export {
   coupledWriteInjector,
   setFormatRefusal,
   formatRefusalEnv,
+  setLegacyLayout,
+  legacyLayoutFor,
   setChaosInjector,
   chaosFaults,
   chaosCallCount,
@@ -72,6 +88,13 @@ export {
   resolveRetry,
   backoffDelay,
   DEFAULT_RETRY,
+  stepRecordTrigger,
+  engineWorkOf,
+  engineLinkOf,
+  withoutEngineWork,
+  type EngineWork,
+  batchIdentity,
+  spawnMemoKey,
 } from "./replay/executor";
 export { MemoryMemoStore, completeToken } from "./replay/memory-store";
 export {
@@ -149,15 +172,24 @@ export type {
   TaskContext,
   RunInfo,
   EnvironmentInfo,
+  ScheduleInfo,
+  ScheduleTickInfo,
   ChildResult,
+  TriggeredChild,
+  TriggerIdentity,
+  TriggerAndWaitOptions,
+  RecordTrigger,
   LogLevel,
   LoggerApi,
   MetadataApi,
   StreamSource,
   SuspendReason,
+  ReplayDrift,
+  ReplayDriftKind,
   ResidentWaitResult,
   ReplayOutcome,
   ReplayOptions,
+  EngineLink,
 } from "./replay/types";
 // Runtime values live in `./do/model` so this index never loads the Durable
 // Object module. `defineRunmill` is exported from `@runmill/engine/do`.
@@ -170,6 +202,10 @@ export {
   QUEUE_DEPTH_SAMPLE_MS,
   RUN_STATUSES,
   WAITPOINT_DIRECTORY_CAP,
+  MAX_TAGS_PER_RUN,
+  MAX_TAG_LENGTH,
+  MAX_CONCURRENCY_KEY_LENGTH,
+  validateRunLabels,
   type RunStatus,
 } from "./do/model";
 export type {
@@ -178,6 +214,8 @@ export type {
   QueueConfig,
   RunmillOptions,
   RunSnapshot,
+  RunDriftRecord,
+  RunPendingVersionInfo,
   RunCancelResult,
   RunDestroyResult,
   ReplaySource,
@@ -185,6 +223,8 @@ export type {
   QueueDepthSample,
   ScheduleSpec,
   ScheduleState,
+  ScheduleKick,
+  ScheduleChanges,
   ParentRef,
   LogLine,
   WaitpointRow,
@@ -202,6 +242,21 @@ export {
   type SpanRow,
 } from "./do/trace";
 export {
+  SCHEDULE_LIST_LIMIT_DEFAULT,
+  SCHEDULE_LIST_LIMIT_MAX,
+  compareCursor as compareScheduleCursor,
+  nextScheduleTick,
+  validateRecurrence,
+  validateScheduleIds,
+  SCHEDULE_ID_MAX,
+  scheduleDirNextRun,
+  scheduleDirStatement,
+  type ScheduleDirCursor,
+  type ScheduleDirEntry,
+  type ScheduleDirRow,
+  type ScheduleTick,
+} from "./do/schedule-dir";
+export {
   parseDOName,
   runDOName,
   queueDOName,
@@ -210,6 +265,9 @@ export {
   baseQueueName,
   indexDOName,
   scheduleDOName,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
+  SCHEDULE_DIR_SHARDS,
   tagDOName,
   tokenDOName,
   batchDirDOName,
@@ -221,6 +279,7 @@ export {
   destroyerDOName,
   appsDOName,
   poolDOName,
+  queueDirDOName,
   type DORole,
   type ParsedDOName,
 } from "./do/naming";
@@ -240,15 +299,35 @@ export {
 } from "./destroy";
 export {
   queryRuns,
+  queryRunsPage,
   shardOf,
   indexTargets,
+  validateIndexConfig,
+  MAX_QUERY_TARGETS,
+  MAX_QUERY_TARGETS_LIMIT,
+  MAX_LIST_LIMIT,
+  LIST_LOOKAHEAD_MS,
   DEFAULT_INDEX_SHARDS,
   DEFAULT_INDEX_BUCKET_MS,
+  afterCursor,
+  MAX_LIST_SPAN_MS,
   type IndexRow,
   type IndexConfig,
   type IndexTarget,
+  type RunsCursor,
+  type RunsPage,
   type RunsQuery,
 } from "./read/index-plane";
+export {
+  preflightQueues,
+  mergePreflightReports,
+  PREFLIGHT_PAGE_DEFAULT,
+  PREFLIGHT_PAGE_MAX,
+  type PreflightGroup,
+  type PreflightReport,
+  type PreflightTask,
+  type PreflightVersion,
+} from "./read/preflight";
 export {
   queryRunsMetrics,
   isMetricsRange,
@@ -271,6 +350,16 @@ export {
   type TaskDurationStats,
 } from "./read/metrics-plane";
 export { DO_MIGRATIONS, SqliteMemoStore, bootstrapMeta } from "./do/schema";
+export { MAX_DRIFT_STEP_IDS, MAX_SPAWN_MISSES, UNORDERED_SEQ } from "./replay/types";
+export {
+  appCodeVersion,
+  sameCodeVersion,
+  workerCodeVersion,
+  VERSION_METADATA_BINDING,
+  type CodeVersion,
+  type RunCodeVersions,
+  type RunVersionChange,
+} from "./version";
 export {
   spillPrefix,
   DEFAULT_SPILL_THRESHOLD,

@@ -28,7 +28,7 @@
   },
   "dependencies": {
     "@runmill/engine": "workspace:*",
-    "superjson": "^2.2.2"
+    "superjson": "2.2.6"
   },
   "peerDependencies": {
     "react": ">=18"

@@ -83,7 +83,9 @@ from the same expression you pass as the name.
 `phase` on the progress record names where it is.
 
 1. `pausing` pauses every known queue, on every shard, so nothing new
-   dispatches.
+   dispatches. The known queues are the ones your code configures and every
+   queue shard the environment's queue directory lists, which includes queues
+   an earlier deploy used.
 2. `runs` walks the run index over the `since` window and destroys each run:
    its archive is written when `retention.archiveTo` is configured, its spilled
    R2 objects are deleted, and its index and tag rows are removed. Each run
@@ -97,8 +99,8 @@ from the same expression you pass as the name.
 6. `queues` wipes every queue shard, after the runs, so no queue can
    re-dispatch a run that is halfway deleted.
 7. `index` wipes the run index objects in the window.
-8. `objects` wipes the alert hub, the waitpoint directory, and the batch and
-   bulk objects with their directories. The hub goes last because step 5 reads
+8. `objects` wipes the alert hub, the waitpoint directory, the batch and
+   bulk objects with their directories, and the queue directory. The hub goes last because step 5 reads
    its registry, and each directory is read before it is wiped because it is
    the only enumeration of what it lists.
 

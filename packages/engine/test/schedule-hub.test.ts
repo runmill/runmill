@@ -1,0 +1,455 @@
+/**
+ * The alert hub's schedule registry at scale, and the lease each schedule
+ * holds on it.
+ *
+ * Every active schedule has one row on the hub, so nothing the hub does per
+ * registration or per sweep may read rows in proportion to the registry: a
+ * registration reads its own row and a sweep reads the rows that are overdue,
+ * through an index, a batch at a time. These tests seed 100,000 rows and count
+ * the rows each statement reads.
+ */
+import { env, runInDurableObject } from "cloudflare:test";
+import superjson from "superjson";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  alertDOName,
+  chaosFaults,
+  chaosMethodCounts,
+  queryRuns,
+  parseDuration,
+  scheduleDOName,
+  setChaosInjector,
+  type AlertDelivery,
+  type ScheduleState,
+} from "../src/index";
+import { alertDeliveries } from "./fixtures/worker";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+    RUNMILL_ALERT: DurableObjectNamespace;
+  }
+}
+
+const REGISTRY = 100_000;
+
+interface HubStub {
+  registerSchedule(args: Record<string, unknown>): Promise<unknown>;
+  advanceClock(ms: number): Promise<void>;
+}
+
+interface ScheduleStub {
+  configureSchedule(args: Record<string, unknown>): Promise<ScheduleState>;
+  scheduleState(): Promise<ScheduleState>;
+  setScheduleActive(args: { active: boolean }): Promise<ScheduleState>;
+  deleteSchedule(): Promise<boolean>;
+  advanceClock(ms: number): Promise<void>;
+  dropAlarm(): Promise<boolean>;
+}
+
+let uniq = 0;
+let testEnv = "";
+beforeEach(() => {
+  testEnv = `shub${++uniq}-${crypto.randomUUID().slice(0, 6)}`;
+  useNs = env.RUNMILL;
+});
+afterEach(() => setChaosInjector(testEnv, undefined));
+
+/** The namespace a test runs in: the alerting one when it reads alerts. */
+let useNs: DurableObjectNamespace;
+const ns = () => useNs;
+const hubStub = () => ns().get(ns().idFromName(alertDOName(testEnv))) as unknown as HubStub;
+const scheduleStub = (key: string) =>
+  ns().get(ns().idFromName(scheduleDOName(testEnv, key))) as unknown as ScheduleStub;
+const missed = () =>
+  alertDeliveries
+    .filter((d) => d.delivery.env === testEnv && d.channel === "ops")
+    .map((d) => (d.delivery as AlertDelivery).event)
+    .filter((e): e is Extract<AlertDelivery["event"], { type: "schedule.missed" }> => e.type === "schedule.missed");
+const registry = () =>
+  runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) =>
+    state.storage.sql
+      .exec(`SELECT key, next_tick, due_at FROM schedule_registry ORDER BY key`)
+      .toArray()
+      .map((r) => ({ key: String(r.key), nextTick: Number(r.next_tick), dueAt: Number(r.due_at) }))
+  );
+const hubNow = () =>
+  runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+    const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).toArray()[0];
+    return Date.now() + Number(row?.value ?? 0);
+  });
+
+async function until<T>(read: () => Promise<T>, ok: (v: T) => boolean, what: string): Promise<T> {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const value = await read();
+    if (ok(value)) return value;
+    if (Date.now() > deadline) throw new Error(`${what} never happened; last ${JSON.stringify(value)}`);
+    await new Promise((r) => setTimeout(r, 25));
+  }
+}
+
+/** Wrap the hub's `sql.exec` so every statement's rows read are counted. */
+async function instrument(stub: unknown): Promise<void> {
+  await runInDurableObject(stub as DurableObjectStub, async (_i, state) => {
+    const sql = state.storage.sql as unknown as Record<string, unknown> & {
+      exec: (...a: unknown[]) => { rowsRead: number; rowsWritten: number };
+    };
+    if (sql.__orig) return;
+    sql.__orig = sql.exec;
+    sql.__cursors = [];
+    sql.exec = function (...a: unknown[]) {
+      const c = (sql.__orig as (...b: unknown[]) => { rowsRead: number })(...a);
+      (sql.__cursors as unknown[]).push([String(a[0]).replace(/\s+/g, " ").slice(0, 80), c]);
+      return c as never;
+    }.bind(sql) as never;
+  });
+}
+
+/** Rows read and written since the last call, with the heaviest statement. */
+async function take(stub: unknown): Promise<{ read: number; written: number; top: string }> {
+  return runInDurableObject(stub as DurableObjectStub, async (_i, state) => {
+    const sql = state.storage.sql as unknown as { __cursors?: Array<[string, { rowsRead: number; rowsWritten: number }]> };
+    let read = 0;
+    let written = 0;
+    let top = ["", 0] as [string, number];
+    for (const [text, c] of sql.__cursors ?? []) {
+      read += c.rowsRead;
+      written += c.rowsWritten;
+      if (c.rowsRead > top[1]) top = [text, c.rowsRead];
+    }
+    sql.__cursors = [];
+    return { read, written, top: `${top[1]} "${top[0]}"` };
+  });
+}
+
+/** Seed `count` registry rows, all due far in the future, through the unwrapped `exec`. */
+async function seedRegistry(count: number, dueAt: (i: number) => number): Promise<void> {
+  await runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+    const sql = state.storage.sql as unknown as { __orig?: SqlStorage["exec"]; exec: SqlStorage["exec"] };
+    const exec = (sql.__orig ?? sql.exec).bind(state.storage.sql);
+    const cols = exec(`SELECT name FROM pragma_table_info('schedule_registry')`)
+      .toArray()
+      .map((r) => String(r.name));
+    const leased = cols.includes("due_at");
+    for (let done = 0; done < count; done += 10_000) {
+      state.storage.transactionSync(() => {
+        for (let i = done; i < Math.min(count, done + 10_000); i++) {
+          const at = dueAt(i);
+          if (leased) {
+            exec(
+              `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at, due_at) VALUES (?, 'tick-log', ?, 0, ?)`,
+              `tick-log::seed-${i}`,
+              at,
+              at
+            );
+          } else {
+            exec(
+              `INSERT INTO schedule_registry (key, task_id, next_tick, updated_at) VALUES (?, 'tick-log', ?, 0)`,
+              `tick-log::seed-${i}`,
+              at
+            );
+          }
+        }
+      });
+    }
+  });
+}
+
+const create = (id: string, everyMs = parseDuration("1h")) =>
+  scheduleStub(`tick-log::${id}`).configureSchedule({
+    env: testEnv,
+    key: `tick-log::${id}`,
+    taskId: "tick-log",
+    queue: "tick-log",
+    everyMs,
+    payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+    id,
+  });
+
+describe("the hub at 100,000 registered schedules", () => {
+  it("lists the registry a page at a time, each page reading its own rows", async () => {
+    await create("first");
+    await seedRegistry(REGISTRY, (i) => Date.now() + 30 * 86_400_000 + i);
+    await instrument(hubStub());
+    await take(hubStub());
+    const hub = hubStub() as unknown as {
+      listSchedules(args: { env: string; after?: string; limit?: number }): Promise<{ keys: string[]; next?: string }>;
+    };
+    const page = await hub.listSchedules({ env: testEnv, limit: 500 });
+    const cost = await take(hubStub());
+    expect(page.keys).toHaveLength(500);
+    expect(page.next).toBe(page.keys[499]);
+    expect(cost.read, cost.top).toBeLessThan(600);
+    const second = await hub.listSchedules({ env: testEnv, after: page.next, limit: 500 });
+    expect(second.keys[0]! > page.keys[499]!).toBe(true);
+    // All of it, page by page, once each.
+    let after: string | undefined;
+    let seen = 0;
+    let pages = 0;
+    do {
+      const p = await hub.listSchedules({ env: testEnv, after, limit: 1_000 });
+      seen += p.keys.length;
+      after = p.next;
+      pages++;
+    } while (after !== undefined);
+    expect(seen).toBe(REGISTRY + 1);
+    expect(pages).toBe(101);
+  }, 300_000);
+
+  it("a registration reads a handful of rows, not the registry", async () => {
+    // Give the hub its identity and tables with one real schedule.
+    await create("first");
+    await seedRegistry(REGISTRY, (i) => Date.now() + 30 * 86_400_000 + i);
+    await instrument(hubStub());
+    await take(hubStub());
+    await create("second");
+    const cost = await take(hubStub());
+    expect(cost.read, cost.top).toBeLessThan(50);
+  }, 300_000);
+
+  it("a sweep reads the overdue rows and not the rest", async () => {
+    await create("first");
+    // 100,000 rows due in a month, none overdue.
+    await seedRegistry(REGISTRY, (i) => Date.now() + 30 * 86_400_000 + i);
+    await instrument(hubStub());
+    await take(hubStub());
+    await hubStub().advanceClock(parseDuration("2h") + 1000);
+    const cost = await take(hubStub());
+    // The one real schedule's lease ran out on the hub's clock and it is
+    // kicked: its row, the kick's rewrite of it, and the hub's bookkeeping.
+    expect(cost.read, cost.top).toBeLessThan(50);
+  }, 300_000);
+});
+
+describe("the watchdog sweep with a backlog", () => {
+  const overdueCount = () =>
+    runInDurableObject(hubStub() as unknown as DurableObjectStub, async (_i, state) => {
+      const row = state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'clock_offset'`).toArray()[0];
+      const now = Date.now() + Number(row?.value ?? 0);
+      return Number(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM schedule_registry WHERE due_at <= ?`, now).one().n);
+    });
+
+  it("sweeps a backlog back to back, not a batch a minute", async () => {
+    await create("first");
+    // 350 leases overdue, of schedules this environment no longer has, so
+    // each kick answers at once and its row goes.
+    await seedRegistry(350, () => Date.now() - 1);
+    await hubStub().advanceClock(parseDuration("2h"));
+    // No further advance: the sweeps that follow run on their own.
+    await until(registry, (rows) => rows.length === 1, "the backlog clearing");
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("kicks in parallel, and a kick that hangs neither holds up the others nor stays first in line", async () => {
+    await create("first");
+    await seedRegistry(40, (i) => Date.now() - 1_000 + i);
+    // Every kick takes 400 ms, and the first one hangs.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 400, maxFaults: 1_000 });
+    const started = Date.now();
+    const sweeping = hubStub().advanceClock(parseDuration("2h"));
+    await until(async () => chaosFaults(testEnv).length, (n) => n >= 1, "the first kick");
+    // The rows were moved out of the way before any kick was sent.
+    expect(await overdueCount()).toBe(0);
+    await sweeping;
+    // Forty 400 ms kicks one after another would take 16 s.
+    expect(Date.now() - started).toBeLessThan(8_000);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::first"]);
+  });
+
+  it("gives up on a kick that does not answer and asks again on a later sweep", async () => {
+    await create("first");
+    await seedRegistry(5, () => Date.now() - 1);
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["kickSchedule"], modes: ["delay"], delayMs: 60_000, maxFaults: 1 });
+    const started = Date.now();
+    await hubStub().advanceClock(parseDuration("2h"));
+    expect(Date.now() - started).toBeLessThan(30_000);
+    const left = await registry();
+    // The four that answered are gone; the one that did not is due again a sweep out.
+    expect(left).toHaveLength(2);
+    const hung = left.find((r) => r.key !== "tick-log::first")!;
+    expect(hung.dueAt).toBeGreaterThan(await hubNow());
+  }, 60_000);
+});
+
+describe("the lease each schedule holds on the hub", () => {
+  it("a schedule that fires every minute calls the hub about once an hour", async () => {
+    await create("minute", parseDuration("1m"));
+    // Armed with no faults, chaos only counts the calls each object makes.
+    setChaosInjector(testEnv, { seed: 1, rate: 0 });
+    const s = scheduleStub("tick-log::minute");
+    for (let i = 0; i < 180; i++) await s.advanceClock(parseDuration("1m"));
+    const counts = chaosMethodCounts(testEnv);
+    expect(counts["queue.enqueue"]).toBe(180);
+    // Three hours of ticks: one renewal an hour.
+    expect(counts["alert.registerSchedule"] ?? 0).toBeGreaterThanOrEqual(2);
+    expect(counts["alert.registerSchedule"] ?? 0).toBeLessThanOrEqual(4);
+    // The hub's deadline always covers the next renewal and the grace.
+    const [row] = await registry();
+    const state = await s.scheduleState();
+    expect(row!.dueAt).toBeGreaterThan(state.nextTick!);
+  }, 300_000);
+
+  it("a schedule whose ticks are more than an hour apart calls on every tick", async () => {
+    await create("slow", parseDuration("2h"));
+    setChaosInjector(testEnv, { seed: 1, rate: 0 });
+    const s = scheduleStub("tick-log::slow");
+    for (let i = 0; i < 3; i++) await s.advanceClock(parseDuration("2h"));
+    expect(chaosMethodCounts(testEnv)["alert.registerSchedule"]).toBe(3);
+    const [row] = await registry();
+    expect(row!.dueAt).toBe((await s.scheduleState()).nextTick! + parseDuration("15m"));
+  });
+
+  it("finds a lost alarm within two hours and reports every tick it missed, from the schedule's own state", async () => {
+    useNs = env.RUNMILL_ALERT;
+    const created = await create("lost", parseDuration("1m"));
+    const s = scheduleStub("tick-log::lost");
+    // The alarm is lost before its first tick. From here the schedule's clock
+    // and the hub's move together, and nothing wakes the schedule but a kick.
+    expect(await s.dropAlarm()).toBe(true);
+    const lostTick = created.nextTick!;
+    let found: number | undefined;
+    for (let minutes = 5; minutes <= 180 && found === undefined; minutes += 5) {
+      await s.advanceClock(parseDuration("5m"));
+      await hubStub().advanceClock(parseDuration("5m"));
+      if (missed().length > 0) found = minutes;
+    }
+    expect(found, "the watchdog never found the lost alarm").toBeDefined();
+    expect(found!).toBeLessThan(120);
+    const [event] = missed();
+    // The kick fired the latest tick and expired the rest: every minute from
+    // the lost tick to the kick, which the hub could not have known.
+    const after = await s.scheduleState();
+    expect(event!.lastMissedAt).toBe(after.lastTick);
+    expect(event!.missedTicks).toBe((after.lastTick! - lostTick) / parseDuration("1m") + 1);
+    expect(event!.missedTicks).toBeGreaterThan(10);
+    // And it is armed again.
+    expect(
+      await runInDurableObject(s as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
+    ).not.toBeNull();
+  }, 300_000);
+
+  it("a renewal that never reaches the hub costs a kick, not a missed-tick report", async () => {
+    useNs = env.RUNMILL_ALERT;
+    await create("unheard", parseDuration("1m"));
+    const s = scheduleStub("tick-log::unheard");
+    // Every renewal for the next while fails before it reaches the hub.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["registerSchedule"],
+      modes: ["before"],
+      maxFaults: 1000,
+    });
+    for (let i = 0; i < 100; i++) {
+      await s.advanceClock(parseDuration("1m"));
+      if (i % 5 === 4) await hubStub().advanceClock(parseDuration("5m"));
+    }
+    setChaosInjector(testEnv, undefined);
+    // The lease ran out an hour and a quarter in, so the hub kicked it, and
+    // the kick found it alive: the row is renewed and nothing is reported.
+    await hubStub().advanceClock(parseDuration("20m"));
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toEqual([]);
+    const [row] = await registry();
+    expect(row!.dueAt).toBeGreaterThan(await hubNow());
+  }, 300_000);
+
+  it.each([
+    { what: "an interval", spec: { everyMs: parseDuration("1m") } },
+    { what: "a cron", spec: { cron: "* * * * *", timezone: "America/New_York" } },
+  ])("$what woken three days late fires one run for the latest tick and reports the rest", async ({ spec }) => {
+    useNs = env.RUNMILL_ALERT;
+    const id = `late-${spec.cron ? "cron" : "every"}`;
+    const created = await scheduleStub(`tick-log::${id}`).configureSchedule({
+      env: testEnv,
+      key: `tick-log::${id}`,
+      taskId: "tick-log",
+      queue: "tick-log",
+      payloadJson: superjson.stringify({ scheduledAt: new Date(0) }),
+      id,
+      ...spec,
+    });
+    const s = scheduleStub(`tick-log::${id}`);
+    await s.advanceClock(parseDuration("3d"));
+    // Settled: the next tick is in the schedule's future again.
+    const after = await until(
+      () => s.scheduleState(),
+      (st) => st.nextTick !== undefined && st.nextTick > Date.now() + parseDuration("3d"),
+      "the schedule catching up"
+    );
+    await new Promise((r) => setTimeout(r, 500));
+    const ticks = 3 * 24 * 60;
+    expect(after.lastTick! - created.nextTick!).toBeGreaterThanOrEqual((ticks - 2) * 60_000);
+    const runs = await queryRuns(useNs, {
+      env: testEnv,
+      taskId: "tick-log",
+      since: Date.now() - 3_600_000,
+      until: Date.now() + 3_600_000,
+      limit: 50,
+    });
+    expect(runs).toHaveLength(1);
+    const events = missed();
+    expect(events).toHaveLength(1);
+    expect(events[0]!.missedTicks).toBe((after.lastTick! - created.nextTick!) / 60_000);
+    expect(events[0]!.lastMissedAt).toBe(after.lastTick! - 60_000);
+  }, 120_000);
+
+  it("leases taken in the same minute end spread over a quarter of an hour, the same for each schedule every time", async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `spread-${i}`);
+    for (const id of ids) await create(id, parseDuration("1m"));
+    const first = new Map((await registry()).map((r) => [r.key, r.dueAt]));
+    const due = [...first.values()];
+    expect(Math.max(...due) - Math.min(...due)).toBeGreaterThan(parseDuration("10m"));
+    expect(Math.max(...due) - Math.min(...due)).toBeLessThanOrEqual(parseDuration("15m") + 5_000);
+    // A schedule's place in the spread is its own: renewing again lands it there again.
+    for (const id of ids.slice(0, 5)) await create(id, parseDuration("2m"));
+    for (const row of (await registry()).filter((r) => ids.slice(0, 5).includes(r.key.slice("tick-log::".length)))) {
+      expect(Math.abs(row.dueAt - first.get(row.key)!)).toBeLessThan(5_000);
+    }
+  });
+
+  it("a removal that reaches the hub after a newer registration leaves that registration", async () => {
+    await create("again", parseDuration("1m"));
+    const s = scheduleStub("tick-log::again");
+    // The delete's removal is held on its way to the hub while the schedule
+    // is created again, which registers it.
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["unregisterSchedule"], modes: ["delay"], delayMs: 800, maxFaults: 1 });
+    const deleting = s.deleteSchedule();
+    await until(async () => chaosFaults(testEnv).length, (n) => n === 1, "the held removal");
+    const created = await create("again", parseDuration("1m"));
+    await deleting;
+    expect(created.active).toBe(true);
+    expect((await registry()).map((r) => r.key)).toEqual(["tick-log::again"]);
+    // So a lost alarm is still found.
+    expect(await s.dropAlarm()).toBe(true);
+    await s.advanceClock(parseDuration("2h"));
+    await hubStub().advanceClock(parseDuration("2h"));
+    const after = await until(() => s.scheduleState(), (st) => st.lastTick !== undefined, "the kick");
+    expect(after.active).toBe(true);
+  });
+
+  it("a change to a shorter recurrence renews the lease for the new next tick", async () => {
+    await create("shorter", parseDuration("1d"));
+    const [before] = await registry();
+    expect(before!.dueAt).toBeGreaterThan(Date.now() + parseDuration("24h"));
+    // Every minute from now on: the lease must not still run a day out, or a
+    // lost alarm goes unseen for most of it.
+    await create("shorter", parseDuration("1m"));
+    const [after] = await registry();
+    expect(after!.dueAt - (await hubNow())).toBeLessThanOrEqual(parseDuration("1h") + parseDuration("30m"));
+  });
+
+  it("a schedule stored before leases renews on its next tick", async () => {
+    await create("old", parseDuration("1m"));
+    const s = scheduleStub("tick-log::old");
+    await runInDurableObject(s as unknown as DurableObjectStub, async (_i, state) => {
+      state.storage.sql.exec(`DELETE FROM _rm_meta WHERE key = 'hub_lease'`);
+    });
+    setChaosInjector(testEnv, { seed: 1, rate: 0 });
+    await s.advanceClock(parseDuration("1m"));
+    expect(chaosMethodCounts(testEnv)["alert.registerSchedule"]).toBe(1);
+    await s.advanceClock(parseDuration("1m"));
+    expect(chaosMethodCounts(testEnv)["alert.registerSchedule"]).toBe(1);
+  });
+});

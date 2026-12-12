@@ -1,5 +1,7 @@
+import { env, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import {
+  bootstrapMeta,
   DO_MIGRATIONS,
   ENGINE_FORMAT_VERSION,
   ensureFormat,
@@ -9,15 +11,43 @@ import {
   type Migration,
 } from "../src/index";
 
-function memMeta(initial: number | null = null): FormatMeta & { version: number | null } {
+function memMeta(
+  initial: number | null = null
+): FormatMeta & { version: number | null; writes: number[] } {
   return {
     version: initial,
+    writes: [],
     getFormatVersion() {
       return this.version;
     },
     setFormatVersion(v: number) {
       this.version = v;
+      this.writes.push(v);
     },
+  };
+}
+
+/**
+ * A transaction that rolls `meta` back when its body throws, the way the
+ * object's `transactionSync` rolls back the version row with the rest.
+ */
+function rollingBack(meta: { version: number | null }): {
+  transaction: (apply: () => void) => void;
+  count: () => number;
+} {
+  let count = 0;
+  return {
+    transaction: (apply) => {
+      count++;
+      const saved = meta.version;
+      try {
+        apply();
+      } catch (err) {
+        meta.version = saved;
+        throw err;
+      }
+    },
+    count: () => count,
   };
 }
 
@@ -28,12 +58,25 @@ describe("ensureFormat migration sequence", () => {
     { to: 3, describe: "backfill", up: () => applied.push(3) },
   ];
 
-  it("applies every migration on fresh storage", () => {
+  it("applies every migration on fresh storage, in one transaction with one version write", () => {
     const applied: number[] = [];
     const meta = memMeta(null);
-    expect(ensureFormat(meta, null, ladder(applied), 3)).toBe(3);
+    const tx = rollingBack(meta);
+    expect(ensureFormat(meta, null, ladder(applied), 3, tx.transaction)).toBe(3);
     expect(applied).toEqual([1, 2, 3]);
     expect(meta.version).toBe(3);
+    expect(meta.writes).toEqual([3]);
+    expect(tx.count()).toBe(1);
+  });
+
+  it("keeps one transaction and one version write per migration on stored data", () => {
+    const applied: number[] = [];
+    const meta = memMeta(1);
+    const tx = rollingBack(meta);
+    expect(ensureFormat(meta, null, ladder(applied), 3, tx.transaction)).toBe(3);
+    expect(applied).toEqual([2, 3]);
+    expect(meta.writes).toEqual([2, 3]);
+    expect(tx.count()).toBe(2);
   });
 
   it("applies only migrations newer than the stored version", () => {
@@ -59,14 +102,51 @@ describe("ensureFormat migration sequence", () => {
   it("rejects a migration sequence with a version gap", () => {
     const broken: Migration<null>[] = [
       { to: 1, describe: "init", up: () => {} },
-      { to: 3, describe: "skipped v2!", up: () => {} },
+      { to: 2, describe: "add col", up: () => {} },
+      { to: 4, describe: "skipped v3!", up: () => {} },
     ];
-    const meta = memMeta(null);
-    expect(() => ensureFormat(meta, null, broken, 3)).toThrow(EngineError);
-    expect(meta.version).toBe(1); // stopped at the last completed step
+    const stored = memMeta(1);
+    expect(() => ensureFormat(stored, null, broken, 4, rollingBack(stored).transaction)).toThrow(
+      EngineError
+    );
+    expect(stored.version).toBe(2); // stopped at the last completed step
+    // A fresh object's ladder is one transaction, so nothing of it is kept.
+    const fresh = memMeta(null);
+    expect(() => ensureFormat(fresh, null, broken, 4, rollingBack(fresh).transaction)).toThrow(
+      EngineError
+    );
+    expect(fresh.version).toBeNull();
   });
 
   it("resumes after the last migration completed before a crash", () => {
+    const applied: number[] = [];
+    let failOnce = true;
+    const flaky: Migration<null>[] = [
+      { to: 1, describe: "init", up: () => applied.push(1) },
+      { to: 2, describe: "add col", up: () => applied.push(2) },
+      {
+        to: 3,
+        describe: "flaky",
+        up: () => {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error("crash");
+          }
+          applied.push(3);
+        },
+      },
+    ];
+    // Stored data at v1: each rung is its own transaction.
+    const meta = memMeta(1);
+    const tx = rollingBack(meta);
+    expect(() => ensureFormat(meta, null, flaky, 3, tx.transaction)).toThrow("crash");
+    expect(meta.version).toBe(2);
+    ensureFormat(meta, null, flaky, 3, tx.transaction); // next wake
+    expect(applied).toEqual([2, 3]);
+    expect(meta.version).toBe(3);
+  });
+
+  it("starts a fresh object over after a crash, since nothing of its ladder was kept", () => {
     const applied: number[] = [];
     let failOnce = true;
     const flaky: Migration<null>[] = [
@@ -84,11 +164,12 @@ describe("ensureFormat migration sequence", () => {
       },
     ];
     const meta = memMeta(null);
-    expect(() => ensureFormat(meta, null, flaky, 2)).toThrow("crash");
-    expect(meta.version).toBe(1);
-    ensureFormat(meta, null, flaky, 2); // next wake
-    expect(applied).toEqual([1, 2]);
-    expect(meta.version).toBe(2);
+    const tx = rollingBack(meta);
+    expect(() => ensureFormat(meta, null, flaky, 2, tx.transaction)).toThrow("crash");
+    expect(meta.version).toBeNull();
+    ensureFormat(meta, null, flaky, 2, tx.transaction);
+    expect(applied).toEqual([1, 1, 2]);
+    expect(meta.writes).toEqual([2]);
   });
 });
 
@@ -308,14 +389,83 @@ describe("Durable Object migration ladder", () => {
     expect(statements.some((s) => s.startsWith("CREATE TABLE"))).toBe(false);
   });
 
+  it("applies only v26 to storage already at v25", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(25);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 26)).toBe(26);
+    // Indexes only, every one guarded: no table or column changes and no
+    // rows rewritten, so a store at v25 keeps all it holds. Partial where only
+    // some rows are ever looked up that way.
+    expect(statements).toEqual([
+      "CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)",
+      "CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at) WHERE status IN ('completed', 'canceled', 'failed')",
+      "CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at) WHERE schedule_key IS NOT NULL",
+      "CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)",
+      "CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)",
+      "CREATE INDEX IF NOT EXISTS queue_item_lane ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending'",
+      "CREATE INDEX IF NOT EXISTS queue_item_resumable ON queue_item (concurrency_key, score, dispatch_ack, leased_at) WHERE state = 'pending' AND started = 1 AND metered IS NULL",
+      "CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score) WHERE state = 'pending'",
+    ]);
+  });
+
+  it("applies only v28 to storage already at v27", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(27);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 28)).toBe(28);
+    // One nullable column on the queue item. An item admitted before the
+    // upgrade holds no lease, which accepts any release as before, until its
+    // next admission or grant gives it one.
+    expect(statements).toEqual(["ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER"]);
+  });
+
+  it("applies only v30 to storage already at v29", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(29);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 30)).toBe(30);
+    // A new table and its two indexes, the records of the items already
+    // queued in one statement, the triggers that keep them, the index the
+    // shard's check of the records counts executing items through, and the
+    // time of that check, a full interval out for a shard that holds items.
+    // No column of `queue_item` changes.
+    expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
+      "CREATE TABLE IF NOT EXISTS queue_lane",
+      "CREATE INDEX IF NOT EXISTS queue_lane_due",
+      "CREATE INDEX IF NOT EXISTS queue_lane_resumable",
+      "INSERT OR REPLACE INTO queue_lane (lane,",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_insert",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_delete",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_update",
+      "CREATE TRIGGER IF NOT EXISTS queue_lane_move",
+      "CREATE INDEX IF NOT EXISTS queue_item_executing",
+      "INSERT OR REPLACE INTO _rm_meta (key,",
+    ]);
+    expect(statements.some((s) => /ALTER TABLE queue_item/.test(s))).toBe(false);
+  });
+
+  it("applies only v31 to storage already at v30", () => {
+    const { sql, statements } = recorder();
+    const meta = memMeta(30);
+    expect(ensureFormat(meta, sql, DO_MIGRATIONS, 31)).toBe(31);
+    // A deadline column on the hub's schedule registry, filled in for the
+    // rows already there, and its index, and a version column. Nothing else
+    // changes.
+    expect(statements.map((s) => s.split(" ").slice(0, 6).join(" "))).toEqual([
+      "ALTER TABLE schedule_registry ADD COLUMN due_at",
+      "UPDATE schedule_registry SET due_at = next_tick",
+      "CREATE INDEX IF NOT EXISTS schedule_registry_due",
+      "ALTER TABLE schedule_registry ADD COLUMN version",
+    ]);
+  });
+
   it("carries a v8 store through every later step in order", () => {
     const { sql, statements } = recorder();
     const meta = memMeta(8);
     expect(ensureFormat(meta, sql, DO_MIGRATIONS)).toBe(ENGINE_FORMAT_VERSION);
     // v9 builds the span tables, v10 stamps the index rows, v11 adds the
     // parentage and origin columns, v12 the tags and attempt count, v14 the
-    // batch key. Order matters: each alters a table v1 created and an earlier
-    // step extended.
+    // batch key, v23 the drift flag and code version, v24 the version tag.
+    // Order matters: each alters a table v1 created and an earlier step
+    // extended.
     const alters = statements.filter((s) => s.startsWith("ALTER TABLE index_run ADD COLUMN"));
     expect(alters).toEqual([
       "ALTER TABLE index_run ADD COLUMN started_at INTEGER",
@@ -326,7 +476,90 @@ describe("Durable Object migration ladder", () => {
       "ALTER TABLE index_run ADD COLUMN tags TEXT",
       "ALTER TABLE index_run ADD COLUMN attempts INTEGER",
       "ALTER TABLE index_run ADD COLUMN batch_key TEXT",
+      "ALTER TABLE index_run ADD COLUMN drifted INTEGER",
+      "ALTER TABLE index_run ADD COLUMN code_version TEXT",
+      "ALTER TABLE index_run ADD COLUMN code_tag TEXT",
     ]);
     expect(statements.some((s) => s.includes("CREATE TABLE IF NOT EXISTS run_span"))).toBe(true);
+  });
+});
+
+describe("the v26 rung on a store that holds rows", () => {
+  it("builds its indexes over existing rows, keeps every row, and the hot reads use them", async () => {
+    const ns = env.RUNMILL;
+    const stub = ns.get(ns.idFromName(`format-v26-${Date.now()}`));
+    const result = await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql;
+      const meta = bootstrapMeta(sql);
+      ensureFormat(meta, sql, DO_MIGRATIONS, 25);
+      const count = (table: string) =>
+        Number(sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0]!.n);
+      state.storage.transactionSync(() => {
+        for (let i = 0; i < 500; i++) {
+          sql.exec(
+            `INSERT INTO index_run (run_id, task_id, status, created_at, updated_at, schedule_key)
+               VALUES (?, 't', ?, ?, ?, ?)`,
+            `run_i${i}`,
+            i % 2 ? "completed" : "running",
+            i,
+            i,
+            i % 3 ? null : `t::s${i % 4}`
+          );
+          sql.exec(`INSERT INTO idem (key, run_id, expires_at) VALUES (?, ?, ?)`, `k${i}`, `run_q${i}`, i);
+          sql.exec(
+            `INSERT INTO queue_item (run_id, task_id, payload, score, state, started, enqueued_at, concurrency_key)
+               VALUES (?, 't', 'null', ?, ?, 0, 0, ?)`,
+            `run_q${i}`,
+            i,
+            i % 3 ? "pending" : "executing",
+            i % 4 ? null : `lane${i % 5}`
+          );
+        }
+      });
+      const before = [count("index_run"), count("idem"), count("queue_item")];
+      expect(ensureFormat(meta, sql, DO_MIGRATIONS, ENGINE_FORMAT_VERSION)).toBe(ENGINE_FORMAT_VERSION);
+      const after = [count("index_run"), count("idem"), count("queue_item")];
+      const indexes = sql
+        .exec(`SELECT name FROM sqlite_master WHERE type = 'index' AND name IN
+                 ('index_run_updated', 'index_run_expiry', 'index_run_schedule', 'idem_run', 'idem_expiry',
+                  'queue_item_lane', 'queue_item_resumable', 'queue_item_due') ORDER BY name`)
+        .toArray()
+        .map((r) => r.name);
+      const plan = (statement: string) =>
+        sql
+          .exec(`EXPLAIN QUERY PLAN ${statement}`)
+          .toArray()
+          .map((r) => String(r.detail))
+          .join("; ");
+      return {
+        before,
+        after,
+        indexes,
+        listing: plan(`SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 9 ORDER BY updated_at DESC LIMIT 5`),
+        scheduleListing: plan(
+          `SELECT * FROM index_run WHERE updated_at >= 1 AND updated_at <= 900 AND schedule_key = 't::s1' ORDER BY updated_at DESC LIMIT 5`
+        ),
+        keyOfRun: plan(`SELECT key FROM idem WHERE run_id = 'run_q1'`),
+        freeKey: plan(`DELETE FROM idem WHERE run_id = 'run_q1'`),
+      };
+    });
+    expect(result.after).toEqual(result.before);
+    expect(result.indexes).toEqual([
+      "idem_expiry",
+      "idem_run",
+      "index_run_expiry",
+      "index_run_schedule",
+      "index_run_updated",
+      "queue_item_due",
+      "queue_item_lane",
+      "queue_item_resumable",
+    ]);
+    // The statements that read whole tables before v26.
+    expect(result.listing).toContain("USING INDEX index_run_updated");
+    expect(result.listing).not.toContain("TEMP B-TREE");
+    expect(result.scheduleListing).toContain("USING INDEX index_run_schedule");
+    expect(result.scheduleListing).not.toContain("TEMP B-TREE");
+    expect(result.keyOfRun).toContain("USING INDEX idem_run");
+    expect(result.freeKey).toContain("USING INDEX idem_run");
   });
 });

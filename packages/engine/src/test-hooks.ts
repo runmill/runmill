@@ -126,8 +126,24 @@ export function formatRefusalEnv(): string | undefined {
  * duplicated effect reaches a site that is supposed to be idempotent.
  *
  * `delay` resolves late, which reorders concurrent work without losing it.
+ *
+ * `delay-after` runs the call on the target at once and holds its response
+ * back. The effect lands on time and the caller learns of it late, which is
+ * the window in which work the call started can finish before the caller
+ * has acted on the reply.
+ *
+ * `unreached` resolves to `undefined` without reaching the target, the answer
+ * of a target with nothing to say, after `delayMs` when that is set. No
+ * campaign picks it: it is there for a
+ * test that counts the calls an object makes to thousands of targets without
+ * creating thousands of objects to receive them.
+ *
+ * `timeout` waits `delayMs` (250 by default) and then throws the permanent
+ * error without reaching the target: a call that hung and failed, so the
+ * caller gives up on it while other calls it sent later are still out. No
+ * campaign picks it either.
  */
-export type ChaosMode = "before" | "after" | "after-retry" | "delay";
+export type ChaosMode = "before" | "after" | "after-retry" | "delay" | "delay-after" | "unreached" | "timeout";
 
 export interface ChaosFault {
   /** Seed of the campaign, so a log line replays on its own. */
@@ -150,7 +166,7 @@ export interface ChaosConfig {
   rate: number;
   /** Modes the PRNG chooses between. Defaults to `before` and `after`. */
   modes?: ChaosMode[];
-  /** Milliseconds a `delay` fault waits. Defaults to 250. */
+  /** Milliseconds a `delay` or `delay-after` fault waits. Defaults to 250. */
   delayMs?: number;
   /** Restrict faults to these target roles. Unset means every role. */
   roles?: readonly string[];
@@ -291,6 +307,16 @@ function decide(
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /**
+ * Methods whose answer says whether the write took effect. A call answered
+ * `{ applied: false }` is also counted under `role.method:refused`, and one
+ * refused because the directory held a strictly newer version (`stale`) under
+ * `role.method:stale` too, so a campaign can require that an out-of-order
+ * write actually reached a directory and was turned away, not just a retry of
+ * one that had already landed.
+ */
+const REFUSAL_NOTED = new Set(["scheduleDirPut", "scheduleDirRemove"]);
+
+/**
  * Wrap a Durable Object stub so every method call on it consults the chaos
  * config first. Only string-keyed function properties are wrapped: symbols and
  * anything else pass through untouched, which leaves the stub's own disposal
@@ -324,13 +350,37 @@ export function chaosWrap<T extends object>(name: string, stub: T, env: string, 
         // proxy in the way, which matters: a stub's property is a fresh
         // native callable per access, and invoking a cached one with an
         // explicit receiver is not the same call.
-        const invoke = () =>
+        const call = () =>
           (target as unknown as Record<string, (...a: unknown[]) => unknown>)[method]!(...args);
+        const invoke = !REFUSAL_NOTED.has(method)
+          ? call
+          : () =>
+              Promise.resolve(call()).then((value) => {
+                const answer = value as { applied?: unknown; stale?: unknown } | undefined;
+                const note = (key: string) => state.seen.set(key, (state.seen.get(key) ?? 0) + 1);
+                if (answer?.applied === false) note(`${role}.${method}:refused`);
+                if (answer?.applied === false && answer.stale === true) note(`${role}.${method}:stale`);
+                return value;
+              });
         if (fault === undefined) return invoke();
         const where = `${name}.${method}() seed=${fault.seed} call=${fault.ordinal} mode=${fault.mode}`;
         if (fault.mode === "before") return Promise.reject(transientError(where));
+        if (fault.mode === "timeout") {
+          return sleep(state.config.delayMs ?? 250).then(() => Promise.reject(permanentError(where)));
+        }
+        if (fault.mode === "unreached") {
+          const delayMs = state.config.delayMs;
+          return delayMs === undefined ? Promise.resolve(undefined) : sleep(delayMs).then(() => undefined);
+        }
         if (fault.mode === "delay") {
           return sleep(state.config.delayMs ?? 250).then(invoke);
+        }
+        if (fault.mode === "delay-after") {
+          const delayMs = state.config.delayMs ?? 250;
+          return Promise.resolve(invoke()).then(
+            (value) => sleep(delayMs).then(() => value),
+            (err: unknown) => sleep(delayMs).then(() => Promise.reject(err))
+          );
         }
         // Both `after` shapes run the target first, so the effect lands.
         return Promise.resolve(invoke()).then(
@@ -371,4 +421,51 @@ export function setTestEnvName(env: string, publicName: string): void {
 
 export function testEnvName(env: string): string | undefined {
   return envNames.get(env);
+}
+
+/**
+ * Objects whose alarm `dropAlarm` took, by Durable Object id, so
+ * `advanceClock` can tell a lost alarm, which it leaves lost, from one an
+ * earlier advance deleted and was cut off before it woke. Held in memory and
+ * only by those two test methods: a drop and the advances after it run in one
+ * test, in one isolate, and nothing a schedule does in production reads or
+ * writes it.
+ */
+const droppedAlarms = new Set<string>();
+
+export function noteAlarmDropped(id: string, dropped: boolean): void {
+  if (dropped) droppedAlarms.add(id);
+  else droppedAlarms.delete(id);
+}
+
+export function alarmDropped(id: string): boolean {
+  return droppedAlarms.has(id);
+}
+
+// Storage layout of new objects.
+//
+// A new object is created lean (see `do/layout.ts`). Objects created before
+// format 32 hold the full layout the migration ladder built, and they stay
+// that way, so the engine has to work on both. Tests reach the full layout
+// through this seam: an environment named here (or every environment, with
+// `"*"`) creates its new objects by running the ladder, exactly as an engine
+// before format 32 did, and then the rungs since. The engine suite runs once
+// with every object full this way. Production never sets it, so the check
+// is one map lookup per object created.
+
+let legacyLayout: Map<string, boolean> | undefined;
+
+/**
+ * Create new objects of `env` in the full layout (`true`) or the lean one
+ * (`false`). `"*"` sets the default for every environment not named; an
+ * environment named here wins over it. `undefined` forgets the setting.
+ */
+export function setLegacyLayout(env: string, full: boolean | undefined): void {
+  if (full === undefined) legacyLayout?.delete(env);
+  else (legacyLayout ??= new Map()).set(env, full);
+}
+
+export function legacyLayoutFor(env: string | undefined): boolean {
+  if (legacyLayout === undefined) return false;
+  return (env === undefined ? undefined : legacyLayout.get(env)) ?? legacyLayout.get("*") ?? false;
 }

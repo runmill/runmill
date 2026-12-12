@@ -80,6 +80,13 @@ export interface AppRecord {
   updatedAt: number;
   /** True when a Vercel protection bypass secret is on file for the app. */
   hasBypass: boolean;
+  /**
+   * True while a registration that changed the manifest has not confirmed
+   * the steps that follow it: pushing queue limits, arming schedules, and
+   * waking the runs parked for its tasks. The next registration of the app
+   * does them again.
+   */
+  settling?: boolean;
 }
 
 /** Where a task lives, resolved from the registry. */
@@ -114,6 +121,18 @@ export interface PassBegin {
     concurrencyKey?: string;
     rootId?: string;
     env: string;
+    /**
+     * The schedule tick the run is for, in epoch ms. An app on an older SDK
+     * ignores it, and an engine older than this field sends none, so either
+     * side reads it as optional.
+     */
+    schedule?: {
+      id: string;
+      externalId?: string;
+      scheduledAt: number;
+      lastScheduledAt?: number;
+      timezone?: string;
+    };
   };
   initialMetadata: Record<string, string>;
   /** Engine clock at dispatch. Tests move it; the app follows the offset. */

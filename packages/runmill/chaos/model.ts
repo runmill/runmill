@@ -42,6 +42,11 @@ export interface ModelRun {
   /** Source run, when this run is itself a replay. */
   replayOf?: RunId;
   /**
+   * The run is meant to fail, and its `run.failed` alert must reach the
+   * capture channel.
+   */
+  expectAlert?: boolean;
+  /**
    * The workload's own call for this run threw. The run may or may not exist;
    * the checker reports it rather than demanding a terminal state, because a
    * trigger that failed outright never promised a run.
@@ -77,6 +82,20 @@ export interface ModelBulk {
   error?: string;
 }
 
+/**
+ * What the campaign believes one dynamic schedule is. `certain` is false once
+ * a call on it threw, because a call that fails under chaos may or may not
+ * have landed. A later call that fixes the whole state (a delete, or a create
+ * that names `active`) makes it certain again.
+ */
+export interface ModelDynSchedule {
+  id: string;
+  present: boolean;
+  active: boolean;
+  externalId?: string;
+  certain: boolean;
+}
+
 export interface ChaosModel {
   /** Seed that produced this workload. Replays the episode on its own. */
   seed: number;
@@ -103,6 +122,8 @@ export interface ChaosModel {
   workloadErrors: string[];
   /** Schedule ticks the campaign fired. */
   scheduleTicks: number;
+  /** Dynamic schedules of `cx-dyn` the campaign touched, by id. */
+  dynSchedules: Map<string, ModelDynSchedule>;
   /**
    * Names of the actions drawn, in order. This is the seed's determinism
    * claim made checkable: the same seed must draw the same sequence, and when
@@ -143,6 +164,7 @@ export function newModel(args: {
     pausedQueues: new Set(),
     workloadErrors: [],
     scheduleTicks: 0,
+    dynSchedules: new Map(),
     actionTrace: [],
     faultLog: [],
     callCount: 0,
@@ -184,6 +206,7 @@ export function summarizeModel(model: ChaosModel): Record<string, unknown> {
     completedTokens: model.completedTokens.length,
     pausedQueues: [...model.pausedQueues],
     scheduleTicks: model.scheduleTicks,
+    dynSchedules: [...model.dynSchedules.values()],
     faults: model.faultLog.length,
     crossDOCalls: model.callCount,
     workloadErrors: model.workloadErrors,

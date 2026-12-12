@@ -1,6 +1,8 @@
+import { LANE_OF, LANE_TRIGGERS, RESUMABLE } from "./lanes";
 import type { Migration, FormatMeta } from "../storage/format";
 import type { MemoEntry, MemoStore } from "../replay/types";
 import type { SerializedError } from "../serialize";
+import { LANE_CHECK_MS } from "./admission";
 
 /**
  * Durable Object storage migrations. The engine creates `_rm_meta` separately
@@ -772,10 +774,396 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
       sql.exec(`ALTER TABLE run_session ADD COLUMN instance TEXT`);
     },
   },
+  {
+    to: 23,
+    describe: "code versions per pass and replay drift findings",
+    up: (sql) => {
+      // 1. Which deployed code each pass ran on. Runs are not pinned to the
+      //    code they started with, so a run that lives across deploys runs on
+      //    several versions, and an operator asking "what code did this run
+      //    on" needs the whole answer. A row per pass would grow with every
+      //    wait a long poll loop takes, so a row is written only where the
+      //    version changes: `pass` is the first pass that ran on it, and it
+      //    holds until the next row. That keeps the table as long as the
+      //    number of deploys the run lived through, which is short.
+      //
+      //    `version` NULL is a pass that reported no version: a Worker without
+      //    the version metadata binding, or an app with no deployment id.
+      //    Writing it down rather than skipping it is what keeps "the version
+      //    of the latest pass" honest when the binding goes away, and what
+      //    lets the first row say whether the first pass was known.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS run_version (
+          pass INTEGER PRIMARY KEY,
+          version TEXT,
+          tag TEXT,
+          source TEXT,
+          app TEXT,
+          at INTEGER NOT NULL
+        )`);
+      //    A run that already took passes before this rung has no record of
+      //    what they ran on, and its first recorded row would otherwise claim
+      //    to be the version it started on. One unknown row from pass 1 says
+      //    what is true instead: the early passes are not known. `pass_count`
+      //    exists exactly when a run object has opened a pass, so every other
+      //    object (and a run still waiting for its first pass) gets nothing.
+      sql.exec(`
+        INSERT OR IGNORE INTO run_version (pass, version, tag, source, app, at)
+          SELECT 1, NULL, NULL, NULL, NULL, COALESCE(run.started_at, run.created_at)
+            FROM run
+           WHERE EXISTS (SELECT 1 FROM _rm_meta WHERE key = 'pass_count')`);
+      // 2. What drift a replay pass observed: the task's code changing shape
+      //    under a run that was already in flight. A finding is recorded once,
+      //    on the pass that first saw it, with the version that pass ran on
+      //    and the version in effect before the run's latest version change
+      //    up to that pass, so a deploy reads as the cause even when the
+      //    finding surfaced a few passes after it, and identical versions
+      //    (a run that had seen one version) read as code that is not
+      //    deterministic. Later passes that see the same finding again only
+      //    move `last_pass`. The engine stops adding findings past a small cap,
+      //    so a run whose code keeps changing cannot grow this without bound.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS run_drift (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          kind TEXT NOT NULL,
+          step_ids TEXT NOT NULL,
+          count INTEGER NOT NULL,
+          pass INTEGER NOT NULL,
+          last_pass INTEGER NOT NULL,
+          version TEXT,
+          previous_version TEXT,
+          at INTEGER NOT NULL
+        )`);
+      // 3. Carried on the index row so the runs list can mark and filter
+      //    drifted runs, and filter by the code a run last ran on, without
+      //    opening one run object per row. Rows written before v23 hold NULL
+      //    in both and drop out of either filter, which for `drifted` is also
+      //    the truth: no engine before this one recorded drift.
+      sql.exec(`ALTER TABLE index_run ADD COLUMN drifted INTEGER`);
+      sql.exec(`ALTER TABLE index_run ADD COLUMN code_version TEXT`);
+    },
+  },
+  {
+    to: 24,
+    describe: "the code version tag, pending-version recovery, the queue directory and memo body attempts",
+    up: (sql) => {
+      // 1. The tag a Worker deploy set with `--tag`, next to the version id
+      //    the row already carries, so the runs list can name a run's code the
+      //    way people named it. Filtering stays on the id. Rows written before
+      //    v24 hold NULL and show the id alone.
+      sql.exec(`ALTER TABLE index_run ADD COLUMN code_tag TEXT`);
+      // 2. A parked queue item whose run is waiting for its task to be
+      //    deployed again rather than for a time or a token. The shard checks
+      //    for the tasks of these items on a ladder of its own, when it starts
+      //    on code that registers the task, and when an app that serves the
+      //    task registers. The index serves the check's distinct task ids and
+      //    the lookup a park makes to tell whether its task is newly marked.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN pending_version INTEGER`);
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_pending_version ON queue_item (task_id)
+           WHERE pending_version = 1`
+      );
+      // 3. What a run last told its queue about its own passes, carried on
+      //    the item when the run parks, so a pre-deploy check can count the
+      //    runs in flight by the code they last ran on without opening one
+      //    run object per item: the version id and tag of the latest pass,
+      //    whether the run has recorded drift, and when it parked. All NULL on
+      //    an item that has not parked since v24, which the check reports as
+      //    an unknown version.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN code_version TEXT`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN code_tag TEXT`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN drifted INTEGER`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN parked_at INTEGER`);
+      // 4. The environment's queue directory: every queue shard that has
+      //    admitted work, so a reader can reach a queue that configuration no
+      //    longer names. A shard adds itself once, on the dispatch that
+      //    follows its first item, retrying until the add lands.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS queue_dir (
+          shard_key TEXT PRIMARY KEY,
+          added_at INTEGER NOT NULL
+        )`);
+      // 5. The body attempt each memo entry was created on. A body retry may
+      //    take another path than the attempt before it, so drift compares
+      //    only entries of the attempt that is running. Entries written
+      //    before v24 hold NULL, which reads as the first attempt.
+      sql.exec(`ALTER TABLE memo ADD COLUMN body_attempt INTEGER`);
+    },
+  },
+  {
+    to: 25,
+    describe: "rate tokens of runs put back in line for a returning task",
+    up: (sql) => {
+      // A dispatch that finds the run's task missing runs no task code, so it
+      // must not cost the queue a rate token, and the run must pay one when
+      // its task is back and it really starts.
+      //
+      // `token_at` is when the item's current dispatch spent a token, set by
+      // an admission that spent one and cleared by the park that follows. A
+      // park as `pending-version` takes that entry back out of the window.
+      //
+      // `metered` marks an item that parked as `pending-version` and has not
+      // run a pass since. Its next admission from the line spends a token
+      // like a first start. The index serves the read that tells whether any
+      // run of a task this shard put back in line has still to prove the
+      // task is served.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN token_at INTEGER`);
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN metered INTEGER`);
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_metered ON queue_item (task_id)
+           WHERE metered = 1`
+      );
+    },
+  },
+  {
+    to: 26,
+    describe: "indexes for bounded index cleanup, schedule listings, idempotency lookups and expiry, and lane admission",
+    up: (sql) => {
+      // Indexes only: no table changes and no data rewritten. On an object
+      // that already holds rows each statement builds its index in one pass
+      // over the table, once, on the first wake after the deploy.
+      //
+      // 1. Index and tag objects. Listings, tag listings and the metrics
+      //    sample read newest first inside an `updated_at` window, which
+      //    without this index was a full scan and a sort on every read.
+      sql.exec(`CREATE INDEX IF NOT EXISTS index_run_updated ON index_run (updated_at)`);
+      // 2. The retention cleanup of index and tag rows, which used to scan
+      //    the whole table on every write. Only finished rows can expire, so
+      //    only they are indexed, and a run's live upserts never touch it.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS index_run_expiry ON index_run (status, updated_at)
+           WHERE status IN ('completed', 'canceled', 'failed')`
+      );
+      //    And the runs of one schedule, newest first, which through the
+      //    time index alone read every newer row of every other run. Only
+      //    rows a schedule started are indexed, so a run without one never
+      //    writes to it.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS index_run_schedule ON index_run (schedule_key, updated_at)
+           WHERE schedule_key IS NOT NULL`
+      );
+      // 3. Queue shards. The key a run was admitted under, looked up by run
+      //    id when the run is dispatched and when a run that produced no
+      //    result frees its key.
+      sql.exec(`CREATE INDEX IF NOT EXISTS idem_run ON idem (run_id)`);
+      // 4. Expired keys, deleted a bounded batch at a time.
+      sql.exec(`CREATE INDEX IF NOT EXISTS idem_expiry ON idem (expires_at)`);
+      // 5. Items waiting for admission, by lane and in admission order:
+      //    admission reads the head of each lane with room instead of every
+      //    due item, and the next wake reads one entry per lane. Equal scores
+      //    keep the order admission always gave them, which came from the
+      //    index it used to read through: an item never dispatched first,
+      //    then by lease time, then in the order the items arrived.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_lane
+           ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+           WHERE state = 'pending'`
+      );
+      // 6. The waiting items that spend no rate token (an item whose run has
+      //    run a pass and is not metered), in the same order, so a queue whose
+      //    rate budget is spent finds them without reading the fresh items in
+      //    front of them.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_resumable
+           ON queue_item (concurrency_key, score, dispatch_ack, leased_at)
+           WHERE state = 'pending' AND started = 1 AND metered IS NULL`
+      );
+      // 7. The waiting items by score alone, so "is anything due" and "when
+      //    is the next one due" are a seek each however many lanes hold
+      //    items. Without it both questions read an entry or more per lane.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_due ON queue_item (score)
+           WHERE state = 'pending'`
+      );
+    },
+  },
+  {
+    to: 27,
+    describe: "child and batch completions kept for a wait not registered yet",
+    up: (sql) => {
+      // A child or batch can finish before the run that awaits it has written
+      // the waitpoint entry its completion lands on: the entry is created
+      // only once the spawn returns, and the spawn can return late. The run
+      // keeps such a completion here, under the engine-owned token id it was
+      // addressed to, and applies it when it parks on that token. Rows leave
+      // when they are applied and when the run settles.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS kept_completion (
+          token_id TEXT PRIMARY KEY,
+          result TEXT NOT NULL,
+          kept_at INTEGER NOT NULL
+        )`);
+    },
+  },
+  {
+    to: 28,
+    describe: "the dispatch lease a queue item is executing under",
+    up: (sql) => {
+      // The number the queue gave the item's latest admission, re-dispatch,
+      // or granted slot, handed to the run with it. A release carries the
+      // number of the pass that parks, so a late copy of an earlier pass's
+      // release, delivered after the queue let the run in again, is told
+      // apart and does not park the newer one. `leased_at` cannot serve:
+      // a renewal moves it. Items admitted before v28 hold NULL, which
+      // accepts any release, as every release was accepted before.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN dispatch_lease INTEGER`);
+    },
+  },
+  {
+    to: 29,
+    describe: "dynamic schedule directories and the schedule tick on queue items",
+    up: (sql) => {
+      // 1. The tick a schedule enqueued an item for: the schedule's id and
+      //    owner, the tick time, the tick before it, and the time zone, as
+      //    JSON. Dispatch hands it to the run, which reports it as
+      //    `ctx.schedule`. Null on every item no schedule produced.
+      sql.exec(`ALTER TABLE queue_item ADD COLUMN schedule_tick TEXT`);
+      // 2. One row per dynamic schedule, on the `schedowner` object of its
+      //    owner and on the `schedshard` object its key hashes to. The key
+      //    is the listing order, so a page is a range read of the primary
+      //    key after the cursor. `version` orders the writes of one
+      //    schedule: a write older than the row it meets is dropped.
+      //    `anchor` is when the schedule was last configured or resumed,
+      //    which is all a listing needs to work out the next run.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS sched_dir (
+          task_id TEXT NOT NULL,
+          schedule_id TEXT NOT NULL,
+          external_id TEXT,
+          active INTEGER NOT NULL,
+          cron TEXT,
+          every_ms INTEGER,
+          timezone TEXT,
+          anchor INTEGER NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          version INTEGER NOT NULL,
+          PRIMARY KEY (task_id, schedule_id)
+        )`);
+      // 3. Removals, kept for a while so a write that arrives after the
+      //    removal it predates cannot bring the row back. Pruned oldest
+      //    first, a few at a time, by the writes that follow.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS sched_dir_gone (
+          task_id TEXT NOT NULL,
+          schedule_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          gone_at INTEGER NOT NULL,
+          PRIMARY KEY (task_id, schedule_id)
+        )`);
+      sql.exec(`CREATE INDEX IF NOT EXISTS sched_dir_gone_at ON sched_dir_gone (gone_at)`);
+    },
+  },
+  {
+    to: 30,
+    describe: "a record per queue lane, kept by triggers, for admission",
+    up: (sql) => {
+      // 1. One row per lane that holds an executing or a waiting item: how
+      //    many items it has executing, the lowest score among its waiting
+      //    items, and the lowest among the waiting items that spend no rate
+      //    token. Admission reads the lanes that can take something from it
+      //    instead of stepping through every lane with a waiting item, and a
+      //    resuming run's lane count is one row. See `admission.ts`.
+      //
+      //    `lane` is the concurrency key with a one-character prefix, and the
+      //    empty string for the lane of items without a key, because a
+      //    primary key cannot hold NULL. Without rowid, so a lane costs one
+      //    row and not a row plus a key index entry.
+      sql.exec(`
+        CREATE TABLE IF NOT EXISTS queue_lane (
+          lane TEXT NOT NULL PRIMARY KEY,
+          executing INTEGER NOT NULL,
+          head INTEGER,
+          rhead INTEGER
+        ) WITHOUT ROWID`);
+      // 2. Lanes with a waiting item, by executing count and then by head:
+      //    "lanes with room and a due item" is, for each executing count
+      //    below the limit, a range on `head`. The limit is not in the index,
+      //    so changing it changes nothing stored. The second is the same for
+      //    the items that need no rate token.
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_lane_due ON queue_lane (executing, head) WHERE head IS NOT NULL`
+      );
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_lane_resumable ON queue_lane (executing, rhead) WHERE rhead IS NOT NULL`
+      );
+      // 3. The records of the items already queued, in one pass.
+      sql.exec(`
+        INSERT OR REPLACE INTO queue_lane (lane, executing, head, rhead)
+        SELECT ${LANE_OF("concurrency_key")},
+               SUM(state = 'executing'),
+               MIN(CASE WHEN state = 'pending' THEN score END),
+               MIN(CASE WHEN ${RESUMABLE("")} THEN score END)
+          FROM queue_item
+         WHERE state IN ('pending', 'executing')
+         GROUP BY concurrency_key`);
+      // 4. Triggers keep the records in step with `queue_item` inside the
+      //    statement that changes an item, whichever statement that is, so
+      //    no write path can leave a lane behind. They name `queue_item`'s
+      //    columns, so a later rung that drops or renames one of them has to
+      //    drop the triggers first and create them again after. Nothing may
+      //    write `queue_item` with REPLACE conflict resolution: SQLite deletes
+      //    the row it replaces without firing the delete trigger.
+      for (const statement of LANE_TRIGGERS) sql.exec(statement);
+      // 5. Executing items by lane, so the shard's check of the records
+      //    counts a lane's executing items with a seek instead of reading
+      //    every executing item on the shard (see `checkLaneRange`).
+      sql.exec(
+        `CREATE INDEX IF NOT EXISTS queue_item_executing ON queue_item (concurrency_key)
+           WHERE state = 'executing'`
+      );
+      // 6. The records were just built from the items, so a shard that holds
+      //    any has its first check a full interval from now rather than on
+      //    its first dispatch. An object that holds none writes nothing.
+      sql.exec(
+        `INSERT OR REPLACE INTO _rm_meta (key, value)
+         SELECT 'lane_check_at', ? WHERE EXISTS (SELECT 1 FROM queue_lane)`,
+        String(Date.now() + LANE_CHECK_MS)
+      );
+    },
+  },
+  {
+    to: 31,
+    describe: "an indexed deadline and a version on the alert hub's schedule registry",
+    up: (sql) => {
+      // The time past which the hub's watchdog counts a schedule as dead, so
+      // a sweep is a range of an index from the oldest deadline up to now and
+      // reads only the rows that are overdue. Rows written before v31 were
+      // due at their next tick plus the half hour of grace the sweep allowed
+      // then, which is what they are given here. Every other object has an
+      // empty registry, which this reads nothing of.
+      sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
+      sql.exec(`UPDATE schedule_registry SET due_at = next_tick + 1800000`);
+      sql.exec(`CREATE INDEX IF NOT EXISTS schedule_registry_due ON schedule_registry (due_at)`);
+      // The schedule's version on its last registration, so a removal sent
+      // before it and arriving after it leaves it. NULL on rows written
+      // before v31, which any removal removes.
+      sql.exec(`ALTER TABLE schedule_registry ADD COLUMN version INTEGER`);
+    },
+  },
+  {
+    to: 32,
+    describe: "new objects are lean; an object the ladder built keeps its layout and its rows",
+    up: () => {
+      // Every object that climbs to this rung was built by the ladder and
+      // keeps everything it has: every table, and its name in the three
+      // `do_*` rows, where an engine before this format reads it. The rung
+      // only moves the format number, which is what makes such an engine
+      // refuse the object from here on. Objects created from here on are
+      // lean (see `layout.ts`) and start at this format or a later one, so
+      // this rung never runs on one. From the next rung on, a rung runs on
+      // both kinds of object: see `ifTable` in `layout.ts`.
+    },
+  },
 ];
 
 export function bootstrapMeta(sql: SqlStorage): FormatMeta {
   sql.exec(`CREATE TABLE IF NOT EXISTS _rm_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  return formatMeta(sql);
+}
+
+/** The format version of an object whose `_rm_meta` exists. */
+export function formatMeta(sql: SqlStorage): FormatMeta {
   return {
     getFormatVersion() {
       const v = metaGet(sql, "format_version");
@@ -805,17 +1193,29 @@ export function metaSet(sql: SqlStorage, key: string, value: string): void {
 export class SqliteMemoStore implements MemoStore {
   constructor(private sql: SqlStorage) {}
 
+  /**
+   * In call order. A token created ahead of its await (a child's, a
+   * batch's) has no call position yet (`seq` -1); those come in the order
+   * they were created, which the span each one opened records (`run_span`'s
+   * `seq` counts up), on either layout. Spans can be trimmed, so the time
+   * and the key settle what is left.
+   */
   all(): MemoEntry[] {
     return this.sql
-      .exec(`SELECT * FROM memo ORDER BY seq`)
+      .exec(
+        `SELECT * FROM memo
+         ORDER BY seq,
+                  CASE WHEN seq < 0 THEN (SELECT MIN(s.seq) FROM run_span s WHERE s.memo_key = memo.key) END,
+                  created_at, key`
+      )
       .toArray()
       .map((row) => rowToEntry(row as Record<string, unknown>));
   }
 
   put(e: MemoEntry): void {
     this.sql.exec(
-      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO memo (key, id, kind, seq, status, attempts, result, error, resume_at, token_id, aborted, created_at, body_attempt)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(key) DO UPDATE SET
          status = excluded.status,
          attempts = excluded.attempts,
@@ -834,7 +1234,8 @@ export class SqliteMemoStore implements MemoStore {
       e.resumeAt ?? null,
       e.tokenId ?? null,
       e.aborted ? 1 : 0,
-      e.createdAt
+      e.createdAt,
+      e.bodyAttempt ?? null
     );
   }
 }
@@ -853,5 +1254,8 @@ function rowToEntry(row: Record<string, unknown>): MemoEntry {
     tokenId: row.token_id === null ? undefined : String(row.token_id),
     aborted: !!row.aborted,
     createdAt: Number(row.created_at),
+    ...(row.body_attempt === null || row.body_attempt === undefined
+      ? {}
+      : { bodyAttempt: Number(row.body_attempt) }),
   };
 }

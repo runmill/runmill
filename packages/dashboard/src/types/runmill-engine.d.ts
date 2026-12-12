@@ -13,6 +13,7 @@
  *   packages/engine/src/serialize.ts      (SerializedError)
  *   packages/engine/src/do/runmill.ts     (RunStatus, RunSnapshot, LogLine, WaitpointRow)
  *   packages/engine/src/do/trace.ts       (RunTrace and its parts, RunAttemptRecord)
+ *   packages/engine/src/version.ts        (CodeVersion, RunCodeVersions, RunVersionChange)
  */
 export type RunId = `run_${string}`;
 export type WaitpointId = `wpt_${string}`;
@@ -52,6 +53,8 @@ export interface MemoEntry {
   tokenId?: string;
   aborted: boolean;
   createdAt: number;
+  /** Body attempt count when the entry was created. Absent reads as 0. */
+  bodyAttempt?: number;
 }
 
 /** One task body attempt of a run. Step retries stay inside one attempt. */
@@ -116,6 +119,59 @@ export interface RunSnapshot {
   finishedAt?: number;
   /** One record per task body attempt, oldest first. */
   attempts: RunAttemptRecord[];
+  /** Code the run's passes ran on. Absent when no pass reported a version. */
+  version?: RunCodeVersions;
+  /** Replay drift findings, oldest first. Absent for a run with none. */
+  drift?: RunDriftRecord[];
+  /** Where a `pending-version` run stands. Absent for every other status. */
+  pendingVersion?: RunPendingVersionInfo;
+}
+
+/** Where a `pending-version` run stands. */
+export interface RunPendingVersionInfo {
+  /** When the run first found its task missing, in epoch milliseconds. */
+  since: number;
+}
+
+/** Which deployed code a pass ran on: the Worker's version, or an app's deployment. */
+export interface CodeVersion {
+  id: string;
+  tag?: string;
+  source: "worker" | "app";
+  app?: string;
+}
+
+/** One point where a run's code changed between passes. */
+export interface RunVersionChange {
+  /** First pass that ran on this code. */
+  pass: number;
+  at: number;
+  /** Absent when that pass reported no version. */
+  version?: CodeVersion;
+}
+
+export interface RunCodeVersions {
+  /** Version of the first pass. Absent when it reported none. */
+  started?: CodeVersion;
+  /** Version of the most recent pass. Absent when it reported none. */
+  latest?: CodeVersion;
+  history: RunVersionChange[];
+}
+
+export type ReplayDriftKind = "reordered" | "missing";
+
+/** One drift finding: evidence the task's code changed shape under the run. */
+export interface RunDriftRecord {
+  kind: ReplayDriftKind;
+  stepIds: string[];
+  count: number;
+  /** Pass that first saw it. */
+  pass: number;
+  /** Latest pass that saw it again. */
+  lastPass: number;
+  at: number;
+  version?: CodeVersion;
+  previousVersion?: CodeVersion;
 }
 
 export interface IndexRow {
@@ -140,6 +196,12 @@ export interface IndexRow {
   tags?: string[];
   /** Task body attempts opened, counting one in flight. Absent pre-v12. */
   attempts?: number;
+  /** True once a pass recorded replay drift. Absent otherwise and pre-v23. */
+  drifted?: boolean;
+  /** Code version of the most recent pass. Absent when none was reported and pre-v23. */
+  codeVersion?: string;
+  /** Tag of that version. Absent when the deploy set none and pre-v24. */
+  codeTag?: string;
 }
 
 export type MetricsRange = "6h" | "12h" | "24h";
@@ -345,6 +407,8 @@ export interface BulkFilter {
   concurrencyKey?: string;
   scheduleKey?: string;
   batchKey?: BatchId;
+  drifted?: boolean;
+  codeVersion?: string;
 }
 
 /** One bulk action as its object reports it. */
@@ -562,4 +626,6 @@ export interface RunTrace {
   children: RunChildRef[];
   /** True when the span cap dropped the run's oldest span rows. */
   truncated: boolean;
+  /** Where the run's code changed between passes, oldest first. */
+  versions: RunVersionChange[];
 }
