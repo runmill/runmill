@@ -90,6 +90,37 @@ export function stepRecordTrigger(step: StepContext): RecordTrigger | undefined 
   return (step as { [STEP_TRIGGER]?: RecordTrigger })[STEP_TRIGGER];
 }
 
+/** Runs `work` as engine work; see `engineWorkOf`. */
+export type EngineWork = <T>(work: () => Promise<T>) => Promise<T>;
+
+/**
+ * Where a run body's context carries its `EngineWork`. A registered symbol,
+ * like `STEP_TRIGGER`, and enumerable, so a context spread into a scoped one
+ * keeps it. It is not on the `TaskContext` type: a task body has no business
+ * hiding its own I/O from the executor.
+ */
+const ENGINE_WORK = Symbol.for("runmill.engineWork");
+
+/**
+ * How the SDK runs work it does for the body on every pass against the
+ * engine's own objects and secret (`wait.createToken`, `handle.publicToken()`
+ * in an app) as engine work: counted as in flight until it settles, like a
+ * step or a stream, so awaiting it is not awaiting something outside the
+ * engine (see "One thing at a time" below). Undefined for a context that is
+ * not a run body's, and for a step body's (see `withoutEngineWork`).
+ */
+export function engineWorkOf(ctx: TaskContext): EngineWork | undefined {
+  return (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK];
+}
+
+/**
+ * `ctx` without its `EngineWork`, for the context a step body runs with:
+ * inside a step everything is already the step's work.
+ */
+export function withoutEngineWork<C extends TaskContext>(ctx: C): C {
+  return { ...ctx, [ENGINE_WORK]: undefined };
+}
+
 /**
  * What names a batch in a task body: every member's task and serialized
  * payload, in order, as one string the executor digests once per call. Each
@@ -1866,19 +1897,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       beginCall();
       return track(streamTo(name, source));
     }) as TaskContext["stream"],
-    // Work the SDK does for the body on every pass against the engine's own
-    // objects and secret (`wait.createToken`, `handle.publicToken()` in an
-    // app) counts as in flight too, so it is not work outside the engine.
-    engineWork: <T>(work: () => Promise<T>): Promise<T> => {
-      if (closed || done) return work();
-      beginCall();
-      return track(Promise.resolve().then(work));
-    },
     triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],
     batchTriggerAndWait: batchTriggerAndWait as TaskContext["batchTriggerAndWait"],
     batchTrigger: batchTrigger as TaskContext["batchTrigger"],
     recordTrigger,
   };
+  // Work the SDK does for the body on every pass (see `engineWorkOf`)
+  // counts as in flight, like a stream, so it is not work outside the engine.
+  const engineWork: EngineWork = <T>(work: () => Promise<T>): Promise<T> => {
+    if (closed || done) return work();
+    beginCall();
+    return track(Promise.resolve().then(work));
+  };
+  (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK] = engineWork;
 
   const bodyP: Promise<ReplayOutcome> = (async () => {
     let payloadValue: P;

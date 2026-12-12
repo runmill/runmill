@@ -87,6 +87,9 @@ export {
   backoffDelay,
   DEFAULT_RETRY,
   stepRecordTrigger,
+  engineWorkOf,
+  withoutEngineWork,
+  type EngineWork,
   batchIdentity,
   spawnMemoKey,
 } from "./replay/executor";

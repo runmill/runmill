@@ -351,16 +351,6 @@ export interface TaskContext<Env = unknown> {
    * body has no reason to.
    */
   recordTrigger?: RecordTrigger;
-  /**
-   * Run `work` as engine work: it counts as in flight until it settles, like
-   * a step or a stream, so awaiting it is not awaiting something outside the
-   * engine (see "One thing at a time" in the executor). For the SDK's own
-   * calls that reach the engine's objects or sign with its secret on every
-   * pass, such as `wait.createToken`; a task body has no reason to call it.
-   * The run body's context has it, and a step body's does not: inside a step
-   * everything is already the step's work.
-   */
-  engineWork?: <T>(work: () => Promise<T>) => Promise<T>;
 }
 
 /**

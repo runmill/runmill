@@ -17,6 +17,7 @@ import { type RunId,
   type RunSnapshot,
   type TaskContext,
   type TriggeredChild,
+  engineWorkOf,
 } from "@runmill/engine";
 import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
@@ -310,8 +311,9 @@ export class RunHandle<O = unknown> {
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
     const mint = () => this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
     // In a run body a mint is engine work (over HTTP in an app), so it does
-    // not count as work outside the engine; see `TaskContext.engineWork`.
-    const work = currentTaskContext()?.engineWork;
+    // not count as work outside the engine; see `engineWorkOf`.
+    const ctx = currentTaskContext();
+    const work = ctx ? engineWorkOf(ctx) : undefined;
     return work ? work(mint) : mint();
   }
 

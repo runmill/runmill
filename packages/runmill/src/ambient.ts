@@ -18,6 +18,7 @@ import {
   type StreamSource,
   type WaitApi,
   type TaskContext,
+  engineWorkOf,
 } from "@runmill/engine";
 import superjson from "superjson";
 import { engineError, engineFetch, resolveAppConfig } from "./app";
@@ -217,7 +218,8 @@ export const wait: AmbientWait = {
       });
       return { id, publicAccessToken, url, timeout: opts.timeout };
     };
-    return ctx?.engineWork ? ctx.engineWork(finish) : finish();
+    const work = ctx ? engineWorkOf(ctx) : undefined;
+    return work ? work(finish) : finish();
   },
   complete: async (tokenId, payload, opts = {}) => {
     const vars = (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars) as

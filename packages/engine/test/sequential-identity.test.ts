@@ -19,6 +19,7 @@ import { describe, expect, it } from "vitest";
 import {
   completeToken,
   deriveTriggeredRunId,
+  engineWorkOf,
   executeReplay,
   hashStepId,
   MemoryMemoStore,
@@ -722,7 +723,7 @@ describe("a sequential body that awaits work outside a step, then a call whose p
       pass += 1;
       // What `wait.createToken` does on every pass: sign, and list the token
       // in the directory over RPC.
-      const url = await ctx.engineWork!(async () => {
+      const url = await engineWorkOf(ctx)!(async () => {
         await rpc();
         await sleep(1);
         return `https://example.test/complete?token=${pass}`;
@@ -734,6 +735,18 @@ describe("a sequential body that awaits work outside a step, then a call whose p
     expect((await d.finish()).type).toBe("completed");
     expect(d.ran()).toEqual([{ url: "https://example.test/complete?token=1" }]);
     expect(changed(d.warnings).length).toBeGreaterThan(0);
+  });
+
+  it("engine work is not on the public context, so a body cannot hide its own I/O with it", async () => {
+    let seen: { onType: boolean; inKeys: boolean; reachable: boolean } | undefined;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      // @ts-expect-error -- not part of TaskContext
+      const onType = ctx.engineWork !== undefined;
+      seen = { onType, inKeys: Object.keys(ctx).includes("engineWork"), reachable: engineWorkOf(ctx) !== undefined };
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(seen).toEqual({ onType: false, inKeys: false, reachable: true });
   });
 
   it("concurrent code keeps today's behaviour: a new child per pass, no early failure", async () => {
