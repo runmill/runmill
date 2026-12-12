@@ -1597,10 +1597,21 @@ const LOST_DISPATCH_DIVISOR = 12;
  * confirm it. Deployed queues logged the refusal on `start` whenever they had
  * a backlog, but not how deep the chain was when it came.
  *
- * Why eight. The tests run every chain the engine makes under an emulation of
- * that limit (`test/fixtures/depth.ts`, refusing past sixteen, counting depth
- * from the newest request an object is serving), and the deepest call any of
- * them reaches is thirteen:
+ * A body's own calls are counted too: a trigger or a replay the SDK makes
+ * from a pass that runs inside the engine carries the run's count whatever
+ * env the body passed (see `EngineLink`), and a wake that arrives this deep
+ * runs its pass from the run's alarm rather than inside the call.
+ *
+ * Why eight. The tests drive these chains under an emulation of that limit
+ * (`test/fixtures/depth.ts`, refusing past sixteen): a backlog one, ten and
+ * fifty slots wide, ten slots of mixed bodies fed from outside, a parent
+ * awaiting forty children, fifteen batches, or a batch and then forty children,
+ * forty nested waits (the engine's `dispatch-chain.test.ts`), and through the
+ * SDK a body relaying forty generations through its context's env or one from
+ * module scope, a body replaying itself forty times, and a body triggering a
+ * hundred children in a loop (the SDK's `dispatch-chain.test.ts`). The engine's
+ * own chains run once from a Worker request and once from a head two calls
+ * deeper. The calls past the count that the margin has to hold:
  * - A start the queue admits carries at most eight, one level under the
  *   Worker request (or alarm) at the head.
  * - The started run's own calls (its finish, its index write, its parent's
@@ -1609,12 +1620,27 @@ const LOST_DISPATCH_DIVISOR = 12;
  *   parent's next call is three past the member.
  * - A chain can begin up to two calls below a Worker request without being
  *   counted: the alert hub kicking a schedule's tick, a cancel releasing a
- *   slot, an app registration waking runs pinned to its version.
- * - An object serving two requests at once is charged the newer one's depth,
- *   which can sit above the chain a call belongs to.
- * Measured: eleven from a Worker request, thirteen from a head two calls
- * deeper, against sixteen. A larger bound buys fewer alarm runs under
- * backlog, one per eight runs a slot drains, at the price of that margin.
+ *   slot (a body's `runs.cancel` among them), an app registration waking runs
+ *   pinned to its version.
+ * - An object serving two requests at once is charged one of them, which can
+ *   sit above the chain a call belongs to.
+ *
+ * Which request that is, workerd does not say in a form the tests can run, so
+ * the emulation has three readings of its source. Under the two closest to it
+ * (the request whose handler started last, or the newest still running), the
+ * tests prove that no call is refused: the deepest is ten from a Worker request
+ * and eleven from a head two calls deeper. The third (a request charged from
+ * the moment it is delivered, before its handler runs) is an upper bound on the
+ * mixing, and the tests only report it: there the queue's next start can be
+ * charged with another slot's chain, which no per-chain count can see, and ten
+ * slots of mixed bodies, or a hundred triggers in a loop, reach sixteen and
+ * have index writes and finishes refused and retried. No `start` is refused
+ * under any of them. A head deeper than eight (a Worker reached through other
+ * Workers before it triggers) is not covered: its first starts are refused and
+ * rescued, and the alarm then drains the queue.
+ *
+ * A larger bound buys fewer alarm runs under backlog, one per eight runs a
+ * slot drains, at the price of that margin.
  */
 const DISPATCH_CHAIN_MAX = 8;
 
@@ -2387,6 +2413,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * wins. That is how the platform is believed to charge depth: an object's
      * outgoing call counts from the newest request it is serving, not from
      * the one the call belongs to.
+     *
+     * A known undercount: the alarm zeroes it, and a `start`, `resume` or
+     * wake overwrites it, while a deeper pass is still in flight here. That
+     * pass's later calls then carry the smaller count, and the margin under
+     * the bound has to cover them.
      */
     #chain = 0;
     /**
