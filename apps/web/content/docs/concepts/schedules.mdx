@@ -127,7 +127,9 @@ minutes, for as long as it takes. When it goes through, the same rule
 applies: one run for the latest tick then due, and the ticks that came due
 meanwhile reported as missed. A schedule whose tick has been failing for 15
 minutes is reported once, as `schedule.missed` with `overdueMs`, and not
-again until a tick has gone through.
+again until a tick has gone through. If the alert hub cannot be reached when
+the report comes due, the schedule sends it again on each retry of the tick
+until the hub takes it.
 
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator

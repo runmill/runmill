@@ -1330,7 +1330,7 @@ interface TagStubApi {
 }
 
 interface AlertStubApi {
-  notifyAlert(args: { env: string; event: AlertEvent }): Promise<void>;
+  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void>;
   registerSchedule(args: {
     env: string;
     key: string;
@@ -10457,6 +10457,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * schedule failing for longer than the hub's grace is reported once, as
      * missed ticks with how overdue the first is, and not again until a tick
      * has gone through.
+     *
+     * The report counts as made once the hub has taken it; until then each
+     * retry of the tick sends it again. It carries an occurrence key naming
+     * this run of failures, so a report the hub took whose answer was lost
+     * is dropped there as a repeat when it is sent again.
      */
     async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
       const key = this.#who().key;
@@ -10477,7 +10482,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const alert =
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
-      if (alert) fail.alerted = true;
       this.#setMeta("sched_tick_fail", JSON.stringify(fail));
       if (!alert) return;
       const first = Number(nextRaw);
@@ -10487,11 +10491,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch {
         // Reported on what is stored.
       }
-      await this.#alertScheduleMissed(spec, {
-        missedTicks: due?.count ?? 1,
-        lastMissedAt: due?.last ?? first,
-        overdueMs: now - first,
-      });
+      const sent = await this.#alertScheduleMissed(
+        spec,
+        { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
+        `schedule.failing:${key}:${fail.since}`
+      );
+      // The same run of failures, unless a tick went through meanwhile.
+      const stored = this.#loadTickFail();
+      if (sent && stored?.since === fail.since) {
+        this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
+      }
     }
 
     /** A tick went through: forget the failures before it. */
@@ -11098,12 +11107,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: args.role, key: args.key });
     }
 
-    /** Emit `schedule.missed` without allowing alert errors to block the tick. */
+    /**
+     * Emit `schedule.missed` without allowing alert errors to block the tick,
+     * and report whether the hub took it (or no rule wants it). `occurrence`
+     * names the report for the hub, which drops a second copy of it.
+     */
     async #alertScheduleMissed(
       spec: ScheduleSpec,
-      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number }
-    ): Promise<void> {
-      if (!alertRules.some((r) => r.on === "schedule.missed")) return;
+      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number },
+      occurrence?: string
+    ): Promise<boolean> {
+      if (!alertRules.some((r) => r.on === "schedule.missed")) return true;
       const who = this.#who();
       const event: AlertEvent = {
         type: "schedule.missed",
@@ -11115,10 +11129,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.notifyAlert({ env: who.env, event });
+          return hub.notifyAlert({ env: who.env, event, ...(occurrence !== undefined ? { occurrence } : {}) });
         });
+        return true;
       } catch (err) {
         console.error(`[runmill] schedule.missed alert for "${who.key}" failed`, err);
+        return false;
       }
     }
 
@@ -11129,11 +11145,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * deliver every occurrence. Throttled rules deliver the first occurrence
      * immediately, then group the rest in a digest when the alarm closes the
      * window.
+     *
+     * `occurrence` names an event its sender may send twice and that carries
+     * no key of its own (see `alertOccurrenceKey`); a repeat of it is dropped.
      */
-    async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
+    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      const occurrence = alertOccurrenceKey(args.event);
+      const occurrence = alertOccurrenceKey(args.event) ?? args.occurrence;
       if (occurrence === undefined) return this.#routeAlert(args.env, args.event);
       // A copy that arrives while this instance is still delivering the same
       // occurrence waits for that delivery instead of starting another.

@@ -9,6 +9,7 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
+  chaosMethodCounts,
   parseDuration,
   queryRuns,
   scheduleDOName,
@@ -175,6 +176,44 @@ describe("a tick whose enqueue keeps failing", () => {
     await s.advanceClock(parseDuration("1m"));
     await until(runs, (r) => r.length === 2, "the next tick");
     expect(missed()).toHaveLength(2);
+  });
+});
+
+describe("the report of a schedule that keeps failing", () => {
+  it("is sent once the hub takes it, after the hub was unreachable when it came due", async () => {
+    await create("hubdown", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("hubdown");
+    const faults = (methods: string[]) =>
+      setChaosInjector(testEnv, { seed: 1, rate: 1, methods, modes: ["before"], maxFaults: 100_000 });
+    faults(["enqueue", "notifyAlert"]);
+    for (let i = 0; i < 20; i++) await s.advanceClock(parseDuration("1m"));
+    expect(missed()).toEqual([]);
+    // The hub is back; the queue is not.
+    faults(["enqueue"]);
+    for (let i = 0; i < 10; i++) await s.advanceClock(parseDuration("1m"));
+    const failing = await until(async () => missed(), (m) => m.length >= 1, "the failing schedule's report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+    expect(failing[0]!.scheduleId).toBe(key("hubdown"));
+  });
+
+  it("is sent once when the hub takes it and its answer is lost", async () => {
+    await create("lostreply", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("lostreply");
+    // Every tick's enqueue and every report land, and their answers are lost,
+    // so the schedule sends the report again on each retry.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueue", "notifyAlert"],
+      modes: ["after"],
+      maxFaults: 100_000,
+    });
+    for (let i = 0; i < 30; i++) await s.advanceClock(parseDuration("1m"));
+    await until(async () => missed(), (m) => m.length >= 1, "the failing schedule's report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(chaosMethodCounts(testEnv)["alert.notifyAlert"]).toBeGreaterThan(1);
+    expect(missed()).toHaveLength(1);
   });
 });
 
