@@ -1342,6 +1342,15 @@ const chainTasks: TaskRegistry = {
     queue: "chain-one",
     run: async (payload: { n: number }) => payload.n,
   },
+  nest: {
+    id: "nest",
+    queue: "chain-ten",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      if (payload.n <= 0) return 0;
+      const result = await ctx.triggerAndWait("nest", { n: payload.n - 1 });
+      return result.ok ? (result.output as number) + 1 : -1;
+    },
+  },
   varied: {
     id: "varied",
     queue: "chain-mixed",

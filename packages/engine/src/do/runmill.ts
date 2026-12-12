@@ -3235,7 +3235,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // pass it owes starts from this run's alarm, as a sleep's does. Its
       // offers then take as long as a write, not a pass, and a reset after
       // the answer still has the alarm to run the pass.
-      if (delivery !== undefined || completeOpts?.waitKey !== undefined) {
+      //
+      // A wake at the depth a queue hands off at goes the same way: the pass
+      // would run inside a chain already that deep, and nothing past it
+      // would act on the count until its next dispatch (see
+      // `DISPATCH_CHAIN_MAX`). The alarm begins a chain of its own.
+      if (
+        delivery !== undefined ||
+        completeOpts?.waitKey !== undefined ||
+        (completeOpts?.chain ?? 0) >= DISPATCH_CHAIN_MAX
+      ) {
         await this.#armAlarmAt(Date.now());
         return answer;
       }

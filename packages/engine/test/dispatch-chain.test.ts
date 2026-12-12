@@ -4,10 +4,11 @@
  * A backlog drains through nested calls: a run's `finish` reaches its queue,
  * the queue starts the next run from inside that call, and that run's pass
  * calls `finish` from inside the `start`. A parent awaiting its children one
- * at a time nests through each child's notify and its own next spawn, and a
- * task that triggers its successor nests through its `enqueue`. Cloudflare
- * refuses a call past its depth limit, and a refused `start` waited five
- * seconds for the lost-dispatch rescue.
+ * at a time nests through each child's notify and its own next spawn, a
+ * parent awaiting a child that awaits its own nests on the way back up, one
+ * wake inside the next, and a task that triggers its successor nests through
+ * its `enqueue`. Cloudflare refuses a call past its depth limit, and a
+ * refused `start` waited five seconds for the lost-dispatch rescue.
  *
  * Local workerd does not count depth, so this namespace emulates it
  * (`fixtures/depth.ts`) and refuses past sixteen. Each scenario drives one of
@@ -313,6 +314,16 @@ describe.each(PASSES)("under the $rule rule from a head at depth $head", ({ rule
       report(head, "batch then children");
       expect(run.status).toBe("completed");
       expect(superjson.parse(run.output!)).toBe((39 * 40) / 2);
+    });
+
+    // Each generation awaits the next, so the deepest child's finish wakes
+    // its parent, whose finish wakes its own, forty wakes one inside the
+    // next unless one is handed to the run's alarm.
+    it("awaits a child forty generations deep", { timeout: 180_000 }, async () => {
+      const run = await parent("nest", { n: 40 });
+      report(head, "nested waits");
+      expect(run.status).toBe("completed");
+      expect(superjson.parse(run.output!)).toBe(40);
     });
   });
 
