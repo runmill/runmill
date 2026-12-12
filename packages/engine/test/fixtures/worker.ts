@@ -1342,6 +1342,14 @@ const chainTasks: TaskRegistry = {
     queue: "chain-one",
     run: async (payload: { n: number }) => payload.n,
   },
+  varied: {
+    id: "varied",
+    queue: "chain-mixed",
+    run: async (payload: { ms: number }) => {
+      if (payload.ms > 0) await new Promise((r) => setTimeout(r, payload.ms));
+      return payload.ms;
+    },
+  },
   relay: {
     id: "relay",
     queue: "chain-relay",
@@ -1380,6 +1388,7 @@ export const TestRunmillChain = depthLimited(
           "chain-ten": { concurrency: 10 },
           "chain-fifty": { concurrency: 50 },
           "chain-relay": { concurrency: 5 },
+          "chain-mixed": { concurrency: 10 },
         },
       }
     )
