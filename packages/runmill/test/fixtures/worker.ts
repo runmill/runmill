@@ -783,6 +783,24 @@ export const spawnAfterRpc = task({
   },
 });
 
+/**
+ * Two run tokens minted side by side in a Worker body, then a trigger whose
+ * payload carries a time. A Worker's mint is local signing, not engine work,
+ * so the two do not count as concurrent and the trigger keeps its child.
+ */
+export const tokensThenTrigger = task({
+  id: "tokens-then-trigger",
+  run: async (payload: { tag: string }, ctx) => {
+    const a = await trigLeaf.trigger({ tag: `${payload.tag}:a` }, { env: ctx.env });
+    const b = await trigLeaf.trigger({ tag: `${payload.tag}:b` }, { env: ctx.env });
+    await Promise.all([a.publicToken(), b.publicToken()]);
+    await trigLeaf.trigger({ tag: payload.tag, at: Date.now() } as { tag: string }, { env: ctx.env });
+    await wait.for(30);
+    await wait.for(30);
+    return "done";
+  },
+});
+
 /** What a handle looks like in a body, and after a step returned it, on each pass. */
 export const handleShapes: Record<string, unknown[]> = {};
 export const handleShape = task({
@@ -1105,6 +1123,7 @@ export const Runmill = createRunmill({
     approvalSender,
     approvalFlow,
     spawnAfterRpc,
+    tokensThenTrigger,
     handleShape,
     spawnTwice,
   ],

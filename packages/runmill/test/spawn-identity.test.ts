@@ -17,6 +17,7 @@ import {
   spawnDrifting,
   spawnFork,
   spawnTwice,
+  tokensThenTrigger,
   trigCounts,
 } from "./fixtures/worker";
 
@@ -141,6 +142,14 @@ describe("a sequential body that awaits something outside the engine first", () 
     expect(await parent.result({ timeoutMs: 25_000 })).toEqual({ sent: decodeURIComponent(tokenId), approved: true });
     // The child's payload differed between passes: the URL was signed again.
     expect(new Set(approvalUrls[tag]).size).toBeGreaterThan(1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
+  });
+
+  it("two run tokens minted side by side in a Worker do not turn order matching off", async () => {
+    const tag = tagFor("tokens");
+    const parent = await tokensThenTrigger.trigger({ tag }, { env: vars() });
+    expect(await parent.result({ timeoutMs: 25_000 })).toBe("done");
     await new Promise((r) => setTimeout(r, 300));
     expect(trigCounts[tag]).toBe(1);
   });

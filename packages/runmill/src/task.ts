@@ -238,12 +238,21 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
       return ((await res.json()) as { run: RunSnapshot }).run;
     },
     token: async (expiresIn) => {
-      const res = await engineFetch(app, "/api/tokens", {
-        method: "POST",
-        body: JSON.stringify({ scope: `run:${runId}`, expiresIn: durationString(expiresIn) }),
-      });
-      if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
-      return ((await res.json()) as { token: string }).token;
+      const mint = async () => {
+        const res = await engineFetch(app, "/api/tokens", {
+          method: "POST",
+          body: JSON.stringify({ scope: `run:${runId}`, expiresIn: durationString(expiresIn) }),
+        });
+        if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
+        return ((await res.json()) as { token: string }).token;
+      };
+      // In a run body the mint over HTTP is engine work, so it does not count
+      // as work outside the engine (see `engineWorkOf`). A Worker's mint is
+      // local signing, which the executor never sees as outside work, so it
+      // is not wrapped: two of them side by side would count as concurrent.
+      const ctx = currentTaskContext();
+      const work = ctx ? engineWorkOf(ctx) : undefined;
+      return work ? work(mint) : mint();
     },
   };
 }
@@ -309,12 +318,7 @@ export class RunHandle<O = unknown> {
    * `expiresIn` it lasts as long as the trigger's `publicTokenExpiresIn`.
    */
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
-    const mint = () => this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
-    // In a run body a mint is engine work (over HTTP in an app), so it does
-    // not count as work outside the engine; see `engineWorkOf`.
-    const ctx = currentTaskContext();
-    const work = ctx ? engineWorkOf(ctx) : undefined;
-    return work ? work(mint) : mint();
+    return this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
   }
 
   async state(): Promise<RunSnapshot> {
