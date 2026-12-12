@@ -109,7 +109,7 @@ Every object pays something once, on its first access after a deploy that
 raises the storage format. Measured locally (not yet on Cloudflare):
 
 - An object upgraded from v25 with nothing in the tables the newer migrations
-  touch writes about 36 rows and grows its storage by about 90 KB, mostly
+  touch writes about 44 rows and grows its storage by about 90 KB, mostly
   index and table definitions.
 - v26 adds indexes over run index rows, idempotency keys and queue items, each
   built in one pass over its table. Over a million rows in each of the three
