@@ -5348,7 +5348,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         retry: task.retry,
         runAttempts: run.runAttempts,
         codeVersion: version?.id,
-        link: { chain: () => this.#chain + 1 },
+        link: {
+          chain: () => this.#chain + 1,
+          recordChild: (child) => this.#recordChild({ ...child, waited: false }),
+        },
         runInfo: this.#runInfo(run, who),
         initialMetadata,
         env,
@@ -7313,6 +7316,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        */
       scheduleTick?: ScheduleTick;
       /**
+       * False when the parent records the child itself, from this call's
+       * reply: a trigger made by a body in a pass that runs inside the engine
+       * (see `EngineLink`). Defaults to on.
+       */
+      recordOnParent?: boolean;
+      /**
        * Engine calls between this one and the head of its call chain. A task
        * body's trigger sends one more than its run's (see `EngineLink`).
        */
@@ -7324,7 +7333,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const admitted = this.#admit(
         this.#needsSpill(item.payload) ? await this.#spillTriggerPayload(item) : item
       );
-      if (item.parentRunId !== undefined && !admitted.deduplicated) {
+      if (item.parentRunId !== undefined && !admitted.deduplicated && item.recordOnParent !== false) {
         this.#notifyParents([
           {
             parentRunId: item.parentRunId,

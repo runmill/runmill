@@ -44,8 +44,24 @@ export const chainReplay = task({
   },
 });
 
+export const chainLeaf = task({
+  id: "chain-leaf",
+  queue: "chain-leaves",
+  run: async () => 1,
+});
+
+/** Triggers `n` children in a loop, waiting on none. */
+export const chainLoop = task({
+  id: "chain-loop",
+  queue: "chain-relay",
+  run: async (payload: { n: number }, ctx) => {
+    for (let i = 0; i < payload.n; i++) await chainLeaf.trigger(undefined, { env: ctx.env });
+    return payload.n;
+  },
+});
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const handles: Array<TaskHandle<any, any>> = [chainRelay, chainReplay];
+const handles: Array<TaskHandle<any, any>> = [chainRelay, chainReplay, chainLeaf, chainLoop];
 
 const registry: TaskRegistry = Object.fromEntries(
   handles.map((h) => [
@@ -63,6 +79,7 @@ export const RunmillChain = depthLimited(
     binding: "RUNMILL",
     queues: {
       "chain-relay": { concurrency: 5 },
+      "chain-leaves": { concurrency: 10 },
     },
   }),
   { alias: { RUNMILL: "RUNMILL_CHAIN" } }

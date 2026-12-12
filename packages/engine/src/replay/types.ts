@@ -163,9 +163,15 @@ export interface TriggerAndWaitOptions {
  * (`enqueue`), one more than the run's own (see `DISPATCH_CHAIN_MAX`), read
  * when the call is made. It reaches the SDK whatever env the body triggers
  * with, which is why it rides on the context and not on a binding.
+ *
+ * `recordChild` writes a child a body trigger started on the run, from the
+ * queue's reply. A queue told so (`recordOnParent: false`) does not call the
+ * parent back to record it, which would charge the parent's next call two
+ * levels more depth for every trigger a body makes in a loop.
  */
 export interface EngineLink {
   chain(): number;
+  recordChild(child: { runId: RunId; taskId: string; createdAt: number }): void;
 }
 
 /** The run a `trigger` inside a task body started, as its memo entry records it. */

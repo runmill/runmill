@@ -6,7 +6,10 @@
  * A body that triggers its successor calls the queue's `enqueue` from inside
  * its run's pass, and the queue starts the successor from inside that call.
  * The SDK sends the run's count on the trigger whatever env the body passes,
- * so the queue hands a deep chain to its alarm.
+ * so the queue hands a deep chain to its alarm. A body that triggers children
+ * in a loop used to be called back by the child's queue to record each child,
+ * and every call back charged the parent's next trigger two levels more; the
+ * run now records the child from the reply.
  *
  * Under the `newest` and `revert` rules each scenario asserts that no call was
  * refused and no dispatch was rescued. `arrival` is an upper bound nobody has
@@ -17,7 +20,7 @@ import { env } from "cloudflare:test";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { queueDOName, runDOName, type RunId, type RunSnapshot } from "@runmill/engine";
 import { depth, testNamespace, type DepthRule } from "../../engine/test/fixtures/depth";
-import { chainRelay, chainReplay } from "./fixtures/chain";
+import { chainLoop, chainRelay, chainReplay } from "./fixtures/chain";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -145,6 +148,36 @@ describe.each(RULES)("under the %s rule", (rule) => {
       await chainReplay.trigger({ n: 40 }, { env: chainEnv() });
       await waitFor(() => finished("chain-relay"), (n) => n >= 41, 170_000);
       report("replay relay");
+    });
+  });
+
+  describe("a parent that triggers children in a loop", () => {
+    it("starts every one of a hundred children without a rescue", { timeout: 180_000 }, async () => {
+      const handle = await chainLoop.trigger({ n: 100 }, { env: chainEnv() });
+      await waitFor(
+        () => depth.calls.some((c) => c.method === "finish" && c.key === handle.runId),
+        (done) => done,
+        170_000
+      );
+      await waitFor(() => finished("chain-leaves"), (n) => n >= 100, 170_000);
+      const done = await waitFor(
+        () => state(handle.runId),
+        (s) => s.status === "completed" || s.status === "failed",
+        30_000
+      );
+      expect(done.status).toBe("completed");
+      // Every child is on the parent's list, recorded from the replies.
+      const children = (
+        await (
+          testNamespace(env.RUNMILL_CHAIN).get(env.RUNMILL_CHAIN.idFromName(runDOName(ENV, handle.runId))) as unknown as {
+            children(): Promise<Array<{ runId: string }>>;
+          }
+        ).children()
+      ).map((c) => c.runId);
+      expect(children).toHaveLength(100);
+      const childIds = new Set(children.map((id) => idOf(runDOName(ENV, id as RunId))));
+      report("loop of 100", { started: started(childIds) });
+      expect(started(childIds)).toBe(100);
     });
   });
 });
