@@ -394,8 +394,8 @@ describe("HTTP handler", () => {
     const run = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(run.output!)).toBe("approved by http-admin");
 
-    // The run consumed the first completion. A second one is held for the next
-    // run that parks on the id, and on this used id a third replaces it.
+    // The run consumed the first completion. Later ones are kept for a run
+    // created before they arrived.
     const again = await api("/api/waitpoints/expense-http-1/complete", {
       method: "POST",
       body: JSON.stringify({ approved: false, by: "late" }),
@@ -409,13 +409,14 @@ describe("HTTP handler", () => {
     const after = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(after.output!)).toBe("approved by http-admin");
 
-    // On an id no run has waited on, the first completion is held and a
-    // second finds it held.
-    const early = await api("/api/waitpoints/expense-http-unused/complete", {
-      method: "POST",
-      body: JSON.stringify({ approved: true, by: "early" }),
-    });
-    expect(early.status).toBe(200);
+    // An id keeps ten completions no run took, and refuses the eleventh.
+    for (let i = 0; i < 10; i++) {
+      const early = await api("/api/waitpoints/expense-http-unused/complete", {
+        method: "POST",
+        body: JSON.stringify({ approved: true, by: `early ${i}` }),
+      });
+      expect(early.status).toBe(200);
+    }
     const refused = await api("/api/waitpoints/expense-http-unused/complete", {
       method: "POST",
       body: JSON.stringify({ approved: false, by: "later" }),

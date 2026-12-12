@@ -129,13 +129,17 @@ describe("waitpoint token directory", () => {
     expect(second.status).toBe("waiting");
   });
 
-  it("keeps the first completion when a second arrives while buffered", async () => {
+  it("keeps a second completion that arrives while one is kept, and hands out the oldest", async () => {
     const key = "double-complete";
     expect(await complete(key, { note: "first" })).toBe(true);
-    expect(await complete(key, { note: "second" })).toBe(false);
+    expect(await complete(key, { note: "second" })).toBe(true);
 
     const snap = await startGate("run_run-first-wins", key);
     expect(output(snap)).toEqual({ token: key, decision: { note: "first" } });
+    // The id is used now, and the second arrived before this run was
+    // created, so it is not this run's.
+    const next = await startGate("run_run-second", key);
+    expect(next.status).toBe("waiting");
   });
 
   it("treats a buffered completion past the buffer window as absent", async () => {

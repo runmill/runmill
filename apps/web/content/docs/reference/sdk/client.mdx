@@ -505,11 +505,11 @@ waitpoints.complete(tokenId: string, payload: unknown): Promise<boolean>
 ```
 
 Completes a waitpoint by its stable id over HTTP. Completing before a run parks
-on the id is accepted: the server holds the result for the first run that gets
+on the id is accepted: the server stores the result for the first run that gets
 there, or, on an id runs have waited on before, for a run created before the
-completion arrived. It returns `false` when the server responds with `404`
-because no waiting run took the completion and an earlier completion of that id
-is still held.
+completion arrived. It returns `true` when the completion was accepted and
+`false` when the server refused it with `404`: ten completions of the id are
+stored already, or a different one is being handed to the runs waiting on it.
 
 ## client.schedules
 

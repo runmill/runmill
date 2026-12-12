@@ -735,16 +735,17 @@ Response:
 
 - `200 { "completed": true }` means the completion was accepted. Either every
   run waiting on the id resumes with it, or no run was waiting and the token
-  directory stored the result. On an id no run has waited on, the first run
-  that parks there gets it. On an id runs have waited on before, only a run
-  created before the completion arrived gets it (a replay that has not parked
-  yet, say), so a duplicate request never resumes a later, unrelated run. A
-  stored result is single use and expires after 30 days.
-- `404 { "completed": false }` means no waiting run took it and an earlier
-  completion of the id is still stored and not yet consumed. The first
-  completion wins, except on an id runs have waited on before, where a stored
-  completion no run has taken yet is replaced by the newer one. Waiting runs
-  always get a new completion, stored or not.
+  object stored it. On an id no run has waited on, the first run that parks
+  there gets the oldest stored completion. On an id runs have waited on
+  before, a run gets the oldest stored completion that arrived after the run
+  was created, so a duplicate request never resumes a later, unrelated run.
+  Up to ten completions are stored per id, each single use and kept for 30
+  days. Completing an id whose completion a run already consumed answers
+  `200` and stores it; releases before this one answered `404`.
+- `404 { "completed": false }` means the completion was refused and changed
+  nothing: ten completions of the id are stored already, or a different
+  completion of the id is being handed to the runs waiting on it right now.
+  Waiting runs always get a new completion, whatever is stored.
 
 An id per wait (for example `approval-42-attempt-2`) avoids these questions
 entirely.

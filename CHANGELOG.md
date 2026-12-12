@@ -48,6 +48,18 @@ dashboard would notice. Internal fixes that change no answer are left out.
   error naming the task and the two usual causes, instead of starting children
   forever. A call that would start a duplicate child fails the run. See
   [Child runs](apps/web/content/docs/concepts/child-runs.mdx).
+- **Completing a waitpoint answers whether the completion was accepted.**
+  `wait.complete`, the client's `waitpoints.complete` and
+  `POST /api/waitpoints/:id/complete` answer `true` (`200`) when a waiting run
+  took the completion or it is stored, and `false` (`404`) only when it was
+  refused: ten completions of the id are stored already, or a different one is
+  being delivered to the runs waiting on it right now. A completion no waiting
+  run takes is stored, up to ten per id, for 30 days. On an id no run has
+  waited on, the first run to park there takes the oldest; on an id runs have
+  waited on, a run takes the oldest that arrived after the run was created.
+  The published version stored one completion and answered `false` (`404`) to
+  a second one, and to a completion of an id whose run had already consumed
+  one; both are now accepted and stored.
 - **Cron expressions with a year field are refused**, and a stored one stops
   cleanly after its last run. Dynamic schedules are held to an interval floor
   (`schedules.minInterval`, one minute by default), and a cron is judged by
@@ -77,10 +89,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - A `trigger` inside a task body is recorded: replay returns the same child,
   and the child's id is derived from the parent. `deduplicated` reports what
   the first call was told on every pass.
-- Token completions reach every run waiting on the token id. A completion no
-  waiting run takes is held, and handed only to a run created before it. On
-  an id that a run has already used, a later completion replaces an untaken
-  held one. Offers are idempotent and retried until the run answers.
+- Token completions reach every run waiting on the token id, not only the
+  last one to register. Offers are idempotent and retried until the run
+  answers.
 - `schedule.missed` alerts carry `reason: "payload-missing"` when a schedule's
   payload copy in R2 is gone, and the alert text says so. Such a schedule
   fires nothing until it is updated with a payload.

@@ -22,6 +22,7 @@ import {
   chaosFaults,
   runDOName,
   setChaosInjector,
+  setLegacyLayout,
   tokenDOName,
   type RunId,
   type RunSnapshot,
@@ -158,7 +159,8 @@ describe("a buffered completion whose hand-off reply is lost", () => {
     // the run first.
     await runStub(runId).dropAlarm();
 
-    expect(await complete(key, { note: "second" })).toBe(false);
+    // The second completion is kept for a later run, not handed to this one.
+    expect(await complete(key, { note: "second" })).toBe(true);
     const done = await waitFor(() => runStub(runId).getState(), settled);
     expect(output(done)).toEqual({ token: key, decision: { note: "first" } });
   });
@@ -217,21 +219,14 @@ describe("who a taken completion belongs to", () => {
     const parked = await start(runId, "gate-twice", key);
     const [firstWait] = parked.steps.filter((s) => s.kind === "token");
     // Put the token object back where it is when the second wait's
-    // registration never landed: it still holds the first wait's result,
+    // registration never landed: it still keeps the first wait's result,
     // marked as taken by it.
     await runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, async (_i, state) => {
-      const sql = state.storage.sql;
-      const now = Date.now();
-      sql.exec(
-        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
-        key,
-        superjson.stringify({ note: "one" }),
-        now,
-        now + 86_400_000
-      );
-      sql.exec(
-        `INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('token_taken', ?)`,
-        JSON.stringify({ runId, waitKey: firstWait!.key })
+      const at = Date.now();
+      state.storage.sql.exec(
+        `INSERT OR REPLACE INTO _rm_meta (key, value) VALUES (?, ?)`,
+        `token_kept:${String(at).padStart(16, "0")}`,
+        `${JSON.stringify({ at, by: { runId, waitKey: firstWait!.key } })}\n${superjson.stringify({ note: "one" })}`
       );
     });
 
@@ -239,6 +234,36 @@ describe("who a taken completion belongs to", () => {
     expect(await complete(key, { note: "two" })).toBe(true);
     const done = await waitFor(() => runStub(runId).getState(), settled);
     expect(output(done)).toEqual([{ note: "one" }, { note: "two" }]);
+  });
+
+  it("is still found where older code held it", async () => {
+    // An object an older engine built holds its one completion in
+    // `token_result`, and who took it in `token_taken`.
+    setLegacyLayout(testEnv, true);
+    const key = "held-before";
+    const a = "run_held-before-a" as RunId;
+    const b = "run_held-before-b" as RunId;
+    expect(await register(key, b, "$token:held-before#0")).toEqual({});
+    await runInDurableObject(tokenObj(key) as unknown as DurableObjectStub, async (_i, state) => {
+      const at = Date.now();
+      state.storage.sql.exec(
+        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
+        key,
+        superjson.stringify({ note: "held" }),
+        at,
+        at + 86_400_000
+      );
+      state.storage.sql.exec(
+        `INSERT OR REPLACE INTO _rm_meta (key, value) VALUES ('token_taken', ?)`,
+        JSON.stringify({ runId: a, waitKey: "$token:held-before#0" })
+      );
+    });
+    // The run that took it is handed it again; nobody else is.
+    expect(await register(key, b, "$token:held-before#1")).toEqual({});
+    expect(await register(key, a, "$token:held-before#0")).toEqual({
+      buffered: superjson.stringify({ note: "held" }),
+    });
+    setLegacyLayout(testEnv, undefined);
   });
 
   it("is not handed to another run reusing the id", async () => {

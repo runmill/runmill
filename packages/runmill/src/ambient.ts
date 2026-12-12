@@ -108,11 +108,12 @@ export interface AmbientWait extends WaitApi {
   createToken(opts?: CreateTokenOptions): Promise<WaitToken>;
   /**
    * Complete a waitpoint by its stable ID. Every run waiting on it resumes.
-   * A completion no waiting run takes is held by the token directory: for the
+   * A completion no waiting run takes is stored, up to ten per ID: for the
    * first run to park on an ID no run has waited on, and on an ID runs have
-   * used, only for a run created before the completion arrived. Returns
-   * `false` only when no waiting run took it and an earlier completion of the
-   * ID is still held in the selected environment.
+   * used, for a run created before the completion arrived. Returns `true`
+   * when the completion was accepted (taken or stored) and `false` when it
+   * was refused: ten completions of the ID are stored already, or a different
+   * one is being delivered to the runs waiting on it.
    */
   complete(tokenId: string, payload: unknown, opts?: { env?: unknown }): Promise<boolean>;
 }

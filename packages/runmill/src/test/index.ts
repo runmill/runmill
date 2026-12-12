@@ -404,9 +404,9 @@ export class TestEngine {
 
   /**
    * Complete a user-keyed waitpoint (`wait.forToken({ id })`) by stable id.
-   * Completing before a run parks on the id is allowed: the token directory
-   * holds the result for the first run that gets there. Throws while an
-   * earlier completion of the id is still held.
+   * Completing before a run parks on the id is allowed: the token object
+   * stores the result for a run that gets there later. Throws when the
+   * completion is refused (see `wait.complete`).
    */
   async completeWaitpoint(tokenId: string, payload: unknown): Promise<void> {
     const ok = await retryDOCall(() =>
@@ -418,7 +418,8 @@ export class TestEngine {
     );
     if (!ok) {
       throw new Error(
-        `waitpoint "${tokenId}" already holds a completion in test environment "${this.envName}"`
+        `waitpoint "${tokenId}" refused the completion in test environment "${this.envName}": ` +
+          `ten are stored already, or another is being delivered`
       );
     }
   }
