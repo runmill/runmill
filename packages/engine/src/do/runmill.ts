@@ -3277,10 +3277,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const delivery = completeOpts?.delivery;
       // A delivery this run already took is answered as taken, and never
-      // applied to a later wait on the same id.
+      // applied to a later wait on the same id. The offer comes again when
+      // the token object never heard the first answer, and nothing says the
+      // alarm that runs the pass it owes was written either, so a run still
+      // waiting has it armed again (a write only when no alarm is due).
       if (delivery !== undefined) {
         const took = this.#meta(`${TOKEN_TOOK_PREFIX}${delivery}`);
-        if (took !== undefined) return took;
+        if (took !== undefined) {
+          if (this.#loadRun()?.status === "waiting" && !this.#activeSession()) await this.#armAlarmAt(Date.now());
+          return took;
+        }
       }
       // A canceled run keeps its pending waitpoint rows. Completing one must
       // not wake it, so report that nothing was waiting.

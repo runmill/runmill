@@ -44,6 +44,11 @@ interface RunStub {
   start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
   getState(): Promise<RunSnapshot>;
   destroy(): Promise<unknown>;
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
+}
+
+interface RunOfferApi {
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
 }
 
 interface TokenStub {
@@ -172,6 +177,27 @@ describe("an offer the run took", () => {
     );
     const next = await start("run_taken-lost-next" as RunId, key);
     expect(next.status).toBe("waiting");
+  });
+});
+
+describe("an offer made again", () => {
+  it("wakes a run whose first offer committed and whose alarm was lost", async () => {
+    const key = "again-no-alarm";
+    const a = "run_again-no-alarm" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    const result = superjson.stringify({ note: "one" });
+    // The run took the first offer, and the alarm that runs its pass is gone.
+    await runInDurableObject(runStub(a) as unknown as DurableObjectStub, async (instance, state) => {
+      const run = instance as unknown as RunOfferApi;
+      expect(typeof (await run.completeWaitpoint(key, result, { delivery: "d1" }))).toBe("string");
+      await state.storage.deleteAlarm();
+    });
+    expect((await runStub(a).getState()).status).toBe("waiting");
+
+    // The token object never heard, and offers it again.
+    expect(typeof (await runStub(a).completeWaitpoint(key, result, { delivery: "d1" }))).toBe("string");
+    const done = await waitFor(() => runStub(a).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "one" } });
   });
 });
 
