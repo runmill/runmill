@@ -273,6 +273,7 @@ describe("a schedule whose payload copy in R2 is gone", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(await spillRuns()).toEqual([]);
     expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: key("lost"), reason: "payload-missing", missedTicks: 1 });
     expect(
       await runInDurableObject(s as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
     ).not.toBeNull();
@@ -287,6 +288,32 @@ describe("a schedule whose payload copy in R2 is gone", () => {
     // Deleting it works too, and leaves no copy.
     expect(await s.deleteSchedule()).toBe(true);
     await until(copies, (keys) => keys.length === 0, "the copy's removal");
+  });
+
+  it("is reported on a later tick when the hub could not be reached on the first", async () => {
+    await createBig("lost-hub", big("a"));
+    const [copy] = await copies();
+    await env.R2_PAYLOADS.delete(copy!);
+    await runInDurableObject(sp("lost-hub") as unknown as DurableObjectStub, async (_i, state) => state.abort("reset")).catch(
+      () => undefined
+    );
+    const s = sp("lost-hub");
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["notifyAlert"], modes: ["before"], maxFaults: 100_000 });
+    for (let i = 0; ; i++) {
+      try {
+        await s.advanceClock(parseDuration("61m"));
+        break;
+      } catch (err) {
+        if (i >= 5 || !String(err).includes("reset")) throw err;
+      }
+    }
+    expect(missed()).toEqual([]);
+    setChaosInjector(testEnv, undefined);
+    await s.advanceClock(parseDuration("60m"));
+    await s.advanceClock(parseDuration("60m"));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: key("lost-hub"), reason: "payload-missing" });
   });
 
   it("a copy whose delete failed is deleted later, from what the schedule owes", async () => {

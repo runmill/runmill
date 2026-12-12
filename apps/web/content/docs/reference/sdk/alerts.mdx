@@ -212,6 +212,12 @@ type AlertEvent =
       lastMissedAt: number;
       /** Time past the tick, set when the watchdog found the schedule. */
       overdueMs?: number;
+      /**
+       * Why the ticks fired nothing, when known. "payload-missing": the
+       * schedule's payload copy in R2 is gone, and its ticks fire nothing
+       * until it is updated with a payload. Reported once per lost copy.
+       */
+      reason?: "payload-missing";
       at: number;
     }
   | {

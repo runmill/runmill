@@ -394,6 +394,8 @@ export interface AlertEvent {
   error?: { name: string; message: string };
   scheduleId?: string;
   missedTicks?: number;
+  /** `schedule.missed` only: why the ticks fired nothing, when known. */
+  reason?: "payload-missing";
   queue?: string;
   depth?: number;
   threshold?: number;

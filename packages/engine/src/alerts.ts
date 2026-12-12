@@ -36,6 +36,13 @@ export type AlertEvent =
       lastMissedAt: number;
       /** Time past the tick, set when the alert hub's watchdog found it. */
       overdueMs?: number;
+      /**
+       * Why the ticks fired nothing, when the schedule knows. `payload-missing`:
+       * the schedule's payload copy in R2 is gone, and every tick fires nothing
+       * until the schedule is updated with a payload. Reported once per lost
+       * copy.
+       */
+      reason?: "payload-missing";
       at: number;
     }
   | {

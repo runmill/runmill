@@ -11006,8 +11006,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The tick found its payload's copy in R2 gone. It fires nothing (a run
      * without its payload is not the run the schedule was asked for), and
      * the ticks are skipped rather than retried, since nothing short of a new
-     * payload brings the copy back. That is reported once per lost copy; a
-     * change that gives the schedule a payload ends it.
+     * payload brings the copy back. That is reported once per lost copy, with
+     * the reason, once the hub has taken the report; a change that gives the
+     * schedule a payload ends it.
      */
     async #payloadGone(spec: ScheduleSpec, due: DueTicks, tickOpts: { viaHub?: boolean }): Promise<void> {
       const key = spillRef(spec.payloadJson!)?.key ?? "";
@@ -11016,8 +11017,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `tick(s) fired nothing. Update the schedule with a payload to repair it.`
       );
       if (tickOpts.viaHub || this.#meta("sched_payload_missing") === key) return;
-      this.#setMeta("sched_payload_missing", key);
-      await this.#alertScheduleMissed(spec, { missedTicks: due.count, lastMissedAt: due.last });
+      // Recorded once the hub has it, so a hub that cannot be reached hears
+      // of it on a later tick; the key drops a copy whose answer was lost.
+      const sent = await this.#alertScheduleMissed(
+        spec,
+        { missedTicks: due.count, lastMissedAt: due.last, reason: "payload-missing" },
+        `schedule.payload-missing:${this.#who().key}:${key}`
+      );
+      if (sent) this.#setMeta("sched_payload_missing", key);
     }
 
     /**
@@ -11114,7 +11121,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     async #alertScheduleMissed(
       spec: ScheduleSpec,
-      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number },
+      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number; reason?: "payload-missing" },
       occurrence?: string
     ): Promise<boolean> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return true;

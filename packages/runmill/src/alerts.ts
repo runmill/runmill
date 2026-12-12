@@ -68,6 +68,13 @@ export function formatAlertText(delivery: AlertDelivery): string {
       return `${prefix} run failed: ${e.taskId}. ${e.error.name}: ${e.error.message} (run ${e.runId})`;
     }
     case "schedule.missed": {
+      if (e.reason === "payload-missing") {
+        return (
+          `${prefix} schedule "${e.scheduleId}" fired nothing for ${e.missedTicks} tick(s): its payload copy in R2 is gone. ` +
+          `Its ticks fire nothing until the schedule is updated with a payload. ` +
+          `last missed ${new Date(e.lastMissedAt).toISOString()}`
+        );
+      }
       const overdue =
         e.overdueMs === undefined ? "" : ` and is ${humanDuration(e.overdueMs)} overdue`;
       return (
