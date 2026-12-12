@@ -280,6 +280,53 @@ describe("an offer that keeps failing", () => {
   });
 });
 
+describe("an owed offer's retry", () => {
+  it("is not put off by later completions on the id", async () => {
+    const key = "owed-busy";
+    const a = "run_owed-busy" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, a)],
+      modes: ["before"],
+      maxFaults: 1,
+    });
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const due = () => runInDurableObject(tokenDO(key), (_i, state) => state.storage.getAlarm());
+    const first = await due();
+    expect(first).not.toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    await complete(key, { note: "two" });
+    expect(await due()).toBe(first);
+  });
+
+  it("offers the oldest owed rows first", { timeout: 60_000 }, async () => {
+    const key = "owed-order";
+    // One object to hold the rows. Offers to runs that were never created
+    // are answered "no such run", and their rows go.
+    await tokenObj(key).registerToken({ env: testEnv, key, runId: "run_owed-order-seed" as RunId, waitKey: "k" });
+    const rows = 401;
+    await sql(key, (s) => {
+      s.exec(`DELETE FROM _rm_meta WHERE key LIKE 'token_waiter:%'`);
+      s.exec(`INSERT INTO _rm_meta (key, value) VALUES ('token_owed:d1', ?)`, superjson.stringify({ note: "one" }));
+      // Key order puts the oldest owed row last.
+      for (let i = 0; i < rows; i++) {
+        s.exec(
+          `INSERT INTO _rm_meta (key, value) VALUES (?, ?)`,
+          `token_waiter:run_owed-order-${String(i).padStart(3, "0")}`,
+          JSON.stringify({ w: "k", owe: "d1", since: rows - i })
+        );
+      }
+    });
+    await runInDurableObject(tokenDO(key), (_i, state) => state.storage.setAlarm(Date.now() + 60_000));
+    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
+    // The newest is the one left for the next retry.
+    expect(await waiterRows(key)).toEqual(["run_owed-order-000"]);
+  });
+});
+
 describe("a held completion on an id that has been used", () => {
   it("is not handed to a run created after it", async () => {
     const key = "dup-webhook";

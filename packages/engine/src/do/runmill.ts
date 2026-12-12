@@ -1859,6 +1859,8 @@ interface TokenWaiterRow {
   done?: string;
   /** A delivery whose offer to this wait failed, and which it is still owed. */
   owe?: string;
+  /** When `owe` was set, so the oldest debts are retried first. */
+  since?: number;
 }
 
 /**
@@ -2835,7 +2837,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     /**
-     * Arm the run's alarm for `at`, keeping an earlier one that is already set.
+     * Arm the alarm for `at`, keeping an earlier one that is already set.
      *
      * The run role multiplexes one alarm across four concerns: a sleep or wait
      * resume, the resume retry armed when a wake could not reach the queue, the
@@ -12054,8 +12056,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       };
       this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
       this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
-      // Nothing resumes a delivery its caller abandoned but this alarm.
-      await this.ctx.storage.setAlarm(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
+      // Nothing resumes a delivery its caller abandoned but this alarm. One
+      // due sooner (an owed offer's retry) does that as well, and stays.
+      await this.#armAlarmAt(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
       const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH);
       if (step.finished) return step.answer;
       if (this.#tokenDelivery() !== undefined) this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
@@ -12095,7 +12098,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Set the alarm for what the object still has to do when no delivery is
      * out: the next retry of an owed offer, else the expiry of a held
-     * completion.
+     * completion. An alarm already due sooner is kept, so completions that
+     * keep arriving on a busy id do not put off the retry.
      */
     async #armTokenAlarm(): Promise<void> {
       const owed =
@@ -12104,7 +12108,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .toArray().length > 0;
       if (owed) {
         const streak = Number(this.#meta(TOKEN_OWED_STREAK) ?? 0);
-        await this.ctx.storage.setAlarm(Date.now() + runRetryBackoff(streak));
+        await this.#armAlarmAt(Date.now() + runRetryBackoff(streak));
         return;
       }
       const row = this.#read("token_result", `SELECT expires_at FROM token_result`)[0];
@@ -12232,7 +12236,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (row.w !== waiter.row.w) return mark({ done: delivery.id });
             console.warn(`[runmill] token "${key}": offer to run ${waiter.runId} failed; retrying`, outcome.reason);
             this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
-            return mark({ owe: delivery.id });
+            return mark({ owe: delivery.id, since: this.#now() });
           }
           const answer = outcome.value;
           if (answer === true || typeof answer === "string") {
@@ -12323,7 +12327,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`owe`), aimed at the wait they registered. A run that takes it, is not
      * waiting on that wait, or no longer exists settles the row; any other
      * failure leaves it for the next retry, on the run retry ladder capped at
-     * five minutes, for as long as the row is there. A held completion that
+     * five minutes, for as long as the row is there. The rows owed longest
+     * go first, up to `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A held completion that
      * is the one an owing run now took is no longer anyone else's.
      */
     async #retryOwed(): Promise<void> {
@@ -12337,7 +12342,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { key } = this.#who();
       const owing = this.#sql
         .exec(
-          `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%' LIMIT ?`,
+          `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%'
+           ORDER BY json_extract(value, '$.since'), key LIMIT ?`,
           TOKEN_WAITER_PREFIX,
           TOKEN_WAITER_END,
           TOKEN_DELIVERY_ALARM_OFFERS
