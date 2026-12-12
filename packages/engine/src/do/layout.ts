@@ -1,5 +1,5 @@
 import type { DORole } from "./naming";
-import { LANE_TRIGGERS } from "./schema";
+import { LANE_TRIGGERS } from "./lanes";
 
 /**
  * Storage layouts.
