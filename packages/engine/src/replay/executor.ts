@@ -1169,8 +1169,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * deterministic and does its I/O in steps. The other way round, any wait
    * outside the engine turns rule 3 off for the rest of the pass, a
    * sequential body's too, so a changed payload after it starts a new child
-   * as it would in concurrent code; `wait.createToken` signs its token
-   * outside the executor and does this. And a deploy can shift children in
+   * as it would in concurrent code. The SDK runs the work it does for the
+   * body on every pass (`wait.createToken`) as engine work, through
+   * `engineWork`, so it does not count. And a deploy can shift children in
    * a run in flight. A call it adds ahead of a recorded call of the same kind
    * and task has no payload match, so it takes that call's child by order,
    * and the recorded call, finding its child taken, starts a new one: the
@@ -1707,6 +1708,14 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       beginCall();
       return track(streamTo(name, source));
     }) as TaskContext["stream"],
+    // Work the SDK does for the body on every pass against the engine's own
+    // objects and secret (`wait.createToken`, `handle.publicToken()` in an
+    // app) counts as in flight too, so it is not work outside the engine.
+    engineWork: <T>(work: () => Promise<T>): Promise<T> => {
+      if (closed || done) return work();
+      beginCall();
+      return track(Promise.resolve().then(work));
+    },
     triggerAndWait: triggerAndWait as TaskContext["triggerAndWait"],
     batchTriggerAndWait: batchTriggerAndWait as TaskContext["batchTriggerAndWait"],
     batchTrigger: batchTrigger as TaskContext["batchTrigger"],

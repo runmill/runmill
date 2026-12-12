@@ -65,7 +65,10 @@ function withStepScopes(ctx: TaskContext): TaskContext {
     (fn: (step: StepContext) => unknown) =>
     (step: StepContext): unknown => {
       const record = stepRecordTrigger(step);
-      return taskAls.run(record ? { ...scoped, recordTrigger: record } : scoped, () => fn(step));
+      // Inside a step everything is the step's work, so a step body has no
+      // `engineWork` of its own (see `TaskContext.engineWork`).
+      const inStep: TaskContext = { ...scoped, engineWork: undefined };
+      return taskAls.run(record ? { ...inStep, recordTrigger: record } : inStep, () => fn(step));
     };
   const scoped: TaskContext = {
     ...ctx,

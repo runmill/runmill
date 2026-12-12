@@ -308,7 +308,11 @@ export class RunHandle<O = unknown> {
    * `expiresIn` it lasts as long as the trigger's `publicTokenExpiresIn`.
    */
   async publicToken(opts: { expiresIn?: DurationInput } = {}): Promise<string> {
-    return this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
+    const mint = () => this.#backend.token(opts.expiresIn ?? this.#tokenExpiresIn);
+    // In a run body a mint is engine work (over HTTP in an app), so it does
+    // not count as work outside the engine; see `TaskContext.engineWork`.
+    const work = currentTaskContext()?.engineWork;
+    return work ? work(mint) : mint();
   }
 
   async state(): Promise<RunSnapshot> {

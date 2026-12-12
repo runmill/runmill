@@ -713,9 +713,9 @@ export const spawnDrifting = task({
 
 /**
  * A trigger whose payload carries a time, in a sequential body, after a
- * token created in the body when `token` is set. Signing the token is work
- * the executor does not see, so after it a call is matched by key or exact
- * payload only.
+ * token created in the body when `token` is set. Signing the token and
+ * listing it are engine work, so the call after them is still matched by its
+ * order and keeps its child.
  */
 export const spawnAfterToken = task({
   id: "spawn-after-token",
@@ -725,6 +725,39 @@ export const spawnAfterToken = task({
     await wait.for(30);
     await wait.for(30);
     return token;
+  },
+});
+
+/** The completion URL each pass of `approval-flow` made, per tag. */
+export const approvalUrls: Record<string, string[]> = {};
+
+/**
+ * Sends the link a human approves with: here, it only counts. It takes over
+ * a second, so the parent's next pass signs a token with another `iat`, and
+ * the URL it hands this call differs.
+ */
+export const approvalSender = task({
+  id: "approval-sender",
+  run: async (payload: { tag: string; tokenId: string; url: string }) => {
+    trigCounts[payload.tag] = (trigCounts[payload.tag] ?? 0) + 1;
+    await new Promise((r) => setTimeout(r, 1_100));
+    return payload.tokenId;
+  },
+});
+
+/**
+ * The human-approval flow: create a token, have a child send its link, wait
+ * for the token. The token's URL is signed again on every pass, so the
+ * child's payload differs on every pass.
+ */
+export const approvalFlow = task({
+  id: "approval-flow",
+  run: async (payload: { tag: string }) => {
+    const token = await wait.createToken({ timeout: "1h" });
+    (approvalUrls[payload.tag] ??= []).push(token.url);
+    const sent = await approvalSender.triggerAndWait({ tag: payload.tag, tokenId: token.id, url: token.url });
+    const decision = await wait.forToken<{ ok: boolean }>(token);
+    return { sent: sent.ok ? sent.output : "failed", approved: decision.ok };
   },
 });
 
@@ -941,6 +974,24 @@ export const appTrigRetry = task({
   },
 });
 
+/**
+ * Mint a run token over HTTP from an app pass, then trigger a child whose
+ * payload carries a time. The mint is engine work, so the trigger after it
+ * is still matched by its order and keeps its child.
+ */
+export const appTokenThenTrigger = task({
+  id: "app-token-then-trigger",
+  retry: { maxAttempts: 3, minDelay: "20ms" },
+  run: async (payload: { tag: string }, ctx) => {
+    const first = await sendDigest.trigger({ userId: payload.tag });
+    await first.publicToken();
+    await sendDigest.trigger({ userId: `${payload.tag}:after`, at: Date.now() } as { userId: string });
+    // Fail until the third attempt, so the calls run on three app passes.
+    if (ctx.run.attempt < 3) throw new Error(`attempt ${ctx.run.attempt} fails`);
+    return "done";
+  },
+});
+
 const ENGINE_URL = "https://app/admin/runmill";
 const APP_URL = "https://bots.local/api/runmill";
 
@@ -948,7 +999,12 @@ const APP_URL = "https://bots.local/api/runmill";
 const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Response> => {
   const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
   const isTrigger = /\/api\/tasks\/[^/]+\/trigger$/.test(new URL(url).pathname);
-  if (new URL(url).pathname.endsWith("/api/tokens")) appControl.tokenCalls += 1;
+  if (new URL(url).pathname.endsWith("/api/tokens")) {
+    appControl.tokenCalls += 1;
+    // A mint over the network settles in a later event-loop task; in
+    // process it would not, and the body could not tell it from no I/O.
+    await new Promise((r) => setTimeout(r, 1));
+  }
   if (isTrigger && appControl.oldEngine && typeof init?.body === "string") {
     const body = JSON.parse(init.body) as Record<string, unknown>;
     delete body.childKey;
@@ -963,7 +1019,7 @@ const inProcessEngineFetch = async (url: string, init?: RequestInit): Promise<Re
 };
 
 export const appHandler = createServeHandler({
-  tasks: { appEcho, appParent, appApproval, appFanout, appWide, appTrigRetry },
+  tasks: { appEcho, appParent, appApproval, appFanout, appWide, appTrigRetry, appTokenThenTrigger },
   url: ENGINE_URL,
   apiKey: "rm_test_key",
   app: "bots",
@@ -1024,6 +1080,8 @@ export const Runmill = createRunmill({
     spawnFork,
     spawnDrifting,
     spawnAfterToken,
+    approvalSender,
+    approvalFlow,
     handleShape,
     spawnTwice,
   ],

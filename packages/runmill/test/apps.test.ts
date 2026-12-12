@@ -79,6 +79,7 @@ describe("the serve route", () => {
       "app-echo",
       "app-fanout",
       "app-parent",
+      "app-token-then-trigger",
       "app-trig-retry",
       "app-wide",
     ]);
@@ -141,7 +142,7 @@ describe("an app registered with the engine", () => {
       body: JSON.stringify({ manifest: appHandler.manifest(), bypassSecret: "byp" }),
     });
     expect(registered.status).toBe(200);
-    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 6 });
+    expect(await registered.json()).toMatchObject({ registered: true, app: "bots", tasks: 7 });
 
     // Other files register apps of their own in this environment.
     const apps = ((await (await api("/api/apps")).json()) as { apps: Array<{ app: string; hasBypass: boolean }> }).apps;
@@ -292,6 +293,24 @@ describe("an app registered with the engine", () => {
     const { trace } = (await (await api(`/api/runs/${runId}/trace`)).json()) as { trace: RunTrace };
     expect(trace.children.map((c) => [c.runId, c.waited])).toEqual([[out.runId, false]]);
     expect(done.drift ?? []).toEqual([]);
+  });
+
+  it("keeps a trigger's child after the body mints a run token over HTTP", async () => {
+    const tag = `app-token-${Date.now()}`;
+    appControl.tokenCalls = 0;
+    const triggered = await api("/api/tasks/app-token-then-trigger/trigger", {
+      method: "POST",
+      body: JSON.stringify({ payload: { tag } }),
+    });
+    const { runId } = (await triggered.json()) as { runId: RunId };
+    const done = await waitRun(runId, (r) => r.status === "completed" || r.status === "failed", "settled");
+    expect(done.error?.message).toBeUndefined();
+    expect(done.status).toBe("completed");
+    // Every pass minted over HTTP, and the child after it, whose payload
+    // carries a time, started once.
+    expect(appControl.tokenCalls).toBe(3);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(digests.filter((d) => d === `${tag}:after`)).toHaveLength(1);
   });
 
   it("retries a trigger whose reply to the app was lost onto the same child", async () => {
