@@ -13,10 +13,16 @@ import { LANE_TRIGGERS } from "./lanes";
  * nothing needs an id never handed out twice. Tables a role rarely needs are
  * created the first time something writes to them (`lazy`).
  *
- * Objects the ladder created keep their *full* layout forever: nothing is
- * rebuilt. Rung 32 records `full` on them, and a lean object records `lean`
- * when it is created, in the `_rm_meta` row `object` (see `StoredObject`), so
- * the engine never infers a layout from the tables it finds.
+ * Objects the ladder created keep their *full* layout forever, and their
+ * rows as they were: nothing is rebuilt, and their name stays in the `do_*`
+ * rows an engine before format 32 reads. Rung 32 only moves their format
+ * number, so such an engine refuses them. A lean object records `lean`, its
+ * role and its name in the `_rm_meta` row `object` when it is created (see
+ * `StoredObject`); an object without that row is full. The engine never
+ * infers a layout from the tables it finds.
+ *
+ * This module imports nothing from the ladder (`schema.ts`), so rungs can
+ * import `ifTable` from it.
  *
  * Writing a rung after 32: it runs on both kinds of object. A full object has
  * every table; a lean one has only its role's eager tables and the lazy ones
@@ -31,8 +37,45 @@ import { LANE_TRIGGERS } from "./lanes";
 /** The first format whose new objects are lean. */
 export const LEAN_FORMAT = 32;
 
-export { OBJECT_META_KEY, readStoredObject, writeStoredObject } from "./stored-object";
-export type { StorageLayout, StoredObject } from "./stored-object";
+export type StorageLayout = "full" | "lean";
+
+/**
+ * What an object is: its layout, and its name once something named it. A
+ * lean object records this in its `_rm_meta` row `object` when it is created,
+ * with its role; it may lack a name when it was created by a call that knows
+ * the role but not the name (a cancel before the run's first start, a pause
+ * of a queue nothing has enqueued on yet). An object the ladder built has no
+ * `object` row: it is full, and its name is in the `do_env`, `do_role` and
+ * `do_key` rows, where an engine before format 32 reads it.
+ */
+export interface StoredObject {
+  layout: StorageLayout;
+  role?: DORole;
+  env?: string;
+  key?: string;
+}
+
+export const OBJECT_META_KEY = "object";
+
+export function readStoredObject(sql: SqlStorage): StoredObject | undefined {
+  const row = sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, OBJECT_META_KEY).toArray()[0];
+  if (row === undefined) return undefined;
+  return JSON.parse(String(row.value)) as StoredObject;
+}
+
+export function writeStoredObject(sql: SqlStorage, o: StoredObject): void {
+  // Only the fields that are set, in a fixed order, so the row stays short.
+  const value: StoredObject = { layout: o.layout };
+  if (o.role !== undefined) value.role = o.role;
+  if (o.env !== undefined) value.env = o.env;
+  if (o.key !== undefined) value.key = o.key;
+  sql.exec(
+    `INSERT INTO _rm_meta (key, value) VALUES (?, ?)
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+    OBJECT_META_KEY,
+    JSON.stringify(value)
+  );
+}
 
 interface TableDef {
   /** `CREATE TABLE IF NOT EXISTS`, in the shape the ladder's rungs leave it in. */

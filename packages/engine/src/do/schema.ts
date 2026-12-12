@@ -3,8 +3,6 @@ import type { Migration, FormatMeta } from "../storage/format";
 import type { MemoEntry, MemoStore } from "../replay/types";
 import type { SerializedError } from "../serialize";
 import { LANE_CHECK_MS } from "./admission";
-import { OBJECT_META_KEY, writeStoredObject } from "./stored-object";
-import type { DORole } from "./naming";
 
 /**
  * Durable Object storage migrations. The engine creates `_rm_meta` separately
@@ -1145,33 +1143,16 @@ export const DO_MIGRATIONS: Migration<SqlStorage>[] = [
   },
   {
     to: 32,
-    describe: "the storage layout, recorded with the object's identity",
-    up: (sql) => {
-      // Every object that climbs to this rung was built by the ladder, so it
-      // holds every table of every role: the full layout. Objects created
-      // from here on are lean (see `layout.ts`) and start at this format or
-      // a later one, so this rung never runs on one. From the next rung on,
-      // a rung runs on both kinds of object: see `ifTable` in `layout.ts`.
-      //
-      // The identity moves from its three rows into the one row that
-      // records the layout, so every object reads both from one place. An
-      // object nothing has named yet (a cancel planted before its run's first
-      // start) records the layout alone.
-      const get = (key: string) => {
-        const row = sql.exec(`SELECT value FROM _rm_meta WHERE key = ?`, key).toArray()[0];
-        return row === undefined ? undefined : String(row.value);
-      };
-      // A record already there wins: the rung is then climbing a second time
-      // (a format stamp put back by hand), and the record says the rest.
-      if (get(OBJECT_META_KEY) === undefined) {
-        writeStoredObject(sql, {
-          layout: "full",
-          role: get("do_role") as DORole | undefined,
-          env: get("do_env"),
-          key: get("do_key"),
-        });
-      }
-      sql.exec(`DELETE FROM _rm_meta WHERE key IN ('do_env', 'do_role', 'do_key')`);
+    describe: "new objects are lean; an object the ladder built keeps its layout and its rows",
+    up: () => {
+      // Every object that climbs to this rung was built by the ladder and
+      // keeps everything it has: every table, and its name in the three
+      // `do_*` rows, where an engine before this format reads it. The rung
+      // only moves the format number, which is what makes such an engine
+      // refuse the object from here on. Objects created from here on are
+      // lean (see `layout.ts`) and start at this format or a later one, so
+      // this rung never runs on one. From the next rung on, a rung runs on
+      // both kinds of object: see `ifTable` in `layout.ts`.
     },
   },
 ];

@@ -25,6 +25,8 @@ import {
   queryRuns,
   queueDOName,
   runDOName,
+  scheduleOwnerDOName,
+  scheduleShardDOName,
   setLegacyLayout,
   shardOf,
   tagDOName,
@@ -266,6 +268,16 @@ describe("a new object of each role", () => {
       createdAt: Date.now(),
       updatedAt: Date.now(),
     });
+    const dirEntry = {
+      taskId: "simple",
+      id: "nightly",
+      active: true,
+      everyMs: 60_000,
+      anchor: Date.now(),
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      version: 1,
+    };
     const made: Array<[DORole, string, () => Promise<unknown>]> = [
       [
         "run",
@@ -318,6 +330,22 @@ describe("a new object of each role", () => {
             runId: "run_layout4",
           }),
       ],
+      ...(["schedowner", "schedshard"] as const).map(
+        (role) =>
+          [
+            role,
+            role === "schedowner" ? scheduleOwnerDOName(e, "owner-1") : scheduleShardDOName(e, 3),
+            () =>
+              stubOf<{ scheduleDirPut(a: unknown): Promise<unknown> }>(
+                role === "schedowner" ? scheduleOwnerDOName(e, "owner-1") : scheduleShardDOName(e, 3)
+              ).scheduleDirPut({
+                env: e,
+                role,
+                key: role === "schedowner" ? "owner-1" : "3",
+                entry: dirEntry,
+              }),
+          ] as [DORole, string, () => Promise<unknown>]
+      ),
     ];
     for (const [role, name, create] of made) {
       await create();
@@ -325,7 +353,9 @@ describe("a new object of each role", () => {
       const meta = await stored(name);
       expect(meta.format_version, role).toBe(String(ENGINE_FORMAT_VERSION));
       expect(JSON.parse(meta.object!), role).toMatchObject({ layout: "lean", role, env: e });
-      expect(meta.do_role, role).toBeUndefined();
+      // Only a schedule directory carries a `do_role` row as well: see below.
+      expect(meta.do_role, role).toBe(role === "schedowner" || role === "schedshard" ? role : undefined);
+      expect([meta.do_env, meta.do_key], role).toEqual([undefined, undefined]);
     }
   });
 
@@ -451,16 +481,76 @@ describe("an engine before format 32", () => {
       const before = snapshot();
       let error: unknown;
       try {
-        // What an engine at format 31 runs on every wake.
-        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS.slice(0, 31), 31);
+        // What the last engine before lean objects runs on every wake.
+        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS.slice(0, LEAN_FORMAT - 1), LEAN_FORMAT - 1);
       } catch (err) {
         error = err;
       }
       return { before, after: snapshot(), error };
     });
     expect(error).toBeInstanceOf(EngineFormatError);
-    expect(String((error as Error).message)).toMatch(/storage format is v32/);
+    expect(String((error as Error).message)).toContain(`storage format is v${ENGINE_FORMAT_VERSION}`);
     expect(after).toEqual(before);
+  });
+
+  /**
+   * An engine before format 32 refuses an object in its format check, which
+   * every entry point runs first, with two reads ahead of it: whether
+   * `_rm_meta` exists (an index or tag read, which answers empty without it),
+   * and, to list a schedule directory, the `do_role` row (an empty page
+   * without it). A lean object has `_rm_meta`, and a lean directory has its
+   * `do_role` row, so that engine reaches its check and refuses rather than
+   * answering as if nothing were there.
+   */
+  it("finds what it reads ahead of its format check on every lean object, and refuses", async () => {
+    for (const role of Object.keys(EXPECTED) as DORole[]) {
+      const seen = await runInDurableObject(scratch(), async (_i, state) => {
+        const sql = state.storage.sql;
+        createLeanLayout(sql, role);
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, String(ENGINE_FORMAT_VERSION));
+        // What the engine writes at creation besides the tables (`#create`).
+        if (role === "schedowner" || role === "schedshard") {
+          sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('do_role', ?)`, role);
+        }
+        const hasMeta =
+          sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_rm_meta'`).toArray().length > 0;
+        const doRole = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'do_role'`).toArray()[0]?.value;
+        let refused = false;
+        try {
+          ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS.slice(0, LEAN_FORMAT - 1), LEAN_FORMAT - 1);
+        } catch (err) {
+          refused = err instanceof EngineFormatError;
+        }
+        return { hasMeta, doRole, refused };
+      });
+      expect(seen, role).toEqual({
+        hasMeta: true,
+        doRole: role === "schedowner" || role === "schedshard" ? role : undefined,
+        refused: true,
+      });
+    }
+  });
+
+  it("finds an object it built with its rows as it left them after rung 32", async () => {
+    const rows = await runInDurableObject(scratch(), async (_i, state) => {
+      const sql = state.storage.sql;
+      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, LEAN_FORMAT - 1);
+      for (const [key, value] of [
+        ["do_env", "e"],
+        ["do_role", "schedshard"],
+        ["do_key", "3"],
+      ]) {
+        sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, key, value);
+      }
+      const read = () =>
+        sql
+          .exec(`SELECT key, value FROM _rm_meta WHERE key <> 'format_version' ORDER BY key`)
+          .toArray();
+      const before = read();
+      ensureFormat(formatMeta(sql), sql, DO_MIGRATIONS);
+      return { before, after: read() };
+    });
+    expect(rows.after).toEqual(rows.before);
   });
 });
 
@@ -556,8 +646,9 @@ describe("objects written at format 25", () => {
     }
     expect(ids).toEqual([added, canceled, fresh, listed].sort());
 
-    // Each old object is at the current format, records the full layout, and
-    // keeps its name in the one row.
+    // Each old object is at the current format, and keeps its name in the
+    // three rows an older engine reads; it has no `object` row, which is what
+    // makes it full.
     for (const [name, role, key] of [
       [queueDOName(e, queue), "queue", queue],
       [runDOName(e, fresh), "run", fresh],
@@ -566,8 +657,10 @@ describe("objects written at format 25", () => {
     ] as const) {
       const meta = await stored(name);
       expect(meta.format_version, name).toBe(String(ENGINE_FORMAT_VERSION));
-      expect(JSON.parse(meta.object!), name).toEqual({ layout: "full", role, env: e, key });
-      expect([meta.do_env, meta.do_role, meta.do_key], name).toEqual([undefined, undefined, undefined]);
+      expect(meta.object, name).toBeUndefined();
+      // The canceled run was never named before the upgrade; its first start
+      // named it, as it did before format 32.
+      expect([meta.do_env, meta.do_role, meta.do_key], name).toEqual([e, role, key]);
       // Nothing was rebuilt: the old object still holds every table.
       expect((await namesIn(name)).tables.length, name).toBe(Object.keys(LEAN_TABLES).length);
     }
@@ -612,3 +705,4 @@ describe("a lean layout frozen at an earlier format", () => {
     }
   });
 });
+

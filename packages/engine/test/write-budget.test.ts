@@ -34,6 +34,12 @@ const NEW_OBJECT_BUDGET: Record<string, number> = {
   token: 4,
   tokendir: 7,
   tag: 9,
+  schedule: 4,
+  alert: 15,
+  // Each also writes a `do_role` row for engines before format 32 (see
+  // `#create`).
+  schedowner: 10,
+  schedshard: 10,
 };
 
 describe("row-write budget", () => {
@@ -53,8 +59,10 @@ describe("row-write budget", () => {
       (r.schema && !lazy.has(r.table)) || (!!r.metaKey && IDENTITY_KEYS.has(r.metaKey));
     const worst = new Map<string, number>();
     // A 5-step run creates a run, a queue shard, an index shard and the
-    // queue directory; a token wait a token; two tags two tag objects.
-    for (const name of ["5 steps", "token wait", "tags + metadata"]) {
+    // queue directory; a token wait a token; two tags two tag objects; a
+    // schedule's configuration (the first measurement of its scenario) the
+    // schedule, the alert hub and two directories.
+    for (const name of ["5 steps", "token wait", "tags + metadata", "schedule tick"]) {
       const [cold] = await scenarios[name]!();
       const byObject = new Map<string, { role: string; rows: number }>();
       for (const r of cold!.rows) {

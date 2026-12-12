@@ -82,7 +82,7 @@ export const MIGRATIONS: Migration[] = [
   { to: 29, describe: "dynamic schedule directories and the schedule tick on queue items", up: () => {} },
   { to: 30, describe: "a record per queue lane, kept by triggers, for admission", up: () => {} },
   { to: 31, describe: "an indexed deadline on the alert hub's schedule registry", up: () => {} },
-  { to: 32, describe: "the storage layout, recorded with the object's identity", up: () => {} },
+  { to: 32, describe: "new objects are lean; an object the ladder built keeps its layout and its rows", up: () => {} },
 ];
 
 /**

@@ -2414,13 +2414,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #who(): ParsedDOName {
       if (this.#name) return this.#name;
       this.#ensure();
-      const o = this.#object;
-      if (o?.env === undefined || o.role === undefined || o.key === undefined) {
+      if (!this.#named()) {
         throw new EngineError(
           "engine object is not initialized. The first call must be start() or enqueue(), which supplies the object's name"
         );
       }
-      this.#name = { env: o.env, role: o.role, key: o.key };
+      // A full object's rows are read as an engine before format 32 read
+      // them: its role names it, and a missing environment or key reads as
+      // undefined (and then mismatches whatever addresses it).
+      const o = this.#object!;
+      this.#name = { env: o.env!, role: o.role!, key: o.key! };
       return this.#name;
     }
 
@@ -2431,7 +2434,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #named(): boolean {
       this.#ensure();
-      return this.#object?.env !== undefined;
+      const o = this.#object;
+      if (o === undefined) return false;
+      // A full object is named by its `do_role` row, as before format 32. A
+      // lean one records its role when it is created, so its name is the rest.
+      return o.layout === "full" ? o.role !== undefined : o.env !== undefined;
     }
 
     /**
@@ -2462,7 +2469,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         return;
       }
       const o = this.#object!;
-      if (o.env !== undefined) {
+      if (this.#named()) {
         const current = this.#who();
         if (current.role !== name.role || current.env !== name.env || current.key !== name.key) {
           throw new EngineError(
@@ -2481,9 +2488,44 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
       }
       const named: StoredObject = { layout: o.layout, role: name.role, env: name.env, key: name.key };
-      writeStoredObject(this.#sql, named);
+      this.#recordName(named);
       this.#object = named;
       this.#name = name;
+    }
+
+    /**
+     * Write an object's name where its layout keeps it: a lean object in its
+     * `object` row, a full one in the three `do_*` rows an engine before
+     * format 32 reads (all three, which also repairs an object that lost its
+     * role row, as that engine did).
+     */
+    #recordName(o: StoredObject): void {
+      if (o.layout === "lean") {
+        writeStoredObject(this.#sql, o);
+        return;
+      }
+      if (o.env === undefined || o.role === undefined || o.key === undefined) return;
+      metaSet(this.#sql, "do_env", o.env);
+      metaSet(this.#sql, "do_role", o.role);
+      metaSet(this.#sql, "do_key", o.key);
+    }
+
+    /**
+     * What an object's storage says about it. A lean object has its `object`
+     * row; an object the ladder built has none, and its name, when it has
+     * one, is in the `do_*` rows.
+     */
+    #readObject(): StoredObject {
+      const lean = readStoredObject(this.#sql);
+      if (lean !== undefined) return lean;
+      const o: StoredObject = { layout: "full" };
+      const role = metaGet(this.#sql, "do_role");
+      const env = metaGet(this.#sql, "do_env");
+      const key = metaGet(this.#sql, "do_key");
+      if (role !== undefined) o.role = role as DORole;
+      if (env !== undefined) o.env = env;
+      if (key !== undefined) o.key = key;
+      return o;
     }
 
     /**
@@ -2492,7 +2534,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * tables, its format version and its `object` row, in one transaction.
      * A test can ask for the full layout instead (`setLegacyLayout`), which
      * runs the whole ladder the way an engine before format 32 created every
-     * object, followed by the rungs since.
+     * object, followed by the rungs since, and names it in the `do_*` rows.
+     *
+     * A lean schedule directory also gets a `do_role` row. An engine before
+     * format 32 lists a directory by reading that row ahead of its format
+     * check, and answers an empty page when it is missing; with the row there
+     * it goes on to the check and refuses, as it does on every other object.
      */
     #create(role: DORole, name?: ParsedDOName): void {
       const legacy = legacyLayoutFor(name?.env);
@@ -2503,9 +2550,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         } else {
           createLeanLayout(this.#sql, role);
           metaSet(this.#sql, "format_version", String(ENGINE_FORMAT_VERSION));
+          if (role === "schedowner" || role === "schedshard") metaSet(this.#sql, "do_role", role);
         }
-        writeStoredObject(this.#sql, o);
+        this.#recordName(o);
       });
+      // A full object nothing named yet records nothing: its role is in no row.
+      if (legacy && name === undefined) delete o.role;
       this.#stored = true;
       this.#object = o;
       this.#tables = undefined;
@@ -2518,10 +2568,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           ensureFormat(formatMeta(this.#sql), this.#sql, DO_MIGRATIONS, undefined, (apply) =>
             this.#tx(apply)
           );
-          this.#object = readStoredObject(this.#sql);
-          if (this.#object === undefined) {
-            throw new EngineError("engine object storage has a format version but no object record");
-          }
+          this.#object = this.#readObject();
           this.#stored = true;
           this.#clockOffset = Number(metaGet(this.#sql, "clock_offset") ?? 0);
         }
