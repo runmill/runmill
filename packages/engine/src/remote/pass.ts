@@ -203,6 +203,9 @@ export function runPass<Env = unknown>(opts: RunPassOptions<Env>): RunningPass {
         now,
         retry: opts.retry,
         runAttempts: begin.runAttempts,
+        // The app's deployment is the code this pass runs, as the engine
+        // records it from the hello frame.
+        codeVersion: opts.hello?.deploymentId,
         runInfo: begin.runInfo,
         initialMetadata: begin.initialMetadata,
         env: opts.env,

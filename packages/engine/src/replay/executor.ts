@@ -1176,15 +1176,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    *   rule 3 can still give an entry, is not refused.
    * - The pass has awaited work outside the engine (`opaque`) but run
    *   nothing side by side (`concurrent`), and an untaken entry of the scope
-   *   was recorded by a pass that had run nothing side by side up to it, and
-   *   by this body attempt (`unclaimedEvidence`).
+   *   was recorded by a pass that had run nothing side by side up to it, by
+   *   this body attempt, and by the code running now (`unclaimedEvidence`).
    *   This is a check that the body is deterministic: one that reads
    *   something outside a step and lets it decide which calls it makes, or
    *   what they carry, or that puts a time in a payload after such a read,
    *   fails on its first replay instead of starting a duplicate (a second
    *   charge) later (`outsideError`). Another body attempt may take another
-   *   path on purpose, so its entries are not evidence: such a call starts
-   *   its child as before.
+   *   path on purpose, and other code may make other calls, so their entries
+   *   are not evidence: such a call starts its child as before.
    *
    * Sequential means that since the pass began the body has never had two
    * operations in flight at once (`concurrent`): steps, waits, tokens,
@@ -1224,8 +1224,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * deterministic and does its I/O in steps. The other way round, any wait
    * outside the engine turns rule 3 off for the rest of the pass, a
    * sequential body's too: a call after it that would start a new child
-   * fails the run (the second case above) where this attempt recorded a
-   * call of its scope that is still unclaimed. Branches of a
+   * fails the run (the second case above) where this code and attempt
+   * recorded a call of its scope that is still unclaimed. Branches of a
    * `Promise.all` that each await such work before a call of one task can
    * fail it the same way when they reach their calls in another order, or,
    * when only one branch shows its wait on a pass, take each other's child;
@@ -1266,6 +1266,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
      * by side before it (see `placeNote`).
      */
     order?: number;
+    /** The code version that recorded it, when its host knew it. */
+    version?: string;
     /** For a batch: whether its parent waits on it. */
     waited?: boolean;
     misses?: number;
@@ -1280,6 +1282,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       try {
         const value = superjson.parse(result) as Record<string, unknown> | null;
         if (typeof value?.order === "number") note.order = value.order;
+        if (typeof value?.v === "string") note.version = value.v;
         if (typeof value?.waited === "boolean") note.waited = value.waited;
         if (typeof value?.misses === "number") note.misses = value.misses;
       } catch {
@@ -1318,13 +1321,15 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   /**
    * What the result of an entry a call records now says about where the call
-   * stood: its `order`, while the pass has run nothing side by side. An entry recorded after work outside the
+   * stood: its `order`, while the pass has run nothing side by side, and the
+   * code version that made it. An entry recorded after work outside the
    * engine has an order too: rule 3 may keep its child on a pass that sees
    * no such work (a cache cold on one pass and warm on the next), and it is
    * evidence for the refusal in `matchByOrder` on a pass that does.
    */
-  function placeNote(order: number): { order?: number } {
-    return concurrent ? {} : { order };
+  function placeNote(order: number): { order?: number; v?: string } {
+    if (concurrent) return {};
+    return opts.codeVersion === undefined ? { order } : { order, v: opts.codeVersion };
   }
 
   /**
@@ -1357,14 +1362,16 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * Whether an untaken entry of `scope` is evidence that this call was made
    * differently from the pass that recorded it (see `matchByOrder`): one
    * recorded by a pass that had run nothing side by side up to it (it has an
-   * `order`) and by this body attempt. A retried attempt may take another
-   * path on purpose.
+   * `order`), by this body attempt, and by the code running now when both
+   * versions are known. A retried attempt may take another path on purpose,
+   * and other code may make other calls.
    */
   function unclaimedEvidence(scope: string, kind: boolean | undefined): boolean {
     for (const r of recordedIn.get(scope) ?? []) {
       if (taken(r.key) || r.tag.startsWith("k:") || !fits(r.key, kind)) continue;
       const note = noteOf(r.key);
       if (note.order === undefined || !ofThisAttempt(entries.get(r.key)!)) continue;
+      if (opts.codeVersion !== undefined && note.version !== opts.codeVersion) continue;
       return true;
     }
     return false;
@@ -1552,7 +1559,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   /**
    * What a call in the run body fails the run with when it would start a new
    * child after work the pass awaited outside the engine, while a call of its
-   * scope recorded by this attempt is unclaimed (see
+   * scope recorded by this code and attempt is unclaimed (see
    * `matchByOrder`). Terminal: a retry of the body would reach the same call
    * the same way.
    */

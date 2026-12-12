@@ -55,6 +55,7 @@ function driver(store: MemoStore, body: Body) {
   const warnings: string[] = [];
   const outcomes: ReplayOutcome[] = [];
   let resident: ((entry: MemoEntry) => Promise<ResidentWaitResult> | undefined) | undefined;
+  let codeVersion: string | undefined;
 
   /** What the SDK's `trigger` does: name the call, and start it when the executor says so. */
   function fire(
@@ -83,6 +84,7 @@ function driver(store: MemoStore, body: Body) {
       store,
       now: () => clock,
       runAttempts,
+      codeVersion,
       retry: { maxAttempts: 3, minDelay: 10 },
       warn: (m) => warnings.push(m),
       residentWait: resident,
@@ -140,6 +142,8 @@ function driver(store: MemoStore, body: Body) {
     batchesRan: () => [...batches.values()],
     advance: (ms: number) => (clock += ms),
     setResident: (fn: typeof resident) => (resident = fn),
+    /** The code version the next passes run, as a deploy changes it. */
+    deploy: (version: string) => (codeVersion = version),
     drift: () => outcomes.flatMap((o) => o.drift ?? []),
   };
 }
@@ -857,6 +861,58 @@ describe("what counts as evidence that a call after work outside a step was made
     const end = await d.finish();
     expect(failure(end)).toBe("");
     expect(d.ran()).toEqual([{ op: "send" }, { op: "cleanup" }]);
+  });
+
+  it("a deploy that adds a call ahead of a recorded one, after a read outside a step, starts only the new child", async () => {
+    let deployed = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await sleep(1);
+      if (deployed) await d.fire(ctx, "leaf", "start");
+      await d.fire(ctx, "leaf", "end");
+      await ctx.wait.for(100);
+      return "done";
+    });
+    d.deploy("v1");
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    d.deploy("v2");
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual(["end", "start"]);
+  });
+
+  it("a deploy that adds a field to a payload after a read outside a step starts one more child, and the run completes", async () => {
+    let deployed = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await sleep(1);
+      await d.fire(ctx, "leaf", { order: 7, ...(deployed ? { channel: "email" } : {}) });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    d.deploy("v1");
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    d.deploy("v2");
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual([{ order: 7 }, { order: 7, channel: "email" }]);
+  });
+
+  it("the same body on unchanged code fails on its first replay instead", async () => {
+    let added = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await sleep(1);
+      await d.fire(ctx, "leaf", { order: 7, ...(added ? { channel: "email" } : {}) });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    d.deploy("v1");
+    expect((await d.pass()).type).toBe("suspended");
+    added = true;
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.ran()).toEqual([{ order: 7 }]);
   });
 
   it("a read outside a step on the first pass only (a cache cold, then warm) keeps the one child", async () => {

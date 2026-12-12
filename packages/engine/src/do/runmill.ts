@@ -5242,7 +5242,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { pass, attempt, initialMetadata } = this.#openPass(run, lease);
       const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
-      this.#recordPassVersion(pass, workerCodeVersion(env, opts.versionBinding));
+      const version = workerCodeVersion(env, opts.versionBinding);
+      this.#recordPassVersion(pass, version);
       const outcome = await executeReplay({
         run: task.run,
         payload: await this.#resolve(run.payload),
@@ -5254,6 +5255,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         spillValue: (kind, value) => this.#spill(kind, run.id, value),
         retry: task.retry,
         runAttempts: run.runAttempts,
+        codeVersion: version?.id,
         runInfo: this.#runInfo(run, who),
         initialMetadata,
         env,

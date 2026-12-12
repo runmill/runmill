@@ -32,6 +32,7 @@ import {
 import {
   alertDeliveries,
   appControl,
+  counters,
   appRegistry,
   deployedShape,
   failingUpstream,
@@ -175,6 +176,47 @@ describe("code versions", () => {
 });
 
 describe("replay drift on a run object", () => {
+  for (const deploy of [true, false]) {
+    it(`a payload changed after a read outside a step: ${deploy ? "under a deploy, one more child and the run completes" : "on the same code, the run fails on its first replay"}`, async () => {
+      // A call recorded by other code is no evidence that the body is not
+      // deterministic, so after a deploy the call starts its child as it
+      // did before that check; on unchanged code it fails the run.
+      const envName = `outside${++seq}`;
+      const vars = versionVars("ver-1");
+      setTestEnvOverride(envName, vars);
+      const run = freshRun(env.RUNMILL, envName, "drift-outside");
+      const ran = () => counters[`count-only.${run.key}`] ?? 0;
+      const state = () => run.stub().getState();
+      await run.start();
+      const deadline = Date.now() + 15_000;
+      while (!(await state()).steps.some((e) => e.kind === "sleep")) {
+        if (Date.now() > deadline) throw new Error("the run never reached its sleep");
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(ran()).toBe(1);
+
+      deployedShape.set(run.key, "v2");
+      if (deploy) vars.CF_VERSION_METADATA = { id: "ver-2", tag: "", timestamp: "" };
+      await run.stub().advanceClock(HOUR + 1_000);
+      let snap = await state();
+      while (snap.status !== "completed" && snap.status !== "failed") {
+        if (Date.now() > deadline) throw new Error(`the run never settled; last ${snap.status}`);
+        await new Promise((r) => setTimeout(r, 20));
+        if (snap.steps.some((e) => e.kind === "sleep" && e.status === "pending")) await run.stub().advanceClock(HOUR + 1_000);
+        snap = await state();
+      }
+      if (deploy) {
+        expect(snap.error?.message).toBeUndefined();
+        expect(snap.status).toBe("completed");
+        expect(ran()).toBe(2);
+      } else {
+        expect(snap.status).toBe("failed");
+        expect(snap.error?.message).toContain('triggerAndWait of "count-only"');
+        expect(ran()).toBe(1);
+      }
+    });
+  }
+
   it("records drift a deploy caused, with the versions either side, and the run proceeds", async () => {
     const envName = `drift${++seq}`;
     const vars = versionVars("ver-1");
