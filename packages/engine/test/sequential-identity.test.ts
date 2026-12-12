@@ -546,7 +546,7 @@ describe("order is never an identity in concurrent code", () => {
     expect(d.ran()).toEqual(["end"]);
     const message = (end as { error: { message: string } }).error.message;
     expect(message).toContain('trigger of "leaf"');
-    expect(message).toContain("changed order or number");
+    expect(message).toContain("differ in number, order or payload");
     expect(message).toContain("idempotencyKey");
   });
 
@@ -599,7 +599,7 @@ describe("work outside the engine between calls", () => {
         // before the duplicate (see "a sequential body that awaits work
         // outside a step" below).
         if (last.type === "failed") {
-          expect(last.error.message).toMatch(/first await work outside steps|reached their calls in another order/);
+          expect(last.error.message).toContain("branches of a Promise.all");
         }
       }
     }
@@ -668,7 +668,8 @@ describe("a sequential body that awaits work outside a step, then a call whose p
         expect(d.ran()).toEqual([{ pass: 1 }]);
         const message = failure(end);
         expect(message).toContain(`${kind} of "leaf"`);
-        expect(message).toContain("changed between passes after work awaited outside a step");
+        expect(message).toContain("awaited something outside a step");
+        expect(message).toContain("made it with a different payload");
         expect(message).toContain("step.do");
         expect(message).toContain("idempotencyKey");
         // Terminal: the body attempt was not retried.
@@ -767,10 +768,12 @@ describe("a sequential body that awaits work outside a step, then a call whose p
 
 describe("a recorded call that finds its child taken by order", () => {
   for (const kind of ["trigger", "triggerAndWait"] as const) {
-    it(`${kind}: a retried body that adds a call ahead fails the run instead of running the work twice`, async () => {
-      // The reviewer's case: the retry runs a cleanup call of the same task
-      // ahead of the recorded one. The cleanup takes the recorded child by
-      // order; the recorded call finds it taken.
+    it(`${kind}: a known limit, a retried body that adds a call ahead runs the work twice`, async () => {
+      // The retry runs a cleanup call of the same task ahead of the recorded
+      // one, and the cleanup takes the recorded child by order. That child
+      // was recorded by the attempt before, which may take another path on
+      // purpose, so the recorded call finding it taken is no evidence of a
+      // fault: it starts its own child, as before this check existed.
       const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
         const call = (payload: object) =>
           kind === "trigger" ? d.fire(ctx, "work", payload) : ctx.triggerAndWait("work", payload);
@@ -779,17 +782,40 @@ describe("a recorded call that finds its child taken by order", () => {
         if (ctx.run.attempt === 1) throw new Error("flaky after the call");
         return "done";
       });
-      const end = await d.finish();
-      expect(end.type).toBe("failed");
-      expect(d.ran()).toEqual([{ op: "work" }]);
-      const message = failure(end);
-      expect(message).toContain(`${kind} of "work"`);
-      expect(message).toContain("changed order or number");
-      expect(message).toContain("idempotencyKey");
-      // Terminal: not retried again.
-      expect(end.runAttempts).toBe(1);
+      expect((await d.finish()).type).toBe("completed");
+      expect(d.ran()).toEqual([{ op: "work" }, { op: "work" }]);
     });
   }
+
+  it("two identical calls, and a deploy changes only the first: each keeps its own child", async () => {
+    let deployed = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await d.fire(ctx, "leaf", { id: 1, ...(deployed ? { priority: "high" } : {}) });
+      await d.fire(ctx, "leaf", { id: 1 });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual([{ id: 1 }, { id: 1 }]);
+  });
+
+  it("values that slide between calls (passes that straddle midnight): one child per call", async () => {
+    let today = 10;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      for (const day of [today, today - 1]) await d.fire(ctx, "report", { day });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    today = 11;
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual([{ day: 10 }, { day: 9 }]);
+  });
 
   it("with an idempotencyKey on the calls each keeps its own child", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
@@ -801,4 +827,116 @@ describe("a recorded call that finds its child taken by order", () => {
     expect((await d.finish()).type).toBe("completed");
     expect(d.ran()).toEqual([{ op: "work" }, { op: "cleanup" }]);
   });
+});
+
+describe("what counts as evidence that a call after work outside a step was made differently", () => {
+  it("a body retry that asks for a different child starts it, and the run completes", async () => {
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await rpc(); // a config read outside a step
+      const r = (await ctx.triggerAndWait("work", { id: 7, attempt: ctx.run.attempt })) as { ok: boolean };
+      if (!r.ok || ctx.run.attempt === 1) throw new Error("child failed");
+      return "done";
+    });
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(end.type).toBe("completed");
+    expect(d.ran()).toEqual([
+      { id: 7, attempt: 1 },
+      { id: 7, attempt: 2 },
+    ]);
+  });
+
+  it("a retried body that runs a cleanup call ahead of the recorded one, after a read outside a step", async () => {
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await sleep(1);
+      if (ctx.run.attempt > 1) await d.fire(ctx, "work", { op: "cleanup" });
+      await d.fire(ctx, "work", { op: "send" });
+      if (ctx.run.attempt === 1) throw new Error("flaky after the call");
+      return "done";
+    });
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual([{ op: "send" }, { op: "cleanup" }]);
+  });
+
+  it("a read outside a step on the first pass only (a cache cold, then warm) keeps the one child", async () => {
+    let config: string | undefined;
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      config ??= await sleep(1).then(() => "loaded");
+      await ctx.triggerAndWait("leaf", { config, at: pass });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    const end = await d.finish();
+    expect(failure(end)).toBe("");
+    expect(d.ran()).toEqual([{ config: "loaded", at: 1 }]);
+  });
+});
+
+describe("bodies whose read outside a step decides their calls fail on their first replay, by design", () => {
+  it("a condition: the read decides whether a call is made", async () => {
+    const user = { welcomed: false };
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const found = await sleep(1).then(() => ({ ...user })); // db.users.find outside a step
+      if (!found.welcomed) await ctx.triggerAndWait("email", { kind: "welcome" });
+      await ctx.triggerAndWait("email", { kind: "digest" });
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    user.welcomed = true; // the welcome email marks the user
+    d.settle();
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.ran()).toEqual([{ kind: "welcome" }]);
+    const message = failure(end);
+    expect(message).toContain('triggerAndWait of "email"');
+    expect(message).toContain("made a call the earlier pass did not make at this point");
+    expect(message).toContain("decides which calls the body makes");
+    expect(message).toContain("step.do");
+    expect(message).not.toContain("payload changed");
+  });
+
+  it("a loop: the read decides how many calls are made, and with what", async () => {
+    const pending = [{ id: 1 }, { id: 2 }];
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      const jobs = await sleep(1).then(() => [...pending]); // db.pending() outside a step
+      for (const j of jobs) await ctx.triggerAndWait("process", { id: j.id });
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    pending.shift(); // the child removed its job
+    d.settle();
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.ran()).toEqual([{ id: 1 }]);
+    const message = failure(end);
+    expect(message).toContain('triggerAndWait of "process"');
+    expect(message).toContain("made it with a different payload");
+    expect(message).toContain("Read or compute that value in a step.do");
+  });
+
+  for (const shape of ["condition", "loop"] as const) {
+    it(`the ${shape} with its read in a step.do completes`, async () => {
+      const state = { welcomed: false, pending: [{ id: 1 }, { id: 2 }] };
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        if (shape === "condition") {
+          const found = await ctx.step.do("find", async () => (await sleep(1), { welcomed: state.welcomed }));
+          if (!found.welcomed) await ctx.triggerAndWait("email", { kind: "welcome" });
+          await ctx.triggerAndWait("email", { kind: "digest" });
+        } else {
+          const jobs = await ctx.step.do("pending", async () => (await sleep(1), [...state.pending]));
+          for (const j of jobs) await ctx.triggerAndWait("process", { id: j.id });
+        }
+        return "done";
+      });
+      expect((await d.pass()).type).toBe("suspended");
+      state.welcomed = true;
+      state.pending.shift();
+      const end = await d.finish();
+      expect(failure(end)).toBe("");
+      expect(d.ran()).toHaveLength(2);
+    });
+  }
 });

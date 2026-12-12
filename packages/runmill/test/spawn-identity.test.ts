@@ -155,7 +155,8 @@ describe("a sequential body that awaits something outside the engine first", () 
       );
       expect(snap.status).toBe("failed");
       expect(snap.error?.message).toContain(`${waited ? "triggerAndWait" : "trigger"} of "trig-leaf"`);
-      expect(snap.error?.message).toContain("changed between passes after work awaited outside a step");
+      expect(snap.error?.message).toContain("awaited something outside a step");
+      expect(snap.error?.message).toContain("made it with a different payload");
       expect(snap.error?.message).toContain("step.do");
       expect(snap.error?.message).toContain("idempotencyKey");
       // Terminal: the body was not retried.
