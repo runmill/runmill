@@ -1346,7 +1346,7 @@ interface TagStubApi {
 }
 
 interface AlertStubApi {
-  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void>;
+  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string; keepMs?: number }): Promise<void>;
   registerSchedule(args: {
     env: string;
     key: string;
@@ -1890,6 +1890,12 @@ const ALERT_CONTROL_WINDOW_MS = 3_600_000;
  * steps.
  */
 const ALERT_SEEN_MS = 3_600_000;
+/**
+ * The longest a sender may ask the hub to remember an occurrence key
+ * (`notifyAlert`'s `keepMs`): a sender whose retries are further apart than
+ * `ALERT_SEEN_MS` (a schedule's next tick) names how far.
+ */
+const ALERT_SEEN_MAX_MS = 400 * 86_400_000;
 /**
  * Occurrence keys are `_rm_meta` rows: `alert_seen:<occurrence>` holds the
  * record, and `alert_seen_at:<15-digit time>:<occurrence>` orders them by age
@@ -11332,10 +11338,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (tickOpts.viaHub || this.#meta("sched_payload_missing") === key) return;
       // Recorded once the hub has it, so a hub that cannot be reached hears
       // of it on a later tick; the key drops a copy whose answer was lost.
+      // The next attempt is the next tick, so the hub remembers the key past
+      // it, however far off it is.
       const sent = await this.#alertScheduleMissed(
         spec,
         { missedTicks: due.count, lastMissedAt: due.last, reason: "payload-missing" },
-        `schedule.payload-missing:${this.#who().key}:${key}`
+        `schedule.payload-missing:${this.#who().key}:${key}`,
+        due.next - this.#now() + SCHEDULE_GRACE_MS
       );
       if (sent) this.#setMeta("sched_payload_missing", key);
     }
@@ -11435,7 +11444,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #alertScheduleMissed(
       spec: ScheduleSpec,
       missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number; reason?: "payload-missing" },
-      occurrence?: string
+      occurrence?: string,
+      keepMs?: number
     ): Promise<boolean> {
       if (!alertRules.some((r) => r.on === "schedule.missed")) return true;
       const who = this.#who();
@@ -11449,7 +11459,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.notifyAlert({ env: who.env, event, ...(occurrence !== undefined ? { occurrence } : {}) });
+          return hub.notifyAlert({
+            env: who.env,
+            event,
+            ...(occurrence !== undefined ? { occurrence } : {}),
+            ...(keepMs !== undefined ? { keepMs } : {}),
+          });
         });
         return true;
       } catch (err) {
@@ -11468,8 +11483,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      *
      * `occurrence` names an event its sender may send twice and that carries
      * no key of its own (see `alertOccurrenceKey`); a repeat of it is dropped.
+     * The key is remembered for `ALERT_SEEN_MS`, or for `keepMs` when the
+     * sender's next attempt may come later than that (up to
+     * `ALERT_SEEN_MAX_MS`).
      */
-    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void> {
+    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string; keepMs?: number }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       const occurrence = alertOccurrenceKey(args.event) ?? args.occurrence;
@@ -11480,7 +11498,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (inFlight) return inFlight;
       const seen = this.#occurrenceRecord(occurrence);
       if (seen?.done === true) return;
-      const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen);
+      const keepMs =
+        typeof args.keepMs === "number" && Number.isFinite(args.keepMs)
+          ? Math.min(Math.max(args.keepMs, ALERT_SEEN_MS), ALERT_SEEN_MAX_MS)
+          : ALERT_SEEN_MS;
+      const delivery = this.#deliverOccurrence(args.env, args.event, occurrence, seen, keepMs);
       this.#alertsInFlight.set(occurrence, delivery);
       try {
         await delivery;
@@ -11509,9 +11531,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       envName: string,
       event: AlertEvent,
       occurrence: string,
-      seen: OccurrenceRecord | undefined
+      seen: OccurrenceRecord | undefined,
+      keepMs: number
     ): Promise<void> {
       const at = seen?.at ?? this.#now();
+      // Keys expire `ALERT_SEEN_MS` after the time in their order key, so one
+      // kept longer is ordered as if first seen that much later.
+      const orderAt = at + keepMs - ALERT_SEEN_MS;
       const done = new Set(seen && seen.done !== true ? seen.done : []);
       let stored = seen !== undefined;
       const record = (value: OccurrenceRecord) => {
@@ -11519,7 +11545,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         if (stored) return;
         stored = true;
         // The expiry order: the hub's alarm walks this range oldest first.
-        this.#setMeta(`${ALERT_SEEN_AT_PREFIX}${String(at).padStart(15, "0")}:${occurrence}`, "");
+        this.#setMeta(`${ALERT_SEEN_AT_PREFIX}${String(orderAt).padStart(15, "0")}:${occurrence}`, "");
       };
       await this.#routeAlert(envName, event, {
         done,
