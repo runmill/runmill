@@ -20,7 +20,7 @@ import { env } from "cloudflare:test";
 import { afterAll, afterEach, beforeEach, describe, expect, it } from "vitest";
 import { queueDOName, runDOName, type RunId, type RunSnapshot } from "@runmill/engine";
 import { depth, testNamespace, type DepthRule } from "../../engine/test/fixtures/depth";
-import { chainLoop, chainRelay, chainReplay } from "./fixtures/chain";
+import { chainKeyed, chainLoop, chainRelay, chainReplay } from "./fixtures/chain";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -119,7 +119,12 @@ function report(scenario: string, extra: Record<string, unknown> = {}) {
   const met = trouble();
   const deepest = Math.max(0, ...depth.calls.map((c) => c.depth));
   console.log(`[depth] ${depth.rule} ${scenario} ${JSON.stringify({ deepest, ...met, nomem: nomem(), ...extra })}`);
-  if (depth.rule !== "arrival") expect(met).toEqual(clean);
+  if (depth.rule === "arrival") return;
+  // An out-of-memory reset does not always name the run it hit (workerd
+  // logs some as a bare uncaught exception), so a scenario that met one
+  // cannot tell its recoveries from a chain's. It still must refuse nothing.
+  if (nomem() > 0) expect(met.refused).toEqual({});
+  else expect(met).toEqual(clean);
 }
 
 async function state(runId: string): Promise<RunSnapshot> {
@@ -129,6 +134,31 @@ async function state(runId: string): Promise<RunSnapshot> {
   };
   return stub.getState();
 }
+
+describe("a child triggered under a caller's key whose first reply was lost", () => {
+  it("is on its parent's list", { timeout: 60_000 }, async () => {
+    // The retry is answered with the run the first attempt made, marked as
+    // one that already existed. The queue was told not to record it, so the
+    // parent has to, and it can tell the run is its own call's: the id
+    // derives from the call.
+    depth.rule = "newest";
+    const handle = await chainKeyed.trigger({ key: `keyed-${Date.now()}` }, { env: chainEnv() });
+    const done = await waitFor(
+      () => state(handle.runId).catch(() => undefined),
+      (s) => s?.status === "completed" || s?.status === "failed",
+      30_000
+    );
+    expect(done!.status).toBe("completed");
+    const children = await (
+      testNamespace(env.RUNMILL_CHAIN).get(env.RUNMILL_CHAIN.idFromName(runDOName(ENV, handle.runId))) as unknown as {
+        children(): Promise<Array<{ runId: string }>>;
+      }
+    ).children();
+    expect(children).toHaveLength(1);
+    // The body returned the id its trigger resolved to.
+    expect(done!.output).toContain(children[0]!.runId);
+  });
+});
 
 describe.each(RULES)("under the %s rule", (rule) => {
   beforeEach(() => {

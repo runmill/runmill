@@ -60,8 +60,48 @@ export const chainLoop = task({
   },
 });
 
+/**
+ * An env whose first `enqueue` lands on the queue and then fails the way a
+ * reset connection does, so the caller's retry is answered with the run the
+ * first attempt made.
+ */
+function replyLostOnce(vars: Record<string, unknown>): Record<string, unknown> {
+  const ns = vars.RUNMILL as DurableObjectNamespace;
+  let lost = false;
+  return {
+    ...vars,
+    RUNMILL: {
+      idFromName: (name: string) => ns.idFromName(name),
+      get: (id: DurableObjectId) => {
+        const stub = ns.get(id) as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+        return {
+          enqueue: async (...args: unknown[]) => {
+            const reply = await stub.enqueue!(...args);
+            if (lost) return reply;
+            lost = true;
+            throw new Error("Durable Object reset because its code was updated.");
+          },
+        };
+      },
+    },
+  };
+}
+
+/** Triggers one child under a caller's key, and loses the first reply. */
+export const chainKeyed = task({
+  id: "chain-keyed",
+  queue: "chain-relay",
+  run: async (payload: { key: string }, ctx) => {
+    const child = await chainLeaf.trigger(undefined, {
+      env: replyLostOnce(ctx.env as Record<string, unknown>),
+      idempotencyKey: payload.key,
+    });
+    return child.runId;
+  },
+});
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const handles: Array<TaskHandle<any, any>> = [chainRelay, chainReplay, chainLeaf, chainLoop];
+const handles: Array<TaskHandle<any, any>> = [chainRelay, chainReplay, chainLeaf, chainLoop, chainKeyed];
 
 const registry: TaskRegistry = Object.fromEntries(
   handles.map((h) => [

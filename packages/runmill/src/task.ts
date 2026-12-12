@@ -637,6 +637,20 @@ export class TaskHandle<P, O, Id extends string = string> {
     ambient?.waitUntil?.(enqueued.catch(() => {}));
     const reply = await enqueued;
     const runId = reply.runId;
+    // The queue was told not to record this child on its parent, so the
+    // parent's run object does, here in the same turn the reply arrived in.
+    // A run that already existed is listed when it is this call's own: its
+    // id derives from the call, so an earlier attempt whose reply was lost
+    // made the same one. Under a caller's key the queue may instead answer
+    // with a run another trigger made, which is not this run's child. The
+    // list is for display, so failing to write it does not fail the trigger.
+    if (link && (!reply.deduplicated || runId === mintedRunId)) {
+      try {
+        link.recordChild({ runId, taskId: this.id, createdAt: Date.now() });
+      } catch (err) {
+        console.warn(`[runmill] could not list ${runId} as a child of its parent`, err);
+      }
+    }
     // What the queue answered: true when the run already existed, whether
     // an earlier attempt of this same call made it (its reply was lost, or a
     // step that made it was retried) or another trigger did under the

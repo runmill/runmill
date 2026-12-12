@@ -1149,24 +1149,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   function stepTriggers(stepKey: string): RecordTrigger {
     const counts = new Map<string, number>();
     return (taskId, identity, start) =>
-      start(`${stepKey}/${triggerName(counts, taskId, identity)}`).then(noteChild(taskId, identity));
-  }
-
-  /**
-   * Record the run a body trigger started as this run's child, on the run
-   * object hosting the pass (see `EngineLink`). Every trigger the SDK makes
-   * through `recordTrigger` passes here, in a step or not, during the pass or
-   * after it, because the SDK tells the queue not to record it. A run that
-   * already existed is recorded only when it can be this call's own: with a
-   * caller's key the queue may answer with a run another trigger made.
-   */
-  function noteChild(taskId: string, identity: TriggerIdentity): (child: TriggeredChild) => TriggeredChild {
-    return (child) => {
-      if (!child.deduplicated || !("idempotencyKey" in identity)) {
-        opts.link?.recordChild({ runId: child.runId, taskId, createdAt: now() });
-      }
-      return child;
-    };
+      start(`${stepKey}/${triggerName(counts, taskId, identity)}`);
   }
 
   /**
@@ -1732,14 +1715,13 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         return Promise.resolve({ runId, deduplicated: again || deduplicated });
       }
       const childKey = `body/${key.slice(scope.length + 1)}`;
-      if (closed || done) return start(childKey).then(noteChild(taskId, identity));
+      if (closed || done) return start(childKey);
       warnUnmatched(scope, call);
       encountered.add(key);
       missed.push({ scope, key, call });
       const createdAt = now();
       const position = seq;
       const started = start(childKey).then((child) => {
-        noteChild(taskId, identity)(child);
         if (!closed && !done) {
           persist({
             key,

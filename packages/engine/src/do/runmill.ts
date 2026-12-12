@@ -4693,7 +4693,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#need("run_child");
       this.#sql.exec(
         `INSERT INTO run_child (run_id, task_id, created_at, waited) VALUES (?, ?, ?, ?)
-         ON CONFLICT(run_id) DO UPDATE SET waited = MAX(waited, excluded.waited)`,
+         ON CONFLICT(run_id) DO UPDATE SET waited = excluded.waited WHERE excluded.waited > run_child.waited`,
         child.runId,
         child.taskId,
         child.createdAt,
