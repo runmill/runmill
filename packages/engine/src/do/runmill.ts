@@ -10740,8 +10740,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         // which for a schedule is nothing. The schedule keeps its own retry
         // instead, and the tick's idempotency key makes a retry of a tick
         // whose enqueue landed a no-op.
-        await this.#tickFailed(err, tickOpts);
+        const report = this.#tickFailed(err, tickOpts);
+        // Armed before the hub is called, so a hub call that hangs cannot
+        // leave the schedule without its retry.
         await this.#armScheduleAlarm();
+        if (report !== undefined) await report();
         return { error: err };
       }
       await this.#armScheduleAlarm();
@@ -10760,9 +10763,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The report counts as made once the hub has taken it; until then each
      * retry of the tick sends it again. It carries an occurrence key naming
      * this run of failures, so a report the hub took whose answer was lost
-     * is dropped there as a repeat when it is sent again.
+     * is dropped there as a repeat when it is sent again. The failure is
+     * recorded here; the report, when one is due, is returned for the caller
+     * to send once it has armed the retry.
      */
-    async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
+    #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): (() => Promise<void>) | undefined {
       const key = this.#who().key;
       const prev = this.#loadTickFail();
       const now = this.#now();
@@ -10782,7 +10787,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
       this.#setMeta("sched_tick_fail", JSON.stringify(fail));
-      if (!alert) return;
+      if (!alert) return undefined;
       const first = Number(nextRaw);
       let due: DueTicks | undefined;
       try {
@@ -10790,16 +10795,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch {
         // Reported on what is stored.
       }
-      const sent = await this.#alertScheduleMissed(
-        spec,
-        { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
-        `schedule.failing:${key}:${fail.since}`
-      );
-      // The same run of failures, unless a tick went through meanwhile.
-      const stored = this.#loadTickFail();
-      if (sent && stored?.since === fail.since) {
-        this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
-      }
+      return async () => {
+        const sent = await this.#alertScheduleMissed(
+          spec,
+          { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
+          `schedule.failing:${key}:${fail.since}`
+        );
+        // The same run of failures, unless a tick went through meanwhile.
+        const stored = this.#loadTickFail();
+        if (sent && stored?.since === fail.since) {
+          this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
+        }
+      };
     }
 
     /** A tick went through: forget the failures before it. */
