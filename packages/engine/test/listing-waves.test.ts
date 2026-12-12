@@ -37,6 +37,18 @@ declare module "cloudflare:test" {
 const SHARDS = DEFAULT_INDEX_SHARDS;
 const BUCKET = DEFAULT_INDEX_BUCKET_MS;
 
+/**
+ * Now, or a few minutes into the hour when the hour has only just begun. The
+ * tests below seed 150 runs updated over the last 150 seconds and count on the
+ * newest 100 sharing one hourly bucket, which is not so in the first minutes
+ * of an hour.
+ */
+function wellIntoTheHour(): number {
+  const t = Date.now();
+  const into = t % BUCKET;
+  return into < 200_000 ? t - into + 200_000 : t;
+}
+
 /** The listing as it was before waves: every object at once, all rows merged. */
 async function queryRunsAllAtOnce(ns: DurableObjectNamespace, query: RunsQuery): Promise<IndexRow[]> {
   const limit = query.limit ?? 100;
@@ -419,7 +431,7 @@ describe("run listing in waves", () => {
     // Thousands of fresh objects run the local runtime out of SQLite memory,
     // so these listings read a namespace held in memory, which answers the
     // way an index object does and counts the calls.
-    const now = Date.now();
+    const now = wellIntoTheHour();
     const rows: IndexRow[] = [];
     for (let i = 0; i < 150; i++) {
       rows.push({ runId: newRunId(), taskId: "alpha", status: "completed", queue: "q", createdAt: now - 60_000, updatedAt: now - i * 1_000, attempts: 1 });
@@ -480,7 +492,7 @@ describe("run listing in waves", () => {
 
   it("a first page of an unfiltered 7 day listing reads the newest buckets only once they fill it", async () => {
     const envName = `waves-7d-${crypto.randomUUID().slice(0, 8)}`;
-    const now = Date.now();
+    const now = wellIntoTheHour();
     // A busy hour: 150 runs updated in the last few minutes, and a quiet week
     // behind them.
     const rows: IndexRow[] = [];
