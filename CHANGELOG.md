@@ -1,0 +1,114 @@
+# Changelog
+
+Changes a caller of `runmill`, `@runmill/engine`, the HTTP API or the
+dashboard would notice. Internal fixes that change no answer are left out.
+
+## Unreleased
+
+### Breaking
+
+- **Storage format 32.** Objects this release wakes are migrated from format 25
+  to 32, and new objects are created in a lean layout of their role's own
+  tables. An engine before format 32 refuses every object this one created or
+  touched (`409` over HTTP), so a deploy of this release cannot be rolled back
+  past. Before a deploy that crosses v26 or v30 on an object with millions of
+  idempotency keys, index rows or queue items, raise `limits.cpu_ms`. See
+  [Deploy: Rolling back](apps/web/content/docs/guides/deploy.mdx).
+- **`runs.list()` returns a page**, `{ runs, next }`, not an array. Pass `next`
+  as `after` to read on; no `next` means the end. `limit` is a whole number
+  from 1 to 1,000. The external client's `runs.list` and `GET /api/runs`
+  (`after=`, answering `next`) page the same way.
+- **Dynamic schedules are keyed by `id`.** `schedules.create`, `get`,
+  `delete` and the new calls take `{ id }`; `externalId` is now an optional
+  owner label that many schedules may share. A call that passes only
+  `externalId` throws an `EngineError` saying it was renamed. A schedule
+  created before keeps its object: its old `externalId` is its `id`.
+- **Idempotency keys are scoped to their task.** The same key on two tasks no
+  longer finds the other task's run. Keys stored before the change are still
+  found.
+- **Reserved idempotency key prefixes.** A key that starts with `child:`,
+  `sched:` or `task:` throws `ReservedIdempotencyKeyError` (exported from
+  `runmill`) in the SDK, and over HTTP answers `400`. The engine's queue also
+  refuses `task:` keys from any caller, so a hand-written key can no longer
+  collide with another task's scoped key.
+- **A handle that `trigger` returns inside a task body has no
+  `publicAccessToken`.** Reading it throws; call `await handle.publicToken()`
+  to mint one. Such a handle sent as JSON or returned from a step or task has
+  no `publicAccessToken` key, so a handle read back from `step.do` has it
+  `undefined`. A handle from outside a task still carries a plain
+  `publicAccessToken`.
+- **`step.do` hands the body its result as stored**, on the pass that runs
+  the step as well as on replays: the SuperJSON round trip of the callback's
+  value, not the value itself. A class instance comes back as plain data on
+  the first pass too.
+- **A `triggerAndWait` or batch in a task body is identified by what it asks
+  for** (its task, payload and options, or its `idempotencyKey`), never by its
+  order, and its child's id is derived from the parent. A body whose waited
+  call starts a new child on three passes in a row fails the run with an
+  error naming the task and the two usual causes, instead of starting children
+  forever. A call that would start a duplicate child fails the run. See
+  [Child runs](apps/web/content/docs/concepts/child-runs.mdx).
+- **Cron expressions with a year field are refused**, and a stored one stops
+  cleanly after its last run. Dynamic schedules are held to an interval floor
+  (`schedules.minInterval`, one minute by default), and a cron is judged by
+  its gaps on its own clock.
+- **Dynamic schedule ids are checked**: at most 256 characters, no `::`, no
+  control characters, not `.` or `..`, and no unpaired surrogate.
+- **A schedule's payload is held to the trigger's size limit**; a larger one
+  spills to R2 like a trigger payload, and one over the limit throws
+  `PayloadTooLargeError` (`413` over HTTP).
+- **`POST /api/schedules/:id/kick`** answers with the key it was given and the
+  route's own fields, not the schedule object's whole state.
+- **Run metadata comes back with its keys sorted**, on every layout.
+
+### Added
+
+- Dynamic schedules: `schedules.update` (and `PATCH /api/schedules/:task/:id`),
+  `pause`, `resume`, `list` (by task, `externalId` or `kind`, paged with a
+  cursor), tags and a concurrency key on the runs a schedule starts, and the
+  matching external client calls and HTTP routes (`GET`, `PUT`, `PATCH`,
+  `DELETE`, `pause`, `resume`). `DELETE` of an unknown schedule answers `404`
+  in the shared error shape. `update` with `payload: undefined` keeps the
+  payload. Creating a schedule again with the same recurrence keeps its next
+  tick.
+- `ctx.schedule` on a run a schedule started, with the schedule's key; run
+  rows carry it, and `runs.list({ schedule: { task, id } })` or
+  `{ scheduleKey }` filters on it. A filter that cannot match is refused.
+- A `trigger` inside a task body is recorded: replay returns the same child,
+  and the child's id is derived from the parent. `deduplicated` reports what
+  the first call was told on every pass.
+- Token completions reach every run waiting on the token id. A completion no
+  waiting run takes is held, and handed only to a run created before it. On
+  an id that a run has already used, a later completion replaces an untaken
+  held one. Offers are idempotent and retried until the run answers.
+- `schedule.missed` alerts carry `reason: "payload-missing"` when a schedule's
+  payload copy in R2 is gone, and the alert text says so. Such a schedule
+  fires nothing until it is updated with a payload.
+- `batches.get` takes `runs` (default 100, at most 1,000) and reads members
+  under the listing read budget.
+- `createRunmill({ index: { maxQueryTargets } })` sets how many index objects
+  one listing or metrics read may touch.
+
+### Changed
+
+- Run listings accept any window. One request reads at most the read budget
+  of index objects, newest bucket first, and answers the rows found with a
+  `next` cursor where the budget ran out. A metrics read over a window wider
+  than the budget still answers `400` (`IndexWindowTooWideError`).
+- A schedule more than 1,000 ticks late fires once, for the latest tick.
+  Schedule leases on the hub are spread over a quarter of an hour.
+- `run.failed` is alerted once per run. A schedule's "failing" and
+  "payload missing" reports are marked sent only after the alert hub took
+  them, and are resent on a later tick until it does, without duplicates.
+- An alarm that finds storage it cannot open (after a rollback) logs, puts
+  itself back a minute out and backs off to once every 15 minutes, instead of
+  being dropped after Cloudflare's retries. The count lives in the object's
+  key-value storage, which no engine version uses otherwise.
+- A queued run canceled through `runs.cancel` is settled as canceled, so its
+  parent and batch hear of it.
+- The dashboard's runs page polls only the first page of the list, not every
+  row it has loaded; rows on screen below the first page are refreshed one by
+  one while unfinished. It reads older runs on demand when a window holds
+  more than one request's read budget, and says so when that read fails. Its
+  schedules page lists, filters, pauses, resumes and deletes dynamic
+  schedules.
