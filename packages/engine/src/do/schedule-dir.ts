@@ -604,10 +604,14 @@ function versionOf(
   return row === undefined ? undefined : Number(row.version);
 }
 
+/**
+ * Removals past their keep, oldest first, a few per write. Picked by key
+ * rather than rowid: a lean directory keeps this table without one.
+ */
 function pruneGone(sql: SqlStorage, now: number): void {
   sql.exec(
-    `DELETE FROM sched_dir_gone WHERE rowid IN
-       (SELECT rowid FROM sched_dir_gone WHERE gone_at < ? ORDER BY gone_at LIMIT ?)`,
+    `DELETE FROM sched_dir_gone WHERE (task_id, schedule_id) IN
+       (SELECT task_id, schedule_id FROM sched_dir_gone WHERE gone_at < ? ORDER BY gone_at LIMIT ?)`,
     now - SCHEDULE_DIR_GONE_MS,
     GONE_PRUNE_PER_WRITE
   );
