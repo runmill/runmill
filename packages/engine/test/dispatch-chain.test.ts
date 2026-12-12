@@ -4,9 +4,10 @@
  * A backlog drains through nested calls: a run's `finish` reaches its queue,
  * the queue starts the next run from inside that call, and that run's pass
  * calls `finish` from inside the `start`. A parent awaiting its children one
- * at a time nests through each child's notify and its own next spawn.
- * Cloudflare refuses a call past its depth limit, and a refused `start`
- * waited five seconds for the lost-dispatch rescue.
+ * at a time nests through each child's notify and its own next spawn, and a
+ * task that triggers its successor nests through its `enqueue`. Cloudflare
+ * refuses a call past its depth limit, and a refused `start` waited five
+ * seconds for the lost-dispatch rescue.
  *
  * Local workerd does not count depth, so this namespace emulates it
  * (`fixtures/depth.ts`) and refuses past sixteen. Each test drives one of
@@ -218,6 +219,28 @@ describe.each(HEADS)("from a head at depth %i", (head) => {
       expect(trouble()).toEqual(clean);
       expect(parent.status).toBe("completed");
       expect(superjson.parse(parent.output!)).toBe((39 * 40) / 2);
+    });
+  });
+
+  describe("a task that triggers its successor without waiting", () => {
+    it("runs forty generations without a call refused for depth", { timeout: 180_000 }, async () => {
+      await queue("chain-relay").enqueue(
+        {
+          env: testEnv,
+          queue: "chain-relay",
+          taskId: "relay",
+          payload: superjson.stringify({ n: 40 }),
+        },
+        at(head)
+      );
+      await finishes("chain-relay", 41);
+      await waitFor(
+        () => queue("chain-relay").stats(),
+        (s) => s.pending === 0 && s.executing === 0,
+        120_000
+      );
+      console.log(head, "relay", JSON.stringify({ deepest: deepest(), ...trouble() }));
+      expect(trouble()).toEqual(clean);
     });
   });
 });
