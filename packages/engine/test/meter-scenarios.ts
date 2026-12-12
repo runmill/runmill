@@ -63,8 +63,11 @@ let envSeq = 0;
  * A scenario's environment. It prices what a new object costs, so its
  * objects are lean in either test project (see `setup-full-layout.ts`).
  */
+// Storage outlives a test file, and each file loads this module afresh, so
+// the names carry a prefix of their own: two files never share an object.
+const envPrefix = Math.random().toString(36).slice(2, 7);
 const freshEnv = (tag: string) => {
-  const e = `wc${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
+  const e = `wc${envPrefix}${++envSeq}${tag}`.replace(/[^a-z0-9]/gi, "");
   setLegacyLayout(e, false);
   return e;
 };
