@@ -16,6 +16,8 @@
  *   completion its caller had been told was accepted.
  * - A duplicate completion on an id that had been used was held and handed to
  *   the next unrelated run that parked there.
+ * - That held duplicate then refused the next completion on the id, and the
+ *   run it was for, created before it but not yet parked, waited forever.
  *
  * Wiped runs here are real: `destroy()` is what retention does to a run.
  */
@@ -45,7 +47,13 @@ interface RunStub {
 }
 
 interface TokenStub {
-  registerToken(args: { env: string; key: string; runId: RunId; waitKey?: string }): Promise<{ buffered?: string }>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey?: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
 }
 
@@ -266,6 +274,25 @@ describe("a held completion on an id that has been used", () => {
     expect(await complete(key, { note: "two" })).toBe(true);
     const done = await waitFor(() => runStub(b).getState(), settled);
     expect(output(done)).toEqual({ token: key, decision: { note: "two" } });
+  });
+
+  it("gives way to the next completion before the next run parks", async () => {
+    const key = "dup-then-early";
+    const a = "run_dup-early-a" as RunId;
+    const b = "run_dup-early-b" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    expect(await complete(key, { note: "one" })).toBe(true);
+    await waitFor(() => runStub(a).getState(), settled);
+    // The caller's webhook fires again, and the duplicate is held.
+    expect(await complete(key, { note: "one" })).toBe(true);
+
+    // The next run exists, and its own completion arrives before it parks.
+    await new Promise((r) => setTimeout(r, 5));
+    const createdAt = Date.now();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const taken = await tokenObj(key).registerToken({ env: testEnv, key, runId: b, waitKey: "k", createdAt });
+    expect(taken).toEqual({ buffered: superjson.stringify({ note: "two" }) });
   });
 
   it("counts an object written by the published code as used", async () => {

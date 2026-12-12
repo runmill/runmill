@@ -395,7 +395,7 @@ describe("HTTP handler", () => {
     expect(superjson.parse(run.output!)).toBe("approved by http-admin");
 
     // The run consumed the first completion. A second one is held for the next
-    // run that parks on the id, and a third finds that one held.
+    // run that parks on the id, and on this used id a third replaces it.
     const again = await api("/api/waitpoints/expense-http-1/complete", {
       method: "POST",
       body: JSON.stringify({ approved: false, by: "late" }),
@@ -405,9 +405,22 @@ describe("HTTP handler", () => {
       method: "POST",
       body: JSON.stringify({ approved: false, by: "later" }),
     });
-    expect(third.status).toBe(404);
+    expect(third.status).toBe(200);
     const after = await pollRunDetail(runId, (r) => r.status === "completed");
     expect(superjson.parse(after.output!)).toBe("approved by http-admin");
+
+    // On an id no run has waited on, the first completion is held and a
+    // second finds it held.
+    const early = await api("/api/waitpoints/expense-http-unused/complete", {
+      method: "POST",
+      body: JSON.stringify({ approved: true, by: "early" }),
+    });
+    expect(early.status).toBe(200);
+    const refused = await api("/api/waitpoints/expense-http-unused/complete", {
+      method: "POST",
+      body: JSON.stringify({ approved: false, by: "later" }),
+    });
+    expect(refused.status).toBe(404);
   });
 
   it("forwards the run live-tail WS upgrade", async () => {

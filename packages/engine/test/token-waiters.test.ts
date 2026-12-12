@@ -183,16 +183,16 @@ describe("a completion the registered run no longer needs", () => {
     expect(output(done)).toEqual({ token: key, decision: { note: "for the replay" } });
   });
 
-  it("does not replace the result a held completion already holds", async () => {
+  it("is replaced by a later one on an id that has been used", async () => {
     const key = "held-first";
     const canceled = "run_held-first-canceled" as RunId;
     await startGate(canceled, key);
     await runStub(canceled).cancel();
 
     expect(await complete(key, { note: "first" })).toBe(true);
-    // The first completion is held, so this one is refused, as it always was.
-    expect(await complete(key, { note: "second" })).toBe(false);
-    // A run created before it takes the first.
+    // Any run that could take the first could take the second, and a run
+    // created between them only the second.
+    expect(await complete(key, { note: "second" })).toBe(true);
     const early = await stub<TokenStub>(tokenDOName(testEnv, key)).registerToken({
       env: testEnv,
       key,
@@ -200,6 +200,19 @@ describe("a completion the registered run no longer needs", () => {
       waitKey: "k",
       createdAt: 0,
     });
-    expect(early).toEqual({ buffered: superjson.stringify({ note: "first" }) });
+    expect(early).toEqual({ buffered: superjson.stringify({ note: "second" }) });
+  });
+
+  it("is not replaced on an id no run has waited on", async () => {
+    const key = "held-first-unused";
+    expect(await complete(key, { note: "first" })).toBe(true);
+    expect(await complete(key, { note: "second" })).toBe(false);
+    const first = await stub<TokenStub>(tokenDOName(testEnv, key)).registerToken({
+      env: testEnv,
+      key,
+      runId: "run_held-first-unused" as RunId,
+      waitKey: "k",
+    });
+    expect(first).toEqual({ buffered: superjson.stringify({ note: "first" }) });
   });
 });

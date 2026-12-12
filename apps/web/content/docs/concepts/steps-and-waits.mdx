@@ -191,6 +191,7 @@ import { wait } from "runmill";
 // e.g. in the route your approval UI posts to
 const completed = await wait.complete(expenseKey, { approved: true, by: "dana" });
 // false when no run took it and an earlier completion of that id is still stored
+// (on an id runs have waited on, only one a run has already taken)
 ```
 
 External callers can complete waitpoints through
@@ -291,7 +292,11 @@ above is therefore race free: the approver can click before the task runs.
 - The first completion wins. When no waiting run takes a completion and an
   earlier one is still stored, or still being handed to the runs that wait on
   it, `wait.complete` returns `false` and changes nothing, and a run keeps the
-  result it resumed with whatever arrives after.
+  result it resumed with whatever arrives after. One exception: on an id a run
+  has waited on before, a stored completion that no run has taken yet is
+  replaced by the next one. Any run that could take the older one could take
+  the newer, and a run created between the two could take only the newer, so
+  keeping the older one would leave that run waiting forever.
 - The simplest way to never think about any of this is an id per wait, for
   example `expense-${id}-${attempt}`, rather than an id reused across runs.
 - A stored completion expires after 30 days. Past that it counts as absent, it

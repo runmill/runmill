@@ -11973,8 +11973,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the id, and each of them resumes with it, whether or not an earlier
      * completion is held. A completion none of them takes is held for a run
      * that registers later (see `registerToken` for which), unless an earlier
-     * completion is still held: then this call answers false and the first
-     * one stands. A held completion a run took, whose reply may have been
+     * completion still stands: then this call answers false and the first
+     * one stands (see `#settleUntaken` for when it does). A held completion a run took, whose reply may have been
      * lost, is handed to that run first.
      *
      * With runs to offer it to, the completion is recorded as being delivered
@@ -12274,22 +12274,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * A completion no waiting run took. Refused when the call is still
      * waiting for the answer and a held result it handed over just won, or
-     * an earlier completion is still held. Otherwise held, from `at`, the
-     * time it arrived, for a run that registers later.
+     * an earlier completion is still held and stands. Otherwise held, from
+     * `at`, the time it arrived, for a run that registers later.
+     *
+     * On an id that has been used, a held completion no run has taken does
+     * not stand: this one takes its place. Only a run created before a held
+     * completion arrived may take it, so the older one could only go to a run
+     * the newer one may go to as well, and keeping the older one would leave
+     * a run created between the two with nothing to take. On an id no run has
+     * registered on, and for a held completion a run took, the first stands.
      *
      * A delivery that outlived its call was already answered true, and
-     * cannot be refused now: with an earlier completion still held, that one
-     * stands and this one is let go.
+     * cannot be refused now: with an earlier completion still standing, that
+     * one stands and this one is let go.
      */
     async #settleUntaken(key: string, result: string, at: number, heldWon: boolean, answered: boolean): Promise<boolean> {
-      if ((heldWon && !answered) || this.#bufferedResultLive(key)) {
+      const stands =
+        this.#bufferedResultLive(key) && (this.#meta(TOKEN_USED) === undefined || this.#bufferTaker() !== undefined);
+      if ((heldWon && !answered) || stands) {
         if (heldWon) await this.#unregisterWaitpoint(key);
         await this.#armTokenAlarm();
         return answered;
       }
       this.#need("token_result");
       this.#sql.exec(
-        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
         key,
         result,
         at,
