@@ -2,6 +2,7 @@
 import { defineRunmill } from "../../src/do/index";
 import superjson from "superjson";
 import { metered, meterMark } from "../meter";
+import { depthLimited } from "./depth";
 import {
   AbortRunError,
   FRAME_CONTENT_TYPE,
@@ -1301,6 +1302,88 @@ export const TestRunmillMeterPrune = metered(
     binding: "RUNMILL_METER_PRUNE",
     retention: { completedRuns: "1s", failedRuns: "1s", archiveTo: "R2_ARCHIVE" },
   })
+);
+
+/**
+ * Tasks for the dispatch chain tests (`dispatch-chain.test.ts`): a parent
+ * awaiting its children one at a time or batches of two one at a time, and a
+ * task that triggers its successor without waiting, through its run's env as
+ * a task body does with `trigger(payload, { env })`.
+ */
+const chainTasks: TaskRegistry = {
+  "serial-parent": {
+    id: "serial-parent",
+    queue: "chain-ten",
+    run: async (payload: { children: number; batches?: boolean; batchFirst?: number }, ctx: TaskContext) => {
+      let sum = 0;
+      if (payload.batchFirst) {
+        const result = await ctx.batchTriggerAndWait(
+          Array.from({ length: payload.batchFirst }, () => ({ taskId: "serial-child", payload: { n: 0 } }))
+        );
+        await batchOutputs(result);
+      }
+      for (let i = 0; i < payload.children; i++) {
+        if (payload.batches) {
+          const result = await ctx.batchTriggerAndWait([
+            { taskId: "serial-child", payload: { n: i } },
+            { taskId: "serial-child", payload: { n: i } },
+          ]);
+          for (const output of await batchOutputs(result)) sum += output as number;
+        } else {
+          const result = await ctx.triggerAndWait("serial-child", { n: i });
+          if (result.ok) sum += result.output as number;
+        }
+      }
+      return sum;
+    },
+  },
+  "serial-child": {
+    id: "serial-child",
+    queue: "chain-one",
+    run: async (payload: { n: number }) => payload.n,
+  },
+  relay: {
+    id: "relay",
+    queue: "chain-relay",
+    run: async (payload: { n: number }, ctx: TaskContext<{ RUNMILL_CHAIN: DurableObjectNamespace }>) => {
+      if (payload.n <= 0) return 0;
+      const env = ctx.environment.name;
+      const ns = ctx.env.RUNMILL_CHAIN;
+      const queue = ns.get(ns.idFromName(queueDOName(env, "chain-relay"))) as unknown as {
+        enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
+      };
+      await queue.enqueue({
+        env,
+        queue: "chain-relay",
+        taskId: "relay",
+        payload: superjson.stringify({ n: payload.n - 1 }),
+        parentRunId: ctx.run.id,
+      });
+      return payload.n;
+    },
+  },
+};
+
+/**
+ * Call chains under the platform's subrequest depth limit, emulated (see
+ * `depth.ts`), on the production lease (a five second lost-dispatch rescue),
+ * with every object's writes metered.
+ */
+export const TestRunmillChain = depthLimited(
+  metered(
+    defineRunmill(
+      { ...registry, ...chainTasks },
+      {
+        binding: "RUNMILL_CHAIN",
+        queues: {
+          "chain-one": { concurrency: 1 },
+          "chain-ten": { concurrency: 10 },
+          "chain-fifty": { concurrency: 50 },
+          "chain-relay": { concurrency: 5 },
+        },
+      }
+    )
+  )
 );
 
 export default {
