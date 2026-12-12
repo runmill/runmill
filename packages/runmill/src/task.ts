@@ -718,6 +718,20 @@ export class TaskHandle<P, O, Id extends string = string> {
       throw new Error(`trigger "${this.id}" failed (${res.status}): ${body.error ?? res.statusText}`);
     }
     const body = (await res.json()) as { runId: RunId; deduplicated: boolean; token: string };
+    // A body running inside the engine that triggers over HTTP may be
+    // reaching another deployment, whose queue cannot list the child on this
+    // run, so the run lists it here as well. When the engine is this one its
+    // queue lists the child too, which rewrites nothing. A run that already
+    // existed under a caller's key may be another trigger's and is left out.
+    const parentContext = inTask ? currentTaskContext() : undefined;
+    const link = parentContext ? engineLinkOf(parentContext) : undefined;
+    if (link && (!body.deduplicated || opts.idempotencyKey === undefined)) {
+      try {
+        link.recordChild({ runId: body.runId, taskId: this.id, createdAt: Date.now() });
+      } catch (err) {
+        console.warn(`[runmill] could not list ${body.runId} as a child of its parent`, err);
+      }
+    }
     // A task body's handle mints on demand on every pass, the first one too,
     // so what it offers does not depend on which pass made the call.
     return new RunHandle<O>(
