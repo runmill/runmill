@@ -586,6 +586,8 @@ export interface RunsListParams {
    * larger limit is read as several pages, one after another.
    */
   limit?: number;
+  /** Start after this cursor: the `next` of the page before. */
+  after?: string;
 }
 
 /** The most rows `GET /api/runs` returns per request. */

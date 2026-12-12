@@ -70,6 +70,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
+  ApiError,
   type BulkFilter,
   type BulkKind,
   type RunListRow,
@@ -78,6 +79,8 @@ import {
 import { rangeLabel, resolveCreated } from "@/lib/created";
 import { useMediaQuery } from "@/lib/use-media-query";
 import { usePoll } from "@/lib/use-poll";
+import { rowPatch } from "@/lib/runs-window";
+import { useRunsWindow } from "@/lib/use-runs-window";
 import { useKeyboardShortcut } from "@/lib/use-keyboard-shortcut";
 import { useAutoLoad, useVirtualRows } from "@/lib/use-virtual-rows";
 import { ANY, RUN_STATUSES, runsListParsers } from "@/lib/url-state";
@@ -99,7 +102,7 @@ const MAX_ROWS = 10_000;
 const ROW_ESTIMATE = 34;
 const CARD_ESTIMATE = 120;
 
-/** Foreground refresh cadence. A hidden tab polls nothing (see `usePoll`). */
+/** Foreground refresh cadence. A hidden tab polls nothing (see `useRunsWindow`). */
 const POLL_MS = 12_000;
 
 /** A run in one of these statuses is still moving, so its dot pulses. */
@@ -369,10 +372,6 @@ function KindIcon({ kind }: { kind: "task" | "schedule" | undefined }) {
 export function RunsPage() {
   const navigate = useNavigate();
   const [filters, setFilters] = useQueryStates(runsListParsers);
-  const [limit, setLimit] = useState(PAGE_SIZE);
-  // How many requests the read budget may cut short before the list shows
-  // what it has: one per "Load more" on a sparse filter over a long window.
-  const [reads, setReads] = useState(1);
   // Bulk selection is transient and per person, so it stays out of the URL.
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [bulk, setBulk] = useState<BulkIntent | undefined>(undefined);
@@ -406,29 +405,44 @@ export function RunsPage() {
   // `until` are stable strings, so they can key the poll below.
   const created = resolveCreated(filters.range, filters.from, filters.to);
 
-  // The rows come back with the limit and reads they answered, because
-  // `usePoll` keeps the previous page on screen while a wider one loads and
-  // the footer has to know which of the two it is describing.
-  const runsState = usePoll(
-    () =>
-      api.runs
-        .page({
-          status: serverStatus,
-          task: serverTask,
-          tag: serverTag,
-          root: filters.root ? true : undefined,
-          drifted: filters.drifted ? true : undefined,
-          codeVersion: serverVersion,
-          concurrencyKey: serverCkey,
-          scheduleKey: serverSchedule,
-          batch: serverBatch,
-          since: created.since,
-          until: created.until,
-          limit,
-          reads,
-        })
-        .then((page) => ({ runs: page.runs, next: page.next, limit, reads })),
-    [
+  // The rows on screen, by run id, for the poll: the virtualizer below knows
+  // them, and the poll reads them when it runs.
+  const onScreen = useRef<readonly string[]>([]);
+
+  // The loaded window, read a page at a time from where it stopped, and kept
+  // live by reading the first page and the unfinished rows on screen, never
+  // the whole loaded range again (see `runs-window.ts`). A narrower or wider
+  // query starts a fresh window.
+  const runsState = useRunsWindow({
+    fetchPage: ({ after, limit }) =>
+      api.runs.page({
+        status: serverStatus,
+        task: serverTask,
+        tag: serverTag,
+        root: filters.root ? true : undefined,
+        drifted: filters.drifted ? true : undefined,
+        codeVersion: serverVersion,
+        concurrencyKey: serverCkey,
+        scheduleKey: serverSchedule,
+        batch: serverBatch,
+        since: created.since,
+        until: created.until,
+        after,
+        limit,
+        reads: 1,
+      }),
+    fetchRun: (runId) =>
+      api.runs.get(runId).then(
+        ({ run }) => rowPatch(run),
+        (err: unknown) => {
+          if (err instanceof ApiError && err.status === 404) return undefined;
+          throw err;
+        }
+      ),
+    onScreen: () => onScreen.current,
+    firstLimit: PAGE_SIZE,
+    intervalMs: POLL_MS,
+    deps: [
       serverStatus,
       serverTask,
       serverTag,
@@ -440,44 +454,22 @@ export function RunsPage() {
       serverBatch,
       created.since,
       created.until,
-      limit,
-      reads,
     ],
-    POLL_MS
-  );
-
-  // A narrower or wider query starts a fresh window.
-  // biome-ignore lint: the server query is the cache key
-  useEffect(() => {
-    setLimit(PAGE_SIZE);
-    setReads(1);
-  }, [
-    serverStatus,
-    serverTask,
-    serverTag,
-    filters.root,
-    filters.drifted,
-    serverVersion,
-    serverCkey,
-    serverSchedule,
-    serverBatch,
-    created.since,
-    created.until,
-  ]);
+  });
 
   const fetched = runsState.data?.runs;
-  /** The limit the rows on screen answered. Behind `limit` while one loads. */
-  const loadedLimit = runsState.data?.limit;
-  const loadedReads = runsState.data?.reads;
+  const tail = runsState.data?.tail;
   const now = Date.now();
 
   // Left over for this page: two or more statuses (the index takes one) and
-  // the queue name, which is on the row but is not an index key.
+  // the queue name, which is on the row but is not an index key. A single
+  // status is matched here too, for a row on screen the poll read by itself
+  // that has since moved to another one.
   const rows = useMemo(() => {
     if (fetched === undefined) return undefined;
     return fetched.filter(
       (run) =>
-        (filters.status.length < 2 || filters.status.includes(run.status)) &&
+        (filters.status.length === 0 || filters.status.includes(run.status)) &&
         (filters.queue === ANY || run.queue === filters.queue)
     );
   }, [fetched, filters.status, filters.queue]);
@@ -519,30 +511,30 @@ export function RunsPage() {
     estimate: wide ? ROW_ESTIMATE : CARD_ESTIMATE,
   });
 
-  // The window widens itself whenever the rendered slice nears the tail.
-  // While the wider fetch is in flight, `fetched` is shorter than the limit,
-  // which is what keeps this from firing again until the rows arrive.
-  const canLoadMore = fetched !== undefined && fetched.length >= limit && limit < MAX_ROWS;
+  onScreen.current = rows === undefined ? [] : virtual.indexes.flatMap((i) => (rows[i] ? [rows[i].runId] : []));
+
+  // The window widens itself whenever the rendered slice nears the tail. A
+  // read in flight keeps this from firing again until its rows arrive.
+  const canLoadMore =
+    fetched !== undefined && tail === "full" && runsState.loading === undefined && fetched.length < MAX_ROWS;
   useAutoLoad(virtual, rows?.length ?? 0, canLoadMore, () =>
-    setLimit((l) => Math.min(MAX_ROWS, l + LOAD_STEP))
+    runsState.load("more", Math.min(LOAD_STEP, MAX_ROWS - (fetched?.length ?? 0)))
   );
 
-  // The footer claims the end only when the rows on screen answered the
-  // current limit and still came up short with nothing left to read. Anything
-  // else is a load in flight, and saying "end" over a page that is still
-  // filling would be a lie.
-  const answered = fetched !== undefined && loadedLimit === limit && loadedReads === reads;
-  const atEnd = answered && fetched.length < limit && runsState.data?.next === undefined;
-  const atCap = answered && fetched.length >= limit && limit >= MAX_ROWS;
-  // Short, but the window is not read to its start: the read budget ran out
-  // first. The list shows what it found and waits to be asked for more,
-  // rather than reading the rest of the window on its own.
+  // The footer claims the end only when the window is read to its start.
+  // Anything else is a read in flight or one still to make, and saying "end"
+  // over a list that is still filling would be a lie.
+  const atEnd = tail === "end";
+  const atCap = tail === "full" && fetched !== undefined && fetched.length >= MAX_ROWS;
+  // The read budget ran out before the window's start. The list shows what it
+  // found and waits to be asked for more, rather than reading the rest of the
+  // window on its own.
+  const readingOlder = runsState.loading === "older";
   const readTo =
-    answered && fetched.length < limit && runsState.data?.next !== undefined
+    tail === "cut" && !readingOlder && runsState.data?.next !== undefined
       ? Number(runsState.data.next.split(":")[0])
       : undefined;
-  const readingOlder = fetched !== undefined && loadedReads !== undefined && loadedReads < reads;
-  const loadOlder = () => setReads((r) => r + 1);
+  const loadOlder = () => runsState.load("older", PAGE_SIZE);
 
   // Whether "Clear filters" has anything to clear: any non-default control,
   // including a narrowed created window.

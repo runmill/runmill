@@ -51,8 +51,12 @@ environment you are pointed at, and what you can press.
 
 A dense table over one page of the run index, with a count in the header, a
 live marker, and a refresh button. Foreground polling refreshes every 12
-seconds, and a running or waiting row pulses its status dot. Load more grows the
-window by 100 rows at a time, to a ceiling of 1000.
+seconds, and a running or waiting row pulses its status dot. Scrolling to the
+foot reads 300 more rows from where the list stopped, to a ceiling of 10,000.
+A poll reads the newest page again, where new runs and every run that changed
+appear, and reads by itself each running or waiting row on screen below that
+page; it does not read the rest of what is loaded again, so a list scrolled
+thousands of rows deep costs a poll what its first page costs.
 
 The filter bar carries status (multi-select), task, queue, tag, and a time
 range of 15m, 1h, 6h, 24h, or 7d, plus a Root runs only toggle that hides runs
