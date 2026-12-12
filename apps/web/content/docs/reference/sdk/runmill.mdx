@@ -2451,7 +2451,7 @@ interface RunSnapshot {
   error?: SerializedError; // { name, message, stack? }
   runAttempts: number;
   steps: MemoEntry[];
-  /** SuperJSON-encoded values by key (metadata.set/append). */
+  /** SuperJSON-encoded values by key (metadata.set/append), keys in sorted order. */
   metadata: Record<string, string>;
   /** Trigger-time tags. */
   tags: string[];

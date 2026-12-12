@@ -1193,9 +1193,21 @@ export function metaSet(sql: SqlStorage, key: string, value: string): void {
 export class SqliteMemoStore implements MemoStore {
   constructor(private sql: SqlStorage) {}
 
+  /**
+   * In call order. A token created ahead of its await (a child's, a
+   * batch's) has no call position yet (`seq` -1); those come in the order
+   * they were created, which the span each one opened records (`run_span`'s
+   * `seq` counts up), on either layout. Spans can be trimmed, so the time
+   * and the key settle what is left.
+   */
   all(): MemoEntry[] {
     return this.sql
-      .exec(`SELECT * FROM memo ORDER BY seq`)
+      .exec(
+        `SELECT * FROM memo
+         ORDER BY seq,
+                  CASE WHEN seq < 0 THEN (SELECT MIN(s.seq) FROM run_span s WHERE s.memo_key = memo.key) END,
+                  created_at, key`
+      )
       .toArray()
       .map((row) => rowToEntry(row as Record<string, unknown>));
   }

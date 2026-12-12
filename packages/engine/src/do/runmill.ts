@@ -3434,7 +3434,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const run = this.#loadRun();
       if (!run) throw new EngineError("run not started");
       const metadata: Record<string, string> = {};
-      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
         metadata[String(r.key)] = String(r.value);
       }
@@ -5497,7 +5497,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const attempt = run.runAttempts + 1;
       this.#openAttempt(attempt);
       const initialMetadata: Record<string, string> = {};
-      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
         initialMetadata[String(r.key)] = String(r.value);
       }
@@ -6461,7 +6461,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #buildBegin(run: RunRow, session: SessionRow): Promise<PassBegin> {
       const who = this.#who();
       const initialMetadata: Record<string, string> = {};
-      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata`)) {
+      for (const raw of this.#read("run_metadata", `SELECT key, value FROM run_metadata ORDER BY key`)) {
         const r = raw as Record<string, unknown>;
         initialMetadata[String(r.key)] = String(r.value);
       }
@@ -6990,7 +6990,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     #dispatchWaiting(): void {
       const instances = this.#poolInstances();
       const waiting = this.#sql
-        .exec(`SELECT * FROM pool_waiting ORDER BY queued_at`)
+        .exec(`SELECT * FROM pool_waiting ORDER BY queued_at, run_id`)
         .toArray() as Array<Record<string, unknown>>;
       for (const w of waiting) {
         const result = this.#place(
@@ -11318,7 +11318,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #flushDigests(): Promise<void> {
       const envName = this.#who().env;
       const now = this.#now();
-      const due = this.#sql.exec(`SELECT * FROM alert_group WHERE digest_at <= ?`, now).toArray();
+      // Oldest due first, the same on either layout (the key breaks ties).
+      const due = this.#sql
+        .exec(`SELECT * FROM alert_group WHERE digest_at <= ? ORDER BY digest_at, key`, now)
+        .toArray();
       for (const raw of due) {
         const row = raw as Record<string, unknown>;
         const key = String(row.key);
@@ -11779,7 +11782,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       return this.#sql
-        .exec(`SELECT * FROM alert_group ORDER BY window_start DESC`)
+        .exec(`SELECT * FROM alert_group ORDER BY window_start DESC, key`)
         .toArray()
         .map((row) => this.#toGroup(row as Record<string, unknown>));
     }

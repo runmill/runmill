@@ -706,3 +706,43 @@ describe("a lean layout frozen at an earlier format", () => {
   });
 });
 
+describe("an order that came from rowid", () => {
+  type RunStub = { start(a: unknown): Promise<RunSnapshot>; getState(): Promise<RunSnapshot> };
+
+  async function settled(run: RunStub): Promise<RunSnapshot> {
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const s = await run.getState();
+      if (s.status === "completed" || s.status === "failed") return s;
+      if (Date.now() > deadline) throw new Error(`run never settled: ${s.status}`);
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  }
+
+  it("lists a run's child waits in the order the children were triggered, on either layout", async () => {
+    const e = `layout${++seq}order`;
+    const runId = "run_orderchildren" as RunId;
+    const run = stubOf<RunStub>(runDOName(e, runId));
+    const rows = [1, 2, 3, 4, 5, 6];
+    await run.start({ env: e, runId, taskId: "import-csv", payload: superjson.stringify({ rows }) });
+    expect((await settled(run)).status).toBe("completed");
+    // A child's wait is created before it is awaited and has no call
+    // position (`seq` -1). Passes can create several in one millisecond;
+    // make every one of them tie on time, as they then do.
+    await runInDurableObject(raw(runDOName(e, runId)), async (_i, state) => {
+      state.storage.sql.exec(`UPDATE memo SET created_at = 1000 WHERE seq < 0`);
+    });
+    const waits = (await run.getState()).steps.filter((s) => s.kind === "token" && s.tokenId?.startsWith("$child:"));
+    const outputs = waits.map((s) => (superjson.parse(s.result!) as { output: number }).output);
+    expect(outputs).toEqual(rows.map((r) => r * 100));
+  });
+
+  it("gives a run's metadata keys in sorted order, on either layout", async () => {
+    const e = `layout${++seq}meta`;
+    const runId = "run_ordermeta" as RunId;
+    const run = stubOf<RunStub>(runDOName(e, runId));
+    // The task sets "progress" before it appends to "events".
+    await run.start({ env: e, runId, taskId: "observant", payload: superjson.stringify(null) });
+    expect(Object.keys((await settled(run)).metadata ?? {})).toEqual(["events", "progress"]);
+  });
+});

@@ -684,7 +684,7 @@ interface PublicRun<O = unknown> {
   /** Decoded output (completed only). */
   output?: O;
   error?: SerializedError; // { name, message, stack? }
-  metadata: Record<string, unknown>; // SuperJSON-decoded
+  metadata: Record<string, unknown>; // SuperJSON-decoded, keys in sorted order
   tags: string[];
   steps: MemoEntry[];
   /** Source run, set when a replay started this run. */
