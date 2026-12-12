@@ -1476,23 +1476,33 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return true;
   }
 
-  /** What the bound says when it fails a run. */
+  /**
+   * What the bound says when it fails a run. It is reached where a call's
+   * order did not keep its child: in concurrent code, after work outside the
+   * engine, or against a child recorded in such code. Each statement holds in
+   * all of them.
+   */
   function missError(call: SpawnCall, passes: number): EngineError {
     const single = call.taskId !== undefined;
     const what = single ? "child" : "batch";
     const kind = call.label.split(" ")[0];
     return new EngineError(
       `${call.label} started a new ${what} on each of the last ${passes} passes without reaching ` +
-        `the ${what} the pass before it started, and would go on starting one on every pass. Inside ` +
-        `concurrent code (branches of a Promise.all, or a call made before the one before it was ` +
-        `awaited) a ${kind} is matched only by ` +
+        `the ${what} the pass before it started, so the run was stopped before it started another. ` +
+        `Its order keeps a ${what} only where this pass and the pass that started the ${what} both ` +
+        `did one thing at a time; here one of them ran calls side by side (a Promise.all, or a call ` +
+        `made before the one before it was awaited) or awaited work outside a step, so a ${kind} is ` +
+        `matched only by ` +
         (single ? `its idempotencyKey or its exact payload` : `its exact items`) +
-        `, so one of two things is happening. Either its payload changes between passes (a time, a ` +
-        `random value, an id made in the task body): compute that value inside a step.do` +
+        `. Either its ${single ? "payload changes" : "items change"} between passes (a time, a random ` +
+        `value, an id made in the task body): compute that value in a step.do awaited before the ` +
+        `calls start` +
         (single ? `, or pass an idempotencyKey` : ``) +
-        `. Or its branches race on work outside steps (a fetch or lookup before the call), so a ` +
-        `different branch reaches its call first on every pass: put that work inside a step.do, or ` +
-        `start the ${single ? "children" : "batches"} together with ` +
+        `. Or branches reach their calls in another order on each pass because they first await work ` +
+        `outside steps (a fetch or lookup): ` +
+        (single
+          ? `pass an idempotencyKey on each call, or start the children together with `
+          : `do that work in a step.do awaited before the branches start, or start the batches as one with `) +
         `${call.waited ? "batch.triggerAndWait" : "batch.trigger"}.`
     );
   }

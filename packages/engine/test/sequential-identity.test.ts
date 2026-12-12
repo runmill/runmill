@@ -598,7 +598,7 @@ describe("work outside the engine between calls", () => {
         // before the duplicate (see "a sequential body that awaits work
         // outside a step" below).
         if (last.type === "failed") {
-          expect(last.error.message).toMatch(/race on work outside steps|reached their calls in another order/);
+          expect(last.error.message).toMatch(/first await work outside steps|reached their calls in another order/);
         }
       }
     }
