@@ -118,8 +118,9 @@ dashboard would notice. Internal fixes that change no answer are left out.
 - A queued run canceled through `runs.cancel` is settled as canceled, so its
   parent and batch hear of it.
 - The dashboard's runs page polls only the first page of the list, not every
-  row it has loaded; rows on screen below the first page are refreshed one by
-  one while unfinished. It reads older runs on demand when a window holds
+  row it has loaded, and reads on past it when more runs changed than it
+  holds; rows on screen below the first page are refreshed one by one while
+  unfinished. The header counts rows loaded. It reads older runs on demand when a window holds
   more than one request's read budget, and says so when that read fails. Its
   schedules page lists, filters, pauses, resumes and deletes dynamic
   schedules.

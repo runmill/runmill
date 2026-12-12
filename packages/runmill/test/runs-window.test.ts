@@ -29,6 +29,8 @@ class Listing {
   buckets = 0;
   pages = 0;
   runReads: string[] = [];
+  /** A status filter, as the index applies one. */
+  status?: RunStatus;
 
   constructor(count: number) {
     for (let i = 0; i < count; i++) this.add(`run_${String(i).padStart(5, "0")}`, i * MINUTE, "completed");
@@ -49,21 +51,23 @@ class Listing {
 
   fetchPage = async ({ after, limit }: { after?: string; limit: number }) => {
     this.pages++;
+    const listed = this.status === undefined ? this.rows : this.rows.filter((r) => r.status === this.status);
     let from = 0;
     if (after !== undefined) {
       const [at, runId] = after.split(":");
+      const atMs = Number(at);
       from =
         runId === undefined
-          ? this.rows.findIndex((r) => r.updatedAt < Number(at))
-          : this.rows.findIndex((r) => r.runId === runId) + 1;
-      if (from < 0) from = this.rows.length;
+          ? listed.findIndex((r) => r.updatedAt < atMs)
+          : listed.findIndex((r) => r.updatedAt < atMs || (r.updatedAt === atMs && r.runId < runId));
+      if (from < 0) from = listed.length;
     }
-    const runs = this.rows.slice(from, from + limit);
+    const runs = listed.slice(from, from + limit);
     // Every bucket from the first row read through the last.
     const seen = new Set(runs.map((r) => Math.floor(r.updatedAt / BUCKET_MS)));
     this.buckets += Math.max(1, seen.size);
     const last = runs[runs.length - 1];
-    const more = from + limit < this.rows.length;
+    const more = from + limit < listed.length;
     return { runs, next: more && last !== undefined ? `${last.updatedAt}:${last.runId}` : undefined };
   };
 
@@ -133,19 +137,52 @@ describe("the runs list's poll", () => {
     expect(new Set(more.runs.map((r) => r.runId)).size).toBe(2_200);
   });
 
-  it("updates an unfinished run on screen that a burst of changes pushed below the first page", async () => {
+  it("reads the rows a burst bigger than the first page pushed between it and the loaded rows", async () => {
     const listing = new Listing(3_000);
-    listing.add("run_deep", 1_499 * MINUTE + 1, "waiting");
-    const win = await scrolledTo1900(listing);
-    const onScreen = win.runs.slice(1_490, 1_510).map((r) => r.runId);
-    expect(onScreen).toContain("run_deep");
+    let win = await loadTail(undefined, listing.fetchPage, 100);
+    win = await loadTail(win, listing.fetchPage, 200);
+    expect(win.runs).toHaveLength(300);
+    const loaded = win.runs.map((r) => r.runId);
 
-    // 150 runs change, and then the one on screen does.
-    for (let i = 0; i < 150; i++) listing.add(`run_burst${i}`, 4_000 * MINUTE + i, "running");
-    listing.add("run_deep", 4_000 * MINUTE + 30, "completed");
+    // 250 runs change between two polls, none of them loaded.
+    for (let i = 0; i < 250; i++) listing.add(`run_burst${String(i).padStart(3, "0")}`, 4_000 * MINUTE + i, "running");
+    const poll = await listing.cost(() => refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100));
+    win = poll.value;
+    // All 250 are there, above every row that was loaded, and the loaded rows stay.
+    expect(win.runs.slice(0, 250).every((r) => r.runId.startsWith("run_burst"))).toBe(true);
+    expect(win.runs.slice(250).map((r) => r.runId)).toEqual(loaded.slice(0, win.runs.length - 250));
+    expect(new Set(win.runs.map((r) => r.runId)).size).toBe(win.runs.length);
+    // The first page and one page on from it.
+    expect(poll.pages).toBe(2);
+  });
+
+  it("drops the loaded rows when a burst is too big to read past, and scrolling reads the gap", async () => {
+    const listing = new Listing(3_000);
+    let win = await scrolledTo1900(listing);
+    for (let i = 0; i < 1_000; i++) listing.add(`run_burst${String(i).padStart(4, "0")}`, 4_000 * MINUTE + i, "running");
+    win = await refreshWindow(win, listing.fetchPage, listing.fetchRun, [], 100);
+    // The first page and two pages of 300 on from it: nothing older is kept.
+    expect(win.runs).toHaveLength(700);
+    expect(win.tail).toBe("full");
+    // Scrolling on reads every row in order, the gap included.
+    while (win.tail === "full") win = await loadTail(win, listing.fetchPage, 300);
+    expect(win.runs.map((r) => r.runId)).toEqual(listing.rows.map((r) => r.runId));
+  });
+
+  it("updates an unfinished run on screen below the first page that left the filter", async () => {
+    const listing = new Listing(3_000);
+    for (let i = 0; i < 600; i++) listing.add(`run_wait${String(i).padStart(3, "0")}`, 3_000 * MINUTE + i, "waiting");
+    listing.status = "waiting";
+    let win = await loadTail(undefined, listing.fetchPage, 100);
+    win = await loadTail(win, listing.fetchPage, 300);
+    const onScreen = win.runs.slice(300, 320).map((r) => r.runId);
+    const deep = onScreen[5]!;
+
+    // It finishes, and so leaves a listing of waiting runs: no read returns it.
+    listing.add(deep, 4_000 * MINUTE, "completed");
     const after = await refreshWindow(win, listing.fetchPage, listing.fetchRun, onScreen, 100);
-    expect(after.runs.find((r) => r.runId === "run_deep")?.status).toBe("completed");
-    // It alone was read by itself.
-    expect(listing.runReads).toEqual(["run_deep"]);
+    expect(after.runs.find((r) => r.runId === deep)?.status).toBe("completed");
+    // The unfinished rows on screen were read by themselves, and no others.
+    expect(listing.runReads).toEqual(onScreen);
   });
 });
