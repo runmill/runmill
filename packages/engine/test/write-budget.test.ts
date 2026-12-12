@@ -12,8 +12,12 @@ import { formatMeasurement, IDENTITY_KEYS, scenarios, total } from "./meter-scen
 import type { MeterRow } from "./meter";
 import { ROLE_TABLES } from "../src/do/layout";
 
-/** A second run on a queue shard and index shard an earlier run created. Lower as cuts land. */
-const WARM_BUDGET = 82;
+/**
+ * A second run on a queue shard and index shard an earlier run created. Lower as cuts land.
+ * Measured 82, or 83 when the run's dispatch opens a new queue depth bucket
+ * (one `queue_depth` row, by the clock); the first run always opens one.
+ */
+const WARM_BUDGET = 83;
 /** The first run in an environment: every object it touches is created. Lower as cuts land. */
 const COLD_BUDGET = 131;
 
