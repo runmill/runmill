@@ -16,7 +16,9 @@ import { EngineError, EngineFormatError, FORMAT_REFUSAL_CODE, PayloadTooLargeErr
 import { newRunId, type BatchId, type BulkId, type RunId } from "../id";
 import {
   CHILD_KEY_PREFIX,
+  ReservedIdempotencyKeyError,
   SCHEDULE_KEY_PREFIX,
+  TASK_KEY_PREFIX,
   callerKeyOf,
   childIdemKey,
   reservedKeyPrefix,
@@ -978,9 +980,16 @@ function userIdemKey(key: string | undefined): string | undefined {
  * key is made unique per task, so two tasks sharing a queue can use the same
  * key. An engine key (`child:`, `sched:`) names one run already and is stored
  * as it is.
+ *
+ * A key already in the stored form (`task:`) is refused, whoever sends it.
+ * The engine never sends one, and stored as it is it would be another task's
+ * key: `task:6:simple:x` sent for any task is what `simple` stores for `x`.
+ * The SDK refuses it before the call; this holds for any other caller.
  */
 function storedIdemKey(taskId: string, key: string): string {
-  return reservedKeyPrefix(key) === undefined ? taskIdemKey(taskId, key) : key;
+  const prefix = reservedKeyPrefix(key);
+  if (prefix === TASK_KEY_PREFIX) throw new ReservedIdempotencyKeyError(key, prefix);
+  return prefix === undefined ? taskIdemKey(taskId, key) : key;
 }
 
 /**
@@ -1337,7 +1346,7 @@ interface TagStubApi {
 }
 
 interface AlertStubApi {
-  notifyAlert(args: { env: string; event: AlertEvent }): Promise<void>;
+  notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void>;
   registerSchedule(args: {
     env: string;
     key: string;
@@ -1546,10 +1555,28 @@ const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease a
 /**
  * How far out an alarm puts itself back when it cannot open its object's
  * storage: written by a newer engine (a rollback), or a migration rung that
- * failed. Long enough that a refused object costs one short wake a minute,
- * short enough that its timers are barely late once a readable engine is back.
+ * failed. A minute the first time, then twice as far each time in a row, up
+ * to `FORMAT_RETRY_MAX_MS`: a rollback that lasts costs each refused object
+ * a wake every quarter of an hour, and its timers are at most that late once
+ * a readable engine is back.
  */
 const FORMAT_RETRY_MS = 60_000;
+const FORMAT_RETRY_MAX_MS = 900_000;
+/**
+ * Where a refused alarm counts its refusals in a row: a key of the Durable
+ * Object's key-value storage, which no engine version uses for anything
+ * else. The SQL tables belong to whichever engine wrote the storage, and an
+ * engine that cannot open them writes nothing there; an instance's memory
+ * does not last from one refusal to the next once they are minutes apart.
+ * `{ n, at }`: refusals so far and when the last was. Reserved: an engine
+ * must not use this key for anything else.
+ */
+const FORMAT_RETRY_KEY = "runmill:format_retry";
+
+/** How far out the alarm goes after `refusals` refusals in a row before this one. */
+function formatRetryDelay(refusals: number): number {
+  return Math.min(FORMAT_RETRY_MS * 2 ** Math.min(refusals, 10), FORMAT_RETRY_MAX_MS);
+}
 /**
  * How long an app pass may go without a frame before it counts as lost. The
  * app heartbeats every five seconds while its body is busy, so six missed
@@ -1943,6 +1970,8 @@ interface TokenWaiterRow {
   done?: string;
   /** A delivery whose offer to this wait failed, and which it is still owed. */
   owe?: string;
+  /** When `owe` was set, so the oldest debts are retried first. */
+  since?: number;
 }
 
 /**
@@ -2915,10 +2944,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * refuses (storage a newer engine migrated, after a rollback) or cannot
      * migrate (a rung that throws) would lose its timer for good: a sleeping
      * run, a schedule's next tick, a finished run's retention. Instead the
-     * alarm logs the error and puts itself back `FORMAT_RETRY_MS` out, and
-     * does nothing else: no SQL write, so storage a newer engine owns is left
-     * exactly as it was. Once an engine that can open the storage is deployed,
-     * the next firing does the work that was due.
+     * alarm logs the error and puts itself back, on a backoff from
+     * `FORMAT_RETRY_MS` (see `formatRetryDelay`), and does nothing else: no
+     * SQL write, so storage a newer engine owns is left exactly as it was.
+     * The refusals are counted under `FORMAT_RETRY_KEY`. Once an engine that
+     * can open the storage is deployed, the next firing does the work that
+     * was due.
      *
      * A rung that runs out of CPU ends the isolate with no chance to catch
      * anything, so an alarm about to migrate puts itself back before the
@@ -2929,27 +2960,44 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #openForAlarm(): Promise<boolean> {
       const stored = this.#ready ? undefined : this.#storedFormat();
       const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
-      if (migrating) {
-        await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+      const refusals = migrating ? await this.#formatRefusals() : undefined;
+      if (refusals !== undefined) {
+        await this.ctx.storage.setAlarm(Date.now() + formatRetryDelay(refusals));
         await this.ctx.storage.sync();
       }
       try {
         this.#ensure();
       } catch (err) {
+        const n = refusals ?? (await this.#formatRefusals());
+        const delay = formatRetryDelay(n);
         console.error(
-          `[runmill] alarm could not open this object's storage; it fires again in ` +
-            `${FORMAT_RETRY_MS / 1000}s`,
+          `[runmill] alarm could not open this object's storage; it fires again in ${delay / 1000}s`,
           err
         );
-        if (!migrating) await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        await this.ctx.storage.put(FORMAT_RETRY_KEY, { n: n + 1, at: Date.now() });
+        if (refusals === undefined) await this.ctx.storage.setAlarm(Date.now() + delay);
         return false;
       }
-      if (migrating) await this.ctx.storage.deleteAlarm();
+      if (migrating) {
+        await this.ctx.storage.deleteAlarm();
+        if (refusals! > 0) await this.ctx.storage.delete(FORMAT_RETRY_KEY);
+      }
       return true;
     }
 
     /**
-     * Arm the run's alarm for `at`, keeping an earlier one that is already set.
+     * Refusals in a row so far. One long after the last refusal's retry was
+     * due starts a new run of them: the storage was read in between, or this
+     * is a later rollback.
+     */
+    async #formatRefusals(): Promise<number> {
+      const last = await this.ctx.storage.get<{ n: number; at: number }>(FORMAT_RETRY_KEY);
+      if (last === undefined) return 0;
+      return Date.now() - last.at <= 2 * formatRetryDelay(last.n - 1) + FORMAT_RETRY_MS ? last.n : 0;
+    }
+
+    /**
+     * Arm the alarm for `at`, keeping an earlier one that is already set.
      *
      * The run role multiplexes one alarm across four concerns: a sleep or wait
      * resume, the resume retry armed when a wake could not reach the queue, the
@@ -3398,10 +3446,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#ensure();
       const delivery = completeOpts?.delivery;
       // A delivery this run already took is answered as taken, and never
-      // applied to a later wait on the same id.
+      // applied to a later wait on the same id. The offer comes again when
+      // the token object never heard the first answer, and nothing says the
+      // alarm that runs the pass it owes was written either, so a run still
+      // waiting has it armed again (a write only when no alarm is due).
       if (delivery !== undefined) {
         const took = this.#meta(`${TOKEN_TOOK_PREFIX}${delivery}`);
-        if (took !== undefined) return took;
+        if (took !== undefined) {
+          if (this.#loadRun()?.status === "waiting" && !this.#activeSession()) await this.#armAlarmAt(Date.now());
+          return took;
+        }
       }
       // A canceled run keeps its pending waitpoint rows. Completing one must
       // not wake it, so report that nothing was waiting.
@@ -10670,6 +10724,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * schedule failing for longer than the hub's grace is reported once, as
      * missed ticks with how overdue the first is, and not again until a tick
      * has gone through.
+     *
+     * The report counts as made once the hub has taken it; until then each
+     * retry of the tick sends it again. It carries an occurrence key naming
+     * this run of failures, so a report the hub took whose answer was lost
+     * is dropped there as a repeat when it is sent again.
      */
     async #tickFailed(err: unknown, tickOpts: { viaHub?: boolean }): Promise<void> {
       const key = this.#who().key;
@@ -10690,7 +10749,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const alert =
         !fail.alerted && !tickOpts.viaHub && spec?.active === true && nextRaw !== undefined &&
         now - fail.since >= SCHEDULE_GRACE_MS;
-      if (alert) fail.alerted = true;
       this.#setMeta("sched_tick_fail", JSON.stringify(fail));
       if (!alert) return;
       const first = Number(nextRaw);
@@ -10700,11 +10758,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } catch {
         // Reported on what is stored.
       }
-      await this.#alertScheduleMissed(spec, {
-        missedTicks: due?.count ?? 1,
-        lastMissedAt: due?.last ?? first,
-        overdueMs: now - first,
-      });
+      const sent = await this.#alertScheduleMissed(
+        spec,
+        { missedTicks: due?.count ?? 1, lastMissedAt: due?.last ?? first, overdueMs: now - first },
+        `schedule.failing:${key}:${fail.since}`
+      );
+      // The same run of failures, unless a tick went through meanwhile.
+      const stored = this.#loadTickFail();
+      if (sent && stored?.since === fail.since) {
+        this.#setMeta("sched_tick_fail", JSON.stringify({ ...stored, alerted: true }));
+      }
     }
 
     /** A tick went through: forget the failures before it. */
@@ -11210,8 +11273,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * The tick found its payload's copy in R2 gone. It fires nothing (a run
      * without its payload is not the run the schedule was asked for), and
      * the ticks are skipped rather than retried, since nothing short of a new
-     * payload brings the copy back. That is reported once per lost copy; a
-     * change that gives the schedule a payload ends it.
+     * payload brings the copy back. That is reported once per lost copy, with
+     * the reason, once the hub has taken the report; a change that gives the
+     * schedule a payload ends it.
      */
     async #payloadGone(spec: ScheduleSpec, due: DueTicks, tickOpts: { viaHub?: boolean }): Promise<void> {
       const key = spillRef(spec.payloadJson!)?.key ?? "";
@@ -11220,8 +11284,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           `tick(s) fired nothing. Update the schedule with a payload to repair it.`
       );
       if (tickOpts.viaHub || this.#meta("sched_payload_missing") === key) return;
-      this.#setMeta("sched_payload_missing", key);
-      await this.#alertScheduleMissed(spec, { missedTicks: due.count, lastMissedAt: due.last });
+      // Recorded once the hub has it, so a hub that cannot be reached hears
+      // of it on a later tick; the key drops a copy whose answer was lost.
+      const sent = await this.#alertScheduleMissed(
+        spec,
+        { missedTicks: due.count, lastMissedAt: due.last, reason: "payload-missing" },
+        `schedule.payload-missing:${this.#who().key}:${key}`
+      );
+      if (sent) this.#setMeta("sched_payload_missing", key);
     }
 
     /**
@@ -11311,12 +11381,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       this.#adopt({ env: args.env, role: args.role, key: args.key });
     }
 
-    /** Emit `schedule.missed` without allowing alert errors to block the tick. */
+    /**
+     * Emit `schedule.missed` without allowing alert errors to block the tick,
+     * and report whether the hub took it (or no rule wants it). `occurrence`
+     * names the report for the hub, which drops a second copy of it.
+     */
     async #alertScheduleMissed(
       spec: ScheduleSpec,
-      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number }
-    ): Promise<void> {
-      if (!alertRules.some((r) => r.on === "schedule.missed")) return;
+      missed: { missedTicks: number; lastMissedAt: number; overdueMs?: number; reason?: "payload-missing" },
+      occurrence?: string
+    ): Promise<boolean> {
+      if (!alertRules.some((r) => r.on === "schedule.missed")) return true;
       const who = this.#who();
       const event: AlertEvent = {
         type: "schedule.missed",
@@ -11328,10 +11403,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       try {
         await retryDOCall(() => {
           const hub = this.#stubFor(alertDOName(who.env)) as AlertStubApi;
-          return hub.notifyAlert({ env: who.env, event });
+          return hub.notifyAlert({ env: who.env, event, ...(occurrence !== undefined ? { occurrence } : {}) });
         });
+        return true;
       } catch (err) {
         console.error(`[runmill] schedule.missed alert for "${who.key}" failed`, err);
+        return false;
       }
     }
 
@@ -11342,11 +11419,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * deliver every occurrence. Throttled rules deliver the first occurrence
      * immediately, then group the rest in a digest when the alarm closes the
      * window.
+     *
+     * `occurrence` names an event its sender may send twice and that carries
+     * no key of its own (see `alertOccurrenceKey`); a repeat of it is dropped.
      */
-    async notifyAlert(args: { env: string; event: AlertEvent }): Promise<void> {
+    async notifyAlert(args: { env: string; event: AlertEvent; occurrence?: string }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
-      const occurrence = alertOccurrenceKey(args.event);
+      const occurrence = alertOccurrenceKey(args.event) ?? args.occurrence;
       if (occurrence === undefined) return this.#routeAlert(args.env, args.event);
       // A copy that arrives while this instance is still delivering the same
       // occurrence waits for that delivery instead of starting another.
@@ -12194,8 +12274,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the id, and each of them resumes with it, whether or not an earlier
      * completion is held. A completion none of them takes is held for a run
      * that registers later (see `registerToken` for which), unless an earlier
-     * completion is still held: then this call answers false and the first
-     * one stands. A held completion a run took, whose reply may have been
+     * completion still stands: then this call answers false and the first
+     * one stands (see `#settleUntaken` for when it does). A held completion a run took, whose reply may have been
      * lost, is handed to that run first.
      *
      * With runs to offer it to, the completion is recorded as being delivered
@@ -12269,8 +12349,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       };
       this.#setMeta(TOKEN_DELIVERY_RESULT, args.resultJson);
       this.#setMeta(TOKEN_DELIVERY, JSON.stringify(delivery));
-      // Nothing resumes a delivery its caller abandoned but this alarm.
-      await this.ctx.storage.setAlarm(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
+      // Nothing resumes a delivery its caller abandoned but this alarm. One
+      // due sooner (an owed offer's retry) does that as well, and stays.
+      await this.#armAlarmAt(Date.now() + TOKEN_DELIVERY_BACKSTOP_MS);
       const step = await this.#stepDelivery(TOKEN_DELIVERY_BATCH);
       if (step.finished) return step.answer;
       if (this.#tokenDelivery() !== undefined) this.#setMeta(TOKEN_DELIVERY_ANSWERED, "1");
@@ -12310,7 +12391,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * Set the alarm for what the object still has to do when no delivery is
      * out: the next retry of an owed offer, else the expiry of a held
-     * completion.
+     * completion. An alarm already due sooner is kept, so completions that
+     * keep arriving on a busy id do not put off the retry.
      */
     async #armTokenAlarm(): Promise<void> {
       const owed =
@@ -12319,7 +12401,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .toArray().length > 0;
       if (owed) {
         const streak = Number(this.#meta(TOKEN_OWED_STREAK) ?? 0);
-        await this.ctx.storage.setAlarm(Date.now() + runRetryBackoff(streak));
+        await this.#armAlarmAt(Date.now() + runRetryBackoff(streak));
         return;
       }
       const row = this.#read("token_result", `SELECT expires_at FROM token_result`)[0];
@@ -12447,7 +12529,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (row.w !== waiter.row.w) return mark({ done: delivery.id });
             console.warn(`[runmill] token "${key}": offer to run ${waiter.runId} failed; retrying`, outcome.reason);
             this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
-            return mark({ owe: delivery.id });
+            return mark({ owe: delivery.id, since: this.#now() });
           }
           const answer = outcome.value;
           if (answer === true || typeof answer === "string") {
@@ -12495,22 +12577,31 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /**
      * A completion no waiting run took. Refused when the call is still
      * waiting for the answer and a held result it handed over just won, or
-     * an earlier completion is still held. Otherwise held, from `at`, the
-     * time it arrived, for a run that registers later.
+     * an earlier completion is still held and stands. Otherwise held, from
+     * `at`, the time it arrived, for a run that registers later.
+     *
+     * On an id that has been used, a held completion no run has taken does
+     * not stand: this one takes its place. Only a run created before a held
+     * completion arrived may take it, so the older one could only go to a run
+     * the newer one may go to as well, and keeping the older one would leave
+     * a run created between the two with nothing to take. On an id no run has
+     * registered on, and for a held completion a run took, the first stands.
      *
      * A delivery that outlived its call was already answered true, and
-     * cannot be refused now: with an earlier completion still held, that one
-     * stands and this one is let go.
+     * cannot be refused now: with an earlier completion still standing, that
+     * one stands and this one is let go.
      */
     async #settleUntaken(key: string, result: string, at: number, heldWon: boolean, answered: boolean): Promise<boolean> {
-      if ((heldWon && !answered) || this.#bufferedResultLive(key)) {
+      const stands =
+        this.#bufferedResultLive(key) && (this.#meta(TOKEN_USED) === undefined || this.#bufferTaker() !== undefined);
+      if ((heldWon && !answered) || stands) {
         if (heldWon) await this.#unregisterWaitpoint(key);
         await this.#armTokenAlarm();
         return answered;
       }
       this.#need("token_result");
       this.#sql.exec(
-        `INSERT INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
+        `INSERT OR REPLACE INTO token_result (key, result, completed_at, expires_at) VALUES (?, ?, ?, ?)`,
         key,
         result,
         at,
@@ -12529,7 +12620,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * (`owe`), aimed at the wait they registered. A run that takes it, is not
      * waiting on that wait, or no longer exists settles the row; any other
      * failure leaves it for the next retry, on the run retry ladder capped at
-     * five minutes, for as long as the row is there. A held completion that
+     * five minutes, for as long as the row is there. The rows owed longest
+     * go first, up to `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A held completion that
      * is the one an owing run now took is no longer anyone else's.
      */
     async #retryOwed(): Promise<void> {
@@ -12543,7 +12635,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const { key } = this.#who();
       const owing = this.#sql
         .exec(
-          `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%' LIMIT ?`,
+          `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%'
+           ORDER BY json_extract(value, '$.since'), key LIMIT ?`,
           TOKEN_WAITER_PREFIX,
           TOKEN_WAITER_END,
           TOKEN_DELIVERY_ALARM_OFFERS

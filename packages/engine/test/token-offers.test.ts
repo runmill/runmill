@@ -16,6 +16,8 @@
  *   completion its caller had been told was accepted.
  * - A duplicate completion on an id that had been used was held and handed to
  *   the next unrelated run that parked there.
+ * - That held duplicate then refused the next completion on the id, and the
+ *   run it was for, created before it but not yet parked, waited forever.
  *
  * Wiped runs here are real: `destroy()` is what retention does to a run.
  */
@@ -42,10 +44,21 @@ interface RunStub {
   start(opts: { env: string; runId: RunId; taskId: string; payload: string }): Promise<RunSnapshot>;
   getState(): Promise<RunSnapshot>;
   destroy(): Promise<unknown>;
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
+}
+
+interface RunOfferApi {
+  completeWaitpoint(tokenId: string, resultJson: string, opts?: { delivery?: string }): Promise<boolean | string>;
 }
 
 interface TokenStub {
-  registerToken(args: { env: string; key: string; runId: RunId; waitKey?: string }): Promise<{ buffered?: string }>;
+  registerToken(args: {
+    env: string;
+    key: string;
+    runId: RunId;
+    waitKey?: string;
+    createdAt?: number;
+  }): Promise<{ buffered?: string }>;
   completeTokenById(args: { env: string; key: string; resultJson: string }): Promise<boolean>;
 }
 
@@ -167,6 +180,27 @@ describe("an offer the run took", () => {
   });
 });
 
+describe("an offer made again", () => {
+  it("wakes a run whose first offer committed and whose alarm was lost", async () => {
+    const key = "again-no-alarm";
+    const a = "run_again-no-alarm" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    const result = superjson.stringify({ note: "one" });
+    // The run took the first offer, and the alarm that runs its pass is gone.
+    await runInDurableObject(runStub(a) as unknown as DurableObjectStub, async (instance, state) => {
+      const run = instance as unknown as RunOfferApi;
+      expect(typeof (await run.completeWaitpoint(key, result, { delivery: "d1" }))).toBe("string");
+      await state.storage.deleteAlarm();
+    });
+    expect((await runStub(a).getState()).status).toBe("waiting");
+
+    // The token object never heard, and offers it again.
+    expect(typeof (await runStub(a).completeWaitpoint(key, result, { delivery: "d1" }))).toBe("string");
+    const done = await waitFor(() => runStub(a).getState(), settled);
+    expect(output(done)).toEqual({ token: key, decision: { note: "one" } });
+  });
+});
+
 describe("a wiped run", () => {
   it("that took a held completion does not make later completions throw", async () => {
     const key = "wiped-taker";
@@ -246,6 +280,53 @@ describe("an offer that keeps failing", () => {
   });
 });
 
+describe("an owed offer's retry", () => {
+  it("is not put off by later completions on the id", async () => {
+    const key = "owed-busy";
+    const a = "run_owed-busy" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["completeWaitpoint"],
+      targets: [runDOName(testEnv, a)],
+      modes: ["before"],
+      maxFaults: 1,
+    });
+    expect(await complete(key, { note: "one" })).toBe(true);
+    const due = () => runInDurableObject(tokenDO(key), (_i, state) => state.storage.getAlarm());
+    const first = await due();
+    expect(first).not.toBeNull();
+    await new Promise((r) => setTimeout(r, 20));
+    await complete(key, { note: "two" });
+    expect(await due()).toBe(first);
+  });
+
+  it("offers the oldest owed rows first", { timeout: 60_000 }, async () => {
+    const key = "owed-order";
+    // One object to hold the rows. Offers to runs that were never created
+    // are answered "no such run", and their rows go.
+    await tokenObj(key).registerToken({ env: testEnv, key, runId: "run_owed-order-seed" as RunId, waitKey: "k" });
+    const rows = 401;
+    await sql(key, (s) => {
+      s.exec(`DELETE FROM _rm_meta WHERE key LIKE 'token_waiter:%'`);
+      s.exec(`INSERT INTO _rm_meta (key, value) VALUES ('token_owed:d1', ?)`, superjson.stringify({ note: "one" }));
+      // Key order puts the oldest owed row last.
+      for (let i = 0; i < rows; i++) {
+        s.exec(
+          `INSERT INTO _rm_meta (key, value) VALUES (?, ?)`,
+          `token_waiter:run_owed-order-${String(i).padStart(3, "0")}`,
+          JSON.stringify({ w: "k", owe: "d1", since: rows - i })
+        );
+      }
+    });
+    await runInDurableObject(tokenDO(key), (_i, state) => state.storage.setAlarm(Date.now() + 60_000));
+    expect(await runDurableObjectAlarm(tokenDO(key))).toBe(true);
+    // The newest is the one left for the next retry.
+    expect(await waiterRows(key)).toEqual(["run_owed-order-000"]);
+  });
+});
+
 describe("a held completion on an id that has been used", () => {
   it("is not handed to a run created after it", async () => {
     const key = "dup-webhook";
@@ -266,6 +347,25 @@ describe("a held completion on an id that has been used", () => {
     expect(await complete(key, { note: "two" })).toBe(true);
     const done = await waitFor(() => runStub(b).getState(), settled);
     expect(output(done)).toEqual({ token: key, decision: { note: "two" } });
+  });
+
+  it("gives way to the next completion before the next run parks", async () => {
+    const key = "dup-then-early";
+    const a = "run_dup-early-a" as RunId;
+    const b = "run_dup-early-b" as RunId;
+    expect((await start(a, key)).status).toBe("waiting");
+    expect(await complete(key, { note: "one" })).toBe(true);
+    await waitFor(() => runStub(a).getState(), settled);
+    // The caller's webhook fires again, and the duplicate is held.
+    expect(await complete(key, { note: "one" })).toBe(true);
+
+    // The next run exists, and its own completion arrives before it parks.
+    await new Promise((r) => setTimeout(r, 5));
+    const createdAt = Date.now();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(await complete(key, { note: "two" })).toBe(true);
+    const taken = await tokenObj(key).registerToken({ env: testEnv, key, runId: b, waitKey: "k", createdAt });
+    expect(taken).toEqual({ buffered: superjson.stringify({ note: "two" }) });
   });
 
   it("counts an object written by the published code as used", async () => {

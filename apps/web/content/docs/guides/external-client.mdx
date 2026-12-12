@@ -100,7 +100,8 @@ it, so an external caller never has to poll for the run to catch up. On an id
 runs have already waited on, a stored result goes only to a run created before
 it arrived, so a duplicate delivery never resumes a later, unrelated run. A
 stored result is single use and expires after 30 days, and a second completion
-that no waiting run takes returns `false` while the first is still stored. An id
+that no waiting run takes returns `false` while the first is still stored (on an
+id runs have waited on, it replaces a first that no run has taken). An id
 per wait avoids all of these questions.
 
 Tasks can also create waitpoints with

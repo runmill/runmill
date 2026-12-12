@@ -127,7 +127,9 @@ minutes, for as long as it takes. When it goes through, the same rule
 applies: one run for the latest tick then due, and the ticks that came due
 meanwhile reported as missed. A schedule whose tick has been failing for 15
 minutes is reported once, as `schedule.missed` with `overdueMs`, and not
-again until a tick has gone through.
+again until a tick has gone through. If the alert hub cannot be reached when
+the report comes due, the schedule sends it again on each retry of the tick
+until the hub takes it.
 
 Runmill emits `schedule.missed` for ticks it drops from an overdue backlog.
 Route that event through an alert rule if missed schedule work needs operator
@@ -289,7 +291,8 @@ schedule itself, retried on its alarm until the delete lands. If a schedule's
 copy is gone anyway, the schedule keeps working without it: `get` returns it
 with `payloadMissing: true` and no `payload`, `pause`, `resume`, `update` and
 `delete` work as usual, and its ticks fire no run, reported once as
-`schedule.missed`. An `update` with a `payload` repairs it.
+`schedule.missed` with `reason: "payload-missing"`. An `update` with a
+`payload` repairs it.
 
 `tags` and `concurrencyKey` are applied to every run the schedule creates,
 with the same limits a trigger has. Pass the owner's id as `concurrencyKey`

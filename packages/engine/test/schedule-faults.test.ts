@@ -9,6 +9,7 @@ import superjson from "superjson";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   alertDOName,
+  chaosMethodCounts,
   parseDuration,
   queryRuns,
   scheduleDOName,
@@ -178,6 +179,44 @@ describe("a tick whose enqueue keeps failing", () => {
   });
 });
 
+describe("the report of a schedule that keeps failing", () => {
+  it("is sent once the hub takes it, after the hub was unreachable when it came due", async () => {
+    await create("hubdown", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("hubdown");
+    const faults = (methods: string[]) =>
+      setChaosInjector(testEnv, { seed: 1, rate: 1, methods, modes: ["before"], maxFaults: 100_000 });
+    faults(["enqueue", "notifyAlert"]);
+    for (let i = 0; i < 20; i++) await s.advanceClock(parseDuration("1m"));
+    expect(missed()).toEqual([]);
+    // The hub is back; the queue is not.
+    faults(["enqueue"]);
+    for (let i = 0; i < 10; i++) await s.advanceClock(parseDuration("1m"));
+    const failing = await until(async () => missed(), (m) => m.length >= 1, "the failing schedule's report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(missed()).toHaveLength(1);
+    expect(failing[0]!.scheduleId).toBe(key("hubdown"));
+  });
+
+  it("is sent once when the hub takes it and its answer is lost", async () => {
+    await create("lostreply", { everyMs: parseDuration("1m") });
+    const s = scheduleStub("lostreply");
+    // Every tick's enqueue and every report land, and their answers are lost,
+    // so the schedule sends the report again on each retry.
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      methods: ["enqueue", "notifyAlert"],
+      modes: ["after"],
+      maxFaults: 100_000,
+    });
+    for (let i = 0; i < 30; i++) await s.advanceClock(parseDuration("1m"));
+    await until(async () => missed(), (m) => m.length >= 1, "the failing schedule's report");
+    await new Promise((r) => setTimeout(r, 200));
+    expect(chaosMethodCounts(testEnv)["alert.notifyAlert"]).toBeGreaterThan(1);
+    expect(missed()).toHaveLength(1);
+  });
+});
+
 describe("a schedule whose payload copy in R2 is gone", () => {
   const spillNs = () => env.RUNMILL_SPILL;
   const sp = (id: string) =>
@@ -234,6 +273,7 @@ describe("a schedule whose payload copy in R2 is gone", () => {
     await new Promise((r) => setTimeout(r, 300));
     expect(await spillRuns()).toEqual([]);
     expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: key("lost"), reason: "payload-missing", missedTicks: 1 });
     expect(
       await runInDurableObject(s as unknown as DurableObjectStub, (_i, state) => state.storage.getAlarm())
     ).not.toBeNull();
@@ -248,6 +288,32 @@ describe("a schedule whose payload copy in R2 is gone", () => {
     // Deleting it works too, and leaves no copy.
     expect(await s.deleteSchedule()).toBe(true);
     await until(copies, (keys) => keys.length === 0, "the copy's removal");
+  });
+
+  it("is reported on a later tick when the hub could not be reached on the first", async () => {
+    await createBig("lost-hub", big("a"));
+    const [copy] = await copies();
+    await env.R2_PAYLOADS.delete(copy!);
+    await runInDurableObject(sp("lost-hub") as unknown as DurableObjectStub, async (_i, state) => state.abort("reset")).catch(
+      () => undefined
+    );
+    const s = sp("lost-hub");
+    setChaosInjector(testEnv, { seed: 1, rate: 1, methods: ["notifyAlert"], modes: ["before"], maxFaults: 100_000 });
+    for (let i = 0; ; i++) {
+      try {
+        await s.advanceClock(parseDuration("61m"));
+        break;
+      } catch (err) {
+        if (i >= 5 || !String(err).includes("reset")) throw err;
+      }
+    }
+    expect(missed()).toEqual([]);
+    setChaosInjector(testEnv, undefined);
+    await s.advanceClock(parseDuration("60m"));
+    await s.advanceClock(parseDuration("60m"));
+    await new Promise((r) => setTimeout(r, 300));
+    expect(missed()).toHaveLength(1);
+    expect(missed()[0]).toMatchObject({ scheduleId: key("lost-hub"), reason: "payload-missing" });
   });
 
   it("a copy whose delete failed is deleted later, from what the schedule owes", async () => {

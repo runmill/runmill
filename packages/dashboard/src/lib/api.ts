@@ -394,6 +394,8 @@ export interface AlertEvent {
   error?: { name: string; message: string };
   scheduleId?: string;
   missedTicks?: number;
+  /** `schedule.missed` only: why the ticks fired nothing, when known. */
+  reason?: "payload-missing";
   queue?: string;
   depth?: number;
   threshold?: number;
@@ -584,6 +586,8 @@ export interface RunsListParams {
    * larger limit is read as several pages, one after another.
    */
   limit?: number;
+  /** Start after this cursor: the `next` of the page before. */
+  after?: string;
 }
 
 /** The most rows `GET /api/runs` returns per request. */
