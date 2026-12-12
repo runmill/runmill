@@ -1978,7 +1978,10 @@ const TOKEN_USED = "token_used";
 /** `_rm_meta` key prefix of a delivery's result while a waiter row still owes it. */
 const TOKEN_OWED_PREFIX = "token_owed:";
 const TOKEN_OWED_END = `${TOKEN_OWED_PREFIX}\uffff`;
-/** Retries in a row of owed offers that had a failure, for the retry ladder. */
+/**
+ * Where an engine before this one counted failed retries of owed offers for
+ * the whole object. Each owing row keeps its own count and time now.
+ */
 const TOKEN_OWED_STREAK = "token_owed_streak";
 
 /** A token object's waiter row (see the token methods). */
@@ -1991,6 +1994,10 @@ interface TokenWaiterRow {
   owe?: string;
   /** When `owe` was set, so the oldest debts are retried first. */
   since?: number;
+  /** Retries of `owe` that failed, for the retry ladder. */
+  tries?: number;
+  /** When `owe` is retried next, in the object's clock. Absent on rows written before it: due now. */
+  due?: number;
 }
 
 /**
@@ -12425,8 +12432,18 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .exec(`SELECT 1 FROM _rm_meta WHERE key > ? AND key < ? LIMIT 1`, TOKEN_OWED_PREFIX, TOKEN_OWED_END)
           .toArray().length > 0;
       if (owed) {
-        const streak = Number(this.#meta(TOKEN_OWED_STREAK) ?? 0);
-        await this.#armAlarmAt(Date.now() + runRetryBackoff(streak));
+        // The first owing row to come due.
+        const due = Number(
+          this.#sql
+            .exec(
+              `SELECT MIN(COALESCE(json_extract(value, '$.due'), 0)) AS due FROM _rm_meta
+                WHERE key > ? AND key < ? AND value LIKE '%"owe"%'`,
+              TOKEN_WAITER_PREFIX,
+              TOKEN_WAITER_END
+            )
+            .toArray()[0]?.due ?? 0
+        );
+        await this.#armAlarmAt(Math.max(Date.now() + 1, due - this.#clockOffset));
         return;
       }
       const oldest = this.#keptEntries()[0];
@@ -12556,7 +12573,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             if (row.w !== waiter.row.w) return mark({ done: delivery.id });
             console.warn(`[runmill] token "${key}": offer to run ${waiter.runId} failed; retrying`, outcome.reason);
             this.#setMeta(`${TOKEN_OWED_PREFIX}${delivery.id}`, result);
-            return mark({ owe: delivery.id, since: this.#now() });
+            const now = this.#now();
+            return mark({ owe: delivery.id, since: now, tries: 0, due: now + runRetryBackoff(0) });
           }
           const answer = outcome.value;
           if (answer === true || typeof answer === "string") {
@@ -12636,9 +12654,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Offer again what rows still owe: the delivery a failed offer left them
      * (`owe`), aimed at the wait they registered. A run that takes it, is not
      * waiting on that wait, or no longer exists settles the row; any other
-     * failure leaves it for the next retry, on the run retry ladder capped at
-     * five minutes, for as long as the row is there. The rows owed longest
-     * go first, up to `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A completion
+     * failure leaves it for its next retry, on its own run retry ladder
+     * capped at five minutes (`tries`, `due`), for as long as the row is
+     * there. Only rows whose retry has come are offered, however early the
+     * alarm fired, the rows owed longest first, up to
+     * `TOKEN_DELIVERY_ALARM_OFFERS` a retry. A completion
      * kept because its delivery was not taken, which an owing run now took,
      * is no longer anyone else's.
      */
@@ -12650,12 +12670,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           .map((row) => [String(row.key).slice(TOKEN_OWED_PREFIX.length), String(row.value)] as const)
       );
       if (results.size === 0) return;
+      // Only rows whose own retry has come: the alarm also fires for other
+      // work (another completion's backstop), which is early for them.
+      const now = this.#now();
       const owing = this.#sql
         .exec(
           `SELECT key, value FROM _rm_meta WHERE key > ? AND key < ? AND value LIKE '%"owe"%'
+             AND COALESCE(json_extract(value, '$.due'), 0) <= ?
            ORDER BY json_extract(value, '$.since'), key LIMIT ?`,
           TOKEN_WAITER_PREFIX,
           TOKEN_WAITER_END,
+          now,
           TOKEN_DELIVERY_ALARM_OFFERS
         )
         .toArray()
@@ -12670,13 +12695,17 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           this.#offer(w.runId, results.get(w.row.owe!)!, { delivery: w.row.owe, waitKey: w.row.w })
         )
       );
-      let failed = false;
       outcomes.forEach((outcome, i) => {
         const waiter = owing[i]!;
         // A row that changed since names another wait, which owes nothing.
-        if (this.#waiterRow(waiter.metaKey)?.owe !== waiter.row.owe) return;
+        const row = this.#waiterRow(waiter.metaKey);
+        if (row?.owe !== waiter.row.owe) return;
         if (outcome.status === "rejected" && !isMissingRunError(outcome.reason)) {
-          failed = true;
+          const tries = (row!.tries ?? 0) + 1;
+          this.#setMeta(
+            waiter.metaKey,
+            JSON.stringify({ ...row, tries, due: this.#now() + runRetryBackoff(tries) })
+          );
           return;
         }
         if (outcome.status === "fulfilled" && outcome.value !== false && outcome.value !== undefined) {
@@ -12686,11 +12715,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
         this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, waiter.metaKey);
       });
-      if (failed) {
-        this.#setMeta(TOKEN_OWED_STREAK, String(Number(this.#meta(TOKEN_OWED_STREAK) ?? 0) + 1));
-      } else {
-        this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, TOKEN_OWED_STREAK);
-      }
+      this.#sql.exec(`DELETE FROM _rm_meta WHERE key = ?`, TOKEN_OWED_STREAK);
       // A result no row owes any more (paid, or its row unregistered) goes.
       const still = new Set(
         this.#sql
