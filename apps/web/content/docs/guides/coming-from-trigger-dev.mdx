@@ -53,6 +53,9 @@ Trigger.dev says not to call `triggerAndWait` inside `Promise.all`. In Runmill
 a call is identified by its task and payload (or its `idempotencyKey`), not by
 its order, so parallel calls are allowed; see
 [What identifies a `triggerAndWait`](/docs/concepts/child-runs#what-identifies-a-triggerandwait).
+When the branches await a `fetch` or another lookup outside a step before
+calling the same task, give each call an `idempotencyKey`; see
+[Where order matching stops](/docs/concepts/child-runs#where-order-matching-stops).
 
 ## Batches
 
