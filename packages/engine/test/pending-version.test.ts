@@ -798,6 +798,36 @@ describe("waking a run whose task is back goes through admission", () => {
   });
 });
 
+describe("a lost-dispatch check that crosses a run parking for its task", () => {
+  it("does not resume the run outside admission", async () => {
+    // The queue reads a run whose dispatch it has no word from, and the run
+    // parks for its missing task while the read is out. The read answers
+    // that no pass opened, which is true, but it is about a dispatch the run
+    // no longer holds, and resuming on it ran the run while its queue was
+    // paused. Both calls are held, the release less than the read.
+    const id = `crossed-${uniq}`;
+    setChaosInjector(testEnv, {
+      seed: 1,
+      rate: 1,
+      modes: ["delay"],
+      delayMs: 400,
+      methods: ["release", "checkDispatch"],
+    });
+    const runId = await trigger(id);
+    await waitFor(runId, (s) => s.status === "pending-version", "pending-version");
+    deploy(onePassTask(id));
+    await queue().pauseQueue();
+    // Past the lost-dispatch interval and short of the lease timeout: the
+    // dispatch pass reads the run, and its read lands after the release.
+    await queue().advanceClock(500);
+    await until(() => items(id), (q) => q.parked === 1, "the marked item");
+    await new Promise((r) => setTimeout(r, 500));
+    expect(counters[`${id}.body`]).toBeUndefined();
+    expect((await run(runId).getState()).status).toBe("pending-version");
+    expect(calls("run.checkDispatch")).toBeGreaterThan(0);
+  });
+});
+
 describe("runs that park for their task wherever they came from", () => {
   it("a run on a queue other than its task's default comes back through that queue", async () => {
     const id = `override-${uniq}`;

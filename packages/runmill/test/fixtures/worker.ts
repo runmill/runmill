@@ -1070,6 +1070,9 @@ export const appHandler = createServeHandler({
   env: { RUNMILL_URL: ENGINE_URL, RUNMILL_API_KEY: "rm_test_key", RUNMILL_APP_URL: APP_URL, RUNMILL_FETCH: inProcessEngineFetch },
 });
 
+// Chains a body makes through the SDK, under an emulated depth limit.
+export { RunmillChain } from "./chain";
+
 export const Runmill = createRunmill({
   // Longer than the five second keepalive a pass sends while a step runs,
   // so a slow step is not mistaken for a dead pass.

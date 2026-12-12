@@ -2,6 +2,7 @@
 import { defineRunmill } from "../../src/do/index";
 import superjson from "superjson";
 import { metered, meterMark } from "../meter";
+import { depthLimited } from "./depth";
 import {
   AbortRunError,
   FRAME_CONTENT_TYPE,
@@ -1301,6 +1302,85 @@ export const TestRunmillMeterPrune = metered(
     binding: "RUNMILL_METER_PRUNE",
     retention: { completedRuns: "1s", failedRuns: "1s", archiveTo: "R2_ARCHIVE" },
   })
+);
+
+/**
+ * Tasks for the dispatch chain tests (`dispatch-chain.test.ts`): a parent
+ * awaiting its children one at a time or batches of two one at a time, and a
+ * task that triggers its successor without waiting, through its run's env as
+ * a task body does with `trigger(payload, { env })`.
+ */
+const chainTasks: TaskRegistry = {
+  "serial-parent": {
+    id: "serial-parent",
+    queue: "chain-ten",
+    run: async (payload: { children: number; batches?: boolean; batchFirst?: number }, ctx: TaskContext) => {
+      let sum = 0;
+      if (payload.batchFirst) {
+        const result = await ctx.batchTriggerAndWait(
+          Array.from({ length: payload.batchFirst }, () => ({ taskId: "serial-child", payload: { n: 0 } }))
+        );
+        await batchOutputs(result);
+      }
+      for (let i = 0; i < payload.children; i++) {
+        if (payload.batches) {
+          const result = await ctx.batchTriggerAndWait([
+            { taskId: "serial-child", payload: { n: i } },
+            { taskId: "serial-child", payload: { n: i } },
+          ]);
+          for (const output of await batchOutputs(result)) sum += output as number;
+        } else {
+          const result = await ctx.triggerAndWait("serial-child", { n: i });
+          if (result.ok) sum += result.output as number;
+        }
+      }
+      return sum;
+    },
+  },
+  "serial-child": {
+    id: "serial-child",
+    queue: "chain-one",
+    run: async (payload: { n: number }) => payload.n,
+  },
+  nest: {
+    id: "nest",
+    queue: "chain-ten",
+    run: async (payload: { n: number }, ctx: TaskContext) => {
+      if (payload.n <= 0) return 0;
+      const result = await ctx.triggerAndWait("nest", { n: payload.n - 1 });
+      return result.ok ? (result.output as number) + 1 : -1;
+    },
+  },
+  varied: {
+    id: "varied",
+    queue: "chain-mixed",
+    run: async (payload: { ms: number }) => {
+      if (payload.ms > 0) await new Promise((r) => setTimeout(r, payload.ms));
+      return payload.ms;
+    },
+  },
+};
+
+/**
+ * Call chains under the platform's subrequest depth limit, emulated (see
+ * `depth.ts`), on the production lease (a five second lost-dispatch rescue),
+ * with every object's writes metered.
+ */
+export const TestRunmillChain = depthLimited(
+  metered(
+    defineRunmill(
+      { ...registry, ...chainTasks },
+      {
+        binding: "RUNMILL_CHAIN",
+        queues: {
+          "chain-one": { concurrency: 1 },
+          "chain-ten": { concurrency: 10 },
+          "chain-fifty": { concurrency: 50 },
+          "chain-mixed": { concurrency: 10 },
+        },
+      }
+    )
+  )
 );
 
 export default {

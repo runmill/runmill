@@ -156,6 +156,24 @@ export interface TriggerAndWaitOptions {
   idempotencyKey?: string;
 }
 
+/**
+ * What the run object hosting a pass tells the SDK's calls from its body.
+ *
+ * `chain` is the count to send on a call that can start a run inside it
+ * (`enqueue`), one more than the run's own (see `DISPATCH_CHAIN_MAX`), read
+ * when the call is made. It reaches the SDK whatever env the body triggers
+ * with, which is why it rides on the context and not on a binding.
+ *
+ * `recordChild` writes a child a body trigger started on the run, from the
+ * queue's reply. A queue told so (`recordOnParent: false`) does not call the
+ * parent back to record it, which would charge the parent's next call two
+ * levels more depth for every trigger a body makes in a loop.
+ */
+export interface EngineLink {
+  chain(): number;
+  recordChild(child: { runId: RunId; taskId: string; createdAt: number }): void;
+}
+
 /** The run a `trigger` inside a task body started, as its memo entry records it. */
 export interface TriggeredChild {
   runId: RunId;
@@ -470,6 +488,11 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
    * the executor). Opaque: compared for equality only.
    */
   codeVersion?: string;
+  /**
+   * The run object hosting this pass, for the SDK's calls from the body (see
+   * `EngineLink`). Only a pass that runs inside the engine has one.
+   */
+  link?: EngineLink;
   /**
    * Values for `ctx.run` and `ctx.environment`. Unit tests may omit them, in
    * which case the executor creates local placeholder values.

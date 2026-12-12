@@ -90,6 +90,7 @@ export {
   DEFAULT_RETRY,
   stepRecordTrigger,
   engineWorkOf,
+  engineLinkOf,
   withoutEngineWork,
   type EngineWork,
   batchIdentity,
@@ -188,6 +189,7 @@ export type {
   ResidentWaitResult,
   ReplayOutcome,
   ReplayOptions,
+  EngineLink,
 } from "./replay/types";
 // Runtime values live in `./do/model` so this index never loads the Durable
 // Object module. `defineRunmill` is exported from `@runmill/engine/do`.

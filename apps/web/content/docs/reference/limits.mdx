@@ -223,6 +223,14 @@ stale-lease watchdog dispatches it again after the lease timeout. If p99 start
 latency matters, keep a queue below its concurrency budget by giving it shards
 and headroom.
 
+A trigger that reaches Runmill already deep in a chain of calls, such as one
+from a Worker that other Workers called through service bindings first, can
+have its first dispatches refused by Cloudflare's subrequest depth limit: those
+runs start again at the lost-dispatch check, and the queue's alarm, which
+begins a call chain of its own, drains the rest. Runmill counts the calls it
+makes itself and hands a deep chain to that alarm, but it cannot see the calls
+made before a trigger reached it.
+
 ## Read latency
 
 Measured with the read plane polled continuously for thirteen minutes while a
