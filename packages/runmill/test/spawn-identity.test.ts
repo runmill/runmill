@@ -8,7 +8,18 @@
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { runDOName, type RunId, type RunSnapshot, type RunTrace } from "@runmill/engine";
-import { spawnAfterToken, spawnDrifting, spawnFork, spawnTwice, trigCounts } from "./fixtures/worker";
+import { wait } from "../src/index";
+import {
+  approvalFlow,
+  approvalUrls,
+  spawnAfterRpc,
+  spawnAfterToken,
+  spawnDrifting,
+  spawnFork,
+  spawnTwice,
+  tokensThenTrigger,
+  trigCounts,
+} from "./fixtures/worker";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -102,16 +113,65 @@ describe("what names a triggerAndWait", () => {
     expect(trigCounts[tag]).toBe(4);
   });
 
-  it("a trigger keeps its child in a sequential body, until the body signs a token", async () => {
+  it("a trigger keeps its child in a sequential body, after a token the body creates too", async () => {
     const plain = tagFor("plain");
     await (await spawnAfterToken.trigger({ tag: plain, token: false }, { env: vars() })).result({ timeoutMs: 25_000 });
-    // `wait.createToken` signs a token on every pass, outside the executor,
-    // so the engine cannot tell it from a fetch a racing branch awaits: the
-    // call after it is matched by its key or exact payload only, and a time
-    // in the payload starts a child on each of the three passes.
+    // `wait.createToken` signs a token on every pass and lists it in the
+    // directory, as engine work: the call after it is still matched by its
+    // order, and a time in the payload keeps the one child.
     const signed = tagFor("signed");
     await (await spawnAfterToken.trigger({ tag: signed, token: true }, { env: vars() })).result({ timeoutMs: 25_000 });
     await new Promise((r) => setTimeout(r, 300));
-    expect([trigCounts[plain], trigCounts[signed]]).toEqual([1, 3]);
+    expect([trigCounts[plain], trigCounts[signed]]).toEqual([1, 1]);
   });
+});
+
+describe("a sequential body that awaits something outside the engine first", () => {
+  it("create a token, have a child send its url, wait for the token: one child, and the run completes", async () => {
+    const tag = tagFor("approval");
+    const parent = await approvalFlow.trigger({ tag }, { env: vars() });
+    // The child sent the link; the run is parked on the token.
+    await waitFor(
+      () => runStub(parent.runId).getState(),
+      (s) => (trigCounts[tag] ?? 0) >= 1 && s.status === "waiting"
+    );
+    const tokenId = (await waitFor(() => approvalUrls[tag]?.[0], (u) => u !== undefined))!
+      .split("/api/waitpoints/")[1]!
+      .split("/")[0]!;
+    await wait.complete(decodeURIComponent(tokenId), { ok: true }, { env: vars() });
+    expect(await parent.result({ timeoutMs: 25_000 })).toEqual({ sent: decodeURIComponent(tokenId), approved: true });
+    // The child's payload differed between passes: the URL was signed again.
+    expect(new Set(approvalUrls[tag]).size).toBeGreaterThan(1);
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
+  });
+
+  it("two run tokens minted side by side in a Worker do not turn order matching off", async () => {
+    const tag = tagFor("tokens");
+    const parent = await tokensThenTrigger.trigger({ tag }, { env: vars() });
+    expect(await parent.result({ timeoutMs: 25_000 })).toBe("done");
+    await new Promise((r) => setTimeout(r, 300));
+    expect(trigCounts[tag]).toBe(1);
+  });
+
+  for (const waited of [true, false]) {
+    it(`a ${waited ? "triggerAndWait" : "trigger"} whose payload changes after a Durable Object call fails the run, with no second child`, async () => {
+      const tag = tagFor(`rpc-${waited}`);
+      const parent = await spawnAfterRpc.trigger({ tag, waited }, { env: vars() });
+      const snap = await waitFor(
+        () => runStub(parent.runId).getState(),
+        (s) => s.status === "failed" || s.status === "completed"
+      );
+      expect(snap.status).toBe("failed");
+      expect(snap.error?.message).toContain(`${waited ? "triggerAndWait" : "trigger"} of "trig-leaf"`);
+      expect(snap.error?.message).toContain("awaited something outside a step");
+      expect(snap.error?.message).toContain("made it with a different payload");
+      expect(snap.error?.message).toContain("step.do");
+      expect(snap.error?.message).toContain("idempotencyKey");
+      // Terminal: the body was not retried.
+      expect(snap.runAttempts).toBe(0);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(trigCounts[tag]).toBe(1);
+    });
+  }
 });

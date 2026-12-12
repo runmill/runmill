@@ -1,6 +1,6 @@
 /// <reference path="./types/node-async-hooks.d.ts" />
 import { AsyncLocalStorage } from "node:async_hooks";
-import { stepRecordTrigger, type StepContext, type TaskContext } from "@runmill/engine";
+import { stepRecordTrigger, withoutEngineWork, type StepContext, type TaskContext } from "@runmill/engine";
 
 /**
  * Worker bindings and `waitUntil` for task handles called inside
@@ -65,7 +65,10 @@ function withStepScopes(ctx: TaskContext): TaskContext {
     (fn: (step: StepContext) => unknown) =>
     (step: StepContext): unknown => {
       const record = stepRecordTrigger(step);
-      return taskAls.run(record ? { ...scoped, recordTrigger: record } : scoped, () => fn(step));
+      // Inside a step everything is the step's work, so a step body has no
+      // engine work of its own (see `engineWorkOf`).
+      const inStep = withoutEngineWork(scoped);
+      return taskAls.run(record ? { ...inStep, recordTrigger: record } : inStep, () => fn(step));
     };
   const scoped: TaskContext = {
     ...ctx,

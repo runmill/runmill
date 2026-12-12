@@ -123,6 +123,19 @@ const compensatingBody = async (payload: { key: string }, { step, wait }: TaskCo
  * `v2` retries "c" without getting past it, so it can only see the reorder;
  * the pass after it is the first to see "a" is gone.
  */
+/**
+ * Read something outside a step, then wait on a child; `v2` adds a field to
+ * the child's payload. Then sleep, so a test can deploy before the next pass
+ * reaches the call again.
+ */
+const outsideBody = async (payload: { key: string }, ctx: TaskContext) => {
+  await new Promise((r) => setTimeout(r, 1));
+  const v2 = (deployedShape.get(payload.key) ?? "v1") === "v2";
+  const child = await ctx.triggerAndWait("count-only", { tag: payload.key, ...(v2 ? { channel: "email" } : {}) });
+  await ctx.wait.for("1h");
+  return child.ok ? "done" : "child failed";
+};
+
 const lateBody = async (payload: { key: string }, { step }: TaskContext) => {
   if ((deployedShape.get(payload.key) ?? "v1") === "v1") await step.do("a", () => "a");
   await step.do("b", () => "b");
@@ -160,6 +173,7 @@ export const registry: TaskRegistry = {
   "drift-shape": { id: "drift-shape", run: shapedBody },
   "drift-overlap": { id: "drift-overlap", run: overlapBody },
   "drift-late": { id: "drift-late", run: lateBody },
+  "drift-outside": { id: "drift-outside", run: outsideBody },
   "compensate-fail": { id: "compensate-fail", retry: { maxAttempts: 1 }, run: compensatingBody },
   "compensate-retry": {
     id: "compensate-retry",

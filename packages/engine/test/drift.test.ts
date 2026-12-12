@@ -743,6 +743,50 @@ describe("app passes", () => {
     expect(last.t).toBe("outcome");
     expect(last.outcome?.drift).toEqual([{ kind: "missing", stepIds: ["gone"], count: 1 }]);
   });
+
+  for (const deploymentId of ["dpl_2", ""]) {
+    it(`notes the app's deployment on the calls it records only when it has one (${JSON.stringify(deploymentId)})`, async () => {
+      // An empty deployment id is no version, as the engine reads the hello
+      // frame (see `appCodeVersion`): a call is not stamped with it.
+      const { runPass } = await import("../src/index");
+      const running = runPass({
+        begin: {
+          version: 1,
+          runId: "run_app_v",
+          pass: 1,
+          attempt: 1,
+          ticket: "t",
+          taskId: "app-task",
+          payload: superjson.stringify(null),
+          memo: [],
+          runAttempts: 0,
+          runInfo: { id: "run_app_v", taskId: "app-task", queue: "q", createdAt: 0, tags: [], env: "test" },
+          initialMetadata: {},
+          now: Date.now(),
+        },
+        run: async (_p, ctx) => {
+          await ctx.recordTrigger!("leaf", { payload: superjson.stringify("x") }, async () => ({
+            runId: "run_leaf" as RunId,
+            deduplicated: false,
+          }));
+          return "done";
+        },
+        env: {},
+        hello: { deploymentId },
+        warn: () => {},
+      });
+      const text = await new Response(running.body).text();
+      const frames = text
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { t: string; entry?: MemoEntry });
+      const recorded = frames.find((f) => f.t === "step" && f.entry?.id === "$trigger:leaf")?.entry;
+      expect(recorded).toBeDefined();
+      const note = superjson.parse(recorded!.result!) as { v?: string };
+      if (deploymentId === "") expect("v" in note).toBe(false);
+      else expect(note.v).toBe("dpl_2");
+    });
+  }
 });
 
 /** Every ordering of `items`. */

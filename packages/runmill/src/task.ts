@@ -17,6 +17,7 @@ import { type RunId,
   type RunSnapshot,
   type TaskContext,
   type TriggeredChild,
+  engineWorkOf,
 } from "@runmill/engine";
 import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
@@ -237,12 +238,21 @@ function httpBackend(app: AppConfig, runId: RunId): RunBackend {
       return ((await res.json()) as { run: RunSnapshot }).run;
     },
     token: async (expiresIn) => {
-      const res = await engineFetch(app, "/api/tokens", {
-        method: "POST",
-        body: JSON.stringify({ scope: `run:${runId}`, expiresIn: durationString(expiresIn) }),
-      });
-      if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
-      return ((await res.json()) as { token: string }).token;
+      const mint = async () => {
+        const res = await engineFetch(app, "/api/tokens", {
+          method: "POST",
+          body: JSON.stringify({ scope: `run:${runId}`, expiresIn: durationString(expiresIn) }),
+        });
+        if (!res.ok) throw await engineError(res, `minting a token for run ${runId}`);
+        return ((await res.json()) as { token: string }).token;
+      };
+      // In a run body the mint over HTTP is engine work, so it does not count
+      // as work outside the engine (see `engineWorkOf`). A Worker's mint is
+      // local signing, which the executor never sees as outside work, so it
+      // is not wrapped: two of them side by side would count as concurrent.
+      const ctx = currentTaskContext();
+      const work = ctx ? engineWorkOf(ctx) : undefined;
+      return work ? work(mint) : mint();
     },
   };
 }

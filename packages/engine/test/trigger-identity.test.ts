@@ -369,7 +369,10 @@ describe("a body trigger whose payload changes on every pass", () => {
     expect(message).toContain('trigger of "leaf"');
     expect(message).toContain("idempotencyKey");
     expect(message).toContain("step.do");
-    expect(message).toContain("race on work outside steps");
+    expect(message).toContain("branches of a Promise.all reach their calls in another order");
+    // Nothing it says is false of a sequential body or a fan-out.
+    expect(message).not.toContain("Inside concurrent code");
+    expect(message).not.toContain("would go on");
     // The fifth pass started a fifth child and then failed: a call nothing
     // waits on is judged at the end of its pass.
     expect(d.ran()).toEqual([1, 2, 3, 4, 5].map((at) => ({ at })));

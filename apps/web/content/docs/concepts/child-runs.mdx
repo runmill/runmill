@@ -175,8 +175,9 @@ takes a batch nothing waits on.
 
 A run body does one thing at a time while, since the pass began, it has
 awaited every Runmill call (a step, a wait, a trigger, a batch, a stream, a
-page of batch outcomes) before making the next one, and has awaited nothing
-else in between: no `fetch`, timer, or other promise that is not Runmill's.
+page of batch outcomes, `wait.createToken`) before making the next one, and
+has awaited nothing else in between: no `fetch`, timer, or other promise that
+is not Runmill's.
 Once a pass does two things at once, or awaits something outside Runmill,
 rule 3 is off for the rest of that pass. Inside a `step.do` callback it never
 applies.
@@ -227,12 +228,19 @@ with an error naming the task: a waited call fails when it is made, and a
 `trigger` or `batch.trigger` fails the run at the end of the pass. The error
 names the two things that cause it, with their fixes:
 
-- **The payload changes between passes.** Compute the value inside a
-  `step.do`, whose result is recorded, or give the call an `idempotencyKey`.
-- **Branches race on work outside steps.** A `fetch` or lookup before the call,
-  outside a step, lets a different branch reach its call first on every pass.
-  Put that work inside a `step.do`, or start the children together with
-  `batch.trigger` or `batch.triggerAndWait`.
+- **The payload changes between passes.** Compute the value in a `step.do`
+  awaited before the calls start, whose result is recorded, or give the call
+  an `idempotencyKey`.
+- **Branches of a `Promise.all` reach their calls in another order.**
+  Branches that each await a `fetch` or lookup outside a step before their
+  call can reach their calls in a different order on every pass. Start the
+  children together with `batch.triggerAndWait` or `batch.trigger` instead.
+  Moving the lookup into a `step.do` inside each branch does not help while
+  the `Promise.all` stays: steps cannot run at the same time.
+
+A body that does one thing at a time but awaits something outside Runmill
+before the call usually does not get that far: it fails on its first replay
+(see [Where order matching stops](#where-order-matching-stops)).
 
 ```ts
 const at = await step.do("reminder-time", () => new Date());
@@ -257,38 +265,149 @@ A run in flight replays its body on the code that is deployed now:
 
 - A call whose payload the deploy changed, in a body that does one thing at a
   time, keeps its child (rule 3) and logs a warning.
-- The same call inside a step or in concurrent code starts one new child, and
-  when the run completes it reports the child no pass reached as replay
-  drift.
+- The same call inside a step, in concurrent code, or after an await outside
+  Runmill starts one new child, and when the run completes it reports the
+  child no pass reached as replay drift.
 - A call with an `idempotencyKey` keeps its child either way.
+
+A call after an await outside Runmill is not failed by the check in
+[Where order matching stops](#where-order-matching-stops) because of a deploy.
+Each call records the version of the code that made it, and a call that
+other code recorded is not held against the code running now. This needs the
+version: the Worker's version metadata binding (see
+[Deploying under running runs](/docs/guides/deploy#deploying-under-running-runs)),
+or the deployment an app reports. Without it, or with a version id that does
+not change from one deploy to the next, Runmill cannot tell a deploy from a
+read that came out differently, and a deploy fails in-flight runs through the
+check as that section describes. With it, a body the check would fail gets
+one more child from each deploy before it fails: the first pass on the new
+code starts a child as before, and the next pass that differs from it fails.
 
 The limit is calls the deploy adds, removes, or reorders. A call added ahead
 of a recorded call of the same task, in a body that does one thing at a time,
-matches nothing by payload, so it takes that recorded call's child by order;
-the recorded call then finds its child taken and starts another. The added
-call's child never starts and the other runs twice. Removing or reordering
-calls of one task whose payloads also changed shifts children the same way.
-Give such calls an `idempotencyKey`, or deploy the change when no run of the
-task is in flight.
+matches nothing by payload, so it takes that recorded call's child by order.
+The recorded call then finds its child taken and no other recorded child left
+to keep, and fails the run with an error saying that the calls of that task
+differ in number, order or payload from the pass that recorded them, rather
+than starting its work a second time. The same holds for a waited call that
+never got its child because the run was parked on an earlier call of the
+task when the deploy landed: if the deploy changed only the earlier call's
+payload (`{ id: 1 }` became `{ id: 1, priority }` ahead of an unchanged
+`{ id: 1 }`), the changed call takes the recorded child by order, and the
+unchanged call finds the child recorded for its payload taken and fails the
+run. Removing or reordering calls of one task whose payloads also changed
+shifts children without either call noticing: a call gets the child recorded
+for another.
+
+A retried body attempt can do the same without a deploy, and nothing stops
+it there, because a retry may take another path on purpose. A body that runs
+`if (ctx.run.attempt > 1) await work.trigger({ op: "cleanup" })` ahead of a
+recorded `work.trigger({ op: "send" })` gives the cleanup call the send's
+child, and the send runs again. Give such calls an `idempotencyKey`, which
+fixes all of these, or deploy the change when no run of the task is in
+flight.
 
 ### Where order matching stops
 
 Rule 3 only applies where Runmill can see that the body does one thing at a
 time, so some bodies that do lose it:
 
-- **Any await outside Runmill turns it off for the rest of the pass.** A
-  `fetch`, a timer, or a database read made directly in the body, instead of
-  in a `step.do`, does. So does `wait.createToken`, which registers the token
-  on every pass, and in an app `handle.publicToken()`, which mints over HTTP.
-  Calls after them match by key or exact payload only, as in concurrent code.
-  A call there whose payload differs on the next pass starts another child on
-  that pass, and after three such passes the run fails. A payload that
-  carries the `url` from `wait.createToken` is one, because the URL is signed
-  again on every pass. Give such a call an `idempotencyKey`.
+- **Any await outside Runmill turns it off for the rest of the pass, and
+  checks that the body is deterministic.** A `fetch`, a timer, a Durable
+  Object call, or a database read made directly in the body, instead of in a
+  `step.do`, does. `wait.createToken`, which signs and registers its token on
+  every pass, and `handle.publicToken()`, which mints over HTTP in an app, are
+  Runmill calls and do not.
+
+  After such an await, a call that matches no recorded child by its key or
+  payload would start a new one. If a call of the same task that an earlier
+  pass of this attempt recorded, on the same code and with nothing else
+  running beside it, is still unclaimed, the run fails instead, on its first
+  replay. The new child could be a duplicate, such as a second charge. The
+  error names the task, says that this pass made a call the earlier pass did
+  not make at that point, or made it with a different payload, because
+  something read or awaited outside a step came out differently or finished
+  in another order, or a value computed in the body changed, and says to read
+  or compute that value in a `step.do`. Three bodies that
+  fail this way, each with its fix:
+
+  ```ts
+  // A time in the payload after a read outside a step.
+  const user = await db.users.find(userId);
+  await reminder.trigger({ userId, at: new Date() }, { env });
+  // Fix: the read in a step, so order matching keeps the one child.
+  const user = await step.do("load-user", () => db.users.find(userId));
+  ```
+
+  ```ts
+  // A read that decides whether a call is made. The welcome email marks the
+  // user, so on the next pass the digest is the first call.
+  const user = await db.users.find(id);
+  if (!user.welcomed) await email.triggerAndWait({ kind: "welcome" });
+  await email.triggerAndWait({ kind: "digest" });
+  // Fix: const user = await step.do("find-user", () => db.users.find(id));
+  ```
+
+  ```ts
+  // A read that decides how many calls are made, and with what. Each child
+  // removes its job, so the next pass reads a shorter list.
+  const pending = await db.pending();
+  for (const j of pending) await processJob.triggerAndWait({ id: j.id });
+  // Fix: const pending = await step.do("pending", () => db.pending());
+  ```
+
+  A waited loop over a list that comes back in another order fails the same
+  way, and so does an unwaited `trigger` loop whose list gains an item in the
+  middle: in both, a call is reached where the earlier pass made another.
+
+  The run does not fail, and the call starts a new child as in concurrent
+  code, when the recorded call was made by a pass that ran two things at
+  once, by an earlier body attempt, or by other code before a deploy (see
+  [A deploy while runs are in flight](#a-deploy-while-runs-are-in-flight)
+  for when Runmill can tell). A call whose payload is unchanged
+  still takes its child by payload. A body that already ran two things at
+  once on that pass keeps the behaviour of concurrent code: a new child, and
+  the failure after three passes.
+- **A value that hides its await on a later pass can take another call's
+  child.** A call recorded after an await outside Runmill can still be kept
+  by order on a pass that sees no such await. That keeps the child when a
+  cache is cold on one pass and warm on the next, but when the cached value
+  decides which call is made, the call it picks takes the child the earlier
+  call started, with a warning and no error:
+
+  ```ts
+  // Pass 1 fetches the plan, pass 2 finds it in a module-level cache.
+  plan ??= await fetchPlan(accountId);
+  await notify.trigger(plan.trial ? { kind: "trial" } : { kind: "paid" }, { env });
+  // If the plan changed between the passes, `paid` keeps the `trial` child.
+  // Fix: const plan = await step.do("plan", () => fetchPlan(accountId));
+  ```
+
+- **A waited fan-out belongs in a batch.** Branches of a `Promise.all` that
+  each await a lookup outside a step before a `triggerAndWait` reach their
+  calls in another order on another pass. They can fail the run as above,
+  and a branch that reaches its call with no await Runmill can see on some
+  pass, while nothing else is in flight, can take the child another branch
+  started. An `idempotencyKey` does not save them: two `triggerAndWait` calls
+  that start children on the same pass fail with
+  `parallel steps are not supported`. Use `batch.triggerAndWait`. Branches
+  that call `trigger` without waiting are fine.
 - **A race that settles within the same tick is not seen.** Branches that race
   on promises that are already resolved, such as a warm in-memory cache, look
   like one thing at a time. A body that does its I/O in steps, as task bodies
   must for replay, has no such races.
+- **Engine work left running counts as running beside what follows.** An
+  un-awaited `handle.publicToken()` in an app, or a Runmill call that never
+  settles, turns rule 3 off for the rest of that pass.
+
+Runs in flight when you upgrade to the version of Runmill with this check
+recorded their calls without the version it reads. With a version binding,
+those calls are not held against the code running now, so the first pass
+that differs starts a new child as before, and a later pass that differs from
+it fails with this error. Without one, a call recorded while its pass did one
+thing at a time counts as soon as you upgrade, and the first pass after the
+upgrade that differs from it fails; a call recorded after an await outside
+Runmill does not count, and behaves as with a binding.
 
 ## Batches
 

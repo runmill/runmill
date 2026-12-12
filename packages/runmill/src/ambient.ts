@@ -18,6 +18,7 @@ import {
   type StreamSource,
   type WaitApi,
   type TaskContext,
+  engineWorkOf,
 } from "@runmill/engine";
 import superjson from "superjson";
 import { engineError, engineFetch, resolveAppConfig } from "./app";
@@ -186,30 +187,39 @@ export const wait: AmbientWait = {
       (ctx
         ? ((await ctx.step.do("$createToken", () => newWaitpointId())) as string)
         : newWaitpointId());
-    const publicAccessToken = await mintPublicToken(
-      { waitpoint: id },
-      {
-        secret: signingSecretOrFallback(vars),
-        env: resolveEnvInfo(vars).name,
-        expiresIn: opts.expiresIn ?? opts.timeout ?? "24h",
-      }
-    );
-    // In a Worker the URL is the handler's own mount, made absolute by
-    // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
-    const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
-    const base =
-      typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
-    const path = app
-      ? `${app.url}/api/waitpoints/${encodeURIComponent(id)}/complete`
-      : `${base}${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
-    const url = `${path}?token=${publicAccessToken}`;
-    await registerWaitpoint(vars, {
-      tokenId: id,
-      runId: ctx?.run.id as RunId | undefined,
-      taskId: ctx?.run.taskId,
-      timeout: opts.timeout,
-    });
-    return { id, publicAccessToken, url, timeout: opts.timeout };
+    // Signing the token and listing it in the directory happen on every
+    // pass, and are engine work: run them as such inside a run, so awaiting
+    // them is not awaiting something outside the engine, and a call after
+    // them in a body that does one thing at a time is still matched by its
+    // order (a payload carrying `url` differs on every pass).
+    const finish = async () => {
+      const publicAccessToken = await mintPublicToken(
+        { waitpoint: id },
+        {
+          secret: signingSecretOrFallback(vars),
+          env: resolveEnvInfo(vars).name,
+          expiresIn: opts.expiresIn ?? opts.timeout ?? "24h",
+        }
+      );
+      // In a Worker the URL is the handler's own mount, made absolute by
+      // RUNMILL_PUBLIC_URL. In an app it is the engine the app talks to.
+      const app = vars[sdkConfig().binding] === undefined ? resolveAppConfig(vars) : undefined;
+      const base =
+        typeof vars.RUNMILL_PUBLIC_URL === "string" ? vars.RUNMILL_PUBLIC_URL.replace(/\/+$/, "") : "";
+      const path = app
+        ? `${app.url}/api/waitpoints/${encodeURIComponent(id)}/complete`
+        : `${base}${sdkConfig().basePath}/api/waitpoints/${encodeURIComponent(id)}/complete`;
+      const url = `${path}?token=${publicAccessToken}`;
+      await registerWaitpoint(vars, {
+        tokenId: id,
+        runId: ctx?.run.id as RunId | undefined,
+        taskId: ctx?.run.taskId,
+        timeout: opts.timeout,
+      });
+      return { id, publicAccessToken, url, timeout: opts.timeout };
+    };
+    const work = ctx ? engineWorkOf(ctx) : undefined;
+    return work ? work(finish) : finish();
   },
   complete: async (tokenId, payload, opts = {}) => {
     const vars = (opts.env ?? ambientContext()?.env ?? resolveAppConfig()?.vars) as

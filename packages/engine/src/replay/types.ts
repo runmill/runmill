@@ -463,6 +463,14 @@ export interface ReplayOptions<P = unknown, Env = unknown> {
   /** Task body failures recorded before this pass. */
   runAttempts?: number;
   /**
+   * The id of the code this pass runs (the Worker version, or the app's
+   * deployment), when the host knows it. A call the body records notes it,
+   * so a later pass can tell a call recorded by other code from one this
+   * code made (see "Which recorded entry a call in the run body takes" in
+   * the executor). Opaque: compared for equality only.
+   */
+  codeVersion?: string;
+  /**
    * Values for `ctx.run` and `ctx.environment`. Unit tests may omit them, in
    * which case the executor creates local placeholder values.
    */
