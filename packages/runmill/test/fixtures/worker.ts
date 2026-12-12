@@ -761,6 +761,28 @@ export const approvalFlow = task({
   },
 });
 
+/**
+ * A child whose payload carries a time, in a sequential body, after a call
+ * to a Durable Object made directly in the body rather than in a step.
+ */
+export const spawnAfterRpc = task({
+  id: "spawn-after-rpc",
+  run: async (payload: { tag: string; waited: boolean }, ctx) => {
+    const ns = (ctx.env as { RUNMILL: DurableObjectNamespace }).RUNMILL;
+    try {
+      await (await ns.get(ns.idFromName("spawn-after-rpc-probe")).fetch("https://probe/")).arrayBuffer();
+    } catch {
+      // Only that the body awaited it matters.
+    }
+    const child = { tag: payload.tag, at: Date.now() } as { tag: string };
+    if (payload.waited) await trigLeaf.triggerAndWait(child);
+    else await trigLeaf.trigger(child, { env: ctx.env });
+    await wait.for(30);
+    await wait.for(30);
+    return "done";
+  },
+});
+
 /** What a handle looks like in a body, and after a step returned it, on each pass. */
 export const handleShapes: Record<string, unknown[]> = {};
 export const handleShape = task({
@@ -1082,6 +1104,7 @@ export const Runmill = createRunmill({
     spawnAfterToken,
     approvalSender,
     approvalFlow,
+    spawnAfterRpc,
     handleShape,
     spawnTwice,
   ],

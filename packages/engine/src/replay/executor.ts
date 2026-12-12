@@ -810,7 +810,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     const kind = scope === "$spawn:$batch" ? call.waited : undefined;
     const enter = (key: string, byOrder: boolean): Promise<unknown> => {
       if (entries.has(key)) {
-        if (byOrder) warnChanged(scope, call);
+        if (byOrder) {
+          takenByOrder.add(key);
+          warnChanged(scope, call);
+        }
       } else {
         if (call.waited && boundSpawnMiss(scope, call)) return never();
         warnUnmatched(scope, call);
@@ -818,24 +821,24 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       }
       return stepAt("$spawn", key, mySeq, {}, async () => {
         const made = await start(key);
-        // Only an entry recorded while its pass was still sequential has an
-        // order a later pass may match by (see `matchByOrder`).
-        return inOrder() ? { ...made, order } : made;
+        return { ...made, ...placeNote(order) };
       });
     };
+    const act = (d: Decision): Promise<unknown> => ("refuse" in d ? failRun(d.refuse) : enter(d.key, d.byOrder));
     const reach = (t: string): Promise<unknown> => {
       const n = countCall(scope, t);
+      if (takenAhead(scope, t, kind)) return failRun(shiftedError(call));
       const known = matchKnown(scope, t, kind);
       if (known !== undefined) return enter(known, false);
       if (hasLegacySpawns && legacyFits(legacy, call)) return enter(legacy, false);
-      const decided = matchByOrder(scope, t, n, kind);
-      if (!(decided instanceof Promise)) return enter(decided.key, decided.byOrder);
+      const decided = matchByOrder(scope, t, n, kind, call);
+      if (!(decided instanceof Promise)) return act(decided);
       return decided.then((d) => {
         if (closed || done) {
           cutOff = true;
           return never();
         }
-        return enter(d.key, d.byOrder);
+        return act(d);
       });
     };
     if (typeof tag === "string") return track(reach(tag));
@@ -1131,6 +1134,22 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    *    was started with, and a warning says so (`warnChanged`).
    * 4. Otherwise a new entry, which starts a new child.
    *
+   * Two cases fail the run instead of reaching rule 4, because rule 4 would
+   * start a child that duplicates one already running:
+   *
+   * - The pass has awaited work outside the engine (`opaque`) but run
+   *   nothing side by side (`concurrent`), so rule 3 is off only because of
+   *   that work, and a call of the scope that a pass recorded the same way
+   *   (with an `order`, or `alone`) is untaken. That is a sequential body
+   *   whose payload changed after a `fetch` or a timer, which would start a
+   *   child on every pass until the miss bound stopped it
+   *   (`refuseAfterOutside`).
+   * - The entry this call's exact payload names was taken on this pass by an
+   *   earlier call through rule 3. The calls of the scope changed order or
+   *   number (a deploy added one ahead, a retried attempt took another
+   *   path), the earlier call got this call's child, and a new one would run
+   *   this call's work twice (`shiftedError`).
+   *
    * Sequential means that since the pass began the body has never had two
    * operations in flight at once (`concurrent`): steps, waits, tokens,
    * triggers, spawns, batches, streams and outcome reads, each counted from
@@ -1168,17 +1187,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * another pass; such a body already breaks the rule that a body is
    * deterministic and does its I/O in steps. The other way round, any wait
    * outside the engine turns rule 3 off for the rest of the pass, a
-   * sequential body's too, so a changed payload after it starts a new child
-   * as it would in concurrent code. The SDK runs the work it does for the
-   * body on every pass (`wait.createToken`) as engine work, through
-   * `engineWork`, so it does not count. And a deploy can shift children in
-   * a run in flight. A call it adds ahead of a recorded call of the same kind
-   * and task has no payload match, so it takes that call's child by order,
-   * and the recorded call, finding its child taken, starts a new one: the
-   * added call's child never starts and the other runs twice. Removing or
-   * reordering such calls shifts children the same way when their payloads
-   * changed too, as removing a step shifts the count of steps that share its
-   * id.
+   * sequential body's too: a changed payload after it fails the run (the
+   * first case above) rather than starting a child, and branches of a
+   * `Promise.all` that each await such work before a call of one task can
+   * fail it the same way when they reach their calls in another order, or,
+   * when only one branch shows its wait on a pass, take each other's child.
+   * Such calls need an `idempotencyKey`. The SDK runs the work it does for
+   * the body on every pass (`wait.createToken`) as engine work, through
+   * `engineWork`, so it does not count. And a deploy can shift children in a
+   * run in flight: a call it adds ahead of a recorded call of the same kind
+   * and task takes that call's child by order, and the recorded call then
+   * fails the run (the second case above). Removing or reordering such calls
+   * whose payloads changed too shifts children without either call seeing
+   * it, as removing a step shifts the count of steps that share its id.
    */
 
   /** A trigger or spawn entry an earlier pass recorded. */
@@ -1204,6 +1225,12 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
   interface CallNote {
     /** Its index among its pass's calls, when that pass was still sequential. */
     order?: number;
+    /**
+     * Set when its pass had run nothing side by side but had awaited work
+     * outside the engine before it: a call with no `order` that was still
+     * the only thing in flight (see `refuseAfterOutside`).
+     */
+    alone?: boolean;
     /** For a batch: whether its parent waits on it. */
     waited?: boolean;
     misses?: number;
@@ -1218,6 +1245,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       try {
         const value = superjson.parse(result) as Record<string, unknown> | null;
         if (typeof value?.order === "number") note.order = value.order;
+        if (value?.alone === true) note.alone = true;
         if (typeof value?.waited === "boolean") note.waited = value.waited;
         if (typeof value?.misses === "number") note.misses = value.misses;
       } catch {
@@ -1251,6 +1279,18 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
 
   /** Taken by a call of this pass, or never written. */
   const taken = (key: string) => encountered.has(key);
+  /** Recorded entries a call of this pass took by its order (rule 3). */
+  const takenByOrder = new Set<string>();
+
+  /**
+   * What the result of an entry a call records now says about where the call
+   * stood: its `order` while the pass is still in order, or `alone` when the
+   * pass has awaited work outside the engine but run nothing side by side.
+   */
+  function placeNote(order: number): { order?: number; alone?: true } {
+    if (inOrder()) return { order };
+    return concurrent ? {} : { alone: true };
+  }
 
   /** Rules 1 and 2: the entry a key names, or an untaken one with this payload. */
   function matchKnown(scope: string, tag: string, kind: boolean | undefined): string | undefined {
@@ -1260,6 +1300,41 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       if (!entries.has(key) && !taken(key)) return undefined;
       if (entries.has(key) && !taken(key) && fits(key, kind)) return key;
     }
+  }
+
+  /**
+   * Whether the entry a call with this payload would take was taken by
+   * another call of this pass by its order: the calls of this scope reached
+   * here in another order or number than when the entry was recorded, and
+   * the call that took it by order took this call's child. See
+   * `shiftedError`.
+   */
+  function takenAhead(scope: string, tag: string, kind: boolean | undefined): boolean {
+    if (tag.startsWith("k:") || takenByOrder.size === 0) return false;
+    for (let n = 0; ; n++) {
+      const key = `${scope}/${tag}#${n}`;
+      if (!entries.has(key)) {
+        if (!taken(key)) return false;
+        continue;
+      }
+      if (!fits(key, kind)) continue;
+      if (!taken(key)) return false;
+      if (takenByOrder.has(key)) return true;
+    }
+  }
+
+  /**
+   * Whether an untaken entry in `scope` was recorded by a pass that ran
+   * nothing side by side up to it: one rule 3 could take (`order`), or one
+   * recorded after work outside the engine (`alone`). See `matchByOrder`.
+   */
+  function unclaimedAlone(scope: string, kind: boolean | undefined): boolean {
+    for (const r of recordedIn.get(scope) ?? []) {
+      if (taken(r.key) || r.tag.startsWith("k:")) continue;
+      const note = noteOf(r.key);
+      if ((note.order !== undefined || note.alone === true) && fits(r.key, kind)) return true;
+    }
+    return false;
   }
 
   /** Rule 3's candidate: the first untaken entry recorded in order. */
@@ -1292,20 +1367,37 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return `${scope}/${tag}#${i}`;
   }
 
-  type Decision = { key: string; byOrder: boolean };
+  /** The entry a call takes, or the error the run fails with instead. */
+  type Decision = { key: string; byOrder: boolean } | { refuse: EngineError };
 
   /**
    * Rules 3 and 4, for a call its key and payload did not match. A call that
    * may match by order waits for the next macrotask first: everything the
    * body starts in the meantime runs beside it, and turns the match off.
+   *
+   * A call that rule 3 would have matched but for work the pass awaited
+   * outside the engine, in a pass that has run nothing side by side, while a
+   * call of its scope recorded the same way is untaken, fails the run
+   * instead of starting a child (`refuseAfterOutside`): that is a sequential
+   * body whose payload changed, which would otherwise start a child on every
+   * pass.
    */
   function matchByOrder(
     scope: string,
     tag: string,
     n: number,
-    kind: boolean | undefined
+    kind: boolean | undefined,
+    call: SpawnCall
   ): Decision | Promise<Decision> {
-    if (!inOrder() || firstInOrder(scope, kind) === undefined) {
+    if (!inOrder()) {
+      // A call made after the pass ended starts its child as it always has
+      // (see `recordTrigger`): the pass that owns the memo is over.
+      if (!concurrent && !closed && !done && unclaimedAlone(scope, kind)) {
+        return { refuse: refuseAfterOutside(call) };
+      }
+      return { key: freshKey(scope, tag, n), byOrder: false };
+    }
+    if (firstInOrder(scope, kind) === undefined) {
       return { key: freshKey(scope, tag, n), byOrder: false };
     }
     return new Promise<void>((r) => setTimeout(r, 0)).then(() => {
@@ -1364,8 +1456,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
    * every pass (a time, a random value, an id made in the body) names a new
    * call on every pass there: each pass starts a child, parks on it, wakes
    * when it settles, and starts another, and the run never ends. A sequential
-   * body is matched by order instead (rule 3), so this only has work to do
-   * in concurrent code.
+   * body is matched by order instead (rule 3), and one that awaited work
+   * outside the engine fails before it starts a child (see `matchByOrder`),
+   * so this has work to do in concurrent code and against children recorded
+   * by it.
    *
    * Nothing at the time of one call tells that apart from branches that
    * reach new calls before recorded ones, so one miss proves nothing. What a
@@ -1400,6 +1494,54 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         `different branch reaches its call first on every pass: put that work inside a step.do, or ` +
         `start the ${single ? "children" : "batches"} together with ` +
         `${call.waited ? "batch.triggerAndWait" : "batch.trigger"}.`
+    );
+  }
+
+  /**
+   * What a call in the run body fails the run with when its order would have
+   * kept the child an earlier pass started for it, but for work the pass
+   * awaited outside the engine (see `matchByOrder`). The call is about to
+   * start a duplicate, so it fails the run first, and terminally: a retry
+   * of the body would reach the same call the same way.
+   */
+  function refuseAfterOutside(call: SpawnCall): EngineError {
+    const single = call.taskId !== undefined;
+    const what = single ? `a child of "${call.taskId}"` : "a batch";
+    const payload = single ? "payload" : "items";
+    return new EngineError(
+      `${call.label} matched no ${single ? "child" : "batch"} an earlier pass started: its ${payload} ` +
+        `${single ? "differs" : "differ"} from every one recorded, while ${what} that an earlier pass ` +
+        `started in a run body doing one thing at a time has not been claimed on this pass. This pass ` +
+        `awaited work outside a step (a fetch, a timer, a Durable Object or database call) before the ` +
+        `call, so the engine cannot keep that ${single ? "child" : "batch"} by the call's order, and ` +
+        `the run was stopped instead of starting a second one. The ${payload} changed between passes ` +
+        `after work awaited outside a step (a time, a random value or an id made in the task body), or ` +
+        `branches of a Promise.all reached their calls in another order. Move the work awaited outside ` +
+        `a step into a step.do` +
+        (single ? `, or pass an idempotencyKey on the call.` : `.`)
+    );
+  }
+
+  /**
+   * What a call in the run body fails the run with when its exact payload
+   * names a recorded child that an earlier call of this pass took by order
+   * (rule 3). Starting this call a child of its own would run its work a
+   * second time, and the earlier call already got this call's child.
+   */
+  function shiftedError(call: SpawnCall): EngineError {
+    const single = call.taskId !== undefined;
+    const calls = single ? `the calls of "${call.taskId}"` : `the ${call.label} calls`;
+    return new EngineError(
+      `${call.label}: the ${single ? "child" : "batch"} an earlier pass started for this call was taken ` +
+        `on this pass by an earlier call that matched it by order, because that call's ` +
+        `${single ? "payload" : "items"} matched nothing recorded. ${calls[0]!.toUpperCase()}${calls.slice(1)} ` +
+        `in this run body changed order or number since the run recorded them (a deploy added or ` +
+        `moved one, or a retried attempt took another path), so the run was stopped instead of ` +
+        `starting this call's ${single ? "child" : "batch"} a second time. ` +
+        (single
+          ? `An idempotencyKey on these calls fixes it: each keeps its own child, whatever its order.`
+          : `A batch takes no idempotencyKey: keep the batch calls in the same order and number on ` +
+            `every attempt, and deploy a change to them when no run of this task is in flight.`)
     );
   }
 
@@ -1480,14 +1622,19 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     const order = beginCall();
     const n = tag.startsWith("k:") ? 0 : countCall(scope, tag);
     const call: SpawnCall = { label: `trigger of "${taskId}"`, waited: false, taskId };
-    const take = ({ key, byOrder }: Decision): Promise<TriggeredChild> => {
+    const take = (d: Decision): Promise<TriggeredChild> => {
+      if ("refuse" in d) return failRun(d.refuse);
+      const { key, byOrder } = d;
       const again = encountered.has(key);
       const first = starting.get(key);
       if (first) return first.then((child) => ({ runId: child.runId, deduplicated: true }));
       const existing = entries.get(key);
       if (existing?.status === "completed" && existing.result !== undefined) {
         encountered.add(key);
-        if (byOrder) warnChanged(scope, call);
+        if (byOrder) {
+          takenByOrder.add(key);
+          warnChanged(scope, call);
+        }
         const { runId, deduplicated } = superjson.parse(existing.result) as TriggeredChild;
         return Promise.resolve({ runId, deduplicated: again || deduplicated });
       }
@@ -1510,7 +1657,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
             result: superjson.stringify({
               runId: child.runId,
               deduplicated: child.deduplicated,
-              ...(inOrder() ? { order } : {}),
+              ...placeNote(order),
             }),
             createdAt,
             bodyAttempt: runAttempts,
@@ -1521,9 +1668,10 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
       starting.set(key, started);
       return started;
     };
+    if (!closed && !done && takenAhead(scope, tag, undefined)) return track(failRun(shiftedError(call)));
     const known = matchKnown(scope, tag, undefined);
     if (known !== undefined) return track(take({ key: known, byOrder: false }));
-    const decided = matchByOrder(scope, tag, n, undefined);
+    const decided = matchByOrder(scope, tag, n, undefined, call);
     return track(decided instanceof Promise ? decided.then(take) : take(decided));
   };
 

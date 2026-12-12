@@ -12,6 +12,7 @@ import { wait } from "../src/index";
 import {
   approvalFlow,
   approvalUrls,
+  spawnAfterRpc,
   spawnAfterToken,
   spawnDrifting,
   spawnFork,
@@ -143,4 +144,24 @@ describe("a sequential body that awaits something outside the engine first", () 
     await new Promise((r) => setTimeout(r, 300));
     expect(trigCounts[tag]).toBe(1);
   });
+
+  for (const waited of [true, false]) {
+    it(`a ${waited ? "triggerAndWait" : "trigger"} whose payload changes after a Durable Object call fails the run, with no second child`, async () => {
+      const tag = tagFor(`rpc-${waited}`);
+      const parent = await spawnAfterRpc.trigger({ tag, waited }, { env: vars() });
+      const snap = await waitFor(
+        () => runStub(parent.runId).getState(),
+        (s) => s.status === "failed" || s.status === "completed"
+      );
+      expect(snap.status).toBe("failed");
+      expect(snap.error?.message).toContain(`${waited ? "triggerAndWait" : "trigger"} of "trig-leaf"`);
+      expect(snap.error?.message).toContain("changed between passes after work awaited outside a step");
+      expect(snap.error?.message).toContain("step.do");
+      expect(snap.error?.message).toContain("idempotencyKey");
+      // Terminal: the body was not retried.
+      expect(snap.runAttempts).toBe(0);
+      await new Promise((r) => setTimeout(r, 300));
+      expect(trigCounts[tag]).toBe(1);
+    });
+  }
 });

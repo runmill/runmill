@@ -13,6 +13,7 @@
  * names one run or batch, the first call to name it creates it with its own
  * payload, and a later one gets what exists.
  */
+import { env } from "cloudflare:test";
 import superjson from "superjson";
 import { describe, expect, it } from "vitest";
 import {
@@ -33,6 +34,12 @@ import {
   type TaskContext,
   type TriggeredChild,
 } from "../src/index";
+
+declare module "cloudflare:test" {
+  interface ProvidedEnv {
+    RUNMILL: DurableObjectNamespace;
+  }
+}
 
 type Body = (payload: null, ctx: TaskContext) => unknown;
 
@@ -516,10 +523,10 @@ describe("order is never an identity in concurrent code", () => {
     expect(d.ran().filter((p) => (p as { item: string }).item !== "added")).toEqual([{ item: "x" }, { item: "y" }]);
   });
 
-  it("a known limit: a call a deploy adds ahead of a recorded call of the same task takes that call's child", async () => {
+  it("a call a deploy adds ahead of a recorded call of the same task fails the run before that call's work runs twice", async () => {
     // The added call matches nothing by payload, and the recorded child is
     // the first in order, so it takes it; the recorded call then finds its
-    // child taken and starts another. Documented in child-runs.mdx.
+    // child taken, and fails the run instead of starting another.
     let deployed = false;
     const got: Record<string, string> = {};
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
@@ -532,9 +539,14 @@ describe("order is never an identity in concurrent code", () => {
     const recorded = got.end;
     deployed = true;
     d.advance(100);
-    expect((await d.pass()).type).toBe("completed");
+    const end = await d.pass();
+    expect(end.type).toBe("failed");
     expect(got.start).toBe(recorded);
-    expect(d.ran()).toEqual(["end", "end"]);
+    expect(d.ran()).toEqual(["end"]);
+    const message = (end as { error: { message: string } }).error.message;
+    expect(message).toContain('trigger of "leaf"');
+    expect(message).toContain("changed order or number");
+    expect(message).toContain("idempotencyKey");
   });
 
   it("a sequential stretch before a concurrent region keeps its child, and one after it does not", async () => {
@@ -582,24 +594,26 @@ describe("work outside the engine between calls", () => {
         });
         const last = await d.finish(60);
         expect(crossed).toEqual([]);
-        if (last.type === "failed") expect(last.error.message).toContain("race on work outside steps");
+        // At the miss bound, or, on a pass that ran nothing side by side,
+        // before the duplicate (see "a sequential body that awaits work
+        // outside a step" below).
+        if (last.type === "failed") {
+          expect(last.error.message).toMatch(/race on work outside steps|reached their calls in another order/);
+        }
       }
     }
   }, 60_000);
 
-  it("a sequential call after awaiting work outside a step is matched by key or payload only", async () => {
-    let pass = 0;
+  it("a sequential call after awaiting work outside a step, with an unchanged payload, keeps its child", async () => {
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
-      pass += 1;
       await sleep(1); // a fetch outside a step
-      await d.fire(ctx, "leaf", { pass });
+      await d.fire(ctx, "leaf", { item: "a" });
       await ctx.wait.for(100);
       await ctx.wait.for(100);
       return "done";
     });
     expect((await d.finish()).type).toBe("completed");
-    expect(d.ran()).toEqual([{ pass: 1 }, { pass: 2 }, { pass: 3 }]);
-    expect(changed(d.warnings)).toEqual([]);
+    expect(d.ran()).toEqual([{ item: "a" }]);
   });
 
   it("a stream and a batch's outcomes are engine work, not work outside it", async () => {
@@ -618,5 +632,160 @@ describe("work outside the engine between calls", () => {
     });
     expect((await d.finish()).type).toBe("completed");
     expect(d.ran()).toEqual([{ pass: 2 }]);
+  });
+});
+
+/** What a run that failed says, for the assertions below. */
+const failure = (o: ReplayOutcome) => (o as { error?: { message: string } }).error?.message ?? "";
+
+/** A call to a Durable Object, made directly in the body rather than in a step. */
+const rpc = async (): Promise<void> => {
+  const stub = env.RUNMILL.get(env.RUNMILL.idFromName("sequential-identity-probe"));
+  try {
+    await (await stub.fetch("https://probe/")).arrayBuffer();
+  } catch {
+    // What it answers does not matter, only that the body awaited it.
+  }
+};
+
+describe("a sequential body that awaits work outside a step, then a call whose payload changes", () => {
+  const outside = { timer: () => sleep(1), "Durable Object call": rpc } as const;
+  for (const [what, wait] of Object.entries(outside)) {
+    for (const kind of ["trigger", "triggerAndWait"] as const) {
+      it(`${kind} after a ${what}: no second child, and the run fails saying why`, async () => {
+        let pass = 0;
+        const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+          pass += 1;
+          await wait();
+          if (kind === "trigger") await d.fire(ctx, "leaf", { pass });
+          else await ctx.triggerAndWait("leaf", { pass });
+          await ctx.wait.for(100);
+          return "done";
+        });
+        const end = await d.finish();
+        expect(end.type).toBe("failed");
+        expect(d.ran()).toEqual([{ pass: 1 }]);
+        const message = failure(end);
+        expect(message).toContain(`${kind} of "leaf"`);
+        expect(message).toContain("changed between passes after work awaited outside a step");
+        expect(message).toContain("step.do");
+        expect(message).toContain("idempotencyKey");
+        // Terminal: the body attempt was not retried.
+        expect(end.runAttempts).toBe(0);
+      });
+    }
+  }
+
+  it("a batchTrigger after a timer: no second batch, and the run fails", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await sleep(1);
+      await ctx.batchTrigger([{ taskId: "leaf", payload: { pass } }]);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.batchesRan()).toEqual([[{ pass: 1 }]]);
+    expect(failure(end)).toContain("batchTrigger");
+  });
+
+  for (const shape of ["read inside a step.do", "nothing awaited first"] as const) {
+    for (const kind of ["trigger", "triggerAndWait"] as const) {
+      it(`${kind} with ${shape}: unchanged, one child, the run completes`, async () => {
+        let pass = 0;
+        const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+          pass += 1;
+          if (shape === "read inside a step.do") {
+            await ctx.step.do("read", async () => {
+              await sleep(1);
+              return 1;
+            });
+          }
+          if (kind === "trigger") await d.fire(ctx, "leaf", { pass });
+          else await ctx.triggerAndWait("leaf", { pass });
+          await ctx.wait.for(100);
+          await ctx.wait.for(100);
+          return "done";
+        });
+        expect((await d.finish()).type).toBe("completed");
+        expect(d.ran()).toEqual([{ pass: 1 }]);
+        expect(changed(d.warnings).length).toBeGreaterThan(0);
+      });
+    }
+  }
+
+  it("work the SDK runs as engine work (wait.createToken) keeps the match by order", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      // What `wait.createToken` does on every pass: sign, and list the token
+      // in the directory over RPC.
+      const url = await ctx.engineWork!(async () => {
+        await rpc();
+        await sleep(1);
+        return `https://example.test/complete?token=${pass}`;
+      });
+      await ctx.triggerAndWait("leaf", { url });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ url: "https://example.test/complete?token=1" }]);
+    expect(changed(d.warnings).length).toBeGreaterThan(0);
+  });
+
+  it("concurrent code keeps today's behaviour: a new child per pass, no early failure", async () => {
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await Promise.all([ctx.step.do("noop", () => 1), d.fire(ctx, "other", { x: 1 })]);
+      await sleep(1);
+      await d.fire(ctx, "leaf", { pass });
+      await ctx.wait.for(100);
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ x: 1 }, { pass: 1 }, { pass: 2 }, { pass: 3 }]);
+  });
+});
+
+describe("a recorded call that finds its child taken by order", () => {
+  for (const kind of ["trigger", "triggerAndWait"] as const) {
+    it(`${kind}: a retried body that adds a call ahead fails the run instead of running the work twice`, async () => {
+      // The reviewer's case: the retry runs a cleanup call of the same task
+      // ahead of the recorded one. The cleanup takes the recorded child by
+      // order; the recorded call finds it taken.
+      const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+        const call = (payload: object) =>
+          kind === "trigger" ? d.fire(ctx, "work", payload) : ctx.triggerAndWait("work", payload);
+        if (ctx.run.attempt > 1) await call({ op: "cleanup" });
+        await call({ op: "work" });
+        if (ctx.run.attempt === 1) throw new Error("flaky after the call");
+        return "done";
+      });
+      const end = await d.finish();
+      expect(end.type).toBe("failed");
+      expect(d.ran()).toEqual([{ op: "work" }]);
+      const message = failure(end);
+      expect(message).toContain(`${kind} of "work"`);
+      expect(message).toContain("changed order or number");
+      expect(message).toContain("idempotencyKey");
+      // Terminal: not retried again.
+      expect(end.runAttempts).toBe(1);
+    });
+  }
+
+  it("with an idempotencyKey on the calls each keeps its own child", async () => {
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      if (ctx.run.attempt > 1) await d.fire(ctx, "work", { op: "cleanup" }, { idempotencyKey: "cleanup" });
+      await d.fire(ctx, "work", { op: "work" }, { idempotencyKey: "work" });
+      if (ctx.run.attempt === 1) throw new Error("flaky after the call");
+      return "done";
+    });
+    expect((await d.finish()).type).toBe("completed");
+    expect(d.ran()).toEqual([{ op: "work" }, { op: "cleanup" }]);
   });
 });
