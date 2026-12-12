@@ -3001,6 +3001,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * ladder runs, makes that durable, and takes it back once the ladder is
      * through. That costs one alarm write per object per upgrade, and nothing
      * on a wake that has nothing to migrate.
+     *
+     * Such a rung never reaches the count's `put`, so its retries stay at the
+     * delay of the count it started with (a minute, on a first try) instead
+     * of backing off. Counting before the attempt would fix that, at the cost
+     * of a write before every object's upgrade and another to take it back
+     * after; for a failure that raising `limits.cpu_ms` ends, it is left so.
      */
     async #openForAlarm(): Promise<boolean> {
       const stored = this.#ready ? undefined : this.#storedFormat();
