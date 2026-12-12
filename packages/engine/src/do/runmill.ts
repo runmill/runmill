@@ -1538,10 +1538,28 @@ const DEFAULT_LEASE_TIMEOUT_MS = 60_000; // Re-dispatch a run after this lease a
 /**
  * How far out an alarm puts itself back when it cannot open its object's
  * storage: written by a newer engine (a rollback), or a migration rung that
- * failed. Long enough that a refused object costs one short wake a minute,
- * short enough that its timers are barely late once a readable engine is back.
+ * failed. A minute the first time, then twice as far each time in a row, up
+ * to `FORMAT_RETRY_MAX_MS`: a rollback that lasts costs each refused object
+ * a wake every quarter of an hour, and its timers are at most that late once
+ * a readable engine is back.
  */
 const FORMAT_RETRY_MS = 60_000;
+const FORMAT_RETRY_MAX_MS = 900_000;
+/**
+ * Where a refused alarm counts its refusals in a row: a key of the Durable
+ * Object's key-value storage, which no engine version uses for anything
+ * else. The SQL tables belong to whichever engine wrote the storage, and an
+ * engine that cannot open them writes nothing there; an instance's memory
+ * does not last from one refusal to the next once they are minutes apart.
+ * `{ n, at }`: refusals so far and when the last was. Reserved: an engine
+ * must not use this key for anything else.
+ */
+const FORMAT_RETRY_KEY = "runmill:format_retry";
+
+/** How far out the alarm goes after `refusals` refusals in a row before this one. */
+function formatRetryDelay(refusals: number): number {
+  return Math.min(FORMAT_RETRY_MS * 2 ** Math.min(refusals, 10), FORMAT_RETRY_MAX_MS);
+}
 /**
  * How long an app pass may go without a frame before it counts as lost. The
  * app heartbeats every five seconds while its body is busy, so six missed
@@ -2803,10 +2821,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * refuses (storage a newer engine migrated, after a rollback) or cannot
      * migrate (a rung that throws) would lose its timer for good: a sleeping
      * run, a schedule's next tick, a finished run's retention. Instead the
-     * alarm logs the error and puts itself back `FORMAT_RETRY_MS` out, and
-     * does nothing else: no SQL write, so storage a newer engine owns is left
-     * exactly as it was. Once an engine that can open the storage is deployed,
-     * the next firing does the work that was due.
+     * alarm logs the error and puts itself back, on a backoff from
+     * `FORMAT_RETRY_MS` (see `formatRetryDelay`), and does nothing else: no
+     * SQL write, so storage a newer engine owns is left exactly as it was.
+     * The refusals are counted under `FORMAT_RETRY_KEY`. Once an engine that
+     * can open the storage is deployed, the next firing does the work that
+     * was due.
      *
      * A rung that runs out of CPU ends the isolate with no chance to catch
      * anything, so an alarm about to migrate puts itself back before the
@@ -2817,23 +2837,40 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     async #openForAlarm(): Promise<boolean> {
       const stored = this.#ready ? undefined : this.#storedFormat();
       const migrating = stored !== undefined && Number(stored) < ENGINE_FORMAT_VERSION;
-      if (migrating) {
-        await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+      const refusals = migrating ? await this.#formatRefusals() : undefined;
+      if (refusals !== undefined) {
+        await this.ctx.storage.setAlarm(Date.now() + formatRetryDelay(refusals));
         await this.ctx.storage.sync();
       }
       try {
         this.#ensure();
       } catch (err) {
+        const n = refusals ?? (await this.#formatRefusals());
+        const delay = formatRetryDelay(n);
         console.error(
-          `[runmill] alarm could not open this object's storage; it fires again in ` +
-            `${FORMAT_RETRY_MS / 1000}s`,
+          `[runmill] alarm could not open this object's storage; it fires again in ${delay / 1000}s`,
           err
         );
-        if (!migrating) await this.ctx.storage.setAlarm(Date.now() + FORMAT_RETRY_MS);
+        await this.ctx.storage.put(FORMAT_RETRY_KEY, { n: n + 1, at: Date.now() });
+        if (refusals === undefined) await this.ctx.storage.setAlarm(Date.now() + delay);
         return false;
       }
-      if (migrating) await this.ctx.storage.deleteAlarm();
+      if (migrating) {
+        await this.ctx.storage.deleteAlarm();
+        if (refusals! > 0) await this.ctx.storage.delete(FORMAT_RETRY_KEY);
+      }
       return true;
+    }
+
+    /**
+     * Refusals in a row so far. One long after the last refusal's retry was
+     * due starts a new run of them: the storage was read in between, or this
+     * is a later rollback.
+     */
+    async #formatRefusals(): Promise<number> {
+      const last = await this.ctx.storage.get<{ n: number; at: number }>(FORMAT_RETRY_KEY);
+      if (last === undefined) return 0;
+      return Date.now() - last.at <= 2 * formatRetryDelay(last.n - 1) + FORMAT_RETRY_MS ? last.n : 0;
     }
 
     /**

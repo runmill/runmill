@@ -126,8 +126,8 @@ every access until the migration can finish. Before a deploy that crosses v26
 or v30 on an object holding millions of idempotency keys, index rows or queue
 items, raise `limits.cpu_ms` in your Wrangler configuration (up to 300,000 on
 the Workers Paid plan) for that deploy. A timer the object had keeps firing
-about once a minute while it is stuck (see below), and does its work once the
-migration completes.
+while it is stuck, a minute apart at first and backing off to once every 15
+minutes (see below), and does its work once the migration completes.
 
 ### Rolling back
 
@@ -140,10 +140,14 @@ again.
 
 What happens to the objects' timers depends on the version you roll back to.
 From this release on, an alarm that finds storage it cannot open logs the
-error, puts itself back about a minute out and does nothing else, so a sleeping
+error, puts itself back and does nothing else: a minute out the first time,
+then twice as far each time, up to 15 minutes. So a sleeping
 run's wake, a schedule's next tick and a finished run's retention all survive
 the rollback, and run on the first firing after the newer package is deployed
-again. Releases before this one do not do that: there the alarm throws,
+again, at most 15 minutes after it. The count of refusals is kept in the
+object's key-value storage, which no engine version uses for anything else,
+so the storage the newer engine owns is left exactly as it was. Releases
+before this one do not do that: there the alarm throws,
 Cloudflare retries it a few times and then stops, and after redeploying the
 newer package a sleeping run comes back only through its queue's sweep of
 parked runs, a schedule only through the schedule hub's watchdog (up to about

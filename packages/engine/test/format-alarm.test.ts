@@ -5,9 +5,10 @@
  * point, the alarm included. An alarm that throws is retried a few times by
  * the platform and then never fires again, so a sleeping run, a schedule, or a
  * finished run's retention would be lost for good. The alarm instead puts
- * itself back a minute out and does nothing else, until an engine that can
- * read the storage is deployed again. A rung that throws partway is handled
- * the same way.
+ * itself back, a minute out and then twice as far each time up to a quarter
+ * of an hour, and does nothing else, until an engine that can read the
+ * storage is deployed again. A rung that throws partway is handled the same
+ * way.
  */
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
@@ -119,14 +120,16 @@ describe("an alarm on storage this engine cannot open", () => {
           String(ENGINE_FORMAT_VERSION + 1)
         );
       });
-      const before = Date.now();
+      const delays: number[] = [];
       for (let i = 0; i < 8; i++) {
+        const fired = Date.now();
         expect(await fire()).toBe(true);
         const at = await pendingAlarm();
-        // Put back about a minute out, every time.
         expect(at).not.toBeNull();
-        expect(at!).toBeGreaterThanOrEqual(before + 50_000);
+        delays.push(Math.round((at! - fired) / 60_000));
       }
+      // A minute out, then twice as far each time, up to a quarter of an hour.
+      expect(delays).toEqual([1, 2, 4, 8, 15, 15, 15, 15]);
       // Nothing else was touched: the version is the newer one still.
       const version = await reopened(() => runInDurableObject(queue(), async (_i, state) =>
         state.storage.sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value
@@ -177,10 +180,15 @@ describe("an alarm on storage this engine cannot open", () => {
         sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
         await state.storage.setAlarm(Date.now() + 60_000);
       });
+      const delays: number[] = [];
       for (let i = 0; i < 3; i++) {
+        const fired = Date.now();
         expect(await fire()).toBe(true);
-        expect(await pendingAlarm()).not.toBeNull();
+        const at = await pendingAlarm();
+        expect(at).not.toBeNull();
+        delays.push(Math.round((at! - fired) / 60_000));
       }
+      expect(delays).toEqual([1, 2, 4]);
       expect(errors.mock.calls.some((c) => /duplicate column/i.test(String(c.join(" "))))).toBe(true);
 
       // Whatever made the rung fail is gone (here: the column it adds), and
