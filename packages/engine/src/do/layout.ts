@@ -26,12 +26,15 @@ import { LANE_TRIGGERS } from "./lanes";
  *
  * Writing a rung after 32: it runs on both kinds of object. A full object has
  * every table; a lean one has only its role's eager tables and the lazy ones
- * it has used. So a rung that touches a table goes through `ifTable`, and the
- * table's entry in `LEAN_TABLES` is changed to the shape the rung produces,
- * because new objects (and lazy tables created later) are built from it.
- * `test/layout.test.ts` holds both to that: every lean table must match the
- * ladder's shape column for column, and each frozen lean layout of an earlier
- * format, migrated to the current one, must equal a lean object created now.
+ * it has used, in any combination. So a rung goes through `ifTable` once per
+ * table it touches (never one guard for two tables), and the table's entry in
+ * `LEAN_TABLES` is changed to the shape the rung produces, because new
+ * objects (and lazy tables created later) are built from it. Then freeze the
+ * new lean layout in `test/fixtures/lean-layouts.ts`. `test/layout.test.ts`
+ * holds a rung to all of that: every lean table must match the ladder's shape
+ * column for column, and each frozen lean layout of an earlier format, with
+ * no lazy tables, all of them, each alone and all but each, migrated to the
+ * current format must equal a lean object created now with the same tables.
  */
 
 /** The first format whose new objects are lean. */

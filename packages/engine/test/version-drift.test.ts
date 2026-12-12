@@ -497,56 +497,37 @@ describe("upgrading a run stored at v22", () => {
     const run = freshRun(env.RUNMILL, envName);
     expect((await run.start()).status).toBe("waiting");
 
-    // Put the object back the way an engine at v22 left it: none of the v23
-    // tables or columns, and the format stamp saying so. Then drop the
-    // instance, so the next call migrates the way a fresh deploy would.
+    // Put the object back the way an engine at v22 left it: rebuild it
+    // through the real rungs to v22, and copy back what the run stored in
+    // the columns v22 has; tables and columns from later rungs are gone,
+    // and the format stamp says v22. Then drop the instance, so the next
+    // call migrates the way a fresh deploy would. Built this way, it holds
+    // for whatever rungs come after.
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
       const sql = state.storage.sql;
-      // Nor v31's, whose column the ladder adds again without a guard.
-      sql.exec(`DROP INDEX schedule_registry_due`);
-      sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`);
-      sql.exec(`ALTER TABLE schedule_registry DROP COLUMN version`);
-      // Nor v30's, whose triggers name `queue_item` columns the steps below
-      // drop; SQLite refuses to drop a column a trigger reads.
-      for (const trigger of ["queue_lane_insert", "queue_lane_delete", "queue_lane_update", "queue_lane_move"]) {
-        sql.exec(`DROP TRIGGER ${trigger}`);
+      const names = (type: string) =>
+        sql
+          .exec(`SELECT name FROM sqlite_master WHERE type = ? AND name NOT LIKE '_cf_%' AND name NOT LIKE 'sqlite_%'`, type)
+          .toArray()
+          .map((r) => String(r.name));
+      const kept = new Map(
+        names("table").map((t) => [t, sql.exec(`SELECT * FROM "${t}"`).toArray() as Record<string, SqlStorageValue>[]])
+      );
+      for (const trigger of names("trigger")) sql.exec(`DROP TRIGGER "${trigger}"`);
+      for (const table of names("table")) sql.exec(`DROP TABLE "${table}"`);
+      ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 22);
+      for (const table of names("table")) {
+        const columns = new Set(sql.exec(`PRAGMA table_info("${table}")`).toArray().map((c) => String(c.name)));
+        for (const row of kept.get(table) ?? []) {
+          if (table === "_rm_meta" && row.key === "format_version") continue;
+          const cols = Object.keys(row).filter((c) => columns.has(c));
+          sql.exec(
+            `INSERT OR REPLACE INTO "${table}" (${cols.map((c) => `"${c}"`).join(", ")})
+             VALUES (${cols.map(() => "?").join(", ")})`,
+            ...cols.map((c) => row[c]!)
+          );
+        }
       }
-      sql.exec(`DROP TABLE queue_lane`);
-      sql.exec(`DROP TABLE run_version`);
-      sql.exec(`DROP TABLE run_drift`);
-      sql.exec(`ALTER TABLE index_run DROP COLUMN drifted`);
-      sql.exec(`ALTER TABLE index_run DROP COLUMN code_version`);
-      sql.exec(`ALTER TABLE index_run DROP COLUMN code_tag`);
-      // And none of v24's, which the ladder adds again on the way up.
-      sql.exec(`DROP INDEX queue_item_pending_version`);
-      for (const column of ["pending_version", "code_version", "code_tag", "drifted", "parked_at"]) {
-        sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
-      }
-      sql.exec(`DROP TABLE queue_dir`);
-      sql.exec(`ALTER TABLE memo DROP COLUMN body_attempt`);
-      // Nor v26's, whose indexes name columns the steps below drop.
-      for (const index of [
-        "index_run_updated",
-        "index_run_expiry",
-        "index_run_schedule",
-        "idem_run",
-        "idem_expiry",
-        "queue_item_lane",
-        "queue_item_resumable",
-        "queue_item_due",
-      ]) {
-        sql.exec(`DROP INDEX ${index}`);
-      }
-      // Nor v28's.
-      sql.exec(`ALTER TABLE queue_item DROP COLUMN dispatch_lease`);
-      // Nor v25's.
-      sql.exec(`DROP INDEX queue_item_metered`);
-      for (const column of ["token_at", "metered"]) sql.exec(`ALTER TABLE queue_item DROP COLUMN ${column}`);
-      // Nor v29's, whose column the ladder adds again without a guard.
-      sql.exec(`ALTER TABLE queue_item DROP COLUMN schedule_tick`);
-      sql.exec(`DROP TABLE sched_dir`);
-      sql.exec(`DROP TABLE sched_dir_gone`);
-      sql.exec(`UPDATE _rm_meta SET value = '22' WHERE key = 'format_version'`);
     });
     await runInDurableObject(run.stub() as unknown as DurableObjectStub, async (_instance, state) => {
       try {

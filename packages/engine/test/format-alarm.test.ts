@@ -12,7 +12,15 @@
 import { env, runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import superjson from "superjson";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { ENGINE_FORMAT_VERSION, queueDOName, setLegacyLayout, type QueueStats, type RunId } from "../src/index";
+import {
+  bootstrapMeta,
+  DO_MIGRATIONS,
+  ENGINE_FORMAT_VERSION,
+  ensureFormat,
+  queueDOName,
+  type QueueStats,
+  type RunId,
+} from "../src/index";
 
 declare module "cloudflare:test" {
   interface ProvidedEnv {
@@ -145,14 +153,29 @@ describe("an alarm on storage this engine cannot open", () => {
   it("keeps re-arming while a rung throws partway, and migrates once it can", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
-      // An object the ladder built, which holds the table rung 31 changes.
-      setLegacyLayout(testEnv, true);
-      await delayedItem();
-      // Claim v30 while v31's columns are already there: rung 31 adds them again
-      // without a guard and throws on every wake, as a rung that fails would.
-      await rewrite((sql) => {
-        pastDelay(sql);
-        sql.exec(`UPDATE _rm_meta SET value = '30' WHERE key = 'format_version'`);
+      // A queue shard an engine at v30 wrote: built through the real rungs,
+      // named in its rows, holding one item that is due, and an alarm. One of
+      // v31's columns is already there, so rung 31 adds it again without a
+      // guard and throws on every wake, as a rung that fails would.
+      await runInDurableObject(queue(), async (_i, state) => {
+        const sql = state.storage.sql;
+        ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS, 30);
+        for (const [key, value] of [
+          ["do_env", testEnv],
+          ["do_role", "queue"],
+          ["do_key", QUEUE],
+        ]) {
+          sql.exec(`INSERT INTO _rm_meta (key, value) VALUES (?, ?)`, key, value);
+        }
+        sql.exec(
+          `INSERT INTO queue_item (run_id, task_id, payload, score, state, enqueued_at)
+           VALUES ('run_fmtalarm', 'simple', ?, ?, 'pending', ?)`,
+          superjson.stringify({}),
+          Date.now() - 1_000,
+          Date.now() - 1_000
+        );
+        sql.exec(`ALTER TABLE schedule_registry ADD COLUMN due_at INTEGER`);
+        await state.storage.setAlarm(Date.now() + 60_000);
       });
       for (let i = 0; i < 3; i++) {
         expect(await fire()).toBe(true);
@@ -160,12 +183,9 @@ describe("an alarm on storage this engine cannot open", () => {
       }
       expect(errors.mock.calls.some((c) => /duplicate column/i.test(String(c.join(" "))))).toBe(true);
 
-      // Whatever made the rung fail is gone (here: the columns it adds).
-      await rewrite((sql) => {
-        sql.exec(`DROP INDEX schedule_registry_due`);
-        sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`);
-        sql.exec(`ALTER TABLE schedule_registry DROP COLUMN version`);
-      });
+      // Whatever made the rung fail is gone (here: the column it adds), and
+      // every rung from 31 on runs once, on storage as v30 left it.
+      await rewrite((sql) => sql.exec(`ALTER TABLE schedule_registry DROP COLUMN due_at`));
       expect(await fire()).toBe(true);
       await drained();
       const version = await reopened(() => runInDurableObject(queue(), async (_i, state) =>

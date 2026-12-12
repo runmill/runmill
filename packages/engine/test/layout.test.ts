@@ -49,9 +49,11 @@ import {
   ROLE_TABLES,
   createLeanLayout,
   createLeanTable,
+  ifTable,
   writeStoredObject,
   type LeanTable,
 } from "../src/do/layout";
+import { LANE_TRIGGERS } from "../src/do/lanes";
 import type { DORole } from "../src/do/naming";
 import { FROZEN_LEAN_LAYOUTS } from "./fixtures/lean-layouts";
 
@@ -415,6 +417,27 @@ describe("a new object of each role", () => {
     }
   });
 
+  it("keeps a queue's lane records through the triggers its layout creates", async () => {
+    const e = leanEnv("lanes");
+    // The lean catalogue carries the ladder's triggers; it once read them
+    // through an import cycle that left them undefined.
+    expect(LANE_TRIGGERS).toHaveLength(4);
+    expect(LEAN_TABLES.queue_item.triggers).toEqual(LANE_TRIGGERS);
+    const name = queueDOName(e, "lanes");
+    await stubOf<{ enqueue(a: unknown): Promise<unknown> }>(name).enqueue({
+      env: e,
+      queue: "lanes",
+      taskId: "simple",
+      payload: superjson.stringify({ n: 1 }),
+      concurrencyKey: "k1",
+      delay: 3_600_000,
+    });
+    const lanes = await runInDurableObject(raw(name), async (_i, state) =>
+      state.storage.sql.exec(`SELECT lane, executing, head IS NOT NULL AS waiting FROM queue_lane`).toArray()
+    );
+    expect(lanes).toEqual([{ lane: ".k1", executing: 0, waiting: 1 }]);
+  });
+
   it("made by a call that knows only its role gets that role's layout, and its first name later", async () => {
     const e = leanEnv("early");
     // Such a call knows no environment to pin, so pin every one for now.
@@ -706,12 +729,12 @@ describe("a lean layout frozen at an earlier format", () => {
     }
   });
 
-  it("migrates to exactly what a lean object of the same role is created as now, with and without its lazy tables", async () => {
+  it("migrates to exactly what a lean object of the same role is created as now, whichever lazy tables it has", async () => {
     for (const [version, frozen] of Object.entries(FROZEN_LEAN_LAYOUTS)) {
       for (const role of Object.keys(frozen.roles) as DORole[]) {
         const { eager, lazy } = frozen.roles[role]!;
-        for (const withLazy of [false, true]) {
-          const tables = ["_rm_meta", ...eager, ...(withLazy ? lazy : [])];
+        for (const present of lazySubsets(lazy)) {
+          const tables = ["_rm_meta", ...eager, ...present];
           const old = await runInDurableObject(scratch(), async (_i, state) => {
             const sql = state.storage.sql;
             const statements = tables.map((t) => frozen.tables[t]!);
@@ -725,15 +748,66 @@ describe("a lean layout frozen at an earlier format", () => {
           const now = await runInDurableObject(scratch(), async (_i, state) => {
             const sql = state.storage.sql;
             createLeanLayout(sql, role);
-            if (withLazy) for (const t of lazy) createLeanTable(sql, t as LeanTable);
+            for (const t of present) createLeanTable(sql, t as LeanTable);
             return shapeOf(sql);
           });
-          expect(old, `${role} from format ${version}${withLazy ? " with its lazy tables" : ""}`).toEqual(now);
+          expect(old, `${role} from format ${version} with lazy [${present.join(", ")}]`).toEqual(now);
         }
       }
     }
   });
+
+  it("is migrated by a rung that goes through ifTable, which touches the table only where it is", async () => {
+    // A rung after the current format, written the way `layout.ts` asks.
+    const next = ENGINE_FORMAT_VERSION + 1;
+    const rung = {
+      to: next,
+      describe: "a column on the log table",
+      up: (sql: SqlStorage) => ifTable(sql, "logs", () => sql.exec(`ALTER TABLE logs ADD COLUMN layout_test_rung TEXT`)),
+    };
+    const columnsAfter = (build: (sql: SqlStorage) => void) =>
+      runInDurableObject(scratch(), async (_i, state) => {
+        const sql = state.storage.sql;
+        build(sql);
+        ensureFormat(formatMeta(sql), sql, [...DO_MIGRATIONS, rung], next);
+        const tables = Object.keys(shapeOf(sql).tables);
+        const logs = tables.includes("logs")
+          ? sql.exec(`PRAGMA table_info(logs)`).toArray().map((c) => String(c.name))
+          : undefined;
+        const format = sql.exec(`SELECT value FROM _rm_meta WHERE key = 'format_version'`).one().value;
+        return { logs, format };
+      });
+    const lean = (withLogs: boolean) => (sql: SqlStorage) => {
+      createLeanLayout(sql, "run");
+      if (withLogs) createLeanTable(sql, "logs");
+      sql.exec(`INSERT INTO _rm_meta (key, value) VALUES ('format_version', ?)`, String(ENGINE_FORMAT_VERSION));
+    };
+    const withoutLogs = await columnsAfter(lean(false));
+    expect(withoutLogs).toEqual({ logs: undefined, format: String(next) });
+    const withLogs = await columnsAfter(lean(true));
+    expect(withLogs.logs).toContain("layout_test_rung");
+    const full = await columnsAfter((sql) => ensureFormat(bootstrapMeta(sql), sql, DO_MIGRATIONS));
+    expect(full.logs).toContain("layout_test_rung");
+    expect(full.format).toBe(String(next));
+  });
 });
+
+/**
+ * The lazy tables a lean object may hold: none, all, each alone, and all
+ * but each. A rung guarded by one lazy table that touches another fails on
+ * an object holding only the first, or leaves the second behind on an
+ * object holding only that one; these are the objects that show it.
+ */
+function lazySubsets(lazy: string[]): string[][] {
+  const subsets = [[], lazy, ...lazy.map((t) => [t]), ...lazy.map((t) => lazy.filter((u) => u !== t))];
+  const seen = new Set<string>();
+  return subsets.filter((sub) => {
+    const id = [...sub].sort().join(",");
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
 
 describe("an order that came from rowid", () => {
   type RunStub = { start(a: unknown): Promise<RunSnapshot>; getState(): Promise<RunSnapshot> };
