@@ -36,6 +36,7 @@ import {
   type TriggerAndWaitOptions,
   type TriggeredChild,
   type TriggerIdentity,
+  type EngineLink,
 } from "./types";
 
 /**
@@ -111,6 +112,22 @@ const ENGINE_WORK = Symbol.for("runmill.engineWork");
  */
 export function engineWorkOf(ctx: TaskContext): EngineWork | undefined {
   return (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK];
+}
+
+/**
+ * Where a run body's context carries its `EngineLink`, the same way as its
+ * `EngineWork`: a registered symbol, enumerable so a scoped context keeps
+ * it, and off the `TaskContext` type.
+ */
+const ENGINE_LINK = Symbol.for("runmill.engineLink");
+
+/**
+ * The run object hosting the pass whose body `ctx` belongs to, for the SDK's
+ * own calls (see `EngineLink`). Undefined outside a pass that runs inside the
+ * engine, such as an app's.
+ */
+export function engineLinkOf(ctx: TaskContext): EngineLink | undefined {
+  return (ctx as { [ENGINE_LINK]?: EngineLink })[ENGINE_LINK];
 }
 
 /**
@@ -1926,6 +1943,7 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
     return track(Promise.resolve().then(work));
   };
   (ctx as { [ENGINE_WORK]?: EngineWork })[ENGINE_WORK] = engineWork;
+  if (opts.link) (ctx as { [ENGINE_LINK]?: EngineLink })[ENGINE_LINK] = opts.link;
 
   const bodyP: Promise<ReplayOutcome> = (async () => {
     let payloadValue: P;

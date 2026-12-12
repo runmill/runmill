@@ -1618,45 +1618,6 @@ const LOST_DISPATCH_DIVISOR = 12;
  */
 const DISPATCH_CHAIN_MAX = 8;
 
-/** Methods a task body may call on the engine's binding that can start a run. */
-const CHAINED_TASK_CALLS = new Set(["enqueue", "enqueueMany"]);
-
-/**
- * A namespace whose stubs add `chain` to the calls in `CHAINED_TASK_CALLS`,
- * unless the caller set one. Every other method is called on the stub itself
- * as it was read, because a stub's methods reject any other receiver, and
- * `then` is left alone so a stub never looks like a promise.
- */
-function chainedNamespace(ns: DurableObjectNamespace, chain: () => number): DurableObjectNamespace {
-  const chainedStub = (stub: object): object =>
-    new Proxy(stub, {
-      get(target, prop) {
-        const value = Reflect.get(target, prop);
-        if (typeof prop !== "string" || typeof value !== "function") return value;
-        if (prop === "then" || prop === "catch" || prop === "finally") return value;
-        const call = target as Record<string, (...args: unknown[]) => unknown>;
-        if (!CHAINED_TASK_CALLS.has(prop)) return (...args: unknown[]) => call[prop]!(...args);
-        return (first: unknown, ...rest: unknown[]) => {
-          const arg =
-            first !== null && typeof first === "object" && (first as { chain?: unknown }).chain === undefined
-              ? { ...(first as object), chain: chain() }
-              : first;
-          return call[prop]!(arg, ...rest);
-        };
-      },
-    });
-  return new Proxy(ns, {
-    get(target, prop) {
-      const value = Reflect.get(target, prop);
-      if (typeof value !== "function") return value;
-      if (prop === "get" || prop === "getByName") {
-        return (...args: unknown[]) =>
-          chainedStub((value as (...a: unknown[]) => object).apply(target, args));
-      }
-      return (value as (...a: unknown[]) => unknown).bind(target);
-    },
-  });
-}
 /**
  * Floor on that interval, so a very short configured lease cannot turn the
  * check into a busy loop.
@@ -2428,8 +2389,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * the one the call belongs to.
      */
     #chain = 0;
-    /** Task-body envs made by `#taskEnv`, by the env they wrap. */
-    #taskEnvs = new WeakMap<object, object>();
     /**
      * True once this queue instance has made its pending-version check due.
      * New code only ever runs in a fresh instance, so the first dispatch of
@@ -5364,34 +5323,6 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       if (rewake || requested) await this.#wake();
     }
 
-    /**
-     * The env a task body runs with: this Worker's, except that its calls on
-     * the engine's own binding that start a run inside the call (`enqueue`,
-     * `enqueueMany`) carry this run's call chain, one
-     * deeper (see `DISPATCH_CHAIN_MAX`). A body triggers with
-     * `{ env: ctx.env }`, and its `enqueue` runs inside this run's pass, so a
-     * task that triggers its successor nests two calls a generation: without
-     * the count, a chain of them grew without bound.
-     *
-     * The wrapper is made once per env and reads the chain when the call is
-     * made. An env whose binding cannot be replaced (a non-configurable,
-     * read-only property, which a proxy must return unchanged) goes as it is.
-     */
-    #taskEnv(env: unknown): unknown {
-      if (env === null || typeof env !== "object") return env;
-      const cached = this.#taskEnvs.get(env);
-      if (cached) return cached;
-      const ns = (env as Record<string, unknown>)[bindingName] as DurableObjectNamespace | undefined;
-      const own = Object.getOwnPropertyDescriptor(env, bindingName);
-      if (!ns || (own && !own.configurable && !own.writable)) return env;
-      const chained = chainedNamespace(ns, () => this.#chain + 1);
-      const wrapped = new Proxy(env, {
-        get: (target, prop) => (prop === bindingName ? chained : Reflect.get(target, prop)),
-      });
-      this.#taskEnvs.set(env, wrapped);
-      return wrapped;
-    }
-
     /** Execute one pass in this object, the way every pass ran before apps. */
     async #localPassRun(
       run: RunRow,
@@ -5401,7 +5332,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     ): Promise<boolean> {
       const who = this.#who();
       const { pass, attempt, initialMetadata } = this.#openPass(run, lease);
-      const env = this.#taskEnv(testEnvOverride(who.env) ?? this.env);
+      const env = testEnvOverride(who.env) ?? this.env;
       // The body runs in this object, so the code it runs is this Worker's.
       const version = workerCodeVersion(env, opts.versionBinding);
       this.#recordPassVersion(pass, version);
@@ -5417,6 +5348,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         retry: task.retry,
         runAttempts: run.runAttempts,
         codeVersion: version?.id,
+        link: { chain: () => this.#chain + 1 },
         runInfo: this.#runInfo(run, who),
         initialMetadata,
         env,
@@ -7382,7 +7314,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       scheduleTick?: ScheduleTick;
       /**
        * Engine calls between this one and the head of its call chain. A task
-       * body's trigger sends one more than its run's (see `#taskEnv`).
+       * body's trigger sends one more than its run's (see `EngineLink`).
        */
       chain?: number;
     }): Promise<{ runId: RunId; deduplicated: boolean }> {

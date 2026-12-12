@@ -1359,26 +1359,6 @@ const chainTasks: TaskRegistry = {
       return payload.ms;
     },
   },
-  relay: {
-    id: "relay",
-    queue: "chain-relay",
-    run: async (payload: { n: number }, ctx: TaskContext<{ RUNMILL_CHAIN: DurableObjectNamespace }>) => {
-      if (payload.n <= 0) return 0;
-      const env = ctx.environment.name;
-      const ns = ctx.env.RUNMILL_CHAIN;
-      const queue = ns.get(ns.idFromName(queueDOName(env, "chain-relay"))) as unknown as {
-        enqueue(item: Record<string, unknown>): Promise<{ runId: RunId }>;
-      };
-      await queue.enqueue({
-        env,
-        queue: "chain-relay",
-        taskId: "relay",
-        payload: superjson.stringify({ n: payload.n - 1 }),
-        parentRunId: ctx.run.id,
-      });
-      return payload.n;
-    },
-  },
 };
 
 /**
@@ -1396,7 +1376,6 @@ export const TestRunmillChain = depthLimited(
           "chain-one": { concurrency: 1 },
           "chain-ten": { concurrency: 10 },
           "chain-fifty": { concurrency: 50 },
-          "chain-relay": { concurrency: 5 },
           "chain-mixed": { concurrency: 10 },
         },
       }

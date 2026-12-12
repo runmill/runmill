@@ -4,10 +4,9 @@
  * A backlog drains through nested calls: a run's `finish` reaches its queue,
  * the queue starts the next run from inside that call, and that run's pass
  * calls `finish` from inside the `start`. A parent awaiting its children one
- * at a time nests through each child's notify and its own next spawn, a
+ * at a time nests through each child's notify and its own next spawn, and a
  * parent awaiting a child that awaits its own nests on the way back up, one
- * wake inside the next, and a task that triggers its successor nests through
- * its `enqueue`. Cloudflare refuses a call past its depth limit, and a
+ * wake inside the next. Cloudflare refuses a call past its depth limit, and a
  * refused `start` waited five seconds for the lost-dispatch rescue.
  *
  * Local workerd does not count depth, so this namespace emulates it
@@ -21,7 +20,9 @@
  * Under `newest` and `revert` every scenario asserts that no call was
  * refused, no rescue logged and no dispatch failed. `arrival` is an upper
  * bound nobody has confirmed, so under it the scenarios assert only that
- * every run completes, and print what was refused.
+ * every run completes, and print what was refused. The chains a task body
+ * makes through the SDK are in the SDK's suite (`dispatch-chain.test.ts`
+ * there).
  */
 import { env } from "cloudflare:test";
 import superjson from "superjson";
@@ -324,23 +325,6 @@ describe.each(PASSES)("under the $rule rule from a head at depth $head", ({ rule
       report(head, "nested waits");
       expect(run.status).toBe("completed");
       expect(superjson.parse(run.output!)).toBe(40);
-    });
-  });
-
-  describe("a task that triggers its successor without waiting", () => {
-    it("runs forty generations", { timeout: 180_000 }, async () => {
-      await queue("chain-relay").enqueue(
-        {
-          env: testEnv,
-          queue: "chain-relay",
-          taskId: "relay",
-          payload: superjson.stringify({ n: 40 }),
-        },
-        at(head)
-      );
-      await finishes("chain-relay", 41);
-      await idle("chain-relay");
-      report(head, "relay");
     });
   });
 });

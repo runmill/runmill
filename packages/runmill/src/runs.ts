@@ -5,6 +5,7 @@
 import { type BatchId,
   type RunId,
   EngineError,
+  engineLinkOf,
   LIST_LOOKAHEAD_MS,
   MAX_LIST_LIMIT,
   parseSince,
@@ -30,6 +31,7 @@ import { type BatchId,
 } from "@runmill/engine";
 import superjson from "superjson";
 import { sdkConfig } from "./config";
+import { currentTaskContext } from "./context";
 import { resolveTarget } from "./env";
 import { queueNameOf, queueShardsOf } from "./queue";
 import { knownQueues } from "./queues";
@@ -142,6 +144,7 @@ interface QueueEnqueueStub {
     tags?: string[];
     replayOf?: RunId;
     scheduleTick?: ScheduleTick;
+    chain?: number;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -393,6 +396,12 @@ export const runs = {
     // A replay carries no concurrency or idempotency key, so its new run id
     // picks the shard.
     const shardKey = queueShardKey(queue, shardIndexFor(replayRunId, queueShardsOf(queue)));
+    // A replay from a task body carries its run's call chain, as a trigger
+    // does (see `EngineLink`), and one more for the read of the source run
+    // the body made on the way.
+    const caller = currentTaskContext();
+    const link = caller ? engineLinkOf(caller) : undefined;
+    const chain = link ? link.chain() + 1 : undefined;
     const enqueued = await retryDOCall(() => {
       const stub = ns.get(
         ns.idFromName(queueDOName(envName, shardKey))
@@ -407,6 +416,7 @@ export const runs = {
         replayOf: runId,
         // A replay of a scheduled run reports the tick the source ran for.
         scheduleTick: source.scheduleTick,
+        chain,
       });
     });
     return { runId: enqueued.runId };

@@ -18,6 +18,7 @@ import { type RunId,
   type TaskContext,
   type TriggeredChild,
   engineWorkOf,
+  engineLinkOf,
 } from "@runmill/engine";
 import { engineError, engineFetch, resolveAppConfig, type AppConfig } from "./app";
 import { ambientContext, currentTaskContext } from "./context";
@@ -201,6 +202,7 @@ interface QueueStub {
     concurrencyKey?: string;
     parentRunId?: RunId;
     rootRunId?: RunId;
+    chain?: number;
   }): Promise<{ runId: RunId; deduplicated: boolean }>;
 }
 
@@ -604,6 +606,9 @@ export class TaskHandle<P, O, Id extends string = string> {
     // releases it.
     const idempotencyKey =
       opts.idempotencyKey ?? (derived ? childIdemKey(mintedRunId) : undefined);
+    // A body's trigger in a pass that runs inside the engine carries its
+    // run's call chain, whatever env the body passed (see `EngineLink`).
+    const link = inTask && parentContext ? engineLinkOf(parentContext) : undefined;
     const enqueued = retryDOCall(() => {
       const stub = ns.get(
         ns.idFromName(queueDOName(envInfo.name, shardKey))
@@ -621,6 +626,7 @@ export class TaskHandle<P, O, Id extends string = string> {
         concurrencyKey: opts.concurrencyKey,
         parentRunId: parentRunId !== undefined && isRunId(parentRunId) ? parentRunId : undefined,
         rootRunId: parentRootId !== undefined && isRunId(parentRootId) ? parentRootId : undefined,
+        chain: link?.chain(),
       });
     });
     // Register enqueueing with waitUntil so an unawaited trigger may finish
