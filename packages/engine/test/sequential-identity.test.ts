@@ -791,6 +791,26 @@ describe("a recorded call that finds its child taken by order", () => {
     });
   }
 
+  it("a waited call whose payload twin went to the call a deploy changed: the message holds though it never had a child", async () => {
+    // Parked on the first call when the deploy lands, so the second call
+    // never started a child of its own.
+    let deployed = false;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      await ctx.triggerAndWait("leaf", { id: 1, ...(deployed ? { priority: "high" } : {}) });
+      await ctx.triggerAndWait("leaf", { id: 1 });
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    deployed = true;
+    d.settle();
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.ran()).toEqual([{ id: 1 }]);
+    const message = failure(end);
+    expect(message).toContain("instead of starting a second child for this payload");
+    expect(message).not.toContain("a second time");
+  });
+
   it("two identical calls, and a deploy changes only the first: each keeps its own child", async () => {
     let deployed = false;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
@@ -915,7 +935,7 @@ describe("what counts as evidence that a call after work outside a step was made
     expect(d.ran()).toEqual([{ order: 7 }]);
   });
 
-  it("a read outside a step on the first pass only (a cache cold, then warm) keeps the one child", async () => {
+  it("a cache cold on the first pass and warm after: an in-order pass keeps the child the cold pass recorded", async () => {
     let config: string | undefined;
     let pass = 0;
     const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
@@ -928,6 +948,45 @@ describe("what counts as evidence that a call after work outside a step was made
     const end = await d.finish();
     expect(failure(end)).toBe("");
     expect(d.ran()).toEqual([{ config: "loaded", at: 1 }]);
+  });
+
+  it("a cache warm on the first pass and cold after (an evicted isolate) fails on that pass, by design", async () => {
+    let warm = true;
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      const config = warm ? "loaded" : await sleep(1).then(() => "loaded");
+      await ctx.triggerAndWait("leaf", { config, at: pass });
+      await ctx.wait.for(100);
+      return "done";
+    });
+    expect((await d.pass()).type).toBe("suspended");
+    warm = false;
+    d.settle();
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(d.ran()).toEqual([{ config: "loaded", at: 1 }]);
+    expect(failure(end)).toContain("awaited something outside a step");
+  });
+
+  it("branches that finish their lookups in another order: the error says so", async () => {
+    const delays: Record<number, Record<string, number>> = { 1: { a: 1, b: 15 }, 2: { a: 15, b: 1 } };
+    let pass = 0;
+    const d = driver(new MemoryMemoStore(), async (_p, ctx) => {
+      pass += 1;
+      await Promise.all(
+        ["a", "b"].map(async (item) => {
+          await sleep(delays[Math.min(pass, 2)]![item]!);
+          await d.fire(ctx, "leaf", { item });
+          await ctx.wait.for(100);
+        })
+      );
+      return "done";
+    });
+    const end = await d.finish();
+    expect(end.type).toBe("failed");
+    expect(failure(end)).toContain("finished in another order");
+    expect(failure(end)).toContain("branches of a Promise.all");
   });
 });
 

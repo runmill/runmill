@@ -1570,9 +1570,9 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         `started for ${t.aCall} is still unclaimed on this pass, which awaited something outside a ` +
         `step (a fetch, a timer, a Durable Object or database call) before this call. So this pass ` +
         `made a call the earlier pass did not make at this point, or made it with ${t.aDifferent}: ` +
-        `something read or awaited outside a step, or computed in the body (a time, a ` +
-        `random value), came out differently on this pass, for example a value that decides which ` +
-        `calls the body makes or what they carry. The run was stopped instead of starting a ` +
+        `something read or awaited outside a step came out differently or finished in another ` +
+        `order, or a value computed in the body (a time, a random value) changed, for example one ` +
+        `that decides which calls the body makes or what they carry. The run was stopped instead of starting a ` +
         `${t.what} that may duplicate one already started. Read or compute that value in a step.do, ` +
         `whose result every pass sees the same` +
         (t.single ? `, or give the calls an idempotencyKey that names each one` : ``) +
@@ -1594,8 +1594,8 @@ export async function executeReplay<P, Env>(opts: ReplayOptions<P, Env>): Promis
         `recorded, and no other recorded ${t.what} could be kept for this call. ` +
         `${t.calls[0]!.toUpperCase()}${t.calls.slice(1)} on this pass ` +
         `differ in number, order or ${t.payload} from the pass that recorded them, for example after ` +
-        `a deploy changed them. The run was stopped instead of starting this call's ${t.what} a ` +
-        `second time. ` +
+        `a deploy changed them. The run was stopped instead of starting a second ${t.what} for ` +
+        `${t.these}. ` +
         (t.single
           ? `Give these calls an idempotencyKey, so each keeps its own child whatever its order.`
           : `A batch takes no idempotencyKey: deploy a change to batch calls when no run of this ` +
