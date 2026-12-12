@@ -23,6 +23,10 @@ import {
   ensureFormat,
   indexDOName,
   queryRuns,
+  alertDOName,
+  appsDOName,
+  batchDOName,
+  poolDOName,
   queueDOName,
   runDOName,
   scheduleOwnerDOName,
@@ -31,6 +35,7 @@ import {
   shardOf,
   tagDOName,
   tokenDOName,
+  type BatchId,
   type IndexRow,
   type QueueStats,
   type RunId,
@@ -381,7 +386,31 @@ describe("a new object of each role", () => {
     const stats = await stubOf<{ stats(): Promise<QueueStats>; resumeQueue(): Promise<QueueStats> }>(queue).stats();
     expect(stats.pending).toBe(0);
     await stubOf<{ resumeQueue(): Promise<QueueStats> }>(queue).resumeQueue();
-    for (const name of [index, tag, queue]) {
+
+    // The hubs a dashboard reads on every load, and the changes that find
+    // nothing to change on them.
+    type Hub = Record<string, (a: unknown) => Promise<unknown>>;
+    const alert = stubOf<Hub>(alertDOName(e));
+    expect(await alert.listAlertGroups!({ env: e })).toEqual([]);
+    expect(await alert.alertActivity!({ env: e })).toEqual([]);
+    expect(await alert.ackAlert!({ env: e, key: "99:nothing" })).toEqual({ ok: false });
+    expect(await alert.snoozeAlert!({ env: e, key: "99:nothing", until: Date.now() + 1_000 })).toEqual({ ok: false });
+    await alert.unregisterSchedule!({ env: e, key: "simple::nightly" });
+    const apps = stubOf<Hub>(appsDOName(e));
+    expect(await apps.listApps!({ env: e })).toEqual([]);
+    expect(await apps.resolveAppTask!({ env: e, taskId: "simple" })).toBeUndefined();
+    expect(await apps.appTasksServed!({ env: e, taskIds: ["simple"] })).toEqual([]);
+    await apps.settleApp!({ env: e, app: "bots", owed: "x" });
+    expect(await apps.removeApp!({ env: e, app: "bots" })).toBe(false);
+    const pool = stubOf<Hub>(poolDOName(e));
+    expect(await pool.listRunners!({ env: e })).toEqual([]);
+    await pool.poolRelease!({ env: e, runId: "run_x" });
+    const batchId = "batch_00000000000000000000000000";
+    const batch = stubOf<Hub>(batchDOName(e, batchId as BatchId));
+    await batch.settleBatchMember!({ env: e, batchId, runId: "run_x", ok: true });
+    await expect(batch.sealBatch!({ env: e, batchId, total: 3 })).rejects.toThrow(/expected 3 members but holds 0/);
+
+    for (const name of [index, tag, queue, alertDOName(e), appsDOName(e), poolDOName(e), batchDOName(e, batchId as BatchId)]) {
       expect(await namesIn(name), name).toEqual({ tables: [], indexes: [], triggers: [] });
     }
   });

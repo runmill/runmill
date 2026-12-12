@@ -6971,7 +6971,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** A pass ended, however it ended. Its place goes to whoever waits. */
     async poolRelease(args: { env: string; runId: RunId }): Promise<void> {
-      this.#ensure();
+      // A pool that never held a pass has none to release.
+      if (!this.#hasStorage()) return;
       this.#adopt({ env: args.env, role: "pool", key: "hub" });
       this.#assertRole("pool", "poolRelease");
       this.#sql.exec(`DELETE FROM pool_assignment WHERE run_id = ?`, args.runId);
@@ -6980,7 +6981,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async listRunners(args: { env: string }): Promise<RunnerInstance[]> {
-      this.#ensure();
+      // An environment that never used this answers from no storage, and is
+      // not created by being asked.
+      if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "pool", key: "hub" });
       this.#assertRole("pool", "listRunners");
       return this.#poolInstances();
@@ -7159,7 +7162,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * older registration does not clear a newer one's debt.
      */
     async settleApp(args: { env: string; app: string; owed: string }): Promise<void> {
-      this.#ensure();
+      // Nothing is owed where no app was ever registered.
+      if (!this.#hasStorage()) return;
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "settleApp");
       const key = `app_owed:${args.app}`;
@@ -7167,7 +7171,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async listApps(args: { env: string }): Promise<AppRecord[]> {
-      this.#ensure();
+      // An environment that never used this answers from no storage, and is
+      // not created by being asked.
+      if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "listApps");
       return this.#appRows();
@@ -7175,7 +7181,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** The app serving a task, with what a pass needs to reach it. */
     async resolveAppTask(args: { env: string; taskId: string }): Promise<AppTaskRoute | undefined> {
-      this.#ensure();
+      // No app was ever registered here, so none serves the task.
+      if (!this.#hasStorage()) return undefined;
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "resolveAppTask");
       for (const raw of this.#sql.exec(`SELECT * FROM app_registry`).toArray()) {
@@ -7200,7 +7207,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * a check costs one call however many tasks are missing.
      */
     async appTasksServed(args: { env: string; taskIds: string[] }): Promise<string[]> {
-      this.#ensure();
+      if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "appTasksServed");
       const wanted = new Set(args.taskIds);
@@ -7213,7 +7220,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     }
 
     async removeApp(args: { env: string; app: string }): Promise<boolean> {
-      this.#ensure();
+      if (!this.#hasStorage()) return false;
       this.#adopt({ env: args.env, role: "apps", key: "hub" });
       this.#assertRole("apps", "removeApp");
       const before = this.#sql.exec(`SELECT COUNT(*) AS n FROM app_registry WHERE name = ?`, args.app).toArray()[0];
@@ -11729,7 +11736,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * an engine before versions, removes whatever is there.
      */
     async unregisterSchedule(args: { env: string; key: string; version?: number }): Promise<void> {
-      this.#ensure();
+      // A registry never written holds nothing to remove.
+      if (!this.#hasStorage()) return;
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       this.#sql.exec(
         `DELETE FROM schedule_registry WHERE key = ? AND COALESCE(version, 0) <= ?`,
@@ -11745,7 +11753,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * acknowledgement creates one that holds only this state.
      */
     async ackAlert(args: { env: string; key: string }): Promise<{ ok: boolean; group?: AlertGroupRow }> {
-      this.#ensure();
+      if (!this.#hasStorage() && !this.#namesAlertRule(args.key)) return { ok: false };
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       if (!this.#ensureGroup(args.key)) return { ok: false };
       this.#sql.exec(`UPDATE alert_group SET acked = 1 WHERE key = ?`, args.key);
@@ -11762,7 +11770,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       key: string;
       until: number;
     }): Promise<{ ok: boolean; group?: AlertGroupRow }> {
-      this.#ensure();
+      if (!this.#hasStorage() && !this.#namesAlertRule(args.key)) return { ok: false };
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       if (!this.#ensureGroup(args.key, args.until)) return { ok: false };
       // The window has to outlast the snooze, or the digest would fire while
@@ -11779,7 +11787,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Every open group with its window, counters, and control state. */
     async listAlertGroups(args: { env: string }): Promise<AlertGroupRow[]> {
-      this.#ensure();
+      // An environment that never used this answers from no storage, and is
+      // not created by being asked.
+      if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       return this.#sql
         .exec(`SELECT * FROM alert_group ORDER BY window_start DESC, key`)
@@ -11794,8 +11804,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      */
     #ensureGroup(key: string, digestAt?: number): boolean {
       if (this.#groupRow(key)) return true;
-      const m = /^(\d+):/.exec(key);
-      const idx = m ? Number(m[1]) : -1;
+      const idx = this.#alertRuleOf(key);
       const rule = alertRules[idx];
       if (!rule) return false;
       const now = this.#now();
@@ -11808,6 +11817,21 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         digestAt ?? now + (rule.throttleMs > 0 ? rule.throttleMs : ALERT_CONTROL_WINDOW_MS)
       );
       return true;
+    }
+
+    /** The index of the configured rule a group key names, or -1. */
+    #alertRuleOf(key: string): number {
+      const m = /^(\d+):/.exec(key);
+      return m ? Number(m[1]) : -1;
+    }
+
+    /**
+     * Whether an ack or a snooze of `key` can act: the key names a group,
+     * which needs storage, or a configured rule, which creates one. Anything
+     * else is refused without creating the hub.
+     */
+    #namesAlertRule(key: string): boolean {
+      return alertRules[this.#alertRuleOf(key)] !== undefined;
     }
 
     #groupOf(key: string): AlertGroupRow | undefined {
@@ -11850,7 +11874,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
 
     /** Return recent delivery outcomes in newest-first order. */
     async alertActivity(args: { env: string; limit?: number }): Promise<AlertActivityRow[]> {
-      this.#ensure();
+      // An environment that never used this answers from no storage, and is
+      // not created by being asked.
+      if (!this.#hasStorage()) return [];
       this.#adopt({ env: args.env, role: "alert", key: "hub" });
       return this.#sql
         .exec(
@@ -12729,6 +12755,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       rootRunId?: RunId;
       clockOffset?: number;
     }): Promise<BatchProgress> {
+      // A batch never written holds no members, so only an empty one can be
+      // sealed; any other seal is refused (below) without creating the batch.
+      if (args.total > 0 && !this.#hasStorage()) {
+        throw new EngineError(`batch ${args.batchId} seal expected ${args.total} members but holds 0`);
+      }
       this.#ensure();
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "sealBatch");
@@ -12924,7 +12955,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       outputJson?: string;
       error?: { name: string; message: string };
     }): Promise<void> {
-      this.#ensure();
+      // A batch never written has no member to settle.
+      if (!this.#hasStorage()) return;
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
       this.#assertRole("batch", "settleBatchMember");
       const row = this.#sql
