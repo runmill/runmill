@@ -108,13 +108,20 @@ dashboard would notice. Internal fixes that change no answer are left out.
   than the budget still answers `400` (`IndexWindowTooWideError`).
 - A schedule more than 1,000 ticks late fires once, for the latest tick.
   Schedule leases on the hub are spread over a quarter of an hour.
-- `run.failed` is alerted once per run. A schedule's "failing" and
-  "payload missing" reports are marked sent only after the alert hub took
-  them, and are resent on a later tick until it does, without duplicates.
+- `run.failed` is alerted once per run, and a schedule's "failing" and
+  "payload missing" reports once per run of failures or lost payload copy.
+  A schedule's report is marked sent only after the alert hub took it, and
+  is sent again until the hub does: on each retry of a failing tick, and on
+  each tick of a schedule whose payload copy is gone. Each report carries a
+  key the hub drops repeats of, so one sent again because its answer was
+  lost is not delivered twice. The hub records the key only once every
+  channel took the alert, so a hub reset in the middle of sending can still
+  deliver one twice, but never not at all.
 - An alarm that finds storage it cannot open (after a rollback) logs, puts
   itself back a minute out and backs off to once every 15 minutes, instead of
   being dropped after Cloudflare's retries. The count lives in the object's
-  key-value storage, which no engine version uses otherwise.
+  key-value storage, which no engine version uses otherwise. A migration
+  that runs out of CPU ends before it is counted, and retries every minute.
 - A queued run canceled through `runs.cancel` is settled as canceled, so its
   parent and batch hear of it.
 - The dashboard's runs page polls only the first page of the list, not every
