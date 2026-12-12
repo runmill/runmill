@@ -87,6 +87,26 @@ const DUTY_RETRY_SLACK_MS = 15_000;
  */
 const SCHEDULE_DIR_WAIT_MS = 20_000;
 
+/**
+ * How many times a read a hard check depends on is tried before its failure
+ * counts. Chaos is off by the time the checks run, so a read that keeps
+ * failing is a broken read path, and a broken read must not pass for a clean
+ * check: it fails the episode as `check-read-failed`.
+ */
+const CHECK_READ_ATTEMPTS = 4;
+const CHECK_READ_BACKOFF_MS = 250;
+
+async function readForCheck<T>(read: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (err) {
+      if (attempt >= CHECK_READ_ATTEMPTS) throw err;
+      await new Promise((r) => setTimeout(r, CHECK_READ_BACKOFF_MS * 2 ** (attempt - 1)));
+    }
+  }
+}
+
 export type Severity = "hard" | "soft";
 
 export interface Violation {
@@ -442,39 +462,44 @@ export async function checkInvariants(
     fireParents.set(runId, recorded);
   }
   if (chainParents.size > 0 || fireParents.size > 0) {
+    let listed: IndexRow[] = [];
     try {
-      const listed = await listAllRuns(env);
-      for (const row of listed) {
-        if (row.parentRunId === undefined) continue;
-        const waited = chainParents.get(row.parentRunId);
-        if (waited !== undefined && !waited.has(row.runId)) {
-          checks.fail(
-            "child-not-awaited",
-            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain or cx-fork), ` +
-              `which never waited on it: a spawn made a second child`,
-            {
-              child: row,
-              parent: dumpRun(snapshots.get(row.parentRunId)),
-              waited: [...waited],
-            }
-          );
-        }
-        const fired = fireParents.get(row.parentRunId);
-        if (fired !== undefined && !fired.has(row.runId)) {
-          checks.fail(
-            "child-not-recorded",
-            `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-fire), ` +
-              `whose memo records no trigger of it: a trigger made a second child`,
-            {
-              child: row,
-              parent: dumpRun(snapshots.get(row.parentRunId)),
-              recorded: [...fired],
-            }
-          );
-        }
-      }
+      listed = await readForCheck(() => listAllRuns(env));
     } catch (err) {
-      checks.warn("index-query-failed", `index query for children threw: ${String(err)}`);
+      checks.fail(
+        "check-read-failed",
+        `the run listing the child checks read threw ${CHECK_READ_ATTEMPTS} times, so no child was checked: ${String(err)}`,
+        { parents: [...chainParents.keys(), ...fireParents.keys()].slice(0, 25) }
+      );
+    }
+    for (const row of listed) {
+      if (row.parentRunId === undefined) continue;
+      const waited = chainParents.get(row.parentRunId);
+      if (waited !== undefined && !waited.has(row.runId)) {
+        checks.fail(
+          "child-not-awaited",
+          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-chain or cx-fork), ` +
+            `which never waited on it: a spawn made a second child`,
+          {
+            child: row,
+            parent: dumpRun(snapshots.get(row.parentRunId)),
+            waited: [...waited],
+          }
+        );
+      }
+      const fired = fireParents.get(row.parentRunId);
+      if (fired !== undefined && !fired.has(row.runId)) {
+        checks.fail(
+          "child-not-recorded",
+          `run ${row.runId} (${row.taskId}) names completed parent ${row.parentRunId} (cx-fire), ` +
+            `whose memo records no trigger of it: a trigger made a second child`,
+          {
+            child: row,
+            parent: dumpRun(snapshots.get(row.parentRunId)),
+            recorded: [...fired],
+          }
+        );
+      }
     }
   }
 
@@ -541,7 +566,7 @@ export async function checkInvariants(
 
   // 5. Queues: nothing executing, nothing due, no lane accounting left behind.
   for (const name of model.queues) {
-    const shards = await shardStats(engine, name);
+    const shards = await shardStats(checks, engine, name);
     for (const [shard, stats] of shards.entries()) {
       if (!stats) continue;
       if (stats.executing > 0) {
@@ -576,7 +601,7 @@ export async function checkInvariants(
       // A count too high starves a lane and one too low runs it over its
       // limit, so a disagreement is a correctness failure even when the
       // drain happened to finish.
-      const lanes = await laneRecords(engine, queueShardDOName(engine.internalEnv, name, shard));
+      const lanes = await laneRecords(checks, engine, queueShardDOName(engine.internalEnv, name, shard));
       if (lanes && JSON.stringify(lanes.stored) !== JSON.stringify(lanes.expected)) {
         checks.fail(
           "queue-lane-records",
@@ -974,16 +999,19 @@ interface LaneRow {
 /**
  * A queue shard's lane records next to the ones its items call for, worked
  * out here from `queue_item` rather than by the engine's own check. Undefined
- * for a shard with no lane table or one that cannot be read.
+ * for a shard with no lane table, and for one that cannot be read, which is
+ * failed as `check-read-failed`.
  */
 async function laneRecords(
+  checks: Checks,
   engine: TestEngine,
   doName: string
 ): Promise<{ stored: LaneRow[]; expected: LaneRow[] } | undefined> {
-  const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
   const byLane = (a: LaneRow, b: LaneRow) => (a.lane < b.lane ? -1 : a.lane > b.lane ? 1 : 0);
   try {
-    return await runInDurableObject(stub, async (_instance, state) => {
+    return await readForCheck(() => {
+      const stub = engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as DurableObjectStub;
+      return runInDurableObject(stub, async (_instance, state) => {
       const sql = state.storage.sql;
       const table = sql
         .exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'queue_lane'`)
@@ -1016,8 +1044,14 @@ async function laneRecords(
           rhead: r.rhead === null ? null : Number(r.rhead),
         }));
       return { stored: stored.sort(byLane), expected: [...expected.values()].sort(byLane) };
+      });
     });
-  } catch {
+  } catch (err) {
+    checks.fail(
+      "check-read-failed",
+      `the lane records of ${doName} threw ${CHECK_READ_ATTEMPTS} times, so they were not checked: ${String(err)}`,
+      { doName }
+    );
     return undefined;
   }
 }
@@ -1025,21 +1059,43 @@ async function laneRecords(
 /**
  * Per-shard stats for one queue, read straight from the shard objects. The SDK
  * listing sums across shards, and a lane leak on one shard is easier to read
- * when the shards are apart.
+ * when the shards are apart. A shard whose stats cannot be read is undefined,
+ * and failed as `check-read-failed`.
  */
 async function shardStats(
+  checks: Checks,
   engine: TestEngine,
   name: string
 ): Promise<Array<QueueStats | undefined>> {
-  const info = (await queues.list({ env: engine.bindings })).find((q) => q.name === name);
-  const shards = info?.shards ?? 1;
+  let shards: number;
+  try {
+    const listed = await readForCheck(() => queues.list({ env: engine.bindings }));
+    shards = listed.find((q) => q.name === name)?.shards ?? 1;
+  } catch (err) {
+    checks.fail(
+      "check-read-failed",
+      `the queue listing threw ${CHECK_READ_ATTEMPTS} times, so queue "${name}" was not checked: ${String(err)}`,
+      { queue: name }
+    );
+    return [];
+  }
   const out: Array<QueueStats | undefined> = [];
   for (let shard = 0; shard < shards; shard++) {
     const doName = queueShardDOName(engine.internalEnv, name, shard);
-    const stub = engine.namespace.get(
-      engine.namespace.idFromName(doName)
-    ) as unknown as StatsStub;
-    out.push(await stub.stats().catch(() => undefined));
+    try {
+      out.push(
+        await readForCheck(() =>
+          (engine.namespace.get(engine.namespace.idFromName(doName)) as unknown as StatsStub).stats()
+        )
+      );
+    } catch (err) {
+      checks.fail(
+        "check-read-failed",
+        `the stats of ${doName} threw ${CHECK_READ_ATTEMPTS} times, so it was not checked: ${String(err)}`,
+        { queue: name, shard }
+      );
+      out.push(undefined);
+    }
   }
   return out;
 }
