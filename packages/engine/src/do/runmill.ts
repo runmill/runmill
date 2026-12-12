@@ -1090,6 +1090,11 @@ interface CompleteWaitpointOptions {
    * object, which then hears back before the run's pass starts.
    */
   delivery?: string;
+  /**
+   * Engine calls between this one and the start of its call chain, for a
+   * child's notify that wakes its parent inline (see `DISPATCH_CHAIN_MAX`).
+   */
+  chain?: number;
 }
 
 /**
@@ -1178,13 +1183,14 @@ interface RunStubApi {
     createdAt?: number;
     dequeuedAt?: number;
     lease?: number;
+    chain?: number;
   }): Promise<StartReply>;
   /**
    * Answers with the run's status when the run has settled, so the queue
    * finishes an item that should not be there (see `#finishSettled`). A run
    * on older code answers nothing, which leaves the item as it always was.
    */
-  resume(args?: { lease?: number }): Promise<SettledReply | void>;
+  resume(args?: { lease?: number; chain?: number }): Promise<SettledReply | void>;
   /** The result this run's notify would send its parent, once it has settled. */
   settledOutcome(): Promise<string | undefined>;
   /**
@@ -1249,10 +1255,11 @@ interface QueueStubApi {
     resumeAt?: number,
     pendingVersion?: boolean,
     pass?: QueuePassReport,
-    lease?: number
+    lease?: number,
+    chain?: number
   ): Promise<QueueReleaseReply | undefined>;
-  requeuePendingVersion(runId: RunId): Promise<{ tracked: boolean }>;
-  finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void>;
+  requeuePendingVersion(runId: RunId, chain?: number): Promise<{ tracked: boolean }>;
+  finish(runId: RunId, status: "completed" | "failed" | "canceled", chain?: number): Promise<void>;
   renew(runId: RunId): Promise<void>;
 }
 
@@ -1357,6 +1364,7 @@ interface BatchStubApi {
     ok: boolean;
     outputJson?: string;
     error?: { name: string; message: string };
+    chain?: number;
   }): Promise<void>;
   cancelBatch(args: { env: string; batchId: BatchId }): Promise<void>;
   batchProgress(args: { env: string; batchId: BatchId }): Promise<BatchProgress | undefined>;
@@ -1562,6 +1570,54 @@ const RUNNER_SILENCE_MS = 60_000;
  * the test fixtures, which run a one second lease, exercise the same code.
  */
 const LOST_DISPATCH_DIVISOR = 12;
+/**
+ * Links a queue dispatch may sit from the start of its call chain before the
+ * queue hands it to its alarm.
+ *
+ * A backlog drains through nested calls. A run's `finish` reaches its queue,
+ * the queue starts the next run from inside that call, the run's pass calls
+ * `finish` again from inside the `start`, and so on: every run one queue to
+ * run link and one run to queue link deeper than the last. Cloudflare refuses
+ * a call past its subrequest depth limit ("Subrequest depth limit exceeded"),
+ * and a refused `start` waited for the lost-dispatch rescue. A parent that
+ * awaits its children one at a time nests the same way, through its child's
+ * notify and its own next spawn.
+ *
+ * So every call that can lead to a dispatch carries `chain`, the number of
+ * engine calls between it and the alarm or Worker request the chain began
+ * from, and a queue pass that is this deep does not admit inline. It arms its
+ * alarm for now instead, and the alarm, a call chain of its own, admits from
+ * the start again. The pass already sets the alarm, so a handoff costs one
+ * alarm run, and its alarm write, for every run of links a slot drains.
+ *
+ * What is known of the limit, and what is not. Cloudflare documents sixteen
+ * for Workers ("A Worker cannot call itself or another Worker more than 16
+ * times"), and nothing for Durable Objects; that sixteen applies to calls
+ * between objects is believed, not measured, and a run on Cloudflare must
+ * confirm it. Deployed queues logged the refusal on `start` whenever they had
+ * a backlog, but not how deep the chain was when it came.
+ *
+ * Why eight. The tests run every chain the engine makes under an emulation of
+ * that limit (`test/fixtures/depth.ts`, refusing past sixteen, counting depth
+ * from the newest request an object is serving), and the deepest call any of
+ * them reaches is thirteen:
+ * - A start the queue admits carries at most eight, one level under the
+ *   Worker request (or alarm) at the head.
+ * - The started run's own calls (its finish, its index write, its parent's
+ *   or batch's notify) are one to three levels past that start: a batch's
+ *   last member wakes its parent through the batch object, and the woken
+ *   parent's next call is three past the member.
+ * - A chain can begin up to two calls below a Worker request without being
+ *   counted: the alert hub kicking a schedule's tick, a cancel releasing a
+ *   slot, an app registration waking runs pinned to its version.
+ * - An object serving two requests at once is charged the newer one's depth,
+ *   which can sit above the chain a call belongs to.
+ * Measured: eleven from a Worker request, thirteen from a head two calls
+ * deeper, against sixteen. A larger bound buys fewer alarm runs under
+ * backlog, one per eight runs a slot drains, at the price of that margin.
+ */
+const DISPATCH_CHAIN_MAX = 8;
+
 /**
  * Floor on that interval, so a very short configured lease cannot turn the
  * check into a busy loop.
@@ -2320,6 +2376,20 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
     /** True while a pass executes in this object. See `#replayPass`. */
     #localPass = false;
     /**
+     * How many engine calls separate the call that last began work on this
+     * run (a `start`, a `resume`, a parent's wake by its child's notify) from
+     * the head of its call chain; the run's alarm begins a chain of its own.
+     * Every call the run then makes that can lead to a dispatch carries one
+     * more, so its queue can tell when the chain nears the platform's depth
+     * limit (see `DISPATCH_CHAIN_MAX`). In memory, because it describes a
+     * call in flight, which a reset ends anyway. One field for the object, so
+     * a call that arrives while a pass is out sets it too and the last one
+     * wins. That is how the platform is believed to charge depth: an object's
+     * outgoing call counts from the newest request it is serving, not from
+     * the one the call belongs to.
+     */
+    #chain = 0;
+    /**
      * True once this queue instance has made its pending-version check due.
      * New code only ever runs in a fresh instance, so the first dispatch of
      * each instance is the moment the queue may be running code that brings
@@ -2585,6 +2655,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       else if (role === "destroyer") await this.#destroyAlarm();
       else if (role === "token") await this.#tokenAlarm();
       else {
+        this.#chain = 0;
         // Terminal duties first. Retention sits days out, so letting the prune
         // arm run first would push the single run alarm past the duty retry and
         // the duties would never drain. `#driveDuties` owns the alarm while it
@@ -2803,10 +2874,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
        * for it so the queue can ask whether it landed (see `checkDispatch`).
        */
       lease?: number;
+      /**
+       * Engine calls between this one and the head of its call chain (see
+       * `DISPATCH_CHAIN_MAX`). A queue on older code sends none.
+       */
+      chain?: number;
     }): Promise<StartReply> {
       this.#ensure();
       this.#adopt({ env: startOpts.env, role: "run", key: startOpts.runId });
       this.#assertRole("run", "start");
+      this.#chain = startOpts.chain ?? 0;
       const existing = this.#loadRun();
       if (existing) {
         // Idempotent: the first start to land wins. A start whose row landed
@@ -2974,9 +3051,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * settled says so, because the item that sent this is one its queue
      * should not hold (see the queue's `#finishSettled`).
      */
-    async resume(args?: { lease?: number }): Promise<SettledReply | void> {
+    async resume(args?: { lease?: number; chain?: number }): Promise<SettledReply | void> {
       this.#assertRole("run", "resume");
       this.#ensure();
+      this.#chain = args?.chain ?? 0;
       // The queue reached this run, so whatever the run's own resume retry was
       // waiting for has happened and its backoff starts over.
       this.#clearResumeRetry();
@@ -3120,6 +3198,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         await this.#armAlarmAt(Date.now());
         return answer;
       }
+      // The pass runs inside this call, so its calls continue the chain the
+      // child's notify is part of.
+      this.#chain = completeOpts?.chain ?? 0;
       await this.#wake();
       return true;
     }
@@ -3695,6 +3776,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const stub = this.#stubFor(runDOName(parent.env, parent.runId)) as RunStubApi;
           return stub.completeWaitpoint(parent.token, superjson.stringify(result), {
             keepIfEarly: true,
+            chain: this.#chain + 1,
           });
         });
         return true;
@@ -3731,6 +3813,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             ok: result.ok,
             outputJson: result.ok ? superjson.stringify(result.output) : undefined,
             error: result.error,
+            chain: this.#chain + 1,
           });
         });
         return true;
@@ -4036,7 +4119,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       let confirmed = false;
       try {
         const reply = await retryDOCall(() =>
-          this.#queueStub()!.release(run.id, undefined, true, this.#passReport())
+          this.#queueStub()!.release(run.id, undefined, true, this.#passReport(), undefined, this.#chain + 1)
         );
         confirmed = reply?.pendingVersion === true || reply?.tracked === false;
         if (reply?.tracked === false) {
@@ -4111,7 +4194,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
       let tracked: boolean;
       try {
-        ({ tracked } = await retryDOCall(() => this.#queueStub()!.requeuePendingVersion(run.id)));
+        ({ tracked } = await retryDOCall(() => this.#queueStub()!.requeuePendingVersion(run.id, this.#chain + 1)));
       } catch (err) {
         // Nothing else may know the task is back for this run, so it owns the
         // retry, the same way a failed acquire does.
@@ -4824,7 +4907,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const queue = this.#queueStub();
           if (!queue) return true;
           // A fresh stub per attempt, because a reset invalidates the old one.
-          await retryDOCall(() => this.#queueStub()!.finish(run.id, status));
+          await retryDOCall(() => this.#queueStub()!.finish(run.id, status, this.#chain + 1));
           return true;
         }
         case "notify":
@@ -5690,6 +5773,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
               // to be passed down, because a child cannot reach it.
               rootRunId: this.#rootRunId(run.id),
             })),
+            chain: this.#chain + 1,
           });
           // Awaited children are recorded here, on the parent itself, so
           // the listing needs no call back from the queue.
@@ -5909,7 +5993,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
             const lease = this.#passLease(pass) ?? heldLease;
             try {
               await retryDOCall(() =>
-                this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport(), lease)
+                this.#queueStub()!.release(run.id, resumeAt, false, this.#passReport(), lease, this.#chain + 1)
               );
             } catch (err) {
               console.error(`[runmill] slot release for ${run.id} failed`, err);
@@ -7272,6 +7356,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         waited?: boolean;
         scheduleTick?: ScheduleTick;
       }>;
+      /**
+       * Engine calls between this one and the start of its call chain: a run
+       * spawning children from its pass sends one more than the pass's own
+       * (see `DISPATCH_CHAIN_MAX`).
+       */
+      chain?: number;
     }): Promise<{ runIds: RunId[] }> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "queue", key: args.queue });
@@ -7307,7 +7397,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         }
       }
       this.#notifyParents(spawned);
-      await this.#dispatch();
+      await this.#dispatch(args.chain);
       return { runIds };
     }
 
@@ -7637,6 +7727,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * leaving `parked`, and a `pending-version` run releases again until a
      * queue confirms the mark.
      *
+     * `chain` counts the engine calls between this one and the start of its
+     * call chain, for the dispatch the freed slot runs (see
+     * `DISPATCH_CHAIN_MAX`).
+     *
      * `lease` is the lease number the parking pass held its slot under. A
      * late copy can also find the item executing again, or parked by a newer
      * pass: the queue admitted the run again after the first copy landed. A
@@ -7653,7 +7747,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       resumeAt?: number,
       pendingVersion?: boolean,
       pass?: QueuePassReport,
-      lease?: number
+      lease?: number,
+      chain?: number
     ): Promise<QueueReleaseReply> {
       this.#assertRole("queue", "release");
       this.#ensure();
@@ -7672,7 +7767,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       } else if (item !== undefined && item.state !== "pending") {
         this.#park(runId, resumeAt, pendingVersion === true, pass);
       }
-      await this.#dispatch();
+      await this.#dispatch(chain);
       // A `pending-version` release that found the item in line is confirmed
       // as well: the line dispatches the run, which is all the mark is for.
       return { tracked, pendingVersion: tracked && pendingVersion === true };
@@ -7717,14 +7812,14 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * `tracked` is false when this shard holds no item for the run, which only
      * an untracked run has; that run goes ahead on its own.
      */
-    async requeuePendingVersion(runId: RunId): Promise<{ tracked: boolean }> {
+    async requeuePendingVersion(runId: RunId, chain?: number): Promise<{ tracked: boolean }> {
       this.#assertRole("queue", "requeuePendingVersion");
       this.#ensure();
       const item = this.#loadItem(runId);
       if (!item) return { tracked: false };
       this.#sql.exec(`UPDATE queue_item SET pending_version = 1 WHERE run_id = ? AND state = 'parked'`, runId);
       const moved = this.#requeuePendingVersion([item.taskId]);
-      if (moved > 0) await this.#dispatch();
+      if (moved > 0) await this.#dispatch(chain);
       return { tracked: true };
     }
 
@@ -7948,7 +8043,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       }
     }
 
-    async finish(runId: RunId, status: "completed" | "failed" | "canceled"): Promise<void> {
+    /**
+     * `chain` counts the engine calls between this one and the start of its
+     * call chain, which the dispatch this runs continues (see
+     * `DISPATCH_CHAIN_MAX`). A run on older code sends none, and its finish
+     * counts as the head of a chain.
+     */
+    async finish(runId: RunId, status: "completed" | "failed" | "canceled", chain?: number): Promise<void> {
       this.#assertRole("queue", "finish");
       this.#ensure();
       // Clear a caller's key of a run that produced no result, so the caller
@@ -7958,7 +8059,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // rather than queue a second item for a run that will never run again.
       if (status !== "completed") this.#releaseCallerKeys(runId);
       this.#sql.exec(`DELETE FROM queue_item WHERE run_id = ?`, runId);
-      await this.#dispatch();
+      await this.#dispatch(chain);
     }
 
     /** Delete the keys a run holds, except the `child:` key of a derived run. */
@@ -7986,11 +8087,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Its own finish has usually landed by then, and with the item gone there
      * is nothing to do; one still on its way finds nothing left to delete.
      */
-    async #finishSettled(runId: RunId, reply: { status?: RunStatus } | void): Promise<void> {
+    async #finishSettled(runId: RunId, reply: { status?: RunStatus } | void, chain = 0): Promise<void> {
       const status = reply?.status;
       if (status !== "completed" && status !== "failed" && status !== "canceled") return;
       if (!this.#loadItem(runId)) return;
-      await this.finish(runId, status);
+      await this.finish(runId, status, chain);
     }
 
     /**
@@ -8515,7 +8616,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * for as long as the run stayed unreadable. Returns the earliest time one
      * of those is due again when nothing else overdue is left to read now.
      */
-    async #sweepLostDispatch(now: number, leaseTimeoutMs: number): Promise<number | undefined> {
+    async #sweepLostDispatch(now: number, leaseTimeoutMs: number, chain: number): Promise<number | undefined> {
       const overdue = this.#sql
         .exec(
           // A range on the lease time rather than `leased_at + interval`, so
@@ -8568,7 +8669,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           // reply that would have cleared the item was lost. Finish it, as a
           // start or resume reaching a settled run does.
           this.ctx.waitUntil(
-            this.#finishSettled(runId, { status: landed.settled }).catch((err) =>
+            this.#finishSettled(runId, { status: landed.settled }, chain).catch((err) =>
               console.error(`[runmill] queue ${this.#who().key}: finishing settled ${runId} failed`, err)
             )
           );
@@ -8599,7 +8700,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           );
           const kick = retryDOCall(async () => {
             const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-            await this.#finishSettled(runId, await stub.resume({ lease: fresh }));
+            await this.#finishSettled(runId, await stub.resume({ lease: fresh, chain: chain + 1 }), chain);
           });
           this.ctx.waitUntil(
             kick.catch((err) =>
@@ -8625,8 +8726,8 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease: fresh });
-          await this.#finishSettled(runId, reply);
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease: fresh, chain: chain + 1 });
+          await this.#finishSettled(runId, reply, chain);
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -8698,8 +8799,16 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * Fill free lane slots with due pending items. Start each run without
      * awaiting its pass. Awaiting from the queue would block the run's release
      * and finish callbacks, causing a deadlock.
+     *
+     * `chain` is how many engine calls this pass sits from the alarm or Worker
+     * request its call chain began at, and every call the pass makes to a run
+     * carries one more. A pass `DISPATCH_CHAIN_MAX` deep calls no run at all:
+     * what it would have admitted, rescued, or re-kicked stays as storage
+     * has it, and the alarm, armed for now, does it from a chain of its own.
+     * Nothing is owed in memory, so a reset before the alarm loses nothing.
      */
-    async #dispatch(): Promise<void> {
+    async #dispatch(chain = 0): Promise<void> {
+      const deep = chain >= DISPATCH_CHAIN_MAX;
       await this.#joinQueueDir();
       await this.#checkPendingVersion(this.#now());
       const now = this.#now();
@@ -8709,7 +8818,11 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       await this.#checkLanes();
       // A paused queue admits nothing. Stale leases and the alarm below still
       // run so in-flight work keeps its recovery path.
-      const due = paused ? [] : this.#admitDue(now);
+      const admissible = paused ? [] : this.#admitDue(now);
+      // Admission writes nothing until an item is taken, so a pass too deep
+      // to start the runs leaves them all waiting for the alarm.
+      const due = deep ? [] : admissible;
+      const kicked = chain + 1;
       // Only fresh admissions spend tokens. Waking a parked run, admitting an
       // item whose run has run a pass before, and re-kicking a stale lease
       // repeat work that was already admitted once.
@@ -8740,16 +8853,19 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           const reply = row.started
-            ? await stub.resume({ lease })
-            : await stub.start({ ...this.#startArgs(runId, row, now), lease });
-          await this.#finishSettled(runId, reply);
+            ? await stub.resume({ lease, chain: kicked })
+            : await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: kicked });
+          await this.#finishSettled(runId, reply, chain);
         });
         this.ctx.waitUntil(
           kick.catch((err) => console.error(`[runmill] queue ${this.#who().key}: dispatch of ${runId} failed`, err))
         );
       }
       const leaseTimeoutMs = opts.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS;
-      const unreadableRetryAt = await this.#sweepLostDispatch(now, leaseTimeoutMs);
+      // The sweeps below call runs as well, so a pass too deep for that leaves
+      // them to the alarm. The leases they would read are overdue, which sets
+      // the alarm for now on their own.
+      const unreadableRetryAt = deep ? undefined : await this.#sweepLostDispatch(now, leaseTimeoutMs, chain);
       // Re-dispatch stale leases because the run object may have reset during
       // execution. `start` is idempotent, and `resume` starts another pass.
       // A stale item still occupies its lane slot, so re-kicking it stays
@@ -8762,7 +8878,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       const leaseTimeout = leaseTimeoutMs;
       let leases = this.#oldestLeases();
       const stale =
-        leases.oldest === undefined || leases.oldest > now - leaseTimeout
+        deep || leases.oldest === undefined || leases.oldest > now - leaseTimeout
           ? []
           : this.#sql
               .exec(
@@ -8796,9 +8912,13 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
           // A start that ran a pass for this lease (the run's first pass
           // never opened) has done what the resume would do.
-          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease });
-          if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply);
-          if (reply?.dispatchServed !== true) await this.#finishSettled(runId, await stub.resume({ lease }));
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: kicked });
+          if (reply !== undefined && isTerminalStatus(reply.status)) {
+            return this.#finishSettled(runId, reply, chain);
+          }
+          if (reply?.dispatchServed !== true) {
+            await this.#finishSettled(runId, await stub.resume({ lease, chain: kicked }), chain);
+          }
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -8810,7 +8930,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       // A re-dispatch moved the leases it renewed.
       if (stale.length > 0) leases = this.#oldestLeases();
 
-      await this.#sweepParked(now);
+      if (!deep) await this.#sweepParked(now, chain);
 
       // Set the alarm to the next pending score, lease expiry, rate token, or
       // parked item falling past its grace.
@@ -8864,7 +8984,10 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         waiting.anyDue && due.length === 0 && !paused && this.#laneCheckAt !== undefined
           ? this.#laneCheckAt + this.#clockOffset
           : undefined;
+      // Items this pass was too deep to start are due now.
+      const handoff = deep && admissible.length > 0 ? now : undefined;
       const wake = [
+        handoff,
         nextScore,
         nextLease,
         nextParked,
@@ -9010,7 +9133,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * detect. Its recovery is delivery of the completion, through the token
      * object that holds the id and buffers a result that arrives early.
      */
-    async #sweepParked(now: number): Promise<void> {
+    async #sweepParked(now: number, chain: number): Promise<void> {
       // The grace is subtracted here rather than added to `resume_at` in the
       // predicate, so the comparison stays a plain range over the column. That
       // is what lets `queue_item_parked` answer it: `resume_at + ? <= ?` is an
@@ -9050,9 +9173,9 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
         );
         const kick = retryDOCall(async () => {
           const stub = this.#stubFor(runDOName(this.#who().env, runId)) as RunStubApi;
-          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease });
-          if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply);
-          await this.#finishSettled(runId, await stub.resume({ lease }));
+          const reply = await stub.start({ ...this.#startArgs(runId, row, now), lease, chain: chain + 1 });
+          if (reply !== undefined && isTerminalStatus(reply.status)) return this.#finishSettled(runId, reply, chain);
+          await this.#finishSettled(runId, await stub.resume({ lease, chain: chain + 1 }), chain);
         });
         this.ctx.waitUntil(
           kick.catch((err) =>
@@ -12738,6 +12861,12 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
       ok: boolean;
       outputJson?: string;
       error?: { name: string; message: string };
+      /**
+       * Engine calls between this one and the head of its call chain. The
+       * parent's wake, when this member is the last, continues it (see
+       * `DISPATCH_CHAIN_MAX`).
+       */
+      chain?: number;
     }): Promise<void> {
       this.#ensure();
       this.#adopt({ env: args.env, role: "batch", key: args.batchId });
@@ -12766,7 +12895,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           canceled,
         });
       }
-      await this.#settleBatchIfDone();
+      await this.#settleBatchIfDone(args.chain);
       await this.#armBatchAlarm();
     }
 
@@ -13289,7 +13418,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
      * object, because a batch has no size limit and a settled batch never
      * changes.
      */
-    async #settleBatchIfDone(): Promise<void> {
+    async #settleBatchIfDone(chain = 0): Promise<void> {
       // Counters are never load-bearing for correctness. `settled` is checked
       // against the members themselves before it is compared to the total, so a
       // bump lost to a storage fault older than the transaction in
@@ -13344,6 +13473,7 @@ export function defineRunmill<Env = unknown>(registry: TaskRegistry, opts: Runmi
           const stub = this.#stubFor(runDOName(parentEnv, meta.parentRunId!)) as RunStubApi;
           return stub.completeWaitpoint(meta.parentToken!, superjson.stringify(totals), {
             keepIfEarly: true,
+            chain: chain + 1,
           });
         });
       } catch (err) {
